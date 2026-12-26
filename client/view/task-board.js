@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 // All tasks of a Space or a project: what is going on, what waits for the person and how much they want to take part.
+import { getReplyDraft, setReplyDraft } from "./task-drafts.js";
 import { changesFor, common, countTab, involvement, planOf, settings, stageOf, taskKey, visibleTasks } from "./task-list.js";
 import { button, dialog, el, icon, locale, notice, report, request, t, tool } from "./ui.js";
 
@@ -21,8 +22,9 @@ const involvements = {
 };
 const priorities = [["0", t("First in line", "Pierwszeństwo")], ["1", "P1"], ["2", "P2"], ["3", "P3"], ["4", "P4"], ["none", t("No priority", "Bez priorytetu")]];
 const deepLabel = t("Deeper analysis", "Pogłębiona analiza");
-const tabs = [["open", t("Open", "Otwarte")], ["watch", t("Watching", "Obserwuję")], ["done", t("Closed", "Zamknięte")]];
-const orders = [["recent", t("Recently changed", "Ostatnio zmienione")], ["priority", t("By priority", "Według priorytetu")], ["oldest", t("Longest untouched", "Najdawniej zmienione")]];
+const tabs = [["open", t("Open", "Otwarte")], ["done", t("Closed", "Zamknięte")], ["all", t("All", "Wszystkie")]];
+const columns = [["ref", "ID"], ["title", t("Task", "Zadanie")], ["stage", t("Stage", "Stan")],
+  ["priority", t("Priority", "Priorytet")], ["updatedAt", t("Updated", "Zmiana")]];
 
 const plural = new Intl.PluralRules(locale);
 const countOf = n => t(n + (n === 1 ? " task" : " tasks"), n + " " + ({ one: "zadanie", few: "zadania" }[plural.select(n)] ?? "zadań"));
@@ -124,10 +126,13 @@ export function taskWork(task, { changed, start, caretaker, close, reread }) {
   }
   // One change at a time, in the order the person made them.
   let queue = Promise.resolve();
-  const set = (key, value) => { queue = queue.then(() => change({ [key]: value })).catch(error => { report(error); if (node.isConnected) draw(); }); };
-  // What the person has written, and why their answer was not taken.
-  let draft = "", refused;
-  const answer = async (action, text) => {
+  const enqueue = action => queue = queue.then(action).catch(error => {
+    report(error);
+    if (node.isConnected) draw();
+  });
+  const set = (key, value) => enqueue(() => change({ [key]: value }));
+  let refused, previousDraft;
+  const answer = async (question, action, draft) => {
     refused = undefined;
     // A failure of the last try would stay beside an answer that got through.
     const failure = node.closest("dialog")?.querySelector(":scope > [role=alert]");
@@ -135,16 +140,17 @@ export function taskWork(task, { changed, start, caretaker, close, reread }) {
     let next;
     try {
       // `asked` names what is on the screen, so the answer cannot land on anything newer.
-      next = await request("answerTask", { project: task.project, ref: task.ref, action, text, asked: task.asked });
+      next = await request("answerTask", { project: question.project, ref: question.ref, action,
+        text: action === "answer" ? draft.trim() : undefined, asked: question.asked });
     } catch (error) {
       if (error.status !== 409) throw error;
       const now = await reread();
-      refused = action === "accept" && now.asked === task.asked && now.children?.open ? t("The task still has open subtasks.", "Zadanie ma jeszcze otwarte podzadania.") :
+      refused = action === "accept" && now.asked === question.asked && now.children?.open ? t("The task still has open subtasks.", "Zadanie ma jeszcze otwarte podzadania.") :
         t("The task changed in the meantime. This is how it stands now.", "Zadanie zmieniło się w międzyczasie. Tak wygląda teraz.");
       return adopt(now);
     }
-    draft = "";
-    askedAt = undefined;
+    if (getReplyDraft(question) === draft) setReplyDraft(question, "");
+    previousDraft = askedAt = undefined;
     if (action === "accept") {
       close();
       changed();
@@ -152,39 +158,65 @@ export function taskWork(task, { changed, start, caretaker, close, reread }) {
     }
     adopt(next);
   };
-  // The words stay in the field until the home has them.
-  function reply(label, placeholder, note, extra) {
-    const input = Object.assign(el("textarea"), { rows: 3, placeholder, ariaLabel: placeholder, value: draft });
-    const send = button(label, () => answer("answer", input.value.trim()), "primary");
-    send.disabled = !draft.trim();
-    input.oninput = () => { draft = input.value; send.disabled = !draft.trim(); };
-    return el("div", "stack", input, el("div", "row end", el("small", "grow", note), extra, send));
+  function reply(question) {
+    // adopt() mutates task. Keep the question the person actually saw with its editor.
+    const take = question.stage === "accept";
+    const placeholder = take ? t("What still needs to change?", "Co trzeba poprawić?") : t("What do you decide?", "Jak ma być?");
+    const input = Object.assign(el("textarea"), { rows: 3, placeholder, ariaLabel: placeholder, value: getReplyDraft(question) });
+    input.setAttribute("aria-keyshortcuts", "Control+Enter Meta+Enter");
+    const submit = async action => {
+      if (input.readOnly || askedAt !== question) return;
+      input.readOnly = true;
+      update();
+      try {
+        await enqueue(() => {
+          if (askedAt === question) return answer(question, action, input.value);
+        });
+      } finally { input.readOnly = false; update(); }
+    };
+    const accept = take && button(t("Accept", "Akceptuję"), () => submit("accept"));
+    const send = button(take ? t("Send back", "Oddaj do poprawy") : t("Save decision", "Zapisz decyzję"), () => submit("answer"));
+    const hint = el("small", "grow");
+    function update() {
+      const typed = !!input.value.trim();
+      hint.textContent = typed ? t("Draft", "Szkic") : take ? "" : t("It stays on the task for agents.", "Zostanie przy zadaniu dla agentów.");
+      send.disabled = input.readOnly || !typed;
+      send.className = typed || !take ? "primary" : "secondary";
+      if (take) {
+        accept.disabled = input.readOnly || typed;
+        accept.className = typed ? "secondary" : "primary";
+        accept.title = typed ? t("Clear feedback to accept.", "Usuń uwagi, aby zaakceptować bez poprawek.") : "";
+      }
+    }
+    input.oninput = () => { setReplyDraft(question, input.value); update(); };
+    input.onkeydown = event => {
+      if (event.key === "Enter" && (event.ctrlKey || event.metaKey) && !event.isComposing) {
+        event.preventDefault();
+        send.click();
+      }
+    };
+    update();
+    return el("div", "stack", input, el("div", "row end wrap", hint, accept, send));
   }
-  function asks() {
-    if (task.stage === "decide") return reply(t("Save decision", "Zapisz decyzję"), t("What do you decide?", "Jak ma być?"),
-      t("It stays on the task for agents.", "Zostanie przy zadaniu dla agentów."));
+  function asks(question) {
+    if (task.stage === "decide" || task.stage === "accept") return reply(question);
     if (task.stage === "answered" && caretaker && task.together === undefined) return el("small", "", t("The caretaker takes this up in a moment.", "Opiekun zaraz się tym zajmie."));
     // Nothing wakes the agent that worked on this, so the next step is right here.
     if (task.stage === "answered" && start) return el("div", "row end", el("small", "grow", caretaker ? t("Your answer is on the task. Go on in the conversation that asked, or hand it to an agent.", "Odpowiedź jest przy zadaniu. Wróć do rozmowy, która pytała, albo przekaż je agentowi.") :
       t("An agent takes this up when you hand it over.", "Agent zajmie się tym, gdy mu to przekażesz.")),
       button(t("Hand to an agent", "Przekaż agentowi"), () => start(task), "primary", "threads"));
-    if (task.stage !== "accept") return;
-    const sendBack = () => reply(t("Send back", "Oddaj do poprawy"), t("What still needs to change?", "Co trzeba jeszcze poprawić?"), "");
-    if (draft) return el("div", "", sendBack());
-    const place = el("div", "row end");
-    place.append(button(t("Not yet", "Jeszcze nie"), () => {
-      const form = sendBack();
-      place.replaceWith(form);
-      form.querySelector("textarea").focus();
-    }), button(t("Accept", "Akceptuję"), () => answer("accept"), "primary"));
-    return el("div", "", place);
   }
   // What the person types here stays through every other change, until the task itself moves on.
   let asked, askedAt;
   function draw() {
     const open = task.stage !== "done";
-    if (askedAt !== task.stage) [asked, askedAt] = [asks(), task.stage];
-    const watch = button(task.watch ? t("Watching", "Obserwuję") : t("Watch", "Obserwuj"), () => change({ watch: !task.watch }), "secondary", "bookmark");
+    if (askedAt?.stage !== task.stage || askedAt?.asked !== task.asked ||
+        (!task.asked && askedAt?.updatedAt !== task.updatedAt)) {
+      if (askedAt && asked?.querySelector("textarea")) previousDraft = getReplyDraft(askedAt);
+      askedAt = { ...task };
+      asked = asks(askedAt);
+    }
+    const watch = button(task.watch ? t("Watching", "Obserwuję") : t("Watch", "Obserwuj"), () => set("watch", !task.watch), "secondary", "bookmark");
     watch.ariaPressed = String(!!task.watch);
     const next = task.next && el("div", "task-next", el("h3", "", task.stage === "decide" ? t("Your decision", "Twoja decyzja") :
       task.stage === "accept" ? t("What to try", "Co wypróbować") : t("Next step", "Następny krok")), el("p", "passage", task.next));
@@ -192,7 +224,8 @@ export function taskWork(task, { changed, start, caretaker, close, reread }) {
       task.deep && deepLabel, task.priority !== undefined && priorities[task.priority]?.[1]].filter(Boolean).join(" · "))),
       settingsForm(valuesOf([task]), set, planOf(task)));
     form.open = !!node.querySelector("details")?.open;
-    const kept = document.activeElement?.closest?.(".task-work") === node && [...node.querySelectorAll("input,select,button")].indexOf(document.activeElement);
+    const controls = "input,select,button,textarea";
+    const kept = [...node.querySelectorAll(controls)].indexOf(document.activeElement);
     const alert = refused && el("p", "warning", refused);
     if (alert) alert.role = "alert";
     node.replaceChildren(...[alert,
@@ -202,20 +235,68 @@ export function taskWork(task, { changed, start, caretaker, close, reread }) {
       !task.text && open && el("p", "muted", task.stage === "ready" ? t("Nobody has taken this on yet.", "Nikt jeszcze tego nie podjął.") :
         t("Nobody has written down how it stands.", "Nikt jeszcze nie zapisał, jak to stoi.")),
       next, asked,
-      // The task takes no answer any more, but the words are still the person's.
-      refused && draft && task.stage !== "decide" && task.stage !== "accept" &&
-        Object.assign(el("textarea"), { rows: 3, readOnly: true, value: draft, ariaLabel: t("Your answer", "Twoja odpowiedź") }),
+      // Never submit the previous draft as an answer to a new question.
+      previousDraft && el("label", "stack", t("Previous draft", "Poprzedni szkic"),
+        Object.assign(el("textarea"), { rows: 3, readOnly: true, value: previousDraft })),
       open && form].filter(Boolean));
-    if (kept >= 0) node.querySelectorAll("input,select,button")[kept]?.focus({ preventScroll: true });
+    if (kept >= 0) node.querySelectorAll(controls)[kept]?.focus({ preventScroll: true });
   }
   draw();
   return node;
 }
 
+const updated = task => Date.parse(task.updatedAt);
+const collator = new Intl.Collator(locale, { numeric: true });
+
+function ordered(tasks, view, nameOf, folded) {
+  const { sort, asc, tree, query } = view;
+  const base = visibleTasks(tasks, { ...view, query: tree ? "" : query, sort: "recent" }, nameOf)
+    .filter(task => !view.watch || task.watch);
+  const value = task => sort === "stage" ? stages[stageOf(task)][0] : sort === "priority" ? task.priority ?? 9 : task[sort];
+  function compare(a, b) {
+    const diff = sort === "updatedAt" ? a.time - b.time : sort === "priority" ? value(a.task) - value(b.task) :
+      collator.compare(value(a.task), value(b.task));
+    return (asc ? diff : -diff) || updated(b.task) - updated(a.task);
+  }
+  const rows = base.map(task => ({ task, time: updated(task) }));
+  if (!tree) return rows.sort(compare);
+
+  // Only a parent in the current scope can collect children. A search keeps the path to each hit.
+  const matches = query && new Set(visibleTasks(base, { tab: "all", query }, nameOf));
+  const byId = new Map(rows.map(row => [row.task.uid, row]));
+  const roots = [];
+  for (const row of rows) {
+    const parent = row.task.parent && byId.get(row.task.parent);
+    if (parent) (parent.children ??= []).push(row);
+    else roots.push(row);
+  }
+  const seen = new Set();
+  function visit(row, keep = false) {
+    if (seen.has(row)) return false;
+    seen.add(row);
+    keep ||= !matches || matches.has(row.task);
+    row.children = (row.children ?? []).filter(child => visit(child, keep)).sort(compare);
+    for (const child of row.children) row.time = Math.max(row.time, child.time);
+    return keep || row.children.length > 0;
+  }
+  const branches = roots.filter(root => visit(root));
+  // Even cyclic links must leave every task reachable.
+  for (const row of rows) if (!seen.has(row) && visit(row)) branches.push(row);
+  const result = [];
+  function show(row, depth) {
+    const expanded = row.children.length ? !folded.has(taskKey(row.task)) : undefined;
+    result.push({ task: row.task, depth, expanded });
+    if (expanded) for (const child of row.children) show(child, depth + 1);
+  }
+  for (const row of branches.sort(compare)) show(row, 0);
+  return result;
+}
+
 // `place` is where the person left the board.
-export function taskBoard({ keyed, openTask, place }) {
-  const fresh = () => ({ tab: "open", query: "", project: "", stage: "", priority: "", involve: "", sort: "recent" });
+export function taskBoard({ keyed, openTask, newTask, place }) {
+  const fresh = () => ({ tab: "open", query: "", project: "", stage: "", priority: "", involve: "", sort: "updatedAt", asc: false });
   let { tasks, projects = [], partial = false, view = fresh() } = place ?? {}, failure, shown = [], last;
+  const folded = new Set(place?.folded);
   const selected = new Set();
   // Counts changes and reads, so a slow answer never replaces a newer one.
   let version = 0;
@@ -223,53 +304,72 @@ export function taskBoard({ keyed, openTask, place }) {
 
   const search = Object.assign(el("input"), { type: "search", autocomplete: "off", value: view.query });
   search.oninput = () => {
-    // Closed work is part of what somebody looks for.
-    if (!view.query && search.value) view.tab = "all";
-    if (!search.value && view.tab === "all") view.tab = "open";
+    folded.clear();
     view.query = search.value;
     draw();
   };
   search.onkeydown = event => { if (event.key === "Escape" && search.value) { event.preventDefault(); search.value = ""; search.oninput(); } };
-  const focus = el("div", "task-focus");
   const tabBar = el("div", "space-tabs");
   tabBar.role = "group";
   tabBar.ariaLabel = t("Tasks", "Zadania");
+  const mode = el("div", "task-mode", ...[t("List", "Lista"), t("Tree", "Drzewo")].map((label, index) =>
+    button(label, () => { view.tree = !!index; draw(); })));
+  const scope = el("div", "row wrap", tabBar, el("span", "grow"), mode);
   const filterButton = button(t("Filters", "Filtry"), () => { filters.hidden = !filters.hidden; draw(); }, "secondary", "filter");
   const filters = el("div", "task-filters");
   filters.hidden = !place?.filters;
-  const filter = (key, label) => {
-    const select = picker(label, [], "", value => { view[key] = value; draw(); });
-    filters.append(select);
-    return select;
-  };
+  const filter = (key, label) => picker(label, [], "", value => { view[key] = value; draw(); });
   const projectFilter = filter("project", t("Project", "Projekt")), stageFilter = filter("stage", t("Stage", "Stan"));
   const priorityFilter = filter("priority", t("Priority", "Priorytet")), involveFilter = filter("involve", t("Your part", "Twój udział"));
+  const watchOnly = Object.assign(el("input"), { type: "checkbox" });
+  watchOnly.onchange = () => { view.watch = watchOnly.checked; draw(); };
   const clear = button(t("Clear", "Wyczyść"), () => {
-    view = { ...fresh(), sort: view.sort };
+    view = { ...fresh(), tab: view.tab, tree: view.tree, asc: view.asc, sort: view.sort };
     search.value = "";
+    folded.clear();
     draw();
+    search.focus();
   }, "accent");
-  filters.append(clear);
+  filters.append(stageFilter, priorityFilter, involveFilter, el("label", "row", watchOnly, t("Watching", "Obserwuję")), clear);
+  const find = el("label", "task-find", icon("search"), search);
+  const controls = el("div", "task-controls", find, projectFilter, filterButton,
+    newTask && button(t("New task", "Nowe zadanie"), () => newTask(view.project), "primary", "add"));
   const all = Object.assign(el("input"), { type: "checkbox", ariaLabel: t("Select all shown tasks", "Zaznacz wszystkie widoczne zadania") });
   all.onchange = () => {
+    last = undefined;
     if (all.checked) for (const task of shown) selected.add(taskKey(task));
     else selected.clear();
     draw();
   };
   const summary = el("span", "grow");
   summary.role = "status";
-  const sort = picker(t("Order", "Kolejność"), orders, view.sort, value => { view.sort = value; draw(); });
+  function order(key) {
+    view.asc = key === view.sort ? !view.asc : key !== "updatedAt";
+    view.sort = key;
+    draw();
+  }
+  const headers = columns.map(([key, label]) => button(label, () => order(key), "task-sort"));
+  const sort = picker(t("Order", "Kolejność"), columns.flatMap(([key, label]) =>
+    [[key + "-", label + " ↓"], [key + "+", label + " ↑"]]), "", value => {
+    view.sort = value.slice(0, -1);
+    view.asc = value.endsWith("+");
+    draw();
+  });
+  const resultCount = el("span", "grow");
+  const head = el("div", "ticket-grid ticket-heading", el("label", "ticket-check", all),
+    ...headers, el("div", "ticket-mobile row", resultCount, sort));
   const watchAll = button("", () => {
     const rows = chosen();
     return changeTasks(changesFor(rows, { watch: !rows.every(task => task.watch) }), adopt);
   }, "", "bookmark");
   const edit = button(t("Edit", "Edytuj"), editSelected, "primary");
-  const none = tool(t("Clear selection", "Wyczyść zaznaczenie"), "close", () => { selected.clear(); draw(); all.focus(); });
-  const bar = el("div", "task-bar", all, summary, sort, watchAll, edit, none);
+  const none = tool(t("Clear selection", "Wyczyść zaznaczenie"), "close", () => { selected.clear(); last = undefined; draw(); all.focus(); });
+  const bar = el("div", "task-bar wrap", summary, watchAll, edit, none);
   const rows = keyed(row);
   const note = el("p", "muted");
   const retry = button(t("Retry", "Spróbuj ponownie"), load, "accent");
-  const node = el("div", "task-board", search, focus, el("div", "space-pick", tabBar, filterButton), filters, bar, rows.list, note, retry);
+  const toolbar = el("div", "ticket-toolbar", scope, controls, filters, bar);
+  const node = el("div", "task-board", toolbar, head, rows.list, note, retry);
   // Holding Shift selects everything between two checkboxes.
   rows.list.addEventListener("click", event => {
     const box = event.target.closest("input[type=checkbox]");
@@ -285,24 +385,49 @@ export function taskBoard({ keyed, openTask, place }) {
 
   const chosen = () => tasks.filter(task => selected.has(taskKey(task)));
 
-  function row({ task, name, picked }) {
+  function row({ task, name, picked, depth, expanded }) {
     const box = Object.assign(el("input"), { type: "checkbox", checked: picked, ariaLabel: t("Select: ", "Zaznacz: ") + task.title });
-    const first = task.priority === 0;
-    const meta = el("span", "task-meta", name && el("span", "", name), time(task.closedAt ?? task.updatedAt),
-      task.children && el("span", "", t(`${task.children.total - task.children.open} of ${task.children.total} subtasks`, `podzadania ${task.children.total - task.children.open}/${task.children.total}`)),
-      task.priority !== undefined && el("span", first ? "task-first" : "", first ? priorities[0][1] : "P" + task.priority),
-      task.stage !== "done" && involvement(task) !== "report" && el("span", "accent", { accept: t("You accept", "Odbiór"), decide: t("You decide", "Decyduję"),
-        together: t("Only with you", "Tylko ze mną") }[involvement(task)]),
-      task.deep && el("span", "accent", deepLabel));
-    const say = view.stage === "accept" || view.stage === "decide" ? task.next : undefined;
-    // What waits here can be a result to try or a reviewed pull request to merge. Only the text tells.
-    const result = task.stage === "accept" ? task.text : undefined;
-    const open = button(el("span", "task-text", el("strong", "", task.title), stageMark(task), meta, result && el("span", "task-say task-result", result), say && el("span", "task-say", say)), () => openTask(task), "task-open");
-    open.title = (nameOf(task.project) ?? "") + "#" + task.ref;
+    const ref = "#" + task.ref;
+    const project = name ?? task.project;
+    const id = button(el("span", "truncate", ref, el("small", "truncate", project)), () => openTask(task), "ticket-id");
+    id.tabIndex = -1;
+    id.title = project + ref;
+    const meta = el("span", "ticket-mobile", stageMark(task), el("span", "truncate", project + ref), time(task.updatedAt));
+    const extra = [task.children && t(`${task.children.total - task.children.open} of ${task.children.total} subtasks`,
+      `podzadania ${task.children.total - task.children.open}/${task.children.total}`),
+      task.stage !== "done" && { accept: t("You accept", "Odbiór"), decide: t("You decide", "Decyduję"),
+        together: t("Only with you", "Tylko ze mną") }[involvement(task)], task.deep && deepLabel].filter(Boolean).join(" · ");
+    const subject = el("span", "grow", el("span", "truncate", task.title), meta, extra && el("small", "truncate", extra));
+    const open = button(subject, () => openTask(task), "ticket-open");
+    open.title = project + ref + " · " + task.title;
+    open.ariaLabel = [open.title, stages[stageOf(task)][0], extra].filter(Boolean).join(" · ");
+    let fold;
+    if (expanded !== undefined) {
+      fold = tool((expanded ? t("Collapse subtasks", "Zwiń podzadania") : t("Expand subtasks", "Rozwiń podzadania")) + " " + ref,
+        "back", () => { folded[expanded ? "add" : "delete"](taskKey(task)); draw(); });
+      fold.ariaExpanded = String(expanded);
+    }
+    const subjectCell = el("div", "ticket-subject", fold, open);
+    if (depth !== undefined) subjectCell.style.paddingInlineStart = `min(${Math.min(depth, 8) * 14 + (fold ? 0 : 22)}px, 30%)`;
+    const priority = task.priority;
+    const bars = priority !== undefined && el("span", "ticket-bars", ...[1, 2, 3, 4].map(n => el("i", n <= 5 - priority ? "filled" : "")));
+    const pr = el("span", "ticket-priority" + (priority === 0 ? " task-first" : ""), bars, priority === undefined ? "—" : "P" + priority);
+    if (task.stage !== "done") {
+      const current = String(priority ?? "none");
+      const select = picker(t("Priority ", "Priorytet ") + project + ref, priorities, current, async value => {
+        if (select.ariaBusy === "true") return;
+        select.ariaBusy = "true";
+        try { await changeTasks(changesFor([task], { priority: value === "none" ? null : Number(value) }), adopt); }
+        catch (error) { report(error); }
+        finally { select.value = current; select.ariaBusy = "false"; }
+      });
+      pr.append(select);
+    }
     const watch = tool((task.watch ? t("Stop watching: ", "Przestań obserwować: ") : t("Watch: ", "Obserwuj: ")) + task.title, "bookmark",
       () => changeTasks(changesFor([task], { watch: !task.watch }), adopt));
     watch.ariaPressed = String(!!task.watch);
-    return el("div", "task-item" + (picked ? " picked" : ""), el("label", "task-check", box), open, watch);
+    return el("div", "ticket-grid ticket-record" + (picked ? " picked" : ""), el("label", "ticket-check", box),
+      id, subjectCell, stageMark(task), pr, time(task.updatedAt), watch);
   }
 
   function adopt(changedTasks) {
@@ -336,45 +461,39 @@ export function taskBoard({ keyed, openTask, place }) {
     update();
   }
 
-  function spots() {
-    if (view.tab !== "open" || view.query || view.project || view.stage || view.priority || view.involve || !filters.hidden) return [];
-    const spot = (stage, label, one, many) => {
-      const found = tasks.filter(task => task.stage === stage);
-      if (!found.length) return [];
-      const show = () => found.length === 1 ? openTask(found[0]) : (view.stage = stage, draw());
-      return [button(el("span", "grow", el("small", "", label), el("strong", "", found.length === 1 ? one(found[0]) : many(found.length))), show, "", stages[stage][1])];
-    };
-    return [...spot("decide", t("Your decision", "Twoja decyzja"), task => task.next ?? task.title, n => t(countOf(n) + " wait for your decision", countOf(n) + " do decyzji")),
-      ...spot("accept", t("Ready for you to try", "Do wypróbowania"), task => task.title, n => t(countOf(n) + " to try", countOf(n) + " do wypróbowania"))];
-  }
-
   function draw() {
     const loaded = !!tasks;
-    for (const part of [search, tabBar.parentNode, bar]) part.hidden = !loaded;
+    toolbar.hidden = head.hidden = !loaded;
     if (loaded) {
-      search.placeholder = search.ariaLabel = t(`Search ${countOf(tasks.length)}`, `Szukaj w ${tasks.length} zadaniach`);
-      const inTab = tasks.filter(task => view.tab === "all" || (view.tab === "watch" ? task.watch : (task.stage === "done") === (view.tab === "done")));
+      search.placeholder = search.ariaLabel = t("Search by title or #ID", "Szukaj po tytule lub #ID");
+      const inTab = tasks.filter(task => view.tab === "all" || (task.stage === "done") === (view.tab === "done"));
       const present = new Set(inTab.map(stageOf));
-      if (view.project && !nameOf(view.project)) view.project = "";
-      options(projectFilter, [["", t("Every project", "Każdy projekt")], ...projects.map(({ id, name }) => [id, name])], view.project);
-      projectFilter.hidden = projects.length < 2;
+      const projectOptions = projects.map(({ id, name }) => [id, name]);
+      if (view.project && !nameOf(view.project)) projectOptions.push([view.project, t("Unavailable project", "Niedostępny projekt")]);
+      options(projectFilter, [["", t("Every project", "Każdy projekt")], ...projectOptions], view.project);
+      projectFilter.hidden = projects.length < 2 && !view.project;
       options(stageFilter, [["", t("Every stage", "Każdy stan")], ...Object.entries(stages).filter(([key]) => present.has(key) || key === view.stage).map(([key, [label]]) => [key, label])], view.stage);
       options(priorityFilter, [["", t("Every priority", "Każdy priorytet")], ...priorities], view.priority);
       options(involveFilter, [["", t("Your part", "Twój udział")], ...Object.entries(involvements).map(([key, [label]]) => [key, label]), ["deep", deepLabel]], view.involve);
-      shown = visibleTasks(tasks, view, nameOf);
+      const orderedRows = ordered(tasks, view, nameOf, folded);
+      shown = orderedRows.map(row => row.task);
       const visible = new Set(shown.map(taskKey));
       for (const key of selected) if (!visible.has(key)) selected.delete(key);
-      const active = ["project", "stage", "priority", "involve"].filter(key => view[key]).length;
-      filterButton.lastChild.data = t("Filters", "Filtry") + (active ? " · " + active : "");
+      if (!visible.has(last)) last = undefined;
+      const activeFilters = ["project", "stage", "priority", "involve", "watch"].filter(key => view[key]).length;
+      filterButton.lastChild.data = t("Filters", "Filtry") + (activeFilters ? " · " + activeFilters : "");
       filterButton.ariaExpanded = String(!filters.hidden);
-      filterButton.ariaPressed = String(!!active);
-      clear.hidden = !active && !view.query;
-      const found = spots();
-      focus.replaceChildren(...found);
-      focus.hidden = !found.length;
+      filterButton.ariaPressed = String(!!activeFilters);
+      clear.hidden = !activeFilters && !view.query;
+      watchOnly.checked = !!view.watch;
+      for (const [i, toggle] of [...mode.children].entries()) toggle.ariaPressed = String(!!view.tree === !!i);
       const held = [...tabBar.children].indexOf(document.activeElement);
-      tabBar.replaceChildren(...[...(view.query ? [["all", t("All", "Wszystkie")]] : []), ...tabs].map(([key, label]) => {
-        const choice = button(label, () => { view.tab = key; if (key !== "open") view.stage = ""; draw(); tabBar.querySelector("[aria-pressed=true]")?.focus(); });
+      tabBar.replaceChildren(...tabs.map(([key, label]) => {
+        const choice = button(label, () => {
+          view.tab = key;
+          if ((key === "done" && view.stage !== "done") || (key === "open" && view.stage === "done")) view.stage = "";
+          draw();
+        });
         choice.append(el("small", "", countTab(tasks, key)));
         choice.ariaPressed = String(view.tab === key);
         return choice;
@@ -383,18 +502,29 @@ export function taskBoard({ keyed, openTask, place }) {
       const n = selected.size;
       all.checked = !!n && n === shown.length;
       all.indeterminate = !!n && n < shown.length;
-      summary.textContent = n ? t(`${n} selected`, `Wybrano ${n}`) : shown.length === inTab.length ? countOf(shown.length) : t(`${shown.length} of ${countOf(inTab.length)}`, `${shown.length} z ${inTab.length} zadań`);
-      sort.hidden = !!n;
-      for (const part of [watchAll, edit, none]) part.hidden = !n;
-      edit.hidden ||= !chosen().some(task => task.stage !== "done");
+      all.disabled = !shown.length;
+      summary.textContent = t(`${n} selected`, `Wybrano ${n}`);
+      resultCount.textContent = countOf(shown.length);
+      sort.value = view.sort + (view.asc ? "+" : "-");
+      headers.forEach((header, i) => {
+        const [key, label] = columns[i];
+        const active = view.sort === key;
+        header.textContent = label + (key === "title" && (view.query || activeFilters) ? " · " + shown.length : "");
+        header.ariaPressed = String(active);
+        if (active) header.append(icon(view.asc ? "send" : "down"));
+        header.ariaLabel = t("Sort by ", "Sortuj według ") + label + (active ?
+          (view.asc ? t(", ascending", ", rosnąco") : t(", descending", ", malejąco")) : "");
+      });
+      bar.hidden = !n;
+      edit.hidden = !chosen().some(task => task.stage !== "done");
       watchAll.lastChild.data = n && chosen().every(task => task.watch) ? t("Stop watching", "Nie obserwuj") : t("Watch", "Obserwuj");
-      bar.hidden = !shown.length;
-      rows.sync(shown.map(task => ({ key: taskKey(task), task, name: projects.length > 1 ? nameOf(task.project) : undefined, picked: selected.has(taskKey(task)), say: view.stage })));
+      rows.sync(orderedRows.map(({ task, depth, expanded }) => ({ key: taskKey(task), task, name: nameOf(task.project),
+        picked: selected.has(taskKey(task)), depth, expanded })));
     }
     note.textContent = failure?.status === 403 ? t("Update Nostreka AI on the computer with Tet to see all tasks here.",
       "Zaktualizuj Nostreka AI na komputerze z Tetem, żeby zobaczyć tu wszystkie zadania.") : failure ? t("Couldn’t load the tasks.", "Nie udało się wczytać zadań.") : !loaded ? t("Loading tasks…", "Wczytuję zadania…") :
-      [!shown.length && (view.tab === "watch" && !view.query ? t("Use the bookmark on a task to keep an eye on it here.", "Zaznacz zakładkę przy zadaniu, żeby mieć je tu na oku.") : t("No matching tasks.", "Brak pasujących zadań.")),
-        view.tab === "done" && t("Closed in the last 7 days.", "Zamknięte w ostatnich 7 dniach."),
+      [!shown.length && (view.watch && !view.query ? t("Use the bookmark on a task to keep an eye on it here.", "Zaznacz zakładkę przy zadaniu, żeby mieć je tu na oku.") : t("No matching tasks.", "Brak pasujących zadań.")),
+        view.tab !== "open" && t("Closed in the last 7 days.", "Zamknięte w ostatnich 7 dniach."),
         partial && t("Some projects couldn’t be loaded.", "Nie udało się wczytać części projektów.")].filter(Boolean).join(" ");
     note.hidden = !note.textContent;
     retry.hidden = !failure || failure.status === 403;
@@ -416,12 +546,22 @@ export function taskBoard({ keyed, openTask, place }) {
 
   draw();
   return { node, load,
+    filter({ stage = "", project = "", tab = "open" } = {}) {
+      view = { ...fresh(), tab, project, stage };
+      search.value = "";
+      filters.hidden = !stage;
+      selected.clear();
+      folded.clear();
+      last = undefined;
+      draw();
+    },
     // A project that left the Space takes its tasks along.
     keep(inside) {
       if (!tasks || projects.every(project => inside.has(project.id))) return;
+      if (view.project && !inside.has(view.project)) view.project = "";
       projects = projects.filter(project => inside.has(project.id));
       tasks = tasks.filter(task => inside.has(task.project));
       draw();
     },
-    place: () => ({ tasks, projects, partial, view, filters: !filters.hidden }) };
+    place: () => ({ tasks, projects, partial, view, folded: [...folded], filters: !filters.hidden }) };
 }
