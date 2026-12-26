@@ -241,11 +241,13 @@ test("an answer goes to the person's thread that asked", { timeout: 30000 }, asy
   assert.deepEqual([sent.length, sent[1].nudge], [2, undefined]);
   // A thread the person closed stays closed, and one that takes no message does not lose the answer.
   await join(refs[1], "done", { settledAt: new Date().toISOString() });
+  await say(refs[1], { state: "decide", next: "Shall we build it?" });
   await answer(refs[1], "Yes.");
   await pass(minute);
   assert.deepEqual([sent.length, sent[2].nudge], [3, undefined]);
   world.closed = true;
   await join(refs[2], "locked");
+  await say(refs[2], { state: "decide", next: "Shall we build it?" });
   await answer(refs[2], "Yes.");
   await pass(minute);
   await pass(minute);
@@ -315,7 +317,7 @@ test("a task outlives its thread", { timeout: 30000 }, async t => {
 
 // Catches a number the person chose that switches the mode, is lost over a restart, stops running work, or holds up their answer.
 test("the person sets how many threads work at once", { timeout: 30000 }, async t => {
-  const { refs, sent, set, most, setting, stop, join, answer, mode, pass, restart } = await openSpace(t, ["A", "B", "C", "D", "E", "Asked"]);
+  const { refs, sent, set, say, most, setting, stop, join, answer, mode, pass, restart } = await openSpace(t, ["A", "B", "C", "D", "E", "Asked"]);
   for (const ref of refs.slice(0, 5)) await set(ref, { priority: 0 });
   await most(1);
   assert.deepEqual([setting(), sent.length], [["off", 1], 0]);
@@ -330,6 +332,7 @@ test("the person sets how many threads work at once", { timeout: 30000 }, async 
   await pass(6 * minute);
   assert.equal(sent.length, 4);
   await join(refs[5], "mine");
+  await say(refs[5], { state: "decide", next: "Shall we build it?" });
   await answer(refs[5], "Yes.");
   await pass(minute);
   assert.deepEqual([sent.length, sent[4].id], [5, "mine"]);
