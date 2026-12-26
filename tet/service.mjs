@@ -499,9 +499,9 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
       return conversation.control(s, action, p, signal);
     }
     if (p.ref?.source !== "seszat" || !lib.canRead(s, p.ref)) fail(403, "Work unavailable in this Space.");
-    const { text, files, runId, commandId, lookup, report, known, settled } = p;
+    const { text, files, runId, commandId, lookup, report, known, settled, discard, expected } = p;
     return modified(await work.call(p.ref.environmentId, action,
-      { space: s, threadId: p.ref.threadId, text, files, runId, commandId, lookup, report, known, settled }, signal));
+      { space: s, threadId: p.ref.threadId, text, files, runId, commandId, lookup, report, known, settled, discard, expected }, signal));
   }
 
   caretaker = assistant.kata && createCaretaker(db, {
