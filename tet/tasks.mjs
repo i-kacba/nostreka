@@ -154,7 +154,7 @@ async function readBoundedBody(stream, limit, signal, status, message) {
 export function createTasksClient(getEndpoint) {
   return {
     endpoint: getEndpoint,
-    async request(method, path, { body, signal, timeoutMs = REQUEST_TIMEOUT_MS } = {}) {
+    async request(method, path, { body, signal, revision, timeoutMs = REQUEST_TIMEOUT_MS } = {}) {
       const { baseUrl, token } = await getEndpoint(signal);
       const deadline = AbortSignal.timeout(timeoutMs);
       const scope = signal ? AbortSignal.any([signal, deadline]) : deadline;
@@ -163,6 +163,7 @@ export function createTasksClient(getEndpoint) {
         "accept-encoding": "identity",
       });
       if (token) headers.set("authorization", `Bearer ${token}`);
+      if (revision !== undefined) headers.set("if-match", `"rev-${revision}"`);
       let payload;
       if (body !== undefined) {
         headers.set("content-type", "application/json");
@@ -189,7 +190,8 @@ export function createTasksClient(getEndpoint) {
       const raw = response.body
         ? await readBoundedBody(response.body, MAX_RESPONSE_BYTES, scope, 502, "Tasks response is too large.")
         : Buffer.alloc(0);
-      if (response.status === 404) return { status: 404, data: null };
+      // 412 when the task no longer has the given revision.
+      if ([404, 412].includes(response.status)) return { status: response.status, data: null };
       if (response.status === 401 || response.status === 403) fail(502, "Tasks ledger rejected internal credentials.");
       if (response.status < 200 || response.status >= 300) fail(502, "Tasks ledger request failed.");
       if (!raw.length) return { status: response.status, data: null };
