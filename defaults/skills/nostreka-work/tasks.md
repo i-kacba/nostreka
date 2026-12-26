@@ -52,31 +52,106 @@ ntsk --project <project> meta set <ref> nostreka.now --json-value \
   '{"state":"waiting","text":"What is true now.","next":"What happens next.","at":"<UTC time>"}'
 ```
 
-- `state` is `working`, `review`, `waiting` (for a result outside your
-  control), `check` (you still have to verify it), `release` (merged, only a
+- `state` is `working`, `review` (a pull request is handed over and somebody
+  reads it), `waiting` (for a result outside your control), `check` (you still have to verify it), `release` (merged, only a
   release is missing), `live`, `decide` (the person has to choose) or
   `accept` (ready for the person to try).
 - `text` says in one to three sentences what works, what does not and since
-  when. `next` says what comes next. For `decide` write one question with your
-  recommendation, for `accept` the steps to try and what should happen.
+  when. `next` says what comes next.
+- When a wait has a known time to check again, set `state` to `waiting`
+  and include `"wakeAt":"2026-12-27T03:00:00Z"` with the actual UTC time.
+  Keep `at` as the time of the update. The caretaker reads `wakeAt` from
+  the task, never from the prose. Remove or replace it when the wait changes.
+  Leave it out for a release that will report back on its own.
+- For `decide` write one question with your recommendation. If the wish is old,
+  first remind the person when and what they asked for. Before you call it
+  outdated, check what does that job now.
+- For `accept` list every step only the person can do and what should happen.
+  Accepting closes the ticket, so a step missing here is lost.
+- The person reads this without opening anything else. Say what a finding or
+  another ticket is about instead of giving only its reference.
 - A result from CI or an app store is a fact to wait for. A planned release
-  is an arrangement. Question it when the ticket is first in line.
+  is an arrangement. Verify every required part before calling the task ready.
 - `answered` means the person has decided. Their words are in `text` and in
   the last comment. Follow them and set `working` when you take it up.
+- When reviewed or delivered work has to be done again, add `"back"` to the
+  update that takes it up: `review` for what a review found (a recorded
+  verdict counts by itself), `assumption`
+  when the task was understood wrongly, `regression` when a delivered change
+  is confirmed to have broken something, or `technical` for a failed run or
+  build. Say the cause in `text`. Leave `back` out of later updates and out
+  of a visit that only checks. Reports count these, so don't guess a cause.
 - The label `needs-decision` shows the ticket as waiting for the person
   whatever `nostreka.now` says. Remove it once they have decided.
 
-A Space can have a caretaker. It starts a thread when the person has decided,
-when work stopped halfway, when something waits to be checked, and once for all
-changes in `release`. It goes by `nostreka.now`, so an outdated state makes it
+A Space can have a caretaker. When the person has decided, it passes their
+words to the thread that asked. It starts a thread when that one is closed,
+when work stopped halfway, when something waits to be checked, once for all
+changes in `release`, and now and then to see whether old tickets still make
+sense. It goes by `nostreka.now`, so an outdated state makes it
 start work that somebody already does. Before you end a turn to wait for a
 check or a build, set `waiting`.
 
 When the person says to get on with a Space without naming a task, set its
-`caretaker` to `act` with `edit_space`. Set it back when they ask.
+`caretaker` to `act` with `edit_space`. Set it back when they ask. When they
+want agents' pull requests reviewed there, or no longer, set
+`reviewPullRequests`. It works whatever the caretaker's mode.
+
+Handing over a pull request writes its version and `review` on the task by
+itself. Name the task when you do. Without one, give a title that says what
+changes for people, and it becomes a task. `nostreka.pulls` and
+`nostreka.reviews` belong to that exchange, so don't edit them.
 
 Record a merge, a release or a finding on the ticket it concerns. Message
 another thread only when it has a step to take, never just to inform it.
+
+## When the person asks how things stand
+
+Call `space_status`. For long sections use `byStage` for counts. Pass
+`nextOffset` as `offset` to see the next page of open tasks. Check all
+pages for decisions, approvals and outdated waits before ruling them out.
+The home keeps the answer ready, so don't read threads or task lists for it.
+
+- Start with one sentence: whether anything needs them or has got stuck. Then
+  name what waits for them, what stands still and what goes on by itself.
+  Leave out the rest and offer no list of everything.
+- Keep it to what fits on a phone screen, one line for a task. Give a number
+  for tasks that only wait to be checked or released.
+- Say what a task is about and link its title with the `link` you got. The
+  link shows its state, so leave out its reference and stage.
+- Name a wait that no longer has a reason. Before changing it to `check`,
+  confirm that every required release is out and the task still waits.
+  Keep its verification steps and use `--if-match` with the issue revision
+  you read so a newer decision wins.
+- Say it when the status is incomplete.
+
+When several tasks wait for the same choice, ask the person once and say
+which tasks it covers. Put their answer on each of them as a comment, set
+`answered` in `nostreka.now`, and clear `nostreka.paused` if they want it done.
+
+When they hand something over that isn't this thread's work, put it on the
+task that covers it, in their words, or create one. Set `nostreka.go` to true
+and tell them which task it is. The caretaker leads it from there and they
+can close the conversation. If the caretaker is off, ask whether to switch it
+on, or to start on it here. Work they ask of this thread itself stays here.
+
+## When the person asks how the work goes
+
+Call `space_report` for the results of a period and what they took. Give
+the finding first, then two or three figures behind it.
+
+- Agent hours are the time of turns, so threads side by side add up. Tokens
+  are what the providers reported. There is no price in the report.
+- `leading` threads delegated work and also did some themselves. The two
+  cannot be told apart.
+- `sharedHours` and `sharedPullRequests` belong to threads on several tasks.
+  They stand on each of those tasks but only once in the totals.
+- `unrecorded` returns went back to building without a stated cause. Read
+  the history of the task before you name one.
+- Days with more threads or another limit are only days side by side. Other
+  things changed too, so don't present the difference as an effect.
+- Say what `coverage` shows as missing. When threads are `unread`, ask once
+  more. The second reading is quicker.
 
 ## Follow the person's settings
 

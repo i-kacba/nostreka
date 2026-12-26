@@ -8,8 +8,10 @@ import { receiveFiles, sendFile } from "../shared/remote.mjs";
 import { busy, fail, granted, liveRef, send } from "../shared/seszat.mjs";
 import { readBackup } from "../tet/backup-read.mjs";
 import { listed, listThreads, ownsThread } from "../tet/lineage.mjs";
+import { followed } from "../shared/followed.mjs";
+import { followThreads } from "../tet/thread-states.mjs";
 import {
-  adoptWork, answerWork, jobRows, jobSummary, personMessage, reportSchema, settledJob, stopWork, validId, validRequestId, verifyAccess, workBrief, workDocument, workFile,
+  adoptWork, answerWork, jobRows, jobSummary, personMessage, reportSchema, settledJob, settleWork, stopWork, validId, validRequestId, verifyAccess, workBrief, workDocument, workFile,
   workReport, workResult, writeWork, writtenMessage,
 } from "../tet/jobs.mjs";
 
@@ -83,16 +85,20 @@ function normalizeResult(value, threadId) {
 // a message with its neighbours, and a bounded snapshot with older pages for the index.
 // Only the person's own messages, agent replies and pending requests cross the channel.
 // Other items and messages keep only their kind and streaming state.
-const HISTORY_ACTIONS = new Set(["historyThreads", "historySearch", "historyContext", "historySnapshot", "historyPage"]);
+const HISTORY_ACTIONS = new Set(["historyThreads", "historySearch", "historyContext", "historySnapshot", "historyPage", "historyUsage"]);
 const MESSAGE_ITEMS = new Set(["user_message", "assistant_message"]);
 const MESSAGE_ROLES = new Set(["user", "assistant"]);
 function historyWindow(rows, messages, threadId) {
-  const visible = (messages ?? []).filter(row => row.threadId === threadId && (row.role !== "user" || personMessage(row)));
-  const users = new Set(visible.filter(personMessage).map(row => row.id));
+  const byId = new Map((messages ?? []).filter(row => row.threadId === threadId).map(row => [row.id, row]));
+  const visible = [...byId.values()].filter(row => row.role !== "user" || personMessage(row));
+  const isPersonUser = item => personMessage(byId.get(item.messageId) ?? {
+    role: "user", createdBy: item.createdBy, senderThreadId: item.senderThreadId, scheduledTaskId: item.scheduledTaskId,
+  });
   const items = rows.filter(({ sourceThreadId, item }) => sourceThreadId === threadId &&
-    (item.type !== "user_message" || users.has(item.messageId))).map(({ sourceThreadId, item }) =>
+    (item.type !== "user_message" || isPersonUser(item))).map(({ sourceThreadId, item }) =>
     ({ sourceThreadId, item: MESSAGE_ITEMS.has(item.type) ? { type: item.type, messageId: item.messageId, runId: item.runId,
-      inputIntent: item.inputIntent, text: item.text, streaming: item.streaming } : { type: item.type, streaming: item.streaming } }));
+      inputIntent: item.inputIntent, text: item.text, streaming: item.streaming,
+      ...(item.type === "user_message" && { createdBy: "user" }) } : { type: item.type, streaming: item.streaming } }));
   return { items, messages: visible.map(({ id, role, text, streaming, createdBy }) =>
     ({ id, threadId, role, streaming, createdBy, ...(MESSAGE_ROLES.has(role) && { text }) })) };
 }
@@ -101,7 +107,7 @@ const contextRow = ({ messageId, runId, turnItemId, role, text, author, createdA
     attachments: (attachments ?? []).map(({ id, name, mimeType }) => ({ id, name, mimeType })) });
 const historyThread = ({ id, title, deletedAt }) => ({ id, title, deletedAt: deletedAt ?? null });
 
-async function readHistory(host, action, { threadId, messageId, query, threadIds, before, after, cursor }, signal) {
+async function readHistory(host, action, { threadId, messageId, query, threadIds, before, after, cursor, since, until, includeQuestionAnswers }, signal) {
   const generation = await verifyAccess(host, undefined, signal);
   if (generation == null) fail(503, "Reconnect to the work host.");
   const { client } = host;
@@ -119,30 +125,46 @@ async function readHistory(host, action, { threadId, messageId, query, threadIds
   let result;
   if (action === "historyThreads") {
     result = (await listThreads(host)).map(({ id, title, createdAt, updatedAt, archivedAt, itemCount, lineage, delegatedFrom,
-      applicationAgent, activeRunId, status, pendingRuntimeRequest, pendingBackgroundTasks, handoff, linkOrigin }) => ({
+      applicationAgent, activeRunId, status, pendingRuntimeRequest, pendingBackgroundTasks, handoff, linkOrigin, settledAt, latestUserAuthoredMessageAt,
+      latestRunStartedAt, latestRunStopRequested, activityRunStartedAt, activityRunStatus, blockedOnThreadWait, runningSubagentCount, pullRequests }) => ({
       // Tet can settle a reserved move from its regular owner history read. Never send the continuation prompt.
       handoff: handoff ? { state: handoff.state, environmentId: handoff.environmentId, handoffId: handoff.handoffId, threadId: handoff.threadId } : null,
       ...(linkOrigin && id.startsWith("thread:import:") && { arrived: true }),
-      id, title, createdAt, updatedAt, archivedAt, itemCount, applicationAgent: !!applicationAgent,
-      activeRunId, status, pendingRuntimeRequest: !!pendingRuntimeRequest,
+      id, title, createdAt, updatedAt, archivedAt, settledAt, latestUserAuthoredMessageAt, itemCount, applicationAgent: !!applicationAgent,
+      activeRunId, status, latestRunStartedAt, latestRunStopRequested, pendingRuntimeRequest: !!pendingRuntimeRequest,
+      activityRunStartedAt, activityRunStatus, blockedOnThreadWait, runningSubagentCount, hasBackgroundTasks: !!pendingBackgroundTasks?.length,
       busy: busy({ activeRunId, pendingRuntimeRequest, pendingBackgroundTasks }),
       lineage: lineage && { relationshipToParent: lineage.relationshipToParent, parentThreadId: lineage.parentThreadId,
         sideChat: !!lineage.sideChat, workflowStep: !!lineage.workflowStep },
       delegatedFrom: delegatedFrom && { environmentId: delegatedFrom.environmentId, threadId: delegatedFrom.threadId },
+      ...(pullRequests?.length && { pullRequests: pullRequests.map(({ host, repository, number, source, snapshot }) => ({ host, repository, number, source,
+        snapshot: snapshot && { state: snapshot.state, mergedAt: snapshot.mergedAt, closedAt: snapshot.closedAt, syncedAt: snapshot.syncedAt } })) }),
     }));
+  } else if (action === "historyUsage") {
+    // Times and token counts of turns, no words.
+    if (!Array.isArray(threadIds) || threadIds.length > 100 || Number.isNaN(Date.parse(since)) || Number.isNaN(Date.parse(until))) fail(400, "Invalid period.");
+    result = await client.threads.getTurnUsage({ threadIds: await owned(threadIds), since, until });
   } else if (action === "historySearch") {
     if (typeof query !== "string" || query.length < 2 || query.length > 200 || query.includes("\0") ||
-        !Array.isArray(threadIds) || threadIds.length > 10_000) fail(400, "Invalid search.");
+        !Array.isArray(threadIds) || threadIds.length > 10_000 ||
+        (includeQuestionAnswers !== undefined && typeof includeQuestionAnswers !== "boolean")) fail(400, "Invalid search.");
     const ids = new Set(await owned(threadIds));
     // An engine without scoped search ignores threadIds, so keep only the person's threads.
-    const { matches } = ids.size ? await client.threads.search({ query, threadIds: [...ids], limit: 50 }) : { matches: [] };
+    const { matches } = ids.size ? await client.threads.search({
+      query, threadIds: [...ids], limit: 50,
+      ...(includeQuestionAnswers === true && { includeQuestionAnswers: true }),
+    }) : { matches: [] };
     result = { matches: matches.filter(row => ids.has(row.threadId)).map(({ threadId, messageId, quality, createdAt, snippet, source }) =>
       ({ threadId, messageId, quality, createdAt, snippet, source })) };
   } else if (action === "historyContext") {
     const span = value => Number.isSafeInteger(value) && value >= 0 && value <= 10;
-    if (!validId(messageId, 1024) || !span(before) || !span(after)) fail(400, "Invalid message context.");
+    if (!validId(messageId, 1024) || !span(before) || !span(after) ||
+        (includeQuestionAnswers !== undefined && typeof includeQuestionAnswers !== "boolean")) fail(400, "Invalid message context.");
     await own(threadId);
-    const context = await client.threads.readMessageContext({ threadId, messageId, before, after });
+    const context = await client.threads.readMessageContext({
+      threadId, messageId, before, after,
+      ...(includeQuestionAnswers === true && { includeQuestionAnswers: true }),
+    });
     checkThread(context.thread);
     result = { thread: historyThread(context.thread), target: contextRow(context.target),
       before: context.before.map(contextRow), after: context.after.map(contextRow) };
@@ -217,8 +239,10 @@ export function serveWork(channel, path, grant, host) {
   const controller = new AbortController();
   const { signal } = controller;
   const close = channel.onclose;
+  const states = followed((stop, publish) => followThreads(host, stop, publish));
   channel.onclose = () => {
     controller.abort();
+    states.stop();
     host.ready = false;
     db.close();
     close();
@@ -269,7 +293,7 @@ export function serveWork(channel, path, grant, host) {
     // Result 3 stays compatible with homes that predate thread adoption.
     // History 1: the read-only history actions below for Tet's memory.
     if (action === "hello") return { name, environmentId, result: 3, adopt: true, prepare: true, guidanceSync: true,
-      modelRouting: routing, gitSources: typeof host.gitSources === "function", history: 1,
+      modelRouting: routing, gitSources: typeof host.gitSources === "function", history: 1, threadStates: true, settle: true,
       // What kind of computer this is, so the home can prefer one that stays on.
       machine: (await client.getConfig().catch(() => null))?.environment.platform?.machine };
     if (action === "routingCatalog" && routing) {
@@ -301,6 +325,11 @@ export function serveWork(channel, path, grant, host) {
       return action === "backupFile" && value !== null ? sendFile(channel, id, value, signal) : value;
     }
     if (HISTORY_ACTIONS.has(action)) return readHistory(host, action, { threadId, messageId, after, ...rest }, signal);
+    // What add-ons show about this computer. The home waits here for the next change.
+    if (action === "threadStates") {
+      if (await verifyAccess(host, undefined, signal) == null) fail(503, "Reconnect to the work host.");
+      return states.read(after, signal);
+    }
     if (action === "gitSources") {
       if (typeof host.gitSources !== "function") fail(403, "Git sources are unavailable on this host.");
       return host.gitSources(rest, signal);
@@ -341,7 +370,7 @@ export function serveWork(channel, path, grant, host) {
         const report = requireResult && { outputSchema: reportSchema };
         if (requireResult) text = workBrief(text, initialMessageId, files, rest.consultation);
         const attachments = await outgoing(files, host, signal);
-        await send(host, ref, { text, attachments, ...report }, { create: true, automatic: true, commandId, messageId: initialMessageId, signal });
+        await send(host, ref, { text, attachments, ...report }, { create: true, automatic: true, title: rest.title, commandId, messageId: initialMessageId, signal });
         if (guided) return { ref, messageId: initialMessageId, guided: true };
       }
       return { ref, messageId: initialMessageId };
@@ -422,6 +451,14 @@ export function serveWork(channel, path, grant, host) {
       }
       await stopWork(host, record.threadId, result, commandId);
       return;
+    }
+    if (action === "settle") {
+      const { known = [], settled } = rest;
+      if (!validId(threadId) || !Array.isArray(known) || known.length > 10_000 || !known.every(id => validId(id, 1024))) fail(400, "Invalid work.");
+      if (!db.prepare("SELECT 1 FROM jobs WHERE grantId=? AND space=? AND threadId=?").get(grant, space, threadId)) {
+        fail(403, "Work unavailable.");
+      }
+      return settleWork(host, threadId, { known, settled }, signal);
     }
     // An older home still steers. Writes replaced it, and the home is updated first.
     if (action === "steer") fail(426, "Update Tet's home to write to this work.");

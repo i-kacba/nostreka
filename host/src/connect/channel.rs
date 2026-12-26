@@ -26,11 +26,16 @@ const MAX_MESSAGE: usize = 75 * 1024 * 1024;
 const MAX_BINARY: usize = 48 * 1024;
 const MAX_NAME: usize = 512;
 const WINDOW: usize = 8;
+// A model's answer is many small frames. Let more of them travel at once, but no
+// more bytes than eight full ones, or input would wait behind them on a slow link.
+const SMALL_WINDOW: usize = 32;
+const WINDOW_BYTES: usize = WINDOW * CHUNK;
 // Match the optional Browser receive window in shared/channel.mjs. Only the
 // device receives images. The broker keeps the default until we opt in.
 const IMAGE_WINDOW: usize = 64;
 const MAX_PENDING_BYTES: usize = 512 * 1024;
 const MAX_PENDING_FRAMES: usize = 128;
+const MAX_DELAY: Duration = Duration::from_secs(8);
 
 /// The control socket's side of a channel: `link` in `shared/control.mjs`.
 pub trait Link: Send + Sync {
@@ -158,6 +163,7 @@ impl Done {
 /// The outcome of one `send`, shared by its caller and a later message with the same ID.
 struct Sent {
     lane: usize,
+    binary: bool,
     result: Mutex<Option<Option<Arc<Done>>>>,
     ready: Done,
 }
@@ -187,6 +193,8 @@ struct Lane {
     incoming: u32,
     window: BTreeMap<u32, WindowItem>,
     buffered: BTreeMap<u32, (u8, Vec<u8>)>,
+    parts: Vec<Vec<u8>>,
+    size: usize,
     unacked: u32,
     /// When an ACK last moved this lane's window.
     progress: Option<Instant>,
@@ -201,6 +209,8 @@ impl Default for Lane {
             incoming: 0,
             window: BTreeMap::new(),
             buffered: BTreeMap::new(),
+            parts: Vec::new(),
+            size: 0,
             unacked: 0,
             progress: None,
             delay: Duration::from_millis(1000),
@@ -210,14 +220,15 @@ impl Default for Lane {
 
 struct WriteJob {
     lane: usize,
+    binary: bool,
     bytes: Vec<u8>,
-    /// Lane 1 only: the JSON-encoded frame ID.
+    /// Binary frames only: the JSON-encoded frame ID.
     name: Vec<u8>,
     reply: oneshot::Sender<Option<Arc<Done>>>,
 }
 
 enum Control {
-    Connected(u32, String),
+    Connected(u32, String, bool),
     Signaled(String),
 }
 
@@ -228,6 +239,12 @@ struct State {
     limited_until: i64,
     path: Option<PathKind>,
     link_id: u32,
+    /// Connect holds the channel while its recipient changes connections.
+    resumes: bool,
+    /// How many messages the peer takes ahead of the oldest unacknowledged one.
+    message_window: usize,
+    /// Whether the peer accepts multi-chunk JSON messages on lane 1.
+    bulk_messages: bool,
     counter: u64,
     signal_number: u32,
     last_signal: u32,
@@ -238,8 +255,7 @@ struct State {
     queued_bytes: usize,
     pending_bytes: usize,
     pending_frames: usize,
-    parts: Vec<Vec<u8>>,
-    size: usize,
+    binary_active: usize,
     ack_scheduled: bool,
     brief: bool,
     started: Instant,
@@ -305,6 +321,9 @@ impl Channel {
                 limited_until: 0,
                 path: None,
                 link_id: 0,
+                resumes: false,
+                message_window: WINDOW,
+                bulk_messages: false,
                 counter: 0,
                 signal_number: 0,
                 last_signal: 0,
@@ -315,8 +334,7 @@ impl Channel {
                 queued_bytes: 0,
                 pending_bytes: 0,
                 pending_frames: 0,
-                parts: Vec::new(),
-                size: 0,
+                binary_active: 0,
                 ack_scheduled: false,
                 brief,
                 started: Instant::now(),
@@ -388,7 +406,7 @@ impl Channel {
             return Box::pin(async { Err(Disconnected) });
         }
         let abort = value.get("abort") == Some(&Value::Bool(true));
-        self.send_lane(0, MessageId::of(value), bytes, abort)
+        self.send_lane(false, MessageId::of(value), bytes, abort)
     }
 
     /// `channel.sendBinary(id, bytes)`, ordered like `send`.
@@ -396,7 +414,7 @@ impl Channel {
         if bytes.is_empty() || bytes.len() > MAX_BINARY || id == MessageId::None {
             return Box::pin(async { Err(Disconnected) });
         }
-        self.send_lane(1, id, bytes, false)
+        self.send_lane(true, id, bytes, false)
     }
 
     // ---- Control side ----------------------------------------------------
@@ -408,8 +426,8 @@ impl Channel {
     }
 
     /// `link.connected(nonce)` with the channel ID control assigned.
-    pub fn connected(&self, link_id: u32, peer_nonce: String) {
-        let _ = self.0.control.send(Control::Connected(link_id, peer_nonce));
+    pub fn connected(&self, link_id: u32, peer_nonce: String, resumes: bool) {
+        let _ = self.0.control.send(Control::Connected(link_id, peer_nonce, resumes));
     }
 
     /// `link.signaled(data)`.
@@ -477,9 +495,11 @@ impl Channel {
             }
             lane.window.clear();
             lane.buffered.clear();
+            lane.parts.clear();
+            lane.size = 0;
         }
         state.barriers.clear();
-        state.parts.clear();
+        state.binary_active = 0;
         drop(state);
         self.0.confirmed.set();
         self.0.stopped.set();
@@ -625,8 +645,12 @@ impl Channel {
         // The same ciphertext can move between paths only within this generation.
         let now = Instant::now();
         let mut resend = Vec::new();
+        let resumes = state.resumes;
         for lane in &mut state.lanes {
             lane.delay = Duration::from_millis(1000);
+            if resumes {
+                lane.progress = Some(now);
+            }
             for item in lane.window.values_mut() {
                 item.last = now;
                 item.retries = 0;
@@ -652,7 +676,7 @@ impl Channel {
         state.retry_at = Some(Instant::now() + Duration::from_millis(delay));
     }
 
-    fn send_lane(&self, lane: usize, id: MessageId, bytes: Vec<u8>, abort: bool) -> BoxFuture<'static, Result<(), Disconnected>> {
+    fn send_lane(&self, binary: bool, id: MessageId, bytes: Vec<u8>, abort: bool) -> BoxFuture<'static, Result<(), Disconnected>> {
         let channel = self.clone();
         let len = bytes.len();
         let mut state = self.0.state.lock().unwrap();
@@ -664,13 +688,27 @@ impl Channel {
             // A refused message leaves the channel and its other messages alone.
             return Box::pin(async { Err(Disconnected) });
         }
-        let entry = Arc::new(Sent { lane, result: Mutex::new(None), ready: Done { flag: AtomicBool::new(false), notify: Notify::new() } });
+        let previous = state.barriers.get(&id).cloned();
+        // Multi-chunk host responses use the bulk lane so small messages overtake them on a slow link.
+        // Keep same-id follow-ups on lane 1 to avoid lane-switch round trips, and fall back to lane 0
+        // while binary frames are active on lane 1 so a slow reader never stalls JSON.
+        let bulk = !binary
+            && !abort
+            && self.0.route.host_side
+            && state.bulk_messages
+            && state.binary_active == 0
+            && (len > CHUNK || previous.as_ref().is_some_and(|p| p.lane == 1 && !p.binary));
+        let lane = usize::from(binary || bulk);
+        let entry = Arc::new(Sent { lane, binary, result: Mutex::new(None), ready: Done { flag: AtomicBool::new(false), notify: Notify::new() } });
         state.queued_bytes += len;
-        let previous = state.barriers.insert(id.clone(), entry.clone());
+        if binary {
+            state.binary_active += 1;
+        }
+        state.barriers.insert(id.clone(), entry.clone());
         drop(state);
-        let name = if lane == 1 { serde_json::to_vec(&id.to_value()).unwrap_or_default() } else { Vec::new() };
+        let name = if binary { serde_json::to_vec(&id.to_value()).unwrap_or_default() } else { Vec::new() };
         let (reply, written) = oneshot::channel();
-        let job = WriteJob { lane, bytes, name, reply };
+        let job = WriteJob { lane, binary, bytes, name, reply };
         {
             match previous.filter(|_| !abort) {
                 // When the same RPC switches lanes, wait for its metadata or last body
@@ -712,10 +750,17 @@ impl Channel {
                         if state.barriers.get(&id).is_some_and(|e| Arc::ptr_eq(e, &task_entry)) {
                             state.barriers.remove(&id);
                         }
+                        if binary {
+                            state.binary_active = state.binary_active.saturating_sub(1);
+                        }
                     });
                     true
                 }
                 None => {
+                    if binary {
+                        let mut state = channel.0.state.lock().unwrap();
+                        state.binary_active = state.binary_active.saturating_sub(1);
+                    }
                     channel.0.link.stop(4000, None, None);
                     false
                 }
@@ -749,14 +794,14 @@ impl Channel {
     }
 
     async fn write(&self, job: &WriteJob) -> Option<Arc<Done>> {
-        if job.lane == 1 && job.name.len() > MAX_NAME {
+        if job.binary && job.name.len() > MAX_NAME {
             return None;
         }
         let mut last = None;
         let pieces = job.bytes.len().div_ceil(CHUNK).max(1);
         for index in 0..pieces {
             let piece = &job.bytes[index * CHUNK..((index + 1) * CHUNK).min(job.bytes.len())];
-            let (kind, payload) = if job.lane == 0 {
+            let (kind, payload) = if !job.binary {
                 (if index + 1 == pieces { 2 } else { 1 }, piece.to_vec())
             } else {
                 let mut payload = Vec::with_capacity(2 + job.name.len() + piece.len());
@@ -774,7 +819,9 @@ impl Channel {
         loop {
             let oldest = {
                 let state = self.0.state.lock().unwrap();
-                if state.lanes[lane].window.len() < WINDOW {
+                let window = &state.lanes[lane].window;
+                let bytes = || window.values().map(|item| item.packet.len()).sum::<usize>();
+                if window.len() < WINDOW || lane == 0 && window.len() < state.message_window && bytes() < WINDOW_BYTES {
                     break;
                 }
                 state.lanes[lane].window.values().next().unwrap().done.clone()
@@ -813,7 +860,10 @@ impl Channel {
         // to queueing and decay gradually as the path clears.
         if latest.retries == 0 && latest.at == latest.last {
             let sample = now.duration_since(latest.at).mul_f64(1.5);
-            lane.delay = sample.max(lane.delay.mul_f64(0.875)).clamp(Duration::from_millis(1000), Duration::from_millis(4000));
+            lane.delay = sample.max(lane.delay.mul_f64(0.875)).clamp(Duration::from_millis(1000), MAX_DELAY);
+        } else {
+            // A link slower than the delay would otherwise repeat every frame and never be measured.
+            lane.delay = lane.delay.mul_f64(1.5).min(MAX_DELAY);
         }
         lane.progress = Some(now);
         let acknowledged: Vec<u32> = lane.window.range(..=n).map(|(k, _)| *k).collect();
@@ -855,11 +905,13 @@ impl Channel {
             return self.accept_ack(&mut state, n, bytes[0]);
         }
         let incoming = state.lanes[lane].incoming;
-        let window = if lane == 1 && self.receives_images() { IMAGE_WINDOW } else { WINDOW };
-        if (if lane == 1 { kind != 4 } else { kind != 1 && kind != 2 })
-            || n == 0
-            || n as u64 > incoming as u64 + window as u64
-        {
+        let window = match lane {
+            0 => SMALL_WINDOW,
+            _ if self.receives_images() => IMAGE_WINDOW,
+            _ => WINDOW,
+        };
+        let valid = if lane == 1 { matches!(kind, 1 | 2 | 4) } else { matches!(kind, 1 | 2) };
+        if !valid || n == 0 || n as u64 > incoming as u64 + window as u64 {
             return Err(Disconnected);
         }
         if n <= incoming {
@@ -891,7 +943,7 @@ impl Channel {
                     (n, state.lanes[lane].buffered.get(&n).cloned())
                 };
                 let Some((kind, bytes)) = next else { break };
-                if self.deliver(kind, bytes).await.is_err() || self.check().is_err() {
+                if self.deliver(lane, kind, bytes).await.is_err() || self.check().is_err() {
                     return self.0.link.stop(4000, None, None);
                 }
                 let mut state = self.0.state.lock().unwrap();
@@ -929,9 +981,12 @@ impl Channel {
         });
     }
 
-    async fn deliver(&self, kind: u8, bytes: Vec<u8>) -> Result<(), Disconnected> {
+    async fn deliver(&self, lane: usize, kind: u8, bytes: Vec<u8>) -> Result<(), Disconnected> {
         self.check()?;
         if kind == 4 {
+            if !self.0.state.lock().unwrap().lanes[lane].parts.is_empty() {
+                return Err(Disconnected);
+            }
             if bytes.len() < 2 {
                 return Err(Disconnected);
             }
@@ -952,16 +1007,17 @@ impl Channel {
             }
         } else {
             let mut state = self.0.state.lock().unwrap();
-            state.size += bytes.len();
-            if bytes.is_empty() || state.size > MAX_MESSAGE {
+            let lane = &mut state.lanes[lane];
+            lane.size += bytes.len();
+            if bytes.is_empty() || lane.size > MAX_MESSAGE {
                 return Err(Disconnected);
             }
-            state.parts.push(bytes);
+            lane.parts.push(bytes);
             if kind != 2 {
                 return Ok(());
             }
-            let parts = std::mem::take(&mut state.parts);
-            state.size = 0;
+            let parts = std::mem::take(&mut lane.parts);
+            lane.size = 0;
             drop(state);
             let full = parts.concat();
             let text = std::str::from_utf8(&full).map_err(|_| Disconnected)?;
@@ -978,7 +1034,7 @@ impl Channel {
                 _ = self.0.stopped.wait() => return,
             };
             let result = match message {
-                Control::Connected(link_id, nonce) => self.on_connected(link_id, &nonce),
+                Control::Connected(link_id, nonce, resumes) => self.on_connected(link_id, &nonce, resumes),
                 Control::Signaled(data) => self.on_signaled(&data).await,
             };
             if result.is_err() {
@@ -987,15 +1043,16 @@ impl Channel {
         }
     }
 
-    fn on_connected(&self, link_id: u32, peer_nonce: &str) -> Result<(), Disconnected> {
+    fn on_connected(&self, link_id: u32, peer_nonce: &str, resumes: bool) -> Result<(), Disconnected> {
         let keys = self.derive(link_id, peer_nonce)?;
         {
             let mut state = self.0.state.lock().unwrap();
             state.link_id = link_id;
+            state.resumes = resumes;
             state.keys = Some(keys);
         }
         let side = if self.0.route.host_side { "host" } else { "device" };
-        let mut hello = json!({ "hello": side });
+        let mut hello = json!({ "hello": side, "window": SMALL_WINDOW, "bulk": true });
         if self.receives_images() {
             hello["imageWindow"] = json!(IMAGE_WINDOW);
         }
@@ -1008,10 +1065,12 @@ impl Channel {
         let (message, ready) = {
             let mut state = self.0.state.lock().unwrap();
             let (kind, n, bytes) = self.unpack(&state, &packet)?;
-            state.last_signal += 1;
-            if packet[4] != 2 || kind != 0 || n != state.last_signal {
+            // A description can be lost with the socket that carried it. Never accept an old one.
+            let next = if state.resumes { n > state.last_signal } else { n == state.last_signal + 1 };
+            if packet[4] != 2 || kind != 0 || !next {
                 return Err(Disconnected);
             }
+            state.last_signal = n;
             let message: Value = serde_json::from_slice(&bytes).map_err(|_| Disconnected)?;
             (message, state.ready)
         };
@@ -1027,6 +1086,12 @@ impl Channel {
         }
         let brief = {
             let mut state = self.0.state.lock().unwrap();
+            if message.get("window") == Some(&json!(SMALL_WINDOW)) {
+                state.message_window = SMALL_WINDOW;
+            }
+            if message.get("bulk") == Some(&json!(true)) {
+                state.bulk_messages = true;
+            }
             state.ready = true;
             state.brief
         };
@@ -1110,7 +1175,7 @@ impl Channel {
 
     fn housekeeping(&self) -> Option<(u16, Option<&'static str>, Option<i64>)> {
         let mut state = self.0.state.lock().unwrap();
-        if !self.live_locked(&state) || (!state.ready && state.started.elapsed() > Duration::from_secs(15)) {
+        if !self.live_locked(&state) || (!state.ready && state.started.elapsed() > Duration::from_secs(30)) {
             return Some((4000, None, None));
         }
         let now = Instant::now();
@@ -1138,18 +1203,25 @@ impl Channel {
         let mut drop_direct = false;
         let mut resend = Vec::new();
         let path = state.path;
+        // Connect holds the channel of a peer that lost its connection and closes it
+        // when that peer stays away. Frames wait in the window until then.
+        let stalled = Duration::from_secs(match path {
+            _ if !state.resumes => 15,
+            Some(_) => 60,
+            None => 200,
+        });
         for (index, lane) in state.lanes.iter_mut().enumerate() {
             let (progress, delay) = (lane.progress, lane.delay);
             let Some(item) = lane.window.values_mut().next() else { continue };
             let since = |at: Instant| now.duration_since(progress.map_or(at, |p| p.max(at)));
-            if since(item.at) >= Duration::from_secs(15) {
+            if since(item.at) >= stalled {
                 return Some((4008, Some("stalled"), None));
             }
             let idle = since(item.last);
             // Binary ACKs also wait for the file reader. Give its timeout a chance
             // to release the window before abandoning a reliable WebRTC path.
             let patience = if index == 1 { Duration::from_secs(10) } else { delay * 2 };
-            let backoff = (delay * 2u32.saturating_pow(item.retries)).min(Duration::from_millis(4000));
+            let backoff = (delay * 2u32.saturating_pow(item.retries)).min(MAX_DELAY);
             if path == Some(PathKind::Direct) && idle > patience {
                 drop_direct = true;
             } else if path == Some(PathKind::Relay) && idle >= backoff {

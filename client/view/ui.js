@@ -53,6 +53,8 @@ const paths = {
   search: "M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0M15 15l6 6",
   watch: "M5 10a7 7 0 1 1 14 0c0 3 1 5 2 7H3c1-2 2-4 2-7M10 20q2 2 4 0",
   bookmark: "M5 3h14v18l-7-5-7 5z",
+  fleet: "M4 6h16v10H4zM2 19h20M8 10h2m4 0h2",
+  history: "M3 12a9 9 0 1 0 3-6.7L3 8M3 3v5h5M12 7v5l3 2",
 };
 
 export function icon(name) {
@@ -67,7 +69,7 @@ export function icon(name) {
 }
 
 export function openSpaceButton(space, action) {
-  const label = space.kataProject && !space.archived ? t("Tasks and files", "Zadania i pliki") : t("Files", "Pliki");
+  const label = t("Open", "Otwórz");
   const open = button(label, action, "accent", "open");
   open.ariaLabel = label + " · " + space.name;
   return open;
@@ -169,7 +171,12 @@ const hostErrors = {
   "Message unavailable.": "Ta wiadomość jest niedostępna.",
   "This reply is unavailable.": "Ta odpowiedź jest niedostępna.",
   "This message can’t be sent again.": "Tej wiadomości nie można wysłać ponownie.",
+  "Wait for context compaction to finish before steering the thread.": "Poczekaj, aż skończy się skracanie kontekstu.",
+  "This message cannot be sent now.": "Nie można teraz wysłać tej wiadomości.",
   "This message is no longer queued.": "Tej wiadomości nie ma już w kolejce.",
+  "This message is being sent.": "Ta wiadomość jest właśnie wysyłana.",
+  "Choose an available model before sending.": "Przed wysłaniem wybierz dostępny model.",
+  "These files are too large to wait for a connection. Your draft is still here.": "Te pliki są za duże, żeby czekać na połączenie. Szkic zostaje tutaj.",
   "This message changed. Review the queue.": "Ta wiadomość się zmieniła. Sprawdź kolejkę.",
   "This view cannot send now.": "Teraz nie można stąd wysłać wiadomości.",
   "This turn cannot be retried now.": "Teraz nie można powtórzyć tej odpowiedzi.",
@@ -191,6 +198,12 @@ const hostErrors = {
   "Space storage is unavailable.": "Pliki tego Space są niedostępne.",
   "Space unavailable.": "Ten Space jest niedostępny.",
   "Space not found.": "Nie znaleziono tego Space.",
+  "Restore this Space to make changes.": "Ten Space jest w archiwum. Przywróć go, żeby wprowadzać zmiany.",
+  "This Space already has a file with this name. Rename one of them and try again.":
+    "W tym Space jest już plik o tej nazwie. Zmień nazwę jednego z nich i spróbuj ponownie.",
+  "Space files live on a remote storage host.": "Pliki tego Space są na innym komputerze. Stąd nie można tego zrobić.",
+  "No previous version available to undo.": "Nie ma wcześniejszej wersji, do której można wrócić.",
+  "A Tet conversation cannot be moved between Spaces.": "Rozmowy z Tetem nie można przenieść do innego Space.",
   "The task has open subtasks.": "To zadanie ma otwarte podzadania. Najpierw zamknij je.",
   "The task has changed. Open it again.": "Zadanie zmieniło się w międzyczasie. Otwórz je ponownie.",
   "The task is already closed.": "To zadanie jest już zamknięte.",
@@ -232,6 +245,9 @@ export function report(error) {
 
 // In-flight lookups must not repopulate the UI after access or context changes.
 let generation = 0;
+// Moving the thread on screen changes its Space, which draws the view again. The move, its notice and its chooser outlive
+// that, and end with the thread itself.
+let subject = 0;
 function removeDialog() {
   // Leave dialogs that belong to the page. They have an id.
   const box = document.querySelector("body > dialog:not([id])");
@@ -239,20 +255,24 @@ function removeDialog() {
   box?.remove();
 }
 
-export function reset() {
+export function reset(sameSubject = false) {
   generation++;
-  removeDialog();
+  if (!sameSubject || !document.querySelector("dialog.move[open]")) removeDialog();
+  if (sameSubject) return;
+  subject++;
   notice();
 }
 
-export async function request(method, params = {}) {
-  const current = generation;
+async function during(current, method, params) {
+  const started = current();
   try {
     return await call(method, params);
   } finally {
-    if (generation !== current) throw new DOMException("View changed", "AbortError");
+    if (current() !== started) throw new DOMException("View changed", "AbortError");
   }
 }
+export const request = (method, params = {}) => during(() => generation, method, params);
+export const requestMove = (method, params = {}) => during(() => subject, method, params);
 
 export async function run(control, action) {
   if (control.ariaBusy === "true") return;

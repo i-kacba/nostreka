@@ -42,6 +42,16 @@ Read the cited lines before reporting a finding. Distinguish defects from
 uncertain concerns and optional suggestions. A stylistic preference does not
 block a sound result.
 
+## A pull request that was handed over
+
+Start from what was asked: the task with its comments, the documents and
+decisions it names, and the person's words in the thread it came from. A change
+that works well and solves another problem is a fault. Then read the change.
+Record `ok` or `faults` with `record_review` for the exact commit you have read,
+and change nothing yourself. Hold a change back only for what has to be repaired
+before the merge. The author gets nothing but your text, so say where it is,
+when it goes wrong and what the smallest correction is.
+
 ## Receiving feedback
 
 Read all feedback first, then verify each item against the current artifact.
@@ -57,9 +67,9 @@ Fix accepted in-scope defects when implementation is part of the request, then
 run the smallest check that supports the combined result. A review-only request
 ends with findings and evidence.
 
-An independent review is especially useful for shared contracts and changes
-that are hard to reverse. For work produced in this session, use a fresh
-Seszat reviewer through `parallel-agents` when independent review is needed.
-A leaf returns that request to its parent. Review advice does not grant
+A pull request that its author handed over gets an independent review without
+the author. For other work that is hard to reverse, such as a plan or a shared
+contract, use a fresh Seszat reviewer through `parallel-agents`. A leaf returns
+that request to its parent. Review advice does not grant
 approval to merge. Report the scope, prioritized findings, verification
 gaps and disposition.

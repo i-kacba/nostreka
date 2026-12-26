@@ -302,7 +302,9 @@ nav { gap: 2px; flex-wrap: wrap; border-bottom: 1px solid var(--line); padding-b
 .archived-spaces > summary { padding-block: 12px; font-weight: 550; cursor: pointer; }
 .space-row { padding-block: 10px; gap: 3px; overflow-wrap: anywhere; }
 .space-row .grow { flex-basis: 210px; }
-.space-row summary { cursor: pointer; }
+.space-row summary, .space-access summary { cursor: pointer; }
+.space-access { overflow-wrap: anywhere; }
+.space-access p { margin-top: 4px; }
 .space-projects { margin-top: 6px; }
 .space-projects summary { color: var(--muted); font-size: 13px; padding-block: 4px; cursor: pointer; }
 .project-line { min-width: 0; gap: 8px; }
@@ -380,6 +382,16 @@ dialog.memory-pages { width: min(520px, 100% - 24px); }
 dialog blockquote { max-height: 28dvh; overflow: auto; }
 .choices { display: grid; gap: 3px; }
 .choice { gap: 10px; padding: 10px 12px; font-size: 14px; }
+dialog.move .choices { max-height: 60dvh; overflow-y: auto; padding: 4px; margin: -4px; }
+dialog.move .choices .choices { max-height: none; overflow: visible; }
+dialog.move .choice { width: 100%; align-items: start; }
+dialog.move .choice[aria-pressed=true]:disabled { opacity: 1; }
+.move-reach { gap: 0; min-height: 20px; overflow-wrap: anywhere; }
+.move-reach small { font-size: 12.5px; }
+.move-names { padding: 0 12px 4px 39px; overflow-wrap: anywhere; }
+.move-names:empty { display: none; }
+.move-names summary { cursor: pointer; }
+.move-names button { padding-inline: 0; font-size: 13px; }
 .emoji { font-size: 19px; }
 #notice {
   z-index: 20;

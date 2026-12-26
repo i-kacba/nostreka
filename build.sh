@@ -22,8 +22,13 @@ if [[ -n ${NOSTREKA_UPDATE_BASE_URL-} || -n ${NOSTREKA_UPDATE_CERT-} ]]; then
     echo "Set NOSTREKA_UPDATE_BASE_URL and an absolute NOSTREKA_UPDATE_CERT file together." >&2
     exit 1
   }
-  update_args=(-e NOSTREKA_UPDATE_BASE_URL -e NOSTREKA_UPDATE_CERT=/update.der
+  update_args=(-e "NOSTREKA_UPDATE_BASE_URL=$NOSTREKA_UPDATE_BASE_URL"
+    -e NOSTREKA_UPDATE_CERT=/update.der
+    -e "NOSTREKA_UPDATE_CHANNEL=${NOSTREKA_UPDATE_CHANNEL-}"
     -v "$NOSTREKA_UPDATE_CERT:/update.der:ro")
+elif [[ -n ${NOSTREKA_UPDATE_CHANNEL-} && $NOSTREKA_UPDATE_CHANNEL != nostreka ]]; then
+  echo "Set NOSTREKA_UPDATE_BASE_URL and NOSTREKA_UPDATE_CERT when using a custom NOSTREKA_UPDATE_CHANNEL." >&2
+  exit 1
 fi
 
 python3 test/patch-counts.py
@@ -128,11 +133,15 @@ cp client/view/{ui,integrations,sign-ins,usage,usage-data,computer-settings,mcp-
 read -r _ remote_tabs < client/remote-tabs.sha256
 {
   echo 'function pageScript() {'
+  # Desktop tabs have no worker watching paints. Agents see the whole page.
+  tar -xzOf "${SESZAT_INPUTS:-upstream}/$remote_tabs" "${remote_tabs%.tar.gz}/remote_tabs/play.js" |
+    sed 's/^const { remoteTabs: motion } = Cu.getGlobalForObject(Services)$/const motion = { moving: () => false }/'
   for file in map text login menu grab kept controls; do
     tar -xzOf "${SESZAT_INPUTS:-upstream}/$remote_tabs" "${remote_tabs%.tar.gz}/remote_tabs/$file.js"
   done
   echo '}'
 } > "$zen/src/zen/urlbar/NostrekaPageScript.js"
+grep -Fqx "const motion = { moving: () => false }" "$zen/src/zen/urlbar/NostrekaPageScript.js"
 cp docs/assets/fonts/{SchibstedGrotesk-Latin.woff2,OFL.txt} "$zen/src/zen/migration/"
 echo "Prepared $zen"
 if [[ "${1-}" == --prepare ]]; then
@@ -146,8 +155,8 @@ docker run --rm --init --user "$(id -u):$(id -g)" \
   "${update_args[@]}" \
   -e MOZ_BUILD_DATE \
   -e NOSTREKA_JOBS \
-  -e NOSTREKA_DISABLE_LTO \
-  -e ZEN_DISABLE_LTO \
+  -e "NOSTREKA_DISABLE_LTO=${NOSTREKA_DISABLE_LTO-}" \
+  -e "ZEN_DISABLE_LTO=${ZEN_DISABLE_LTO-}" \
   -e NOSTREKA_REVISION="$browser_revision" \
   -e MOZBUILD_STATE_PATH="/home/dev/.mozbuild-$revision" \
   -v "$zen:/src" -v "$PWD/build/home:/home/dev" \

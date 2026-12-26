@@ -2,6 +2,8 @@
 // The rule of shared/spaces.mjs. A project is always reachable from work in the Space that holds it.
 export const sees = (reader, source) => (reader.parentId ?? reader.id) === (source.parentId ?? source.id) ||
   !!(reader.seesOthers && source.visibleToOthers);
+// An archived Space says so wherever its name shows.
+export const spaceLabel = ({ name, archived }, t) => archived ? name + " · " + t("Archived", "W archiwum") : name;
 
 function attachmentSize(bytes, t, locale) {
   if (typeof bytes !== "number") return "";
@@ -72,6 +74,18 @@ export function describeAction(action, t, locale = t("en", "pl")) {
 }
 
 // A quiet catalog can outlive the deadline. Redraw once when the next decision expires.
+// The Spaces a person can open, each with what waits for them there. An archived one shows only while something waits.
+export function spaceChoices(spaces, waiting) {
+  const holders = new Map(spaces.map(s => [s.id, s.parentId ?? s.id])), counts = new Map();
+  for (const { spaceId, action } of waiting) {
+    if (action && (action.status !== "pending" || Date.parse(action.expiresAt) <= Date.now())) continue;
+    const id = holders.get(spaceId);
+    counts.set(id, (counts.get(id) ?? 0) + 1);
+  }
+  return spaces.filter(s => !s.parentId && (!s.archived || counts.has(s.id))).sort((a, b) => !!a.archived - !!b.archived)
+    .map(({ id, name, archived }) => ({ id, name, waiting: counts.get(id) ?? 0, ...(archived && { archived }) }));
+}
+
 export function waitingCount(rows, win, refresh) {
   const now = Date.now();
   let count = 0, next = Infinity;
@@ -206,7 +220,8 @@ export function waitingAction(action, link, el, t, decide, selected, report, loc
 }
 
 // Variant 2a: Spaces with at least two unpinned open threads get headings in catalog order;
-// single-thread Spaces follow below a separator with inline names. Hidden Spaces stay unlabelled.
+// single-thread Spaces follow below a separator with inline names. A thread without a verified Space stays unlabelled.
+// When every thread is in one Space, a heading names it once, except for Personal, the default.
 export function groupOpenThreads(rows, spaces = [], {
   spaceOf = row => row.spaceId,
   waitingOf = row => !!row.waiting,
@@ -225,7 +240,7 @@ export function groupOpenThreads(rows, spaces = [], {
       if (rawId !== null) {
         const raw = allById.get(rawId);
         const target = topById.get(raw?.parentId || rawId) || (fallback && topById.get(fallback)) || null;
-        if (target && target.visibleToOthers !== false) space = target;
+        if (target) space = target;
       }
     }
     spaceOfRow.set(row, space);
@@ -237,26 +252,25 @@ export function groupOpenThreads(rows, spaces = [], {
     const space = spaceOfRow.get(row);
     return !!space && (multiSpace || (topSpaces.length > 1 && space.id !== "personal"));
   };
-  if (!topSpaces.length || activeSpaceIds.size <= 1) {
-    return {
-      topSpaces, pinned, groups: [], singles: waitingFirst(unpinned), spaceOfRow, showPinnedSpace, multiSpace,
-      showSingleSpace: topSpaces.length > 1 && activeSpaceIds.size === 1 && !activeSpaceIds.has("personal"),
-    };
+  const onlySpace = topSpaces.length > 1 && activeSpaceIds.size === 1 && !activeSpaceIds.has("personal");
+  if (!topSpaces.length || (activeSpaceIds.size <= 1 && !onlySpace)) {
+    return { topSpaces, pinned, groups: [], singles: waitingFirst(unpinned), spaceOfRow, showPinnedSpace, multiSpace, showSingleSpace: false };
   }
-  const buckets = new Map(), hidden = [];
+  const buckets = new Map(), unplaced = [];
   for (const row of unpinned) {
     const space = spaceOfRow.get(row);
-    if (!space) { hidden.push(row); continue; }
+    if (!space) { unplaced.push(row); continue; }
     const list = buckets.get(space.id);
     if (list) list.push(row);
     else buckets.set(space.id, [row]);
   }
   const openSpaces = topSpaces.filter(s => (buckets.get(s.id)?.length ?? 0) > 0);
-  const groups = openSpaces.filter(s => buckets.get(s.id).length >= 2)
+  const grouped = s => onlySpace || buckets.get(s.id).length >= 2;
+  const groups = openSpaces.filter(grouped)
     .map(space => ({ space, rows: waitingFirst(buckets.get(space.id)) }));
   const singles = waitingFirst([
-    ...openSpaces.filter(s => buckets.get(s.id).length === 1).flatMap(s => buckets.get(s.id)),
-    ...hidden,
+    ...openSpaces.filter(s => !grouped(s)).flatMap(s => buckets.get(s.id)),
+    ...unplaced,
   ]);
   return { topSpaces, pinned, groups, singles, spaceOfRow, showPinnedSpace, showSingleSpace: true, multiSpace };
 }
@@ -268,15 +282,61 @@ export function spaceFoldSummary(rows, waitingOf, t) {
 
 export const workingMoveNote = t => t("Wait for the thread to finish before moving it.", "Poczekaj, aż wątek skończy pracę, zanim go przeniesiesz.");
 export const tetOfflineMoveNote = t => t("Tet must be online to move a thread.", "Tet musi być online, żeby przenieść wątek.");
-export const isWorkingMoveError = error => error?.status === 409 && /finish before moving|not ready to move/i.test(error.message || "");
+export const isWorkingMoveError = error => error?.status === 409 && /finish before moving|not ready to move|aż wątek skończy pracę/i.test(error.message || "");
 
-// What a move changes about access. Dropping a thread on a Space is the choice, so without changes there is nothing to ask.
-export function moveReviewLines({ readers = [], unavailable = [] } = {}, t) {
+// Who else gains access when something moves to the Space with this name. Its own agents are what the person chose.
+export const moveReaders = ({ readers = [] }, name) => readers.filter(reader => reader !== name);
+
+// Tet's matter in a moved thread stays in the Space where the person agreed on it.
+export const moveMatter = ({ matter }, t) => matter && t("Tet’s matter stays in ", "Sprawa Teta zostaje w ") + matter.space + "." +
+  (matter.continues ? "" : t(" Tet won’t be able to continue it.", " Tet nie będzie mógł jej dalej prowadzić."));
+
+// What a dragged thread's move to a Space changes, as sentences.
+export function moveReviewLines(plan, name, t) {
+  const readers = moveReaders(plan, name), { unavailable = [] } = plan;
   return [
-    readers.length && readers.join(", ") + t(" will be able to find the full history, including quotes.", " — dostęp do pełnej historii wraz z cytatami."),
-    unavailable.length && t("No longer available here: ", "Tu nie będą już dostępne: ") + unavailable.join(", "),
+    readers.length && t("New access to the full history, including quotes: ", "Nowy dostęp do pełnej historii wraz z cytatami: ") + readers.join(", "),
+    unavailable.length && t("The thread loses access to: ", "Wątek straci dostęp do: ") + unavailable.join(", "),
+    moveMatter(plan, t),
   ].filter(Boolean);
 }
+
+// Dropping a thread on a Space is the choice. The person has to see only what changes access or ends Tet's work.
+export const moveChangesAccess = (plan, name) =>
+  !!(moveReaders(plan, name).length || plan.unavailable?.length || (plan.matter && !plan.matter.continues));
+
+// Two Spaces or items can share a name, so each name counts as often as it occurs.
+function hasMore(next = [], seen = []) {
+  const left = [...seen];
+  return next.some(name => {
+    const at = left.indexOf(name);
+    if (at >= 0) left.splice(at, 1);
+    return at < 0;
+  });
+}
+const moveGoesFurther = (next, seen) => hasMore(next.readers, seen.readers) || hasMore(next.unavailable, seen.unavailable) ||
+  !!next.matter && (next.matter.space !== seen.matter?.space || (seen.matter.continues && !next.matter.continues));
+
+// Carries out a plan the person has seen. A stale one is read again: when it does no more than they agreed to, it goes
+// through, and otherwise it comes back as `changed` for them to decide.
+export async function moveByPlan(plan, preview, move) {
+  for (let again = false; ; again = true) {
+    try { return { moved: await move(plan.preview) ?? {} }; }
+    catch (error) {
+      if (error?.status !== 409 || isWorkingMoveError(error)) throw error;
+      const next = await preview();
+      // Nothing about access changed, so something else refused it, such as a file with the same name.
+      if (next.preview === plan.preview) throw error;
+      if (again || moveGoesFurther(next, plan)) return { changed: next };
+      plan = next;
+    }
+  }
+}
+
+export const movedNote = (name, { readers = [] }, t) => t("Moved to “", "Przeniesiono do „") + name + t("”.", "”.") + (readers.length ?
+  t(" Undo changes who can see it from now on, but not what has already been read.",
+    " Cofnięcie zmieni przyszłą widoczność, ale nie cofnie danych już przeczytanych.") : "");
+export const moveChangedNote = t => t("Access has changed. Check it and choose again.", "Dostęp się zmienił. Sprawdź i wybierz ponownie.");
 
 // The page request a listed thread waits with. The row can be older than the answer, so whoever opens it asks again.
 export const pageRequestOf = row => row.notices?.find(notice => notice.tag)?.requestId;
@@ -286,8 +346,7 @@ export const pageRequestOf = row => row.notices?.find(notice => notice.tag)?.req
 export const jobKey = ({ environmentId, threadId, requestId }) => "tet/" + JSON.stringify([environmentId, threadId, requestId]);
 export const jobRequest = key => JSON.parse(key.slice(4))[2] ?? undefined;
 
-// What goes on in one Space, for its page. `rows` describe threads the way the web list does. The page follows the
-// rule of that list: a Space hidden from others shows neither titles nor what was said.
+// What goes on in one Space, for its page. `rows` describe threads the way the web list does.
 export function spaceActivity(spaceId, spaces, rows, { decisions = [], waiting = [], loading = false } = {}) {
   const inside = new Map(spaces.filter(s => (s.parentId ?? s.id) === spaceId).map(s => [s.id, s]));
   const order = ["waiting", "failed", "limit", "", "background", "running"];
@@ -297,23 +356,25 @@ export function spaceActivity(spaceId, spaces, rows, { decisions = [], waiting =
     // A settled thread is done, however its last run ended and whether or not anybody read the result.
     const over = row.settled && !row.waiting && !row.running && !row.background;
     // An unplaced one has left its Space, and the home has yet to say where it went.
-    if (!threadId || !inside.has(row.spaceId) || row.unplaced || row.hiddenHelper || row.archived || over) return [];
-    const hidden = inside.get(row.spaceId).visibleToOthers === false;
+    // What the caretaker does shows while it goes on. The result is on the task.
+    const helper = row.hiddenHelper && !(row.hiddenHelper === "caretaker" && ["waiting", "running", "background"].includes(status));
+    if (!threadId || !inside.has(row.spaceId) || row.unplaced || helper || row.archived || over) return [];
     // A second question on a thread that already waited has its own notice.
-    const page = status === "waiting" ? row.notices?.find(notice => notice.page)?.page : undefined;
+    const page = status === "waiting" ? row.page ?? row.notices?.find(notice => notice.page)?.page : undefined;
     const requestId = status === "waiting" ? pageRequestOf(row) : undefined;
     const ask = status === "waiting" ? row.notices?.find(notice => ["question", "approval"].includes(notice.kind))?.id : undefined;
-    return [{ environmentId, threadId, status, unread: !!unread, hidden, time: Date.parse(row.date) || 0,
-      ...(!hidden && { title, ...(page && { page }), ...(status === "background" && { line: row.backgroundDescription }) }), ...(ask && { ask }), ...(requestId && { requestId }),
+    return [{ environmentId, threadId, status, unread: !!unread, time: Date.parse(row.date) || 0,
+      title, ...(page && { page }), ...(status === "background" && { line: row.backgroundDescription }), ...(ask && { ask }), ...(requestId && { requestId }),
       closable: ["", "failed", "limit"].includes(status) && !row.stoppable }];
   }).sort((a, b) => order.indexOf(a.status) - order.indexOf(b.status) || (!a.status && b.unread - a.unread) || b.time - a.time);
   return { loading, threads, waiting: waiting.filter(row => inside.has(row.spaceId)).map(({ key, title, page }) => ({ key, title, ...(page && { page }) })),
     decisions: decisions.flatMap(({ spaceId: project, issue, title, accept }) => {
       const space = inside.get(project);
-      return space?.parentId ? [{ project, issue, title, name: space.name, ...(accept && { accept }) }] : [];
+      return space?.parentId ? [{ project, issue, title, name: space.name, ...(space.archived && { archived: true }), ...(accept && { accept }) }] : [];
     }) };
 }
 
-// The Space and the projects it holds now. An answer of the ledger or of a folder may still name one that has left.
+// The Space and the projects it shows now, as heldProjects in shared/spaces.mjs. An answer of the ledger or of a folder
+// may still name one that has left.
 export const heldSpaces = (spaces, space) =>
-  new Set([space.id, ...spaces.filter(s => s.parentId === space.id && !s.archived).map(s => s.id)]);
+  new Set([space.id, ...spaces.filter(s => s.parentId === space.id && (space.archived || !s.archived)).map(s => s.id)]);

@@ -232,6 +232,20 @@ test("Auto picker resolves per-Space tier winners, exposes family alternatives a
   assert.equal(overridden.selection.model, "opus-5.5");
 });
 
+// Catches a thread losing its model because one provider check timed out while Seszat still offered the known models.
+test("A thread keeps its model while Seszat retains the provider's models after a failed check", () => {
+  const thread = { modelSelection: { instanceId: "local-codex", model: "astra-6.3" } };
+  const currentModel = provider => picker({ pools: [], config: {
+    settings: { defaultRuntimeMode: "auto", providerInstances: { "local-codex": { driver: "codex", enabled: true } } },
+    providers: [provider],
+  } }, { spaceId: "dev", live: thread }, false).view.currentModel;
+  const timedOut = { ...codexProvider, status: "warning" };
+  const retained = { ...timedOut, modelsRetained: true };
+  assert.equal(currentModel(retained).available, true);
+  assert.equal(currentModel(timedOut).available, false);
+  assert.deepEqual(routingCatalog({ providers: [retained] }).map(m => m.slug), ["astra-6.3"]);
+});
+
 // Catches Tet accepting unknown model slugs/options or failing to detect newly released models after a review.
 test("Tet model_routing inspects live catalogs, rejects invalid slugs, saves validated policy and detects new models", async t => {
   const db = new DatabaseSync(":memory:");
@@ -725,7 +739,7 @@ test("retry reuses the same command and message after a lost acknowledgement", a
   const app = workspace({ hosts: new Map([["host", host]]), emit() {}, native(method) { writes.push(method); },
     followThread(_, threadId, focus, handle) {
       update = handle;
-      return { threadId, stop() {}, projection: () => ({ thread }) };
+      return { threadId, stop() {}, projection: () => ({ thread, runs: [] }) };
     } });
   t.after(() => app.dispose());
   await app.open({ id: "view", environmentId: "host", threadId: thread.id });
@@ -768,7 +782,7 @@ test("a send without an answer stays unconfirmed until the host has the message"
     async native(action, data) { (action === "checkpoint" ? checkpoints : acks).push(structuredClone(data)); },
     followThread(_, threadId, focus, handle) {
       update = handle;
-      return { threadId, stop() {}, projection: () => ({ thread }) };
+      return { threadId, stop() {}, projection: () => ({ thread, runs: [] }) };
     } });
   t.after(() => app.dispose());
   await app.open({ id: "view", environmentId: "host", threadId: thread.id });
@@ -776,6 +790,7 @@ test("a send without an answer stays unconfirmed until the host has the message"
 
   await assert.rejects(app.call("view", "send", { text: "First" }), /^Error: No confirmation received\. Check the thread/);
   assert.equal(state.unconfirmed, true);
+  update({ reconnecting: true });
   // The edited message never left, so only the first one still needs checking.
   await assert.rejects(app.call("view", "send", { text: "First, edited" }), /^Error: The message wasn’t sent/);
   assert.equal(state.unconfirmed, true);

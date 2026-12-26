@@ -73,6 +73,9 @@ export const MAX_DESCRIPTION = 500;
 export { sees };
 const isProject = id => id.startsWith('kata-');
 
+// The reader of a list or search that the owner asked for. It sees every Space. Agents always read as a Space.
+export const OWNER = '*';
+
 export function createLibrary(db, sourceThread = ref => ref, options = {}) {
   const sql = db.createTagStore();
   atomic(() => {
@@ -108,7 +111,8 @@ export function createLibrary(db, sourceThread = ref => ref, options = {}) {
       CREATE VIEW lib_access AS WITH own AS (SELECT c.id, c.seesOthers, c.visibleToOthers,
           IIF(c.seesOthers=p.seesOthers AND c.visibleToOthers=p.visibleToOthers, p.id, c.id) home
           FROM lib_spaces c LEFT JOIN lib_spaces p ON p.id=c.parentId)
-        SELECT r.id reader, s.id source FROM own r JOIN own s ON r.home=s.home OR (r.seesOthers AND s.visibleToOthers);
+        SELECT r.id reader, s.id source FROM own r JOIN own s ON r.home=s.home OR (r.seesOthers AND s.visibleToOthers)
+        UNION ALL SELECT '${OWNER}', id FROM lib_spaces;
     `);
     if (spaceCols.has('parentId')) {
       // An older release changes switches one row at a time. A project it closed stands apart. Any other follows its Space.
@@ -312,7 +316,7 @@ export function createLibrary(db, sourceThread = ref => ref, options = {}) {
         'Change these switches on the Space that holds this project.');
       const to = parentId === current.parentId ? null : space(parentId);
       if (to) {
-        check(isProject(id) && !isProject(parentId) && !to.archived);
+        check(isProject(id) && !isProject(parentId));
         // Its threads come along unless more Spaces could then find them. One the person moved elsewhere stays there.
         const follow = current.visibleToOthers || !to.visibleToOthers;
         conflict(follow || !sql.get`SELECT 1 FROM lib_threads WHERE spaceId=${id}`, "Move this project's threads to another Space first.");
@@ -356,10 +360,89 @@ export function createLibrary(db, sourceThread = ref => ref, options = {}) {
     return result;
   }
 
-  function deleteSpace(id) {
+  function spaceDeletePreview(id, { remoteStats = null, remoteAvailable = true, remoteComputer = null } = {}) {
+    const sp = space(id);
+    const projectCount = Number(sql.get`SELECT count(*) AS n FROM lib_spaces WHERE parentId=${id}`?.n ?? 0);
+    const threadCount = Number(sql.get`SELECT count(*) AS n FROM lib_threads WHERE spaceId=${id}`?.n ?? 0);
+    const savedCount = Number(sql.get`SELECT count(*) AS n FROM lib_revisions WHERE spaceId=${id}`?.n ?? 0);
+    let fileCount = 0;
+    let versions = 0;
+    let computer = null;
+    let folder = null;
+    let available = true;
+    if (spaceFiles?.enabled) {
+      const binding = spaceFiles.effectiveBinding(sp);
+      const localVersions = spaceFiles.countRetainedVersions(id);
+      if (spaceFiles.isLocalHost(binding.storageHostId)) {
+        try {
+          const stats = spaceFiles.spaceStats(sp);
+          fileCount = stats.fileCount;
+          versions = stats.versions;
+          computer = stats.computer;
+          folder = stats.folder;
+        } catch {
+          available = false;
+          versions = localVersions;
+          computer = spaceFiles.computerInfo();
+        }
+      } else {
+        computer = remoteStats?.computer ?? remoteComputer ?? { id: binding.storageHostId, name: binding.storageHostId };
+        if (remoteAvailable && remoteStats) {
+          fileCount = Number(remoteStats.fileCount ?? 0);
+          versions = localVersions + Number(remoteStats.versions ?? 0);
+          folder = remoteStats.folder ?? sp.folderName;
+        } else {
+          available = false;
+          versions = localVersions;
+          fileCount = Number(sql.get`SELECT count(*) AS n FROM lib_space_files WHERE spaceId=${id} AND deleted=0`?.n ?? 0);
+        }
+      }
+      if (fileCount === 0) {
+        const indexed = Number(sql.get`SELECT count(*) AS n FROM lib_space_files WHERE spaceId=${id} AND deleted=0`?.n ?? 0);
+        if (indexed > 0 && !available) fileCount = indexed;
+      }
+    }
+    return {
+      id: sp.id,
+      name: sp.name,
+      archived: sp.archived,
+      personal: id === 'personal',
+      isProject: projects.has(id),
+      blockers: {
+        projects: projectCount,
+        threads: threadCount,
+        files: fileCount,
+        saved: savedCount,
+      },
+      versions,
+      computer,
+      folder,
+      available,
+    };
+  }
+
+  function deleteSpace(id, options = {}) {
     return atomic(() => {
-      space(id);
+      const sp = space(id);
       check(id !== 'personal');
+      const hasVersionsCheck = options && options.versions !== undefined;
+      if (hasVersionsCheck) {
+        const preview = spaceDeletePreview(id, options);
+        const totalBlockers = preview.blockers.projects + preview.blockers.threads + preview.blockers.files + preview.blockers.saved;
+        if (!preview.available || preview.isProject || totalBlockers > 0 || preview.versions !== Number(options.versions)) {
+          return { outcome: 'changed', preview };
+        }
+        spaceFiles?.cleanupSpaceBlobs(id);
+        sql.run`DELETE FROM lib_spaces WHERE id=${id}`;
+        return { outcome: 'deleted', computer: preview.computer, folder: preview.folder };
+      }
+      if (spaceFiles?.enabled) {
+        const binding = spaceFiles.effectiveBinding(sp);
+        if (!spaceFiles.isLocalHost(binding.storageHostId)) {
+          conflict(options.remoteAvailable === true && options.remoteStats && Number(options.remoteStats.fileCount ?? 1) === 0,
+            'Space storage host is offline or Space is not empty');
+        }
+      }
       conflict(!projects.has(id) && !hasContents(id), 'Space is not empty');
       // Remove orphaned undo/archive blobs inside NOSTREKA_HOME, never deleting the Space folder on disk.
       spaceFiles?.cleanupSpaceBlobs(id);
@@ -400,6 +483,18 @@ export function createLibrary(db, sourceThread = ref => ref, options = {}) {
   }
   const canRead = (s, ref) => allowed(s, spaceOf(ref));
 
+  // A restored Tet conversation sits in Personal, and only the person's signed posts keep the Space they were written in.
+  // Its other messages count where nothing is hidden. No other restored conversation has signed posts.
+  function canReadRestored(s, ref) {
+    const thread = json(threadRef(ref));
+    const source = sql.get`SELECT body->>'$.post.spaceId' source FROM lib_messages WHERE thread=${thread} AND id=${ref.messageId}`?.source;
+    if (source) return allowed(s, source);
+    const [posts] = sql.all`SELECT count(*) n, count(*) FILTER (WHERE body->>'$.post.spaceId' NOT IN
+      (SELECT source FROM lib_access WHERE reader=${s})) hidden FROM lib_messages WHERE thread=${thread} AND body->>'$.post.spaceId' IS NOT NULL`;
+    return !posts.n || (!posts.hidden &&
+      !sql.get`SELECT 1 FROM lib_spaces WHERE id NOT IN (SELECT source FROM lib_access WHERE reader=${s})`);
+  }
+
   // A thread belongs to the Space that holds a project, never to the project.
   const holder = s => space(s).parentId ?? s;
 
@@ -417,7 +512,8 @@ export function createLibrary(db, sourceThread = ref => ref, options = {}) {
       if (!unplaced(ref)) return null;
       const to = space(holder(project));
       const key = json(threadRef(ref));
-      // Leaving a hidden Personal would let other Spaces find the thread. A thread changing computers waits until it is there.
+      // Nobody chose this Space, so an archived one stays out. Leaving a hidden Personal would let other Spaces find
+      // the thread. A thread changing computers waits until it is there.
       if (to.archived || !space('personal').visibleToOthers ||
         sql.get`SELECT 1 FROM lib_handoffs WHERE source=${key} OR target=${key}`) return null;
       sql.run`INSERT OR IGNORE INTO lib_threads(key,spaceId) VALUES (${key},'personal')`;
@@ -450,15 +546,15 @@ export function createLibrary(db, sourceThread = ref => ref, options = {}) {
     const source = threadRef({ ...from, source: 'seszat' });
     check(valid(environmentId) && source.environmentId !== environmentId);
     return atomic(() => {
-      const current = space(s);
-      conflict(!current.archived && spaceOf(source, { requireAssignment: true }) === s, 'The thread changed Space.');
+      space(s);
+      conflict(spaceOf(source, { requireAssignment: true }) === s, 'The thread changed Space.');
       const handoffId = randomUUID().replaceAll('-', '');
       const hash = createHash('sha256').update([source.environmentId, source.threadId, handoffId].join('\n')).digest('hex');
       const ref = threadRef({ source: 'seszat', environmentId, threadId: 'thread:import:' + hash.slice(0, 32) });
       sql.run`INSERT INTO lib_threads(key,spaceId,placedBy)
         SELECT ${json(ref)},spaceId,placedBy FROM lib_threads WHERE key=${json(source)}`;
       sql.run`INSERT INTO lib_handoffs VALUES (${handoffId},${json(source)},${json(ref)},${Date.now() + 7 * 86400000})`;
-      return { ...ref, handoffId, ...(!current.seesOthers && { excludePersonalGuidance: true }) };
+      return { ...ref, handoffId };
     });
   }
 
@@ -469,8 +565,20 @@ export function createLibrary(db, sourceThread = ref => ref, options = {}) {
     return atomic(() => {
       const result = sql.run`DELETE FROM lib_handoffs WHERE id=${handoffId} AND source=${json(source)} AND target=${json(target)}`;
       if (!result.changes) return false;
-      if (!arrived) sql.run`DELETE FROM lib_threads WHERE key=${json(target)} AND info IS NULL`;
+      if (arrived) moveContinuation(source, target);
+      else sql.run`DELETE FROM lib_threads WHERE key=${json(target)} AND info IS NULL`;
       return true;
+    });
+  }
+
+  // An imported chat goes along when the thread that continues it moves to another computer.
+  function moveContinuation(from, to) {
+    const source = json(threadRef({ ...from, source: 'seszat' })), target = json(threadRef({ ...to, source: 'seszat' }));
+    return atomic(() => {
+      const { changes } = sql.run`UPDATE lib_threads SET continuation=${target} WHERE continuation=${source}`;
+      if (changes) sql.run`INSERT OR IGNORE INTO lib_threads(key,spaceId,placedBy)
+        SELECT ${target},spaceId,placedBy FROM lib_threads WHERE key=${source}`;
+      return !!changes;
     });
   }
 
@@ -487,13 +595,14 @@ export function createLibrary(db, sourceThread = ref => ref, options = {}) {
     return row?.continuation ? JSON.parse(row.continuation) : null;
   }
 
-  function linkContinuation(ref, liveRef) {
+  // `replaces` names a thread its computer reported as deleted. Its ID can never start again.
+  function linkContinuation(ref, liveRef, replaces) {
     return atomic(() => {
       const thread = threadRef(ref);
       const live = threadRef(liveRef);
       check(thread.source !== 'seszat' && live.source === 'seszat');
       const existing = continuation(thread);
-      if (existing) return existing;
+      if (existing && !(replaces && json(existing) === json(threadRef(replaces)))) return existing;
       const s = spaceOf(thread);
       found(s);
       // Tet histories can converge on the same contact. Other archive continuations are exclusive.
@@ -750,7 +859,7 @@ export function createLibrary(db, sourceThread = ref => ref, options = {}) {
     if (spaceFiles?.enabled) {
       function requireProjectSpace() {
         const sp = space(s);
-        found(projects.has(s) && !sp.archived);
+        found(projects.has(s));
         return sp;
       }
       return {
@@ -785,7 +894,7 @@ export function createLibrary(db, sourceThread = ref => ref, options = {}) {
       };
     }
     function rows() {
-      found(projects.has(s) && !space(s).archived);
+      found(projects.has(s));
       return items(s, s).filter(projectDocument);
     }
     const info = ({ name, revisionId }) => ({ name, revisionId });
@@ -1061,7 +1170,7 @@ export function createLibrary(db, sourceThread = ref => ref, options = {}) {
       const from = isItem ? (sfRow?.spaceId ?? sql.get`SELECT spaceId FROM lib_revisions WHERE id=${target}`?.spaceId) : spaceOf(ref) ?? (source === undefined && !removed(ref) ? 'personal' : null);
       found(from);
       if (ref) to = holder(to);
-      check(!space(to).archived);
+      space(to);
       const gained = sql.all`SELECT id,name FROM lib_spaces WHERE parentId IS NULL AND id IN (
         SELECT reader FROM lib_access WHERE source=${to} EXCEPT SELECT reader FROM lib_access WHERE source=${from})`;
       const unavailable = new Map();
@@ -1269,7 +1378,7 @@ export function createLibrary(db, sourceThread = ref => ref, options = {}) {
   }
 
   function uncreatedSpaces() {
-    return sql.all`SELECT * FROM lib_spaces WHERE folderCreated=0 AND archived=0 ORDER BY rowid`.map(spaceInfo);
+    return sql.all`SELECT * FROM lib_spaces WHERE folderCreated=0 ORDER BY rowid`.map(spaceInfo);
   }
 
   function markSpaceFolderCreated(id) {
@@ -1279,7 +1388,6 @@ export function createLibrary(db, sourceThread = ref => ref, options = {}) {
   function recreateSpaceFolder(id) {
     check(spaceFiles?.enabled, 503, 'Space folder storage is not configured.');
     const sp = space(id);
-    check(!sp.archived, 409, 'Restore this Space to make changes.');
     check(spaceFiles.ensureSpaceFolder(sp, { exclusive: true }), 503, 'Storage root unavailable on this host.');
     markSpaceFolderCreated(id);
     return storageStatus(id, { all: true });
@@ -1288,12 +1396,11 @@ export function createLibrary(db, sourceThread = ref => ref, options = {}) {
   async function setSpaceStorage(id, binding) {
     check(spaceFiles?.enabled, 503, 'Space folder storage is not configured.');
     const sp = space(id);
-    check(!sp.archived, 409, 'Restore this Space to make changes.');
     await spaceFiles.moveSpaceToBinding(sp, binding);
     return { space: space(id), status: storageStatus(id, { all: true }) };
   }
 
-  return { spaces, space, allSpaces, assignments, reserveHandoff, finishHandoff, handoffs, linkProjects, renameProject, createSpace, updateSpace, deleteSpace, move, assign, keep, unplaced, place, spaceOf, canRead, page,
+  return { spaces, space, allSpaces, assignments, reserveHandoff, finishHandoff, moveContinuation, handoffs, linkProjects, renameProject, createSpace, updateSpace, spaceDeletePreview, deleteSpace, move, assign, keep, unplaced, place, spaceOf, canRead, canReadRestored, page,
     continuation, linkContinuation, importConversation, inventory, remove, threads, open, file, fileSize,
     search, readHit, items, item, documents, versions, versionHistory, note, save, undo,
     spaceFiles, reconcileSpaceFiles, storageBindings, storageStatus, setDefaultStorage, setSpaceStorage, recreateSpaceFolder, uncreatedSpaces, markSpaceFolderCreated };

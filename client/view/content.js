@@ -4,7 +4,7 @@ import { button, confirm, date, dialog, el, field, icon, notice, request, t, too
 export function saved(item) {
   const open = button(t("Open", "Otwórz"), () => request("openSaved", { id: item.id }));
   const undo = button(t("Undo", "Cofnij"), async () => {
-    await request("undoSave", { id: item.id, revisionId: item.revisionId });
+    await request("undoSave", { id: item.id, revisionId: item.revisionId, from: item.spaceId });
     notice(t("Save undone", "Cofnięto zapis"));
   });
   notice(t("Saved “", "Zapisano „") + item.title + "”", open, undo);
@@ -62,7 +62,7 @@ export function files(items, parent, getMessages) {
 export function result(hit) {
   const open = button("", () => request("openRef", { ref: hit.ref }), "result");
   open.append(el("strong", "", hit.title), el("span", "snippet", hit.text),
-    el("small", "", [hit.author, date(hit.createdAt), hit.sourceLabel].filter(Boolean).join(" · ")));
+    el("small", "", [hit.author, date(hit.createdAt), hit.sourceLabel, hit.archivedSpace && t("Archived Space", "Space w archiwum")].filter(Boolean).join(" · ")));
   return el("div", "source", open, ...files(hit.files, hit.ref));
 }
 

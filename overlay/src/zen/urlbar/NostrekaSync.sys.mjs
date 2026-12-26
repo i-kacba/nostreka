@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 import { setTimeout, clearTimeout } from "resource://gre/modules/Timer.sys.mjs";
 import {
-  allHosts, broker, canSwitch, chooseAfterRestart, connectRoutes, ensureClient, host, localOperator, localOperators, managed,
-  protectLocal, readLocal, usingConnect, withdrawHost,
+  allHosts, broker, canSwitch, chooseAfterRestart, connectRoutes, ensureClient, draftOperators, host, localOperator, localOperators,
+  managed, protectLocal, readLocal, usingConnect, withdrawHost,
 } from "./NostrekaHost.sys.mjs";
 import { Connect, fleetHosts } from "./NostrekaConnect.sys.mjs";
 import {
@@ -21,6 +21,10 @@ const same = (a, b) => canonicalJSON(a) === canonicalJSON(b);
 const file = PathUtils.join(PathUtils.profileDir, "nostreka-connect-device.json");
 // Lock can delete this immediately, even during a queued profile write or shutdown.
 const unlockFile = PathUtils.join(PathUtils.profileDir, "nostreka-fleet-unlock.json");
+// A server this profile left keeps its enrollment and saved unlock together, in a file under its address.
+const leftFile = origin => file.replace(/json$/, encodeURIComponent(origin) + ".json");
+
+const system = Services.appinfo.OS === "Darwin" ? "macOS" : "Linux";
 
 function statusKey({ version, instance, status, devices, routes, sidebar, manager, stun }) {
   return JSON.stringify([version, instance, status, devices, routes, sidebar, manager, stun]);
@@ -42,7 +46,8 @@ class SidebarSync {
   #queued = 0;
   #dirty = false;
   #attached = false;
-  #lostAt;
+  #ticket;
+  #watchingLink = false;
   #instance;
   #changesPending = false;
   #collecting = false;
@@ -61,6 +66,7 @@ class SidebarSync {
   #watchingNetwork = false;
   #failures = 0;
   #working = false;
+  #left = new Map();
 
   status = "off";
   pairingError = false;
@@ -68,28 +74,43 @@ class SidebarSync {
   #remembered;
   #vaultRevision;
   #localGrant;
+  #desktopHosts = new Map();
+  desktopHost(id) {
+    const route = this.#desktopHosts.get(id);
+    const fleet = this.fleet;
+    return fleet && route?.owner === fleet.owner && route.device === fleet.recipient &&
+      this.#routes.some(r => r.id === id && !r.pending && r.host === route.host && r.device === route.device)
+      ? route.host : undefined;
+  }
   get canUnlockLocal() { return !managed && this.connected && !this.#local.denied && !!this.#local.localGrant; }
   get localUnlocked() { return !!this.#localGrant && !this.fleet; }
   hasLocalHost(id) { return this.#localGrant?.id === id; }
   #unlock = new AbortController();
+  get autoUnlock() { return this.#local?.autoUnlock !== false; }
   get localPair() { return this.#local?.pair; }
+  verifiedOperator(id, services) {
+    const entry = this.#local?.operators?.[id];
+    const device = this.#roster.find(d => d.id === id && d.operator && !d.pending && !d.blocked && d.approvedBy === this.#client?.id);
+    return !!entry && typeof entry === "object" && !!device &&
+      entry.publicKey === device.publicKey && same(entry.services, services);
+  }
   get services() { return this.#routes; }
   canGrantServices(choices) {
     const active = this.#routes.filter(r => !r.pending);
     return new Set([...active, ...choices].map(homeOperator).filter(Boolean)).size <= 1;
   }
   get tetRouteId() { return this.#local?.tetRouteId; }
-  get pendingSidebar() { return !!this.#local?.joinPending && this.sidebar; }
+  // Reading the shared data and merging tabs into it are separate choices.
+  get tabs() { return this.sidebar && !this.#local.joinPending; }
+  get paused() { return !!this.#local?.paused; }
   get protectedSidebar() { return hasProtectedSidebar(); }
-  get canJoinSidebar() {
-    return this.connected && this.canShare && !this.sidebar && !!this.fleet?.syncAvailable;
-  }
   get canShare() {
     if (this.protectedSidebar) return false;
     if (usingConnect) return !!this.#local?.verified;
-    return !managed || (this.sidebar && !this.pendingSidebar);
+    return !managed || (this.sidebar && this.revision > 0);
   }
-  get sharing() { return this.sidebar && this.canShare && !this.pendingSidebar && !this.#local.paused; }
+  get chosen() { return this.tabs || collections.some(name => this.choice(name).enabled); }
+  get sharing() { return this.sidebar && this.canShare && !this.paused && this.chosen; }
   get hasHomePin() { return usingConnect && !!this.#local?.verified?.tet; }
   get fleet() { return this.#client?.unlocked ? this.#fleet : null; }
   tetEditor(homeEnvironmentId, spaceId) {
@@ -124,15 +145,18 @@ class SidebarSync {
 
   access(name, id = this.#client?.id) {
     const field = this.#latest?.state[name];
-    const grant = field?.keys?.[id]?.grant;
-    const local = this.#local?.places?.[name];
     return {
-      granted: !!grant,
-      // Before the first read the saved choice stands.
-      enabled: !!local && !local.paused && id === this.#client?.id && (!this.#latest || grant === local.grant),
-      canGrant: this.sharing && !!this.#latest && this.canApprove &&
+      granted: !!field?.keys?.[id]?.grant,
+      canGrant: this.sidebar && !!this.#latest && this.canApprove &&
         (!field ? id === this.#client.id : !!field.keys?.[this.#client.credentials().owner]),
     };
+  }
+
+  // What this computer syncs. `saved` choices can be turned back on without Connect or the passphrase.
+  choice(name) {
+    if (name === "tabs") return { enabled: this.tabs, saved: this.sidebar && Object.keys(this.#local.items).length > 0 };
+    const local = this.sidebar && this.#local.places?.[name];
+    return { enabled: !!local && !local.paused, saved: !!local };
   }
 
   get connected() { return !!this.#local?.active; }
@@ -141,6 +165,13 @@ class SidebarSync {
   get working() { return this.sharing && this.#working; }
   get synced() { return { ...this.#local?.synced }; }
   get origin() { return this.#client?.origin; }
+  // Servers this profile can return to without a new approval.
+  get leftServers() { return [...this.#left.keys()]; }
+  // Drafts and waiting messages for their computers stay until then.
+  get keptOperators() { return [...this.#left.values()].flat(); }
+  // Whether Connect hosts can replace the original assignments after a restart.
+  get hasVerifiedHosts() { return !!this.#local?.verified; }
+  get canLeave() { return this.connected && this.status !== "denied"; }
   get name() { return this.#client?.name; }
   get revision() { return this.#local?.revision ?? 0; }
   get sidebar() { return !!this.#local?.sidebar && this.status !== "denied"; }
@@ -157,14 +188,15 @@ class SidebarSync {
     // The owner's key in the vault is not a computer.
     const { owner } = this.#client?.credentials() ?? {};
     const active = this.#roster.filter(d => !d.pending && !(d.vaulted && d.id === owner && d.id !== this.#client.id));
-    const canRotate = !this.protectedSidebar && this.#roster.filter(d => !d.pending && d.sidebar).length > 1;
+    const canRotate = this.#roster.filter(d => !d.pending && d.sidebar).length > 1;
     return active.map(({ id, name, kind, sidebar, manager, operator, blocked, services, approvedBy, online, session, lastUsed }) => ({
       id,
       name: unlocked ? name : id.slice(0, 12),
       ...(unlocked ? { computer: this.fleet.devices[id]?.computer ?? id } : {}),
       ...(unlocked && kind ? { kind } : {}),
       sidebar, manager, operator, blocked, services, approvedBy, online,
-      ...(session === true && { session, lastUsed }),
+      ...(session === true && { session }),
+      ...(lastUsed && { lastUsed }),
       here: id === this.#client.id, shared: !!this.#local.issued[id],
       canRemove: (this.canApprove || id === this.#client.id) && (!sidebar || canRotate) &&
         (!manager || this.#roster.some(d => !d.pending && d.manager && d.id !== id)),
@@ -201,13 +233,22 @@ class SidebarSync {
       this.#status(this.status);
       return;
     }
-    if (this.sharing) this.changed();
+    if (this.sharing && this.tabs) this.changed();
   };
 
   #networkChanged = () => {
     this.#failures = 0;
     this.#watch?.abort();
     this.#schedule(0);
+  };
+
+  // Moving between networks or waking up can leave a connection that never answers again.
+  #linkChanged = {
+    observe: (_subject, _topic, data) => {
+      if (data === "down" || data === "unknown") return;
+      if (!managed) broker("networkChanged").catch(() => {});
+      if (!this.#attached) this.#networkChanged();
+    },
   };
 
   #observe() {
@@ -220,10 +261,17 @@ class SidebarSync {
       if (network) Services.obs.addObserver(this.#networkChanged, "network:offline-status-changed");
       else Services.obs.removeObserver(this.#networkChanged, "network:offline-status-changed");
     }
+    if (active !== this.#watchingLink) {
+      this.#watchingLink = active;
+      for (const topic of ["network:link-status-changed", "wake_notification"]) {
+        if (active) Services.obs.addObserver(this.#linkChanged, topic);
+        else Services.obs.removeObserver(this.#linkChanged, topic);
+      }
+    }
     if (active && this.sharing) {
       if (this.#stopPlaces) return;
       this.#stopPlaces = observePlaces(name => {
-        if (this.#applyingPlaces === name || !this.access(name).enabled) return;
+        if (this.#applyingPlaces === name || !this.choice(name).enabled) return;
         this.#changes.add(name);
         this.#dirty = true;
         this.changed();
@@ -239,7 +287,6 @@ class SidebarSync {
   }
 
   async #restore() {
-    const { signal } = this.#unlock;
     Services.obs.addObserver(() => {
       this.#stopping = true;
       this.#unlock.abort();
@@ -248,7 +295,27 @@ class SidebarSync {
       this.#watch?.abort();
       clearTimeout(this.#timer);
     }, "quit-application-granted");
-    if (!(await IOUtils.exists(file))) return;
+    const names = (await IOUtils.getChildren(PathUtils.profileDir)).map(path => PathUtils.filename(path));
+    for (const name of names) {
+      const origin = /^nostreka-connect-device\.(.+)\.json$/.exec(name)?.[1];
+      if (!origin) continue;
+      const { operators } = await IOUtils.readJSON(PathUtils.join(PathUtils.profileDir, name)).catch(() => ({}));
+      this.#left.set(decodeURIComponent(origin), operators ?? []);
+    }
+    await this.#load();
+    // Leaving or returning stopped halfway. The current enrollment is complete, so its copy can go.
+    if (this.#left.has(this.origin)) await this.#dropLeft(this.origin);
+  }
+
+  async #dropLeft(origin) {
+    this.#left.delete(origin);
+    await IOUtils.remove(leftFile(origin), { ignoreAbsent: true }).catch(error => { console.error(error); });
+  }
+
+  async #load() {
+    const { signal } = this.#unlock;
+    // An unlock without its enrollment is left from an interrupted change of the server.
+    if (!(await IOUtils.exists(file))) return this.#forgetUnlock();
     const { credentials, local } = readLocal((await IOUtils.readJSON(file)).value);
     this.#client = await Connect.restore(credentials, { checkSidebar });
     // A paired 0.1a5 manager may need to unlock another manager's vault.
@@ -276,11 +343,15 @@ class SidebarSync {
     }
   }
 
+  async #write(path, data) {
+    await IOUtils.writeJSON(path, data, { tmpPath: path + ".tmp" });
+    await IOUtils.setPermissions(path, 0o600);
+  }
+
   async #save(local = this.#local) {
     const credentials = this.#client.credentials();
     const value = protectLocal({ credentials, local });
-    await IOUtils.writeJSON(file, { value }, { tmpPath: file + ".tmp" });
-    await IOUtils.setPermissions(file, 0o600);
+    await this.#write(file, { value });
     this.#instance = credentials.instance;
     this.#vaultRevision = credentials.vaultRevision;
   }
@@ -329,6 +400,8 @@ class SidebarSync {
   begin(server, name, signal) {
     return this.#run(async () => {
       if (this.#client || this.status !== "off") throw new Error("Already connected");
+      const origin = URL.parse(server.trim())?.origin;
+      if (this.#left.has(origin)) return void await this.#return(origin);
       ensureClient();
       this.#client = await Connect.begin(server, name.trim(), signal, { checkSidebar });
       this.#local = { active: false, joinPending: true, items: {}, revision: 0, issued: {} };
@@ -367,28 +440,138 @@ class SidebarSync {
     });
   }
 
-  start(sidebar) {
+  // Another server gets its own identity. This one keeps the enrollment, with or without a connection to it.
+  leave() {
     return this.#run(async () => {
-      if (sidebar && !this.canShare) throw new Error("Verify the account before sharing.");
-      if (sidebar && this.sidebar) {
-        this.#working = false;
-        this.#local.joinPending = false;
-        this.#local.paused = false;
-        this.#observe();
-        this.#changes = new Set(collections);
+      if (!this.canLeave) throw new Error("Connect first.");
+      const { origin } = this;
+      if (this.localPair) {
+        await broker("cancelLocalPair", { id: this.localPair.id }).catch(() => {});
+        delete this.#local.pair;
         await this.#save();
-        this.changed();
-        return;
       }
-      if (this.connected && (!sidebar || !this.canApprove || this.sidebar)) throw new Error("Already connected");
-      const items = sidebar ? await collect() : null;
-      const result = await (items ? this.#client.startSidebar(items) : this.#client.start());
-      if (items) {
-        this.#local.items = items;
-        this.#local.joinPending = false;
-        this.#local.sidebar = true;
+      const { signal } = this.#unlock;
+      const operators = draftOperators().filter(id => !this.keptOperators.includes(id));
+      const { value } = await IOUtils.readJSON(file);
+      const unlock = await IOUtils.readJSON(unlockFile).catch(() => null);
+      await this.#write(leftFile(origin), { value, operators, unlock: unlock?.value });
+      await IOUtils.remove(file);
+      await IOUtils.remove(unlockFile, { ignoreAbsent: true }).catch(error => { console.error(error); });
+      // Another window locked Fleet meanwhile, so returning must ask for the passphrase.
+      if (signal.aborted) await this.#write(leftFile(origin), { value, operators });
+      this.#left.set(origin, operators);
+      this.#forget();
+      // Without this server only the original assignments can work after a restart.
+      if (canSwitch) chooseAfterRestart(false);
+      if (!managed) await connectRoutes(await this.initialRoutes()).catch(() => {});
+    });
+  }
+
+  returnTo(origin) {
+    return this.#run(async () => {
+      if (this.connected || !this.#left.has(origin)) throw new Error("Leave the current server first.");
+      await this.#return(origin);
+    });
+  }
+
+  async #return(origin) {
+    const { value, unlock } = await IOUtils.readJSON(leftFile(origin));
+    // Check that it opens before it replaces an unfinished sign-in.
+    readLocal(value);
+    if (this.#client) {
+      // The other server may be unreachable. Its request expires on its own.
+      this.#client.cancel().catch(() => {});
+      this.#forget();
+    }
+    await IOUtils.remove(file, { ignoreAbsent: true });
+    if (unlock) await this.#write(unlockFile, { value: unlock });
+    else await this.#forgetUnlock();
+    await this.#write(file, { value });
+    await this.#dropLeft(origin);
+    ensureClient();
+    await this.#load();
+    if (!managed) await connectRoutes(await this.initialRoutes()).catch(() => {});
+  }
+
+  #forget() {
+    clearTimeout(this.#timer);
+    this.#unlock.abort();
+    this.#desktopHosts.clear();
+    this.#unlock = new AbortController();
+    this.#closeManagement();
+    this.#client?.lock();
+    this.#client = this.#local = this.#latest = this.#fleet = this.#localGrant = this.#remembered = null;
+    this.#legacyManager = this.#verified = this.#statusKey = this.#ticket = null;
+    this.#roster = [];
+    this.#routes = [];
+    this.#editors = [];
+    this.#deferredThreads = [];
+    this.#sought.clear();
+    this.#attached = this.#dirty = this.#working = this.#changesPending = this.routeError = this.pairingError = false;
+    this.#failures = 0;
+    Services.obs.notifyObservers(null, guidanceRevokedTopic);
+    this.#status("off");
+  }
+
+  start() {
+    return this.#run(async () => {
+      if (this.connected) throw new Error("Already connected");
+      await this.#activate(await this.#client.start());
+    });
+  }
+
+  // Opens the shared data on this computer, or creates it empty for the first one.
+  // Nothing from this computer is added here.
+  async #join() {
+    if (this.sidebar) return;
+    if (!this.canShare || !this.fleet) throw new Error("Check host assignments and Fleet first.");
+    checkSidebar();
+    this.#local.joinPending = true;
+    await this.#activate(await (this.fleet.syncAvailable
+      ? this.#client.allowFleet({ recipient: this.fleet.recipient, sidebar: true }) : this.#client.startSidebar({})));
+  }
+
+  // Turning something off is a local choice, and so is turning it back on.
+  // Both work while sync is paused, Fleet is locked or Connect is out of reach.
+  choose(name, enabled) {
+    // An exchange that hangs on a dead connection must not send this when it recovers.
+    if (!enabled && this.connected) {
+      if (name === "tabs") this.#local.joinPending = true;
+      else if (this.#local.places?.[name]) this.#local.places[name].paused = true;
+    }
+    const apply = async () => {
+      if (!this.connected || !["tabs", ...collections].includes(name)) throw new Error("Choose what to sync.");
+      if (enabled) await this.#join();
+      const place = this.#local.places?.[name];
+      if (name === "tabs") {
+        this.#local.joinPending = !enabled;
+        this.#deferredThreads = [];
+      } else if (place) place.paused = !enabled;
+      else if (enabled) await this.#openPlaces(name);
+      if (enabled) {
+        this.#working = false;
+        this.#changes.add(name);
       }
-      await this.#activate(result);
+      await this.#save();
+      this.#status(this.status);
+      this.changed();
+    };
+    // Another computer may write the shared data at the same moment. The choice is only about this one.
+    return this.#change(apply).catch(error => {
+      if (error.status !== 409) throw error;
+      return this.#change(apply);
+    });
+  }
+
+  resume() {
+    return this.#run(async () => {
+      if (!this.sidebar || !this.canShare) throw new Error("Verify the account before sharing.");
+      this.#working = false;
+      this.#local.paused = false;
+      this.#observe();
+      this.#changes = new Set(collections);
+      await this.#save();
+      this.changed();
     });
   }
 
@@ -498,6 +681,10 @@ class SidebarSync {
     }
     local.sidebar = result.sidebar;
     local.manager = result.manager;
+    if (local.tetRouteId && !routes.some(r => r.id === local.tetRouteId && r.service === "tet" && !r.pending && r.device === this.#client.id)) {
+      delete local.tetRouteId;
+      modified = true;
+    }
     this.#observe();
     for (const id of Object.keys(local.operators ?? {})) {
       if (this.#roster.some(d => d.id === id && d.operator && !d.pending && d.approvedBy === this.#client.id)) continue;
@@ -514,6 +701,13 @@ class SidebarSync {
         const fleet = this.fleet;
         const routes = await this.#client.routes(result);
         if (this.#stopping || this.fleet !== fleet) return;
+        // Only the opened envelope attests a desktop. The directory cannot add this permission.
+        this.#desktopHosts.clear();
+        for (const r of routes) {
+          if (fleet && r.device === fleet.recipient && r.side === "device" && r.service === "host" &&
+              r.desktop === true && r.fleetUnlocked && !r.web && r.expires === undefined)
+            this.#desktopHosts.set(r.id, { owner: fleet.owner, device: r.device, host: r.host });
+        }
         // Keep just this computer's permanent grant, without relay credentials or sessions.
         const operator = fleet && await localOperator().catch(() => null);
         const route = operator && routes.find(r => r.host === operator && r.side === "device" && r.service === "host" &&
@@ -534,13 +728,11 @@ class SidebarSync {
           r.guidance?.access === "edit" && r.fleetUnlocked && r.expires === undefined)
           .map(({ host, id, guidance }) => ({ host, id, guidance }));
         this.#attached = await connectRoutes(snapshot) === true;
-        if (this.#attached) this.#lostAt = undefined;
-        else if (directory) this.#schedule(3000);
+        if (!this.#attached && directory) this.#schedule(3000);
         this.routeError = !!directory && !this.#attached;
       } catch (error) {
         this.#attached = false;
         this.routeError = true;
-        this.#lostAt = undefined;
         if (error.code !== "unauthorized" && [401, 403].includes(error.status)) {
           this.#localGrant = null;
           delete local.localGrant;
@@ -561,8 +753,9 @@ class SidebarSync {
     // The local broker never receives the enrollment or sync credential.
     // A ticket outage leaves the authenticated directory valid. Still send
     // its grant changes to the broker while we wait for a new control socket.
-    const info = attached ? undefined : await client.attach().catch(error => {
-      if (error.status === 429) this.#lostAt = undefined;
+    const early = this.#ticket;
+    this.#ticket = null;
+    const info = attached ? undefined : await (early ?? client.attach()).catch(error => {
       if (error.name === "AbortError" || error instanceof TypeError || error.status >= 500 ||
           error.status === 408 || error.status === 429) return;
       throw error;
@@ -572,10 +765,7 @@ class SidebarSync {
   }
 
   directoryChanged(lost) {
-    if (lost) {
-      if (this.#attached) this.#lostAt = Date.now();
-      this.#attached = false;
-    }
+    if (lost) this.#attached = false;
     if (!this.connected || this.#stopping || this.status === "denied") return;
     this.#changesPending = true;
     this.#watch?.abort();
@@ -769,7 +959,7 @@ class SidebarSync {
   }
 
   async #editCollection(name, id, enabled) {
-    if (!this.sharing || !this.canApprove || !collections.includes(name)) throw new Error("Cannot change sharing.");
+    if (!this.sidebar || !this.canApprove || !collections.includes(name)) throw new Error("Cannot change sharing.");
     const device = this.#reader(id);
     // A manager is trusted to issue new collection keys. Revoke that trust
     // together with its sidebar key, never by dropping just one envelope.
@@ -793,29 +983,20 @@ class SidebarSync {
     });
   }
 
-  enableCollection(name, enabled) {
-    return this.#run(async () => {
-      if (!this.sharing || !collections.includes(name)) throw new Error("Share the sidebar first.");
-      const places = this.#local.places ??= {};
-      if (!enabled) {
-        if (places[name]) places[name].paused = true;
-      } else {
-        const access = this.access(name);
-        if (!access.granted) {
-          if (!access.canGrant) throw new Error("Ask for access.");
-          await this.#editCollection(name, this.#client.id, true);
-        }
-        const field = this.#latest.state[name];
-        const grant = field.keys[this.#client.id].grant;
-        const { binding, epoch } = await this.#open(name, field);
-        const base = places[name]?.grant === grant ? places[name].base : {};
-        places[name] = { grant, base, binding, epoch, generation: field.generation, iv: field.iv,
-          sender: field.keys[this.#client.id].sender, readers: Object.keys(field.keys).sort() };
-        this.#changes.add(name);
-      }
-      await this.#save();
-      this.changed();
-    });
+  async #openPlaces(name) {
+    // Another computer may have given access since the last read.
+    const update = await this.#client.read(this.#latest?.revision ?? 0);
+    if (update) this.#latest = this.#checkUpdate(update);
+    const access = this.access(name);
+    if (!access.granted) {
+      if (!access.canGrant) throw new Error("Ask for access.");
+      await this.#editCollection(name, this.#client.id, true);
+    }
+    const field = this.#latest.state[name];
+    const { grant, sender } = field.keys[this.#client.id];
+    const { binding, epoch } = await this.#open(name, field);
+    this.#local.places = { ...this.#local.places, [name]: { grant, base: {}, binding, epoch,
+      generation: field.generation, iv: field.iv, sender, readers: Object.keys(field.keys).sort() } };
   }
 
   async #setupClient() {
@@ -846,7 +1027,7 @@ class SidebarSync {
     }
     try {
       const { signal } = this.#unlock;
-      const fleet = await this.#client.unlockFleet(undefined, signal, { remembered, localOperators, installed: true });
+      const fleet = await this.#client.unlockFleet(undefined, signal, { remembered, localOperators, installed: true, system });
       const status = await this.#enroll(fleet, signal, true);
       this.#remembered = null;
       return status;
@@ -879,9 +1060,15 @@ class SidebarSync {
     return IOUtils.remove(unlockFile, { ignoreAbsent: true });
   }
 
-  async #unlockLocal(passphrase, signal) {
+  async #unlockLocal(passphrase, signal, remember = true) {
     const access = await this.#client.openLocalGrant(this.#local.localGrant, { passphrase });
     signal.throwIfAborted();
+    this.#local.autoUnlock = !!remember;
+    if (!remember) {
+      this.#remembered = null;
+      await IOUtils.remove(unlockFile, { ignoreAbsent: true });
+    }
+    await this.#save();
     this.#localGrant = access;
     await connectRoutes(await this.initialRoutes());
     this.#status("offline");
@@ -903,12 +1090,12 @@ class SidebarSync {
   async #unlockFleet(passphrase, remember, signal) {
     signal.throwIfAborted();
     if (this.#local.denied) throw new Error("Fleet locked.");
-    if (this.canUnlockLocal && Services.io.offline) return this.#unlockLocal(passphrase, signal);
+    if (this.canUnlockLocal && Services.io.offline) return this.#unlockLocal(passphrase, signal, remember);
     let saved;
     let fleet;
     try {
       fleet = await this.#client.unlockFleet(passphrase, signal, {
-        localOperators, installed: true,
+        localOperators, installed: true, system,
         remember: remember ? key => { saved = key; } : undefined,
       });
     } catch (error) {
@@ -916,7 +1103,7 @@ class SidebarSync {
       const offline = error instanceof TypeError || error.name === "AbortError" || error.status >= 500 ||
         error.status === 408 || error.status === 429;
       if (!offline || !this.canUnlockLocal) throw error;
-      return this.#unlockLocal(passphrase, signal);
+      return this.#unlockLocal(passphrase, signal, remember);
     }
     // A key saved earlier may belong to an older vault. The new one is saved once everything works.
     await this.#forgetUnlock();
@@ -936,6 +1123,7 @@ class SidebarSync {
       this.#client.lock();
       throw error;
     }
+    this.#local.autoUnlock = !!remember;
     this.#remembered = saved && protectLocal(saved);
     if (!this.connected) await this.#activate(status);
     else {
@@ -956,16 +1144,46 @@ class SidebarSync {
   }
 
   // Keep the same Fleet object, so a choice waiting for the passphrase stays valid.
-  confirmFleet(passphrase) {
+  confirmFleet(passphrase, { remember = false } = {}) {
     const { signal } = this.#unlock;
     return this.#run(async () => {
       signal.throwIfAborted();
       const fleet = this.fleet;
-      if (!fleet) return this.#unlockFleet(passphrase, false, signal);
-      const { changed, ...pins } = await this.#client.confirmFleet(passphrase, signal);
+      if (!fleet) return this.#unlockFleet(passphrase, remember, signal);
+      let saved;
+      const { changed, ...pins } = await this.#client.confirmFleet(passphrase, signal, {
+        remember: remember ? key => { saved = key; } : undefined,
+      });
       Object.assign(fleet, pins);
+      if (remember && saved) {
+        this.#local.autoUnlock = true;
+        this.#remembered = protectLocal(saved);
+        await this.#save();
+        if (!this.moving) await this.#saveUnlock();
+      }
       if (this.#local.handingOver) await this.#finishHandOver(fleet).catch(error => { console.error(error); });
       if (changed) throw Object.assign(new Error("Fleet changed."), { status: 409, code: "fleet-changed" });
+    });
+  }
+
+  setAutoUnlock(enabled) {
+    return this.#run(async () => {
+      if (!this.connected || !this.fleet) throw Object.assign(new Error("Unlock Fleet."), { status: 403 });
+      if (!enabled) {
+        this.#local.autoUnlock = false;
+        this.#remembered = null;
+        await IOUtils.remove(unlockFile, { ignoreAbsent: true });
+        await this.#save();
+        this.#status(this.status);
+        return;
+      }
+      if (!this.#remembered && !(await IOUtils.exists(unlockFile))) {
+        throw Object.assign(new Error("Enter the Fleet passphrase."), { status: 403, code: "passphrase", remember: true });
+      }
+      this.#local.autoUnlock = true;
+      await this.#save();
+      if (this.#remembered && !this.moving) await this.#saveUnlock();
+      this.#status(this.status);
     });
   }
 
@@ -1051,10 +1269,6 @@ class SidebarSync {
       if (selection.manage && !this.#client.canManageProviders) {
         throw new Error("Unlock Fleet to manage providers.");
       }
-      if (selection.sidebar) checkSidebar();
-      if (this.connected && selection.sidebar && !this.canJoinSidebar) {
-        throw new Error("Check host assignments and sidebar access first.");
-      }
       const result = await this.#client.allowFleet(selection);
       await this.#activate(result);
     });
@@ -1070,6 +1284,7 @@ class SidebarSync {
 
   lockFleet() {
     this.#unlock.abort();
+    this.#desktopHosts.clear();
     this.#unlock = new AbortController();
     this.#closeManagement();
     const forget = this.#forgetUnlock();
@@ -1199,6 +1414,15 @@ class SidebarSync {
     if (fleet === this.fleet) fleet.roles = roles;
   }
 
+  reconcileRoles() {
+    return this.#change(async () => {
+      if (!this.fleet) throw Object.assign(new Error("Unlock Fleet."), { status: 403 });
+      await this.#reconcileFleetRoles();
+      await this.#members(await this.#client.status());
+      this.#status(this.status);
+    });
+  }
+
   saveFleetRoles(fleet, selection) {
     return this.#change(async () => {
       if (!fleet || fleet !== this.fleet) throw new Error("Access changed.");
@@ -1211,6 +1435,17 @@ class SidebarSync {
       if (fleet !== this.fleet) return;
       this.#fleet = { ...fleet, ...pins };
       await this.#reconcileFleetRoles();
+      if (selection.home) {
+        try {
+          await this.#client.grantComputers(selection.home);
+        } catch {
+          if (this.#fleet) this.#fleet.roles = { ...this.#fleet.roles, error: true };
+        }
+        if (this.#local.tetRouteId) {
+          delete this.#local.tetRouteId;
+          await this.#save();
+        }
+      }
       await this.#members(await this.#client.status());
       this.#status(this.status);
     });
@@ -1242,7 +1477,7 @@ class SidebarSync {
       await owner.trustOperator(id);
       this.#client = owner;
       this.#local.operators ??= {};
-      this.#local.operators[id] = device.publicKey;
+      this.#local.operators[id] = { publicKey: device.publicKey, services: [...(device.services ?? [])] };
       await this.#save();
       await this.#members(await this.#client.status());
     });
@@ -1274,6 +1509,18 @@ class SidebarSync {
     });
   }
 
+  // Contacts between two people's Tets. Reading them needs the owner's key.
+  contacts() {
+    return this.#run(() => this.#client.personContacts());
+  }
+
+  withdrawContact(id) {
+    return this.#run(async () => {
+      await this.#client.withdrawPerson(id);
+      return this.#client.personContacts();
+    });
+  }
+
   remove(id) {
     return this.#change(async () => {
       if (!this.devices.some(d => !d.here && d.id === id && d.canRemove)) throw new Error("Choose another device.");
@@ -1302,6 +1549,7 @@ class SidebarSync {
     this.#failures = 0;
     this.#verified = null;
     this.#routes = [];
+    this.#desktopHosts.clear();
     this.#client.lock();
     this.#fleet = null;
     this.#latest = null;
@@ -1364,12 +1612,18 @@ class SidebarSync {
     }
   }
 
-  // A replacement process may need a few seconds to start accepting connections.
-  #retryAttachment() {
-    if (this.#lostAt === undefined) return;
-    const elapsed = Date.now() - this.#lostAt;
-    if (elapsed < 0 || elapsed >= 20_000) return;
-    return Math.min(2000, 250 + elapsed) * (0.8 + Math.random() * 0.4);
+  // Every attempt that falls into a moment of signal counts, so unreachable never means a long wait.
+  get #soon() {
+    return Math.min(5000, 250 * 2 ** Math.min(this.#failures, 5)) * (0.8 + Math.random() * 0.4);
+  }
+
+  // A request can wait on a connection that died silently. Give up sooner than a
+  // slow network needs, then allow more with each attempt.
+  #attempt() {
+    // AbortSignal.timeout needs a window, which a system module doesn't have.
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(), Math.min(30_000, 8000 * 1.5 ** this.#failures));
+    return controller.signal;
   }
 
   async #sync() {
@@ -1389,7 +1643,11 @@ class SidebarSync {
         await this.#finishHandOver(this.fleet).catch(error => { console.error(error); });
       }
       const moving = this.#local.handingOver && this.#client.authorized;
-      const status = await this.#client.status();
+      if (!managed && !this.#attached && this.fleet) {
+        this.#ticket = this.#client.attach(this.#attempt());
+        this.#ticket.catch(() => {});
+      }
+      const status = await this.#client.status(this.#attempt());
       await this.#members(status);
       if (this.#stopping) return;
       if (this.sharing) await this.#exchange();
@@ -1402,7 +1660,7 @@ class SidebarSync {
       if (this.#attached && !this.#dirty && !this.#changesPending && !this.pendingRevocations && !moving) return;
       if (this.#changesPending) delay = 60;
       else if (this.pendingRevocations || moving) delay = 5000;
-      else if (this.routeError) delay = this.#retryAttachment() ?? 5000;
+      else if (this.routeError) delay = 3000;
     } catch (error) {
       if (!this.#watch?.signal.aborted) this.#working = false;
       if (!this.#watch) for (const name of collections) this.#changes.add(name);
@@ -1426,16 +1684,20 @@ class SidebarSync {
         }
         this.#dirty = true;
         if (error.name === "AbortError" || error instanceof TypeError || error.status >= 500 || error.status === 408) {
-          delay = this.#retryAttachment();
-        }
-        if (!delay) {
-          this.#lostAt = undefined;
+          delay = this.#soon;
+          // The next attempt must not reuse a connection that died silently. This also
+          // makes other sites reconnect, so do it once per outage.
+          if (!this.#failures++ && error.name === "AbortError") {
+            Services.obs.notifyObservers(null, "net:prune-all-connections");
+          }
+        } else {
           const backoff = Math.min(300000, 5000 * 2 ** this.#failures++);
           delay = backoff * (0.8 + Math.random() * 0.4);
         }
       }
     } finally {
       this.#watch = null;
+      this.#ticket = null;
     }
     this.#schedule(delay || (this.#dirty ? 350 : 0));
   }
@@ -1446,8 +1708,8 @@ class SidebarSync {
     }
     const { state } = update;
     if (state.version !== undefined && state.version !== 1) throw Object.assign(new Error("Update Nostreka to sync."), { status: 426 });
-    // Operators may create an empty encrypted group before its first browser joins.
-    if (Object.keys(state.items).length || this.#local.revision) state.items = checkedItems(state.items);
+    // The shared data has no tabs until the first computer adds its own.
+    if (Object.keys(state.items).length || Object.keys(this.#local.items).length) state.items = checkedItems(state.items);
     return update;
   }
 
@@ -1509,19 +1771,28 @@ class SidebarSync {
     if (this.#stopping || !this.sharing || (wait && !update)) return;
     if (update) this.#latest = this.#checkUpdate(update);
     const { state, revision } = this.#latest;
-    this.#collecting = true;
-    let current;
-    try {
-      current = await collect();
-    } finally {
-      this.#collecting = false;
+    const { tabs } = this;
+    let current, fresh, items = state.items;
+    if (tabs) {
+      this.#collecting = true;
+      try {
+        current = await collect();
+      } finally {
+        this.#collecting = false;
+      }
+      // Only a computer that joins has no base.
+      fresh = !Object.keys(this.#local.items).length && !!state.items.layout && isEmpty(current);
+      items = merge(this.#local.items, fresh ? {} : current, state.items);
     }
-    // Only a computer that joins has no base. The one that starts sharing already has its own items here.
-    const fresh = this.#local.revision === 0 && !Object.keys(this.#local.items).length && !!state.items.layout && isEmpty(current);
-    const items = merge(this.#local.items, fresh ? {} : current, state.items);
     const next = { ...state, version: 1, items };
     const places = { ...this.#local.places };
     const changes = await this.#mergePlaces(state, next, places);
+    // Something was turned off since the read. Start over without it.
+    if (tabs !== this.tabs || collections.some(name => next[name] !== state[name] && !this.choice(name).enabled)) {
+      this.#dirty = true;
+      for (const name of collections) this.#changes.add(name);
+      return;
+    }
     if (!same(items, state.items) || collections.some(name => next[name] !== state[name])) {
       await this.#client.write(revision, next);
       this.#latest = { state: next, revision: revision + 1 };
@@ -1529,19 +1800,23 @@ class SidebarSync {
     if (this.#stopping) return;
     this.#collecting = true;
     try {
-      const live = await collect();
-      if (!same(live, current)) {
-        this.#local.items = current;
-        this.#dirty = true;
-        for (const name of collections) this.#changes.add(name);
-        return;
+      let baseline = this.#local.items;
+      if (tabs) {
+        const live = await collect();
+        if (!same(live, current)) {
+          this.#local.items = current;
+          this.#dirty = true;
+          for (const name of collections) this.#changes.add(name);
+          return;
+        }
+        this.#deferredThreads = [];
+        baseline = await apply(items, current, fresh, this.#deferredThreads);
       }
-      this.#deferredThreads = [];
-      const baseline = await apply(items, current, fresh, this.#deferredThreads);
       for (const change of changes) await change();
-      const synced = { ...this.#local.synced, tabs: Date.now() };
+      const now = Date.now();
+      const synced = { ...this.#local.synced, ...(tabs && { tabs: now }) };
       for (const name of collections) {
-        if (places[name] && !places[name].paused && !this.#changes.has(name) && !this.#local.handingOver) synced[name] = synced.tabs;
+        if (places[name] && !places[name].paused && !this.#changes.has(name) && !this.#local.handingOver) synced[name] = now;
       }
       const local = { ...this.#local, items: baseline, revision: this.#latest.revision, places, synced };
       if (local.revision !== this.#local.revision || !same(baseline, this.#local.items) ||

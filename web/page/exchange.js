@@ -208,6 +208,16 @@ export function storageExchange(channel, { activityTimeoutMs = 30_000, writeTime
     move: (space, from, to, { baseRevisionId, expectedKind } = {}, signal) => call("move", { space, from, to, baseRevisionId, expectedKind }, signal),
     remove: (space, path, { baseRevisionId, expectedKind, recursive } = {}, signal) =>
       call("remove", { space, path, baseRevisionId, expectedKind, recursive }, signal),
+    trash: (space, path, { baseRevisionId, expectedKind, operationId } = {}, signal) =>
+      call("trash", { space, path, baseRevisionId, expectedKind, operationId }, signal),
+    deletePreview: (space, path, { expectedKind } = {}, signal) =>
+      call("deletePreview", { space, path, expectedKind }, signal),
+    deletePermanently: (space, path, { confirmToken, operationId } = {}, signal) =>
+      call("deletePermanently", { space, path, confirmToken, operationId }, signal),
+    deletionStatus: (space, { operationId, path } = {}, signal) =>
+      call("deletionStatus", { space, operationId, path }, signal),
+    deletedTexts: (space, { cursor, limit } = {}, signal) =>
+      call("deletedTexts", { space, cursor, limit }, signal),
     uploadStart: (space, { path, baseRevisionId, size, sha256 } = {}, signal) =>
       call("uploadStart", { space, path, baseRevisionId, size, sha256 }, signal),
     uploadStatus: (space, uploadId, signal) => call("uploadStatus", { space, uploadId }, signal),
@@ -219,8 +229,8 @@ export function storageExchange(channel, { activityTimeoutMs = 30_000, writeTime
     uploadAbort: (space, uploadId, signal) => call("uploadAbort", { space, uploadId }, signal),
     undoList: (space, path, signal) => call("undoList", { space, path }, signal),
     undoRead: (space, path, revisionId, signal) => call("undoRead", { space, path, revisionId }, signal),
-    undoRestore: (space, path, revisionId, { baseRevisionId } = {}, signal) =>
-      call("undoRestore", { space, path, revisionId, baseRevisionId }, signal),
+    undoRestore: (space, path, revisionId, { baseRevisionId, toPath } = {}, signal) =>
+      call("undoRestore", { space, path, revisionId, baseRevisionId, ...(toPath !== undefined ? { toPath } : {}) }, signal),
   };
 }
 
@@ -228,18 +238,17 @@ export function storageExchange(channel, { activityTimeoutMs = 30_000, writeTime
 export function guidanceSpace(nav, state) {
   const id = state.mode === "thread" ? nav.assignments?.find(({ ref }) =>
     ref.environmentId === state.environmentId && ref.threadId === state.threadId)?.spaceId : state.spaceId;
-  return id && nav.spaces.find(space => space.id === id && !space.archived);
+  return id && nav.spaces.find(space => space.id === id);
 }
 
-// Split-portal host views have no Tet catalog; resolve Space isolation from portal navigation.
+// Split-portal host views have no Tet catalog. Personal guidance needs a Space that portal navigation knows.
 export function excludesPersonalGuidance(nav, { environmentId, threadId, spaceId } = {}) {
   if (!nav?.home) return false;
   const assigned = threadId && nav.assignments?.find(({ ref }) =>
     ref.environmentId === environmentId && ref.threadId === threadId)?.spaceId;
   const resolvedId = assigned || spaceId || "personal";
   if (resolvedId === "personal") return false;
-  const space = nav.spaces?.find(s => s.id === resolvedId);
-  return !space || space.archived === true || space.seesOthers === false;
+  return !nav.spaces?.some(s => s.id === resolvedId);
 }
 
 // The person's computers that can transcribe for Tet now. The one that did it last stays first.
@@ -268,9 +277,8 @@ export function portalNavigation(executors, homes, names) {
     if (!a.open) return from;
     return to;
   };
-  // Until the home says where the thread is, a hidden Space it may be in keeps its title.
-  const hidden = move => !!move && !move.confirmed && (move.elsewhere ||
-    byId.get(move.from)?.visibleToOthers === false || byId.get(move.to)?.visibleToOthers === false);
+  // It left the Space where the page knew it. Until the home says where it is, nothing names it.
+  const lost = move => !!move && !move.confirmed && !!move.elsewhere;
   let assignments = rawAssignments;
   let history = rawHistory;
   if (moves?.size) {
@@ -301,9 +309,14 @@ export function portalNavigation(executors, homes, names) {
   function add(row, hide) {
     const space = byId.get(row.spaceId);
     if (!space) return;
-    if (hide || space.visibleToOthers === false) {
+    if (row.notices && (hide || space.visibleToOthers === false)) {
+      // The owner's list names everything. Its notices also feed system notifications, which say only that something waits.
+      row.page = row.notices.find(notice => notice.page)?.page;
+      row.notices = row.notices.map(({ page, ...notice }) => ({ ...notice, title: "Nostreka", body: notice.plain }));
+    }
+    if (hide) {
       delete row.title;
-      row.notices = row.notices?.map(({ title, page, ...notice }) => ({ ...notice, body: notice.plain }));
+      delete row.page;
       if (row.agents) row.agents = row.agents.map(({ threadId }) => ({ threadId }));
     }
     threads.push(row);
@@ -326,16 +339,18 @@ export function portalNavigation(executors, homes, names) {
       const archive = imported.get(id);
       if (archive) continued.add(archive);
       const move = moves?.get(id);
-      add({ ...row, ...(archive && { originRef: archive.ref, title: archive.title }),
-        hiddenHelper: home.nav.hiddenHelpers?.[id], spaceId: placement.has(id) ? placement.get(id) : "personal",
-        ...(move?.elsewhere && { unplaced: true }) }, hidden(move));
+      add({ ...row, ...(archive && { originRef: archive.ref, title: row.title || archive.title }),
+        hiddenHelper: home.nav.hiddenHelpers?.[id],
+        // The work host can list a new thread before the home publishes its reservation.
+        spaceId: placement.has(id) ? placement.get(id) : home.placed?.get(id) ?? "personal",
+        ...(move?.elsewhere && { unplaced: true }) }, lost(move));
     }
   }
   // Imported history is opened through the home, independently of live host grants.
   for (const row of history) {
     if (!["chatgpt", "backup"].includes(row.ref?.source) || row.isDocument || continued.has(row)) continue;
     add({ environmentId: homeId, originRef: row.ref, title: row.title, date: row.createdAt, spaceId: row.spaceId, archived: true },
-      !!row.live && hidden(moves?.get(key(row.live))));
+      !!row.live && lost(moves?.get(key(row.live))));
   }
   return { environments, threads, home: !!home, homeId, contact, split: home?.route.host, unread, notices,
     spaces, assignments, history, files, feeds, taskLinks, decisions, decisionsPartial, contactWaiting, contactPresence, waitingJobs, integrationActions, integrationSignIns,
@@ -343,7 +358,7 @@ export function portalNavigation(executors, homes, names) {
 }
 
 // What this page may say about a remote tab, and the thread it opens in. Browser knows nothing about Spaces,
-// so a tab from a hidden Space, or from one that nobody can name now, is concealed.
+// so a tab whose Space nobody can name now is concealed while any Space is hidden from the others.
 export function remoteTabPlace({ environmentId, personal, remote: { peer, thread } }, executors, homes, nav) {
   // The person's own tab, with no agent invited, belongs to no thread or Space.
   if (personal && peer === "@personal") return { own: true, concealed: false, reason: null };
@@ -354,10 +369,10 @@ export function remoteTabPlace({ environmentId, personal, remote: { peer, thread
     ([row.threadId, row.liveThreadId].includes(thread) || row.agents?.some(agent => agent.threadId === thread)));
   const spaceId = row?.spaceId ?? nav.assignments.find(({ ref }) => ref.environmentId === environmentId && ref.threadId === thread)?.spaceId;
   const space = nav.spaces.find(space => space.id === spaceId);
-  const hidden = space => space.visibleToOthers === false;
-  const concealed = homes.length > 0 && (!nav.home || (space && !row?.unplaced ? hidden(space) : nav.spaces.some(hidden)));
+  const concealed = homes.length > 0 && (!nav.home ||
+    ((!space || !!row?.unplaced) && nav.spaces.some(space => space.visibleToOthers === false)));
   const reason = homes.length && !nav.home ? "tet" : !host ? "access" : !host.request ? "offline" : !host.nav ? "loading" :
-    !row ? "thread" : !environment.ready ? "offline" : row.archived || row.settled || space?.archived ? "closed" : null;
+    !row ? "thread" : !environment.ready ? "offline" : row.archived || row.settled ? "closed" : null;
   return { row, space, concealed, reason, agent: row?.agents?.find(agent => agent.threadId === thread) };
 }
 
@@ -370,9 +385,15 @@ export function waitingTabs({ threads, notices }) {
 
 // What a person typed or a link says, as an address that a remote tab can open. Browser decides whether it is public.
 export function remoteAddress(text) {
+  if (typeof text !== "string") return;
   const typed = text.trim();
+  if (!typed || /[\s\\]/.test(typed)) return;
   const url = URL.parse(/^[a-z][a-z\d+.-]*:\/\//i.test(typed) ? typed : "https://" + typed);
-  if (url?.protocol === "https:" && !url.username && !url.password && /[^.]\.[^.]/.test(url.hostname)) return url.href;
+  if (!url || url.protocol !== "https:" || url.port || url.username || url.password || url.href.length > 4096) return;
+  const name = url.hostname.replace(/\.$/, "");
+  if (!/[^.]\.[^.]/.test(name) || name.includes("[") || /\.(localhost|local|internal)$/.test(name) ||
+      /^(?:0|10|127|169\.254|172\.(?:1[6-9]|2\d|3[01])|192\.168|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7]))\.[\d.]+$/.test(name)) return;
+  return url.href;
 }
 
 export function waitingRows({ threads, decisions = [], contactWaiting, waitingJobs = [], integrationActions = [], integrationSignIns = [], contact }, selected = new Set()) {
@@ -419,17 +440,8 @@ function threadsFirst(hits) {
   return [...first, ...more];
 }
 
-export function searchResults(results, current, hasHome, spaceId = "personal") {
-  const readable = new Set([spaceId]);
-  const reader = current.spaces?.find(space => space.id === spaceId);
-  if (reader) {
-    // The rule of shared/spaces.mjs: a project and the Space that holds it always reach each other.
-    const holder = reader.parentId ?? reader.id;
-    for (const space of current.spaces) {
-      if ((space.parentId ?? space.id) === holder || (reader.seesOthers && space.visibleToOthers)) readable.add(space.id);
-    }
-  }
-  const visible = new Set(current.threads.filter(row => !row.unplaced && (!current.home || readable.has(row.spaceId)))
+export function searchResults(results, current, hasHome) {
+  const visible = new Set(current.threads.filter(row => !row.unplaced)
     .map(row => JSON.stringify([row.environmentId, row.threadId])));
   let partial = results.partial || (!current.home && hasHome);
   let truncated = false;

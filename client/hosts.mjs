@@ -16,7 +16,7 @@ import { pageBack, pageReply } from "./view/integration.js";
 import { bindThreadReads, readResource } from "./thread-read.mjs";
 import { backgroundCommands } from "./background-commands.mjs";
 import { answerText } from "./transcript.mjs";
-import { connectHost, fail, online } from "../shared/seszat.mjs";
+import { connectHost, fail, granted, online } from "../shared/seszat.mjs";
 
 const time = value => Date.parse(value?.toJSON?.() ?? value) || 0;
 // Whether this computer transcribes for this person now: it is theirs, and they chose what it uses.
@@ -36,6 +36,7 @@ function shellCacheKey(host) {
     host.person?.subject ?? null,
     host.environmentOwnerSubject ?? null,
     Boolean(host.personal),
+    Boolean(host.omitIdleSubagents),
   ]);
 }
 
@@ -189,12 +190,60 @@ function projects(rows = []) {
   return rows.map(({ id, title, workspaceRoot, archivedAt }) => ({ id, title, workspaceRoot, archivedAt }));
 }
 
+// An expired session is no refusal. The same person can come back.
+export const refused = host => !!host.denied && !(Date.parse(host.person?.expiresAt) <= Date.now());
+
 export function draftAccount({ environmentId, url, person }) {
   return person && createHash("sha256").update(JSON.stringify([environmentId, url, person.subject])).digest("base64url");
 }
 
-export function connections({ emit, native, changed, openHost = connectHost }) {
+export function connections({ emit, native, changed, saved, openHost = connectHost }) {
   const hosts = new Map();
+  // Copies from before the last restart, until their computer answers.
+  const restored = new Map();
+
+  function forget(environmentId) {
+    dropShellCache(environmentId);
+    restored.delete(environmentId);
+    saved?.forget(environmentId);
+  }
+  function keep(host, state, archived) {
+    if (saved?.keeps(host)) saved.saveThreads(host, state, archived);
+  }
+  // Even an unchanged list was confirmed until now.
+  function keepLast(host, current) {
+    const copy = current && saved && shellCache.get(shellCacheKey(host));
+    if (copy) keep(host, copy.state, copy.archived);
+    saved?.flush(host.environmentId);
+  }
+  // The computer confirms or replaces these rows when it connects.
+  function showRestored(host) {
+    const copy = restored.get(host.environmentId);
+    if (!copy || host.threads.size || copy.key !== shellCacheKey({ ...host, environmentOwnerSubject: copy.host.environmentOwnerSubject })) return;
+    host.environmentOwnerSubject ??= copy.host.environmentOwnerSubject;
+    const { threads, projects: folders } = copy.state.snapshot;
+    const states = threadStates(threads);
+    for (const row of [...copy.archived, ...threads]) host.threads.set(row.id, summary(row, host, states.get(row.id)));
+    host.projects = projects(folders);
+    emit("saved", { environmentId: host.environmentId, routeId: host.routeId, threads: [...host.threads.values()], projects: host.projects });
+  }
+  function restore({ host: spec, state, archived }) {
+    const { environmentId, routeId, name, ownName, url, account } = spec;
+    if (!granted(spec)) return forget(environmentId);
+    const key = shellCacheKey(spec);
+    writeShellCache(key, environmentId, state, archived, true);
+    restored.set(environmentId, { host: spec, key, state, archived });
+    // Any other computer registers by itself from the browser's own list.
+    if (!routeId || hosts.has(environmentId)) return;
+    const host = { ...spec, auth: {}, ready: false, denied: false, generation: null, restored: true, suspended: true,
+      threads: new Map(), projects: [], close() {} };
+    hosts.set(environmentId, host);
+    emit("registered", { environmentId, url, name, ownName, account, routeId, operator: spec.browserOperator });
+    showRestored(host);
+  }
+  function forgetRestored(routes) {
+    for (const host of hosts.values()) if (host.restored && !routes.has(host.routeId)) detach(host.environmentId);
+  }
 
   // What Fleet calls the computers, by route. Empty while Fleet is locked. Every other computer has its own name.
   let names = new Map();
@@ -279,9 +328,36 @@ export function connections({ emit, native, changed, openHost = connectHost }) {
       changed(host, [current]);
       return !failed;
     };
+    const trim = host.omitIdleSubagents ? { omitIdleSubagents: true } : {};
+    // A long history takes seconds to list. Show what is current first, without threads closed long ago.
+    async function showCurrent(signal) {
+      const archive = native ? { threads: [] } : client.threads.listArchived();
+      const shell = (async () => {
+        for await (const item of client.subscribe(ORCHESTRATION_V2_WS_METHODS.subscribeShell, { ...trim, omitOlderSettled: true }, { signal })) {
+          if (item.kind === "snapshot") return item.snapshot;
+        }
+      })();
+      const [snapshot, { threads: archived }] = await Promise.all([shell, archive]);
+      if (signal.aborted || !snapshot?.threads.length) return;
+      const states = threadStates(snapshot.threads);
+      host.threads = new Map([...archived, ...snapshot.threads].map(row => [row.id, summary(row, host, states.get(row.id))]));
+      host.projects = projects(snapshot.projects);
+      host.threadTabs.refresh([]);
+      host.notices.refresh(snapshot.threads, []);
+      emit("snapshot", { environmentId, threads: [...host.threads.values()], projects: host.projects, partial: true,
+        standingBrowserTabs: host.config.environment.capabilities.standingBrowserTabs === true });
+      changed(host);
+    }
     const key = shellCacheKey(host);
     let previous;
     let cached = readShellCache(key);
+    // The host always sends another person the whole list.
+    if (!cached && !host.threads.size && !viewer(host) && host.config.environment.capabilities.shellOlderSettled === true) {
+      const reading = new AbortController();
+      await showCurrent(AbortSignal.any([signal, reading.signal])).catch(() => {});
+      reading.abort();
+      if (signal.aborted) return;
+    }
     resubscribe: while (!signal.aborted) {
       let state = cached ? { snapshot: cached.state.snapshot, sequence: cached.state.sequence, synchronized: false }
         : initialShellStreamState;
@@ -289,15 +365,19 @@ export function connections({ emit, native, changed, openHost = connectHost }) {
       const resuming = !!state.snapshot;
       let confirmed = false;
       let archiveNeeded = archived === null;
-      // The unfiltered socket includes settled threads and idle children. Only
-      // the archive needs a separate request. Start both reads in parallel on a cold load.
+      // The active shell omits idle subagent children when the server supports
+      // thread families. Only the archive needs a separate request. Start both reads in parallel on a cold load.
       let archive = !resuming || archiveNeeded ? client.threads.listArchived() : null;
       archive?.catch(() => {});
       const input = resuming
-        ? { afterSequence: state.sequence, requestCompletionMarker: true }
-        : { requestCompletionMarker: true };
+        ? { afterSequence: state.sequence, requestCompletionMarker: true, ...trim }
+        : { requestCompletionMarker: true, ...trim };
       for await (const item of client.subscribe(ORCHESTRATION_V2_WS_METHODS.subscribeShell, input, { signal })) {
         if (signal.aborted) return;
+        if (item.kind === "thread.removed") {
+          host.omittedThreads?.delete(item.threadId);
+          host.missingThreads?.delete(item.threadId);
+        }
         // These only change repositoryIdentity, which the catalog doesn't use.
         // Their sequence can be ahead of pending thread edits.
         if (item.kind === "snapshot" && item.resolvedRepositoryIdentityRoots !== undefined) continue;
@@ -327,7 +407,10 @@ export function connections({ emit, native, changed, openHost = connectHost }) {
         // Never publish cached rows or replay deltas before the server confirms the stream.
         if (!confirmed || !current) continue;
         if (previous && previous.threads === current.threads && previous.projects === current.projects) {
-          if (state !== prevState) writeShellCache(key, environmentId, state, archived, authoritative);
+          if (state !== prevState) {
+            writeShellCache(key, environmentId, state, archived, authoritative);
+            keep(host, state, archived);
+          }
           continue;
         }
         // A child can change its parent's indicator without changing the parent shell.
@@ -347,7 +430,8 @@ export function connections({ emit, native, changed, openHost = connectHost }) {
             host.threads = merged;
             host.threadTabs.refresh([]);
             host.notices.refresh(current.threads, []);
-            emit("snapshot", { environmentId, threads: [...merged.values()], projects: host.projects });
+            emit("snapshot", { environmentId, threads: [...merged.values()], projects: host.projects,
+              standingBrowserTabs: host.config.environment.capabilities.standingBrowserTabs === true });
             changed(host);
           }
           if (archiveNeeded) {
@@ -367,23 +451,43 @@ export function connections({ emit, native, changed, openHost = connectHost }) {
             added.push(entry);
           }
           writeShellCache(key, environmentId, state, archived, authoritative);
+          restored.delete(environmentId);
+          keep(host, state, archived);
           host.threads = merged;
+          if (host.omittedThreads) {
+            for (const id of merged.keys()) host.omittedThreads.delete(id);
+            for (const [id, row] of host.omittedThreads) {
+              if (!merged.has(row.parentId)) host.omittedThreads.delete(id);
+            }
+          }
           host.threadTabs.refresh(added);
           host.notices.refresh(current.threads, added);
           host.tabs?.refresh();
-          if (!early) emit("snapshot", { environmentId, threads: [...merged.values()], projects: host.projects });
+          if (!early) emit("snapshot", { environmentId, threads: [...merged.values()], projects: host.projects,
+              standingBrowserTabs: host.config.environment.capabilities.standingBrowserTabs === true });
           else if (added.length) emit("delta", { environmentId, threads: added, removed: [], projects: host.projects });
           host.shellCurrent = true;
           synced.resolve(true);
           host.onSnapshot?.();
           host.onSnapshot = null;
-          changed(host, undefined, [...prior.keys()].filter(id => !host.threads.has(id)));
+          const gone = [];
+          for (const [id, row] of prior) {
+            if (host.threads.has(id)) continue;
+            if (host.omitIdleSubagents && row.parentId && host.threads.has(row.parentId)) {
+              host.omittedThreads?.set(id, row);
+            } else {
+              gone.push(id);
+            }
+          }
+          changed(host, undefined, gone);
         } else {
           const rows = new Map(previous.threads.map(row => [row.id, row]));
           const activeIds = new Set();
           const updates = [];
           for (const row of current.threads) {
             activeIds.add(row.id);
+            host.omittedThreads?.delete(row.id);
+            host.missingThreads?.delete(row.id);
             const old = rows.get(row.id);
             rows.delete(row.id);
             if (row === old && host.threads.get(row.id)?.workState === states.get(row.id)) continue;
@@ -418,11 +522,18 @@ export function connections({ emit, native, changed, openHost = connectHost }) {
                 removed.push(id);
               }
             }
+            if (host.omittedThreads && removed.length) {
+              const removedSet = new Set(removed);
+              for (const [id, row] of host.omittedThreads) {
+                if (removedSet.has(id) || removedSet.has(row.parentId)) host.omittedThreads.delete(id);
+              }
+            }
           } else if (archived?.length && updates.length) {
             archived = archived.filter(row => !activeIds.has(row.id));
           }
           archiveNeeded = false;
           writeShellCache(key, environmentId, state, archived, authoritative);
+          keep(host, state, archived);
           if (previous.projects !== current.projects) host.projects = projects(current.projects);
           if (updates.length || removed.length || previous.projects !== current.projects) {
             host.threadTabs.refresh(updates);
@@ -441,29 +552,35 @@ export function connections({ emit, native, changed, openHost = connectHost }) {
   function register(spec) {
     const { environmentId, url, auth, name, browserProof, routeId } = spec;
     const existing = hosts.get(environmentId);
-    if (existing && existing.person?.subject !== spec.person?.subject) detach(environmentId);
+    if (existing && (existing.person?.subject !== spec.person?.subject || (existing.restored && existing.routeId !== routeId))) detach(environmentId);
     else if (existing) {
       if (!existing.suspended && !existing.parked && existing.url === url && existing.auth.token === auth.token) return;
       if (!existing.parked) suspend(environmentId);
     }
-    const resuming = !!(existing?.parked && existing.person?.subject === spec.person?.subject && existing.routeId === routeId);
+    // With copies on disk the last known rows stay through any reconnection, so nothing disappears meanwhile.
+    const resuming = !!((existing?.parked || saved) && existing && hosts.has(environmentId) && existing.routeId === routeId);
     const connection = spec.threadReadSocket ? { ...spec, webSocketConstructor: spec.threadReadSocket } : spec;
     const host = openHost(connection, current => {
       if (hosts.get(environmentId) !== current || current.parked) return;
+      const { shellCurrent } = host;
       host.controller?.abort();
       host.limitRequest = null;
       host.pools = undefined;
       if (!current.ready) {
         host.projectModels = null;
         host.dictates = false;
+        host.missingThreads?.clear();
+        host.loadingThreads?.clear();
         if (current.denied) {
-          dropShellCache(environmentId);
+          forget(environmentId);
           current.threads.clear();
+          host.omittedThreads?.clear();
           current.projects = [];
           host.onReady?.(false);
           host.onReady = null;
         }
-        emit("disconnected", { environmentId, denied: current.denied, routeId });
+        else keepLast(host, shellCurrent);
+        emit("disconnected", { environmentId, denied: current.denied, lost: refused(current), routeId });
         changed(host);
         return;
       }
@@ -472,6 +589,48 @@ export function connections({ emit, native, changed, openHost = connectHost }) {
       if (spec.threadReadSocket) bindThreadReads(host, (input, signal) => readResource(host.client, input, signal));
       else if (spec.readThreadResource) bindThreadReads(host, spec.readThreadResource, spec.readAllowed);
       const { capabilities } = host.config.environment;
+      host.omitIdleSubagents = capabilities.shellThreadFamilies === true;
+      host.omittedThreads ??= new Map();
+      host.missingThreads = new Set();
+      host.loadingThreads = new Map();
+      host.readThread = id => host.threads.get(id) ?? host.omittedThreads.get(id);
+      host.loadThread = async id => {
+        if (!id) return;
+        const existing = host.readThread(id);
+        if (existing) return existing;
+        if (!host.omitIdleSubagents || !host.ready || !granted(host) || host.missingThreads.has(id)) return;
+        const pending = host.loadingThreads.get(id);
+        if (pending) return pending;
+        const generation = host.generation;
+        const task = (async () => {
+          try {
+            const family = await host.client.threads.getFamily(id);
+            if (!host.ready || !granted(host) || host.generation !== generation) return;
+            for (const row of family?.threads ?? []) {
+              if (row.deletedAt) {
+                host.omittedThreads.delete(row.id);
+                continue;
+              }
+              if (!host.threads.has(row.id) && !row.lineage?.sideChat && !row.lineage?.workflowStep &&
+                  row.lineage?.relationshipToParent === "subagent" && row.lineage.parentThreadId) {
+                host.omittedThreads.set(row.id, summary(row, host));
+                host.missingThreads.delete(row.id);
+              }
+            }
+            // The thread or its parent can be among those the first list left out.
+            if (!host.shellCurrent && family?.threads.some(row => !row.deletedAt && !host.readThread(row.id))) await host.catalogSynced;
+            const found = host.readThread(id);
+            if (!found && host.shellCurrent) host.missingThreads.add(id);
+            return found;
+          } catch {
+            return undefined;
+          } finally {
+            if (host.loadingThreads.get(id) === task) host.loadingThreads.delete(id);
+          }
+        })();
+        host.loadingThreads.set(id, task);
+        return task;
+      };
       host.openMedia = spec.openMedia ?? ((input, signal) => openMedia(spec, input, signal));
       host.deviceScreenshot = spec.deviceScreenshot ?? ((input, signal) => deviceScreenshot(spec, input, signal));
       // A remote host says itself whether it takes dictation from this person.
@@ -531,14 +690,14 @@ export function connections({ emit, native, changed, openHost = connectHost }) {
           try { await observe(host, AbortSignal.any([signal, attempt.signal]), firstSnapshot, synced); } catch (error) {
             if (signal.aborted) return;
             if (isEnvironmentAuthorizationError(error) || [401, 403].includes(error?.status)) {
-              dropShellCache(environmentId);
+              forget(environmentId);
               host.denied = true;
               host.threads.clear();
               host.projects = [];
               host.onReady?.(false);
               host.controller.abort();
               void host.close();
-              emit("disconnected", { environmentId, denied: true, routeId });
+              emit("disconnected", { environmentId, denied: true, lost: refused(host), routeId });
               changed(host);
               return;
             }
@@ -561,6 +720,7 @@ export function connections({ emit, native, changed, openHost = connectHost }) {
     host.ownName = name;
     host.name = computerName(routeId, name);
     host.browserOperator = spec.browserOperator;
+    host.interrupted = spec.interrupted;
     host.loopback = spec.loopback;
     host.onReady = spec.onReady;
     host.onSnapshot = spec.onSnapshot;
@@ -570,8 +730,9 @@ export function connections({ emit, native, changed, openHost = connectHost }) {
     hosts.set(environmentId, host);
     // Managed profiles have no local grant record. Keep their saved drafts
     // separate across people, even when they use the same host and thread.
-    const account = spec.draftAccount ?? draftAccount(host);
-    emit("registered", { environmentId, url, name: host.name, ownName: name, account, routeId, loopback: spec.loopback });
+    const account = host.account = spec.draftAccount ?? draftAccount(host);
+    emit("registered", { environmentId, url, name: host.name, ownName: name, account, routeId, operator: host.browserOperator, loopback: spec.loopback });
+    if (saved) showRestored(host);
   }
 
   // Keep the summary and draft namespace while the remote SDK is idle.
@@ -588,15 +749,17 @@ export function connections({ emit, native, changed, openHost = connectHost }) {
     const host = hosts.get(environmentId);
     if (!host || host.suspended) return;
     host.suspended = true;
+    const { shellCurrent } = host;
     host.controller?.abort();
     void host.close();
+    keepLast(host, shellCurrent);
     emit("disconnected", { environmentId, denied: false, routeId: host.routeId });
     changed(host);
   }
 
   function detach(environmentId, { keepCache = false } = {}) {
     const host = hosts.get(environmentId);
-    if (!keepCache || host?.denied) dropShellCache(environmentId);
+    if (!keepCache || host?.denied) forget(environmentId);
     if (!host) return;
     hosts.delete(environmentId);
     if (!host.suspended) {
@@ -635,5 +798,5 @@ export function connections({ emit, native, changed, openHost = connectHost }) {
     }
     return result;
   }
-  return { hosts, computerName, setNames, register, park, suspend, detach, dispatch, setLocalBrowser };
+  return { hosts, computerName, setNames, restore, forgetRestored, register, park, suspend, detach, dispatch, setLocalBrowser };
 }

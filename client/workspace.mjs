@@ -3,8 +3,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { aborted } from "node:util";
 import { open as openFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
-import { managedCapabilityDenial, PROVIDER_SEND_TURN_MAX_FILE_BYTES, RuntimeMode, WS_METHODS } from "@seszat/contracts";
-import { isEnvironmentAuthorizationError, isRpcClientError, isSeszatConnectionError } from "@seszat/sdk";
+import { AuthOrchestrationOperateScope, managedCapabilityDenial, PROVIDER_SEND_TURN_MAX_FILE_BYTES, RuntimeMode, sessionGrantsScope, WS_METHODS } from "@seszat/contracts";
+import { isEnvironmentAuthorizationError, isRpcClientError, isSeszatConnectionError, isSeszatHttpError } from "@seszat/sdk";
 import { readHosts, storageRoute, reconcileHandoffs } from "../shared/transport.mjs";
 import { busy, checkReplyModel, contextMessage, fail, granted, liveRef, online, refreshLimits, refreshModelRoutingPreview, routingPreviewKey, send } from "../shared/seszat.mjs";
 import { findFile, forkableRuns, rewindTargets, readAsset, readAttachment, outgoing, pendingRequests, replySelection, validPoint } from "./transcript.mjs";
@@ -12,13 +12,13 @@ import { answerError } from "../shared/answer.mjs";
 import { maxRecording } from "../shared/dictation.mjs";
 import { parallel } from "../shared/parallel.mjs";
 import { isOpen, sees } from "../shared/spaces.mjs";
-import { handoffStatus, viewer } from "./hosts.mjs";
+import { handoffStatus, refused, viewer } from "./hosts.mjs";
 import { answerCard, cardChoices, cardReads } from "./cards.mjs";
 import { chunkSize } from "./space-download.mjs";
 import { connectHome, followContact, spaceFileMethods, spaceFileReads, tetRequest } from "./home.mjs";
 import { allowedModes, inspect, modelLabel } from "./inspection.mjs";
 import { forPerson, peekThread } from "./notices.mjs";
-import { follow } from "./thread.mjs";
+import { follow, savedThread } from "./thread.mjs";
 import { controlCommand } from "./background-commands.mjs";
 import { goalControls, threadCommands } from "./thread-status.mjs";
 import { matchMediaTab, openDevice } from "./thread-tabs.mjs";
@@ -39,6 +39,12 @@ const isDocument = page => page?.recordKind === "page" || page?.recordKind === "
 const threadKey = ({ environmentId, threadId }) => JSON.stringify([environmentId, threadId]);
 const reactions = new Set(["👍", "👎", "❤️", "👀", "🤔", "😂"]);
 const same = (left, right) => left?.threadId === right?.threadId && left?.environmentId === right?.environmentId;
+// Only an answer refuses a message. A broken connection reports itself in many ways, so every other failure counts as one.
+const refuses = error => error.status ? error.status >= 400 && error.status < 500 && ![408, 410, 429].includes(error.status) :
+  !!error._tag && ![isRpcClientError, isSeszatConnectionError, isSeszatHttpError].some(check => check(error));
+const isLate = error => [408, 429, 502, 503, 504].includes(error.status) || ["AbortError", "TimeoutError"].includes(error.name) ||
+  [isRpcClientError, isSeszatConnectionError, isSeszatHttpError].some(check => check(error));
+const contactKept = 50, patience = 5000, waitingFiles = 40 * 1024 * 1024;
 const hash = value => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 
 async function picked({ path, name, mime, size, modified, base64 }, stream) {
@@ -66,7 +72,7 @@ async function picked({ path, name, mime, size, modified, base64 }, stream) {
   }
 }
 
-export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFile = picked, localOwner = () => false, followThread = follow, standaloneLibrary,
+export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFile = picked, localOwner = () => false, followThread = follow, standaloneLibrary, saved,
   useHost = (host, run) => run(host) }) {
   let standalonePost;
   function setStandalone(spec) {
@@ -219,7 +225,7 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
   let libraryRevision = 0;
   let personalFiles;
   let access = new AbortController();
-  let metadataTimer;
+  let metadataTimer, refreshDelay = 4000, refreshing = false, changedMeanwhile = false;
 
   function active(v) {
     return views.get(v.id) === v;
@@ -227,10 +233,12 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
   function ensure(v) {
     if (!active(v)) fail(409, "This view changed.");
   }
-  function readable(ref) {
+  const threadOf = (host, id) => host?.readThread ? host.readThread(id) : host?.threads.get(id);
+  function readable(ref, parentThreadId) {
     if (ref?.source !== "seszat") return true;
     const host = hosts.get(ref.environmentId);
-    return granted(host) && host.threads.has(ref.threadId);
+    return granted(host) && (Boolean(threadOf(host, ref.threadId)) ||
+      Boolean(host.omitIdleSubagents && parentThreadId && host.threads.has(parentThreadId)));
   }
   function contactRef(ref) {
     return ref?.source === "seszat" && same(catalog?.contact, ref);
@@ -239,27 +247,33 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
     if (!catalog || (v.originRef && !hasThread(v)) || readOnly(v) || v.parentThreadId) return;
     if (v.mode === "tet" || v.mode === "guidance") {
       if (v.ref && !contactRef(v.ref)) return;
-    } else if (v.mode !== "thread" || !openSpace(currentSpace(v)) || v.live.modelLocked) return;
+    } else if (v.mode !== "thread" || !guided(currentSpace(v)) || v.live.modelLocked) return;
     return { environmentId: catalog.homeEnvironmentId, threadId: catalog.contact?.threadId, remote: !!homeConfig?.remote };
   }
   function memoryRevision(v) {
     if (!guidanceHome(v)) return;
     return catalog?.memoryRevisions?.[guidanceSpace(v)];
   }
-  const visible = row => readable(row.ref);
+  const visible = row => readable(row.ref, row.parentThreadId);
   function agentParent(host, threadId) {
-    const parentId = host?.threads.get(threadId)?.parentId;
+    const parentId = threadOf(host, threadId)?.parentId;
     const parent = parentId && host.threads.get(parentId);
     if (parent && !parent.nested) return parentId;
   }
   async function resolve(ref, spaceId = "personal") {
+    if (ref?.source === "seszat" && ref.fileId === undefined && !readable(ref)) {
+      const targetHost = hosts.get(ref.environmentId);
+      if (targetHost?.ready && granted(targetHost) && targetHost.omitIdleSubagents) {
+        await targetHost.loadThread?.(ref.threadId).catch(() => {});
+      }
+    }
     if (ref?.source !== "seszat" || ref.fileId !== undefined || !readable(ref)) fail(403, "Access to this computer is unavailable.");
     const { environmentId, threadId, messageId } = ref;
     const host = online(hosts, environmentId);
     const generation = host.generation;
     if (messageId !== undefined && (typeof messageId !== "string" || !messageId)) fail(400, "Invalid message.");
     const result = { ref: { source: "seszat", environmentId, threadId, messageId }, spaceId: "personal" };
-    if (host.threads.get(threadId).nested) {
+    if (threadOf(host, threadId)?.nested) {
       const parentThreadId = agentParent(host, threadId);
       if (!parentThreadId) fail(404, "Thread unavailable.");
       result.parentThreadId = parentThreadId;
@@ -278,7 +292,11 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
     }
     if (!result.parentThreadId && messageId !== undefined) {
       try {
-        const { thread, target } = await host.client.threads.readMessageContext({ threadId, messageId, before: 0, after: 0 });
+        const includeQuestionAnswers = host.config?.environment?.capabilities?.questionAnswerSearch === true;
+        const { thread, target } = await host.client.threads.readMessageContext({
+          threadId, messageId, before: 0, after: 0,
+          ...(includeQuestionAnswers && { includeQuestionAnswers: true }),
+        });
         if (thread?.id !== threadId || thread.deletedAt || target?.messageId !== messageId) fail(404, "Message unavailable.");
       } catch (error) {
         // An inline HTML publication is anchored by its visible turn item, which has no chat message.
@@ -314,9 +332,8 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
     return ref && placement.get(threadKey(ref)) || v.spaceId || "personal";
   }
 
-  const openSpace = id => id === "personal" || (knownSpaces.has(id) && isOpen(knownSpaces.get(id)));
-
-  // A thread follows the Rules & Skills of Personal, whichever open Space it is in.
+  // A thread follows the Rules & Skills of Personal in every Space. The switches limit only what its agents find.
+  const guided = id => id === "personal" || knownSpaces.has(id);
   const guidanceSpace = v => v.mode === "thread" ? "personal" : currentSpace(v);
 
   // A restored tab or a cross-thread link may name the live thread behind
@@ -330,13 +347,14 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
   }
 
   // A first search shows what is ready. With `wait`, a repeat gives sleeping computers time to wake up.
-  async function searchConversations({ spaceId = "personal", query, wait }, cancel, useHost = (host, run) => run(host)) {
+  // Without a Space the owner searches all of them, whichever conversation is open.
+  async function searchConversations({ spaceId, query, wait }, cancel, useHost = (host, run) => run(host)) {
     query = searchQuery(query);
     const signal = AbortSignal.any([access.signal, AbortSignal.timeout(12000), ...(cancel ? [cancel] : [])]);
     const currentHome = homeConfig;
     const connected = home && catalog && !homeOffline;
     async function searchHome(stop) {
-      const { hits, gaps = [], partial: incomplete, missed = [] } = await library("search", spaceId, { query }, stop);
+      const { hits, gaps = [], partial: incomplete, missed = [] } = await library("search", spaceId ?? "personal", { query, ...(!spaceId && { everywhere: true }) }, stop);
       if (currentHome !== homeConfig || homeOffline) fail(409, "Access changed.");
       return { partial: incomplete ?? !!gaps.length, missed, hits: hits.flatMap(({ ref, text, title }) => {
         if (!ref.messageId || ref.source === "library" ||
@@ -363,7 +381,7 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
     const groups = await readHosts(sources, async (source, stop) => {
       if (currentHome !== homeConfig) fail(409, "Access changed.");
       if (source === contact) {
-        const [history, live] = await Promise.all([searchHome(stop), contact.call("contactSearch", spaceId, { query }, stop)]);
+        const [history, live] = await Promise.all([searchHome(stop), contact.call("contactSearch", spaceId ?? "personal", { query }, stop)]);
         answered.add(source);
         const livePartial = !!(live.partial && !live.truncated);
         const sourceMissed = [...history.missed, ...(livePartial ? ["Tet"] : [])];
@@ -382,10 +400,12 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
           host.catalogSynced !== synced || !host.ready || !granted(host)) fail(503, "Computer unavailable.");
       const threadIds = [...host.threads.values()].filter(row => {
         const ref = liveRef(environmentId, row.id);
-        const source = placement.get(threadKey(ref)) || "personal";
-        // Only a home that answers now can say which other Spaces are visible.
-        return !row.nested && !contactRef(ref) && (source === spaceId || (home && catalog && !homeOffline &&
-          knownSpaces.has(spaceId) && knownSpaces.has(source) && sees(knownSpaces.get(spaceId), knownSpaces.get(source))));
+        const key = threadKey(ref);
+        // An explicit null means the home could not verify this thread.
+        const source = placement.has(key) ? placement.get(key) : "personal";
+        // Only a home that answers now can say where the threads of other Spaces are.
+        return !row.nested && !contactRef(ref) && (source === (spaceId ?? "personal") || (home && catalog && !homeOffline &&
+          knownSpaces.has(source) && (!spaceId || (knownSpaces.has(spaceId) && sees(knownSpaces.get(spaceId), knownSpaces.get(source))))));
       }).map(row => row.id);
       const matches = await searchThreads(host, threadIds, query);
       return { host, generation, synced, hits: matches };
@@ -407,16 +427,16 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
         miss(host.name);
         return [];
       }
-      return hits.map(hit => ({ ...hit, title: host.threads.get(hit.ref.threadId)?.title }));
+      return hits.map(hit => ({ ...hit, title: threadOf(host, hit.ref.threadId)?.title }));
     });
     return { partial: partial || groups.partial, ...(truncated && { truncated: true }), ...(missed.size && { missed: [...missed] }),
       hits: threadsFirst(hits.filter(hit => hit.contact ? hit.ref.source === "tet" || contactRef(hit.ref) : visible(hit))) };
   }
   // Tet names the threads closest in meaning only by ID. The list shows those it can already open.
-  async function similarThreads({ spaceId = "personal", query }, cancel) {
+  async function similarThreads({ spaceId, query }, cancel) {
     query = searchQuery(query);
     if (!home || !catalog || homeOffline) return { refs: [] };
-    return home.call("similarThreads", spaceId, { query },
+    return home.call("similarThreads", spaceId ?? "personal", { query, ...(!spaceId && { everywhere: true }) },
       AbortSignal.any([access.signal, AbortSignal.timeout(12000), ...(cancel ? [cancel] : [])]));
   }
   async function resolveConversation({ ref, spaceId = "personal", contact }) {
@@ -435,17 +455,11 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
     }
     return resolve(ref, spaceId);
   }
-  function stopListedThread({ environmentId, threadId, spaceId }) {
+  // Only a hosted page from before hidden Spaces were listed like the others still calls this.
+  function stopListedThread({ environmentId, threadId }) {
     const host = online(hosts, environmentId);
     const row = host.threads.get(threadId);
     if (!row || row.nested || (!busy(row) && !row.runningSubagentCount)) fail(409, "This thread changed.");
-    // A standalone host grant only knows its own live threads. The portal checks placement.
-    if (homeConfig || spaceId !== undefined) {
-      const ref = liveRef(environmentId, threadId);
-      const space = catalog?.spaces.find(s => s.id === spaceId);
-      if (!space || space.archived || space.visibleToOthers !== false || homeOffline ||
-          listed[threadKey(ref)] !== spaceId || contactRef(ref)) fail(409, "This thread changed.");
-    }
     return host.client.threads.stop(threadId);
   }
   // For rows of a Space's page. One read for each thread, on its own computer, instead of opening them all as views.
@@ -463,21 +477,21 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
     return rows;
   }
   // A chat continued on a work host only gets its older messages from the home.
-  // Only the home can put a new thread in a Space other than Personal.
+  // Only the home can put a new thread in a Space other than Personal. One that is there goes on without it, since
+  // its agent reaches other Spaces only through the home, which checks the switches itself.
   function needsHome(v) {
-    const space = currentSpace(v);
-    return v.mode !== "thread" || !(v.ref ? openSpace(space) : space === "personal") || (v.originRef && !(v.ref && pairedArchive(v)));
+    return v.mode !== "thread" || (!v.ref && currentSpace(v) !== "personal") || (v.originRef && !(v.ref && pairedArchive(v)));
   }
   function pairedArchive(v) {
-    return imported(v) && (homeConfig?.remote || catalog?.tetOnly);
+    // A thread that moved away from the home's own computer is answered where it is now.
+    return imported(v) && (homeConfig?.remote || catalog?.tetOnly || (!!v.ref && !!catalog && v.environmentId !== catalog.homeEnvironmentId));
   }
   // An older home sends no context for a ChatGPT conversation and refuses to continue it.
   function canContinue(v) {
     return !!v.prefix && !isDocument(v.prefix) && !!(v.ref || v.prefix.context);
   }
   function readOnly(v) {
-    return !!(v.live.readOnly || catalog?.spaces.find(item => item.id === currentSpace(v))?.archived ||
-      isDocument(v.prefix) || (imported(v) && !v.prefix) ||
+    return !!(v.live.readOnly || isDocument(v.prefix) || (imported(v) && !v.prefix) ||
       (pairedArchive(v) && !(canContinue(v) && granted(hosts.get(v.environmentId)))));
   }
   // Some cards offer choices only the host knows. Read them once per connection. A refusal is final,
@@ -510,8 +524,7 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
   }
   // The home cannot run threads. A client with its own work host may still reply there and take this chat along.
   function continuable(v) {
-    return pairedArchive(v) && canContinue(v) && !v.live.readOnly &&
-      !catalog?.spaces.find(item => item.id === currentSpace(v))?.archived;
+    return pairedArchive(v) && canContinue(v) && !v.live.readOnly;
   }
   // Only versions of the same view with unchanged access may share a live preview.
   // The host independently evaluates the actual provider policy on every request.
@@ -575,7 +588,7 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
   function editorFor(v) {
     if (!home || homeOffline || !homeConfig?.remote || !catalog?.available ||
         !guidanceHome(v)?.remote || v.contactOffline || readOnly(v) ||
-        !catalog.spaces.some(s => s.id === guidanceSpace(v) && !s.archived)) return;
+        !catalog.spaces.some(s => s.id === guidanceSpace(v))) return;
     if (homeConfig.guidance) return home;
     return [...editors.values()].find(({ guidance }) =>
       guidance.homeEnvironmentId === catalog.homeEnvironmentId && guidance.spaceId === guidanceSpace(v));
@@ -630,10 +643,10 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
     if (!localOwner(owner, !!home)) return;
     if (tet) {
       const space = !homeOffline && !homeConfig?.remote && catalog?.spaces.find(s => s.id === currentSpace(v));
-      return space && !space.archived ? [{ name: space.name, unified: true }] : undefined;
+      return space ? [{ name: space.name, unified: true }] : undefined;
     }
-    if (v.parentThreadId || v.live.modelLocked || !openSpace(currentSpace(v))) return;
-    if (home && !homeOffline && catalog?.spaces.some(s => s.id === "personal" && !s.archived))
+    if (v.parentThreadId || v.live.modelLocked || !guided(currentSpace(v))) return;
+    if (home && !homeOffline && catalog?.spaces.some(s => s.id === "personal"))
       return [{ name: host.name, unified: true }];
     if (!home && hasStandaloneLibrary(host)) return [{ name: host.name, unified: true, standalone: true }];
   }
@@ -661,6 +674,7 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
       if (!active(v) || v.workSync !== sync || v.ref?.threadId !== targetThreadId) return;
       v.work = { targetThreadId, spaceId, matters: result.matters, jobThreads: result.jobThreads,
         files: Object.groupBy(result.files, f => f.eventId) };
+      keepContact(v);
       watchJobs?.(v.id, result.jobThreads ?? [], v.cancel.signal);
       push(v);
     }).catch(() => {
@@ -770,8 +784,10 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
         freshContext: host.config?.environment.capabilities.freshContext }) : undefined };
   }
 
+  // The home has to learn where a thread went to keep it in its Space, or to keep an imported chat with it.
+  const reservesMove = v => currentSpace(v) !== "personal" || !!v.originRef;
   function moveAction(v, host) {
-    if (!direct(v) || !v.ref || !host?.ready || !granted(host) || v.parentThreadId || readOnly(v) ||
+    if (!hasThread(v) || !host?.ready || !granted(host) || v.parentThreadId || readOnly(v) ||
         catalog?.assignments.some(a => a.helper && same(a.ref, v.ref)) ||
         v.live.archived || v.live.error || v.contactOnly || viewer(host) ||
         managedCapabilityDenial(host.config?.managedPolicy, "linkedEnvironments")) return;
@@ -783,7 +799,8 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
     const capabilities = host.config?.environment.capabilities;
     const reservation = !!capabilities?.threadHandoffReservation;
     const blocked = homeConfig && (!catalog || homeOffline || listed[threadKey(v.ref)] == null) ? "home" :
-      !capabilities?.peerLinks || (homeConfig && currentSpace(v) !== "personal" && (!reservation || !catalog.handoffs)) ? "update" :
+      !capabilities?.peerLinks || (homeConfig && reservesMove(v) && (!reservation || !catalog.handoffs)) ||
+      (v.originRef && !catalog?.continuationsFollow) ? "update" :
       row.subagentsWorking || row.runningSubagentCount ? "agents" :
       row.handoffBlocked || v.live.running || busy(row) || v.outbox.sending || v.outbox.checking ? "working" : undefined;
     return { blocked, reservation };
@@ -850,7 +867,7 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
     const inspectable = hasThread(v) && !!v.stream;
     if (live.modelLocked && host?.config) live.model = modelLabel(host.config, modelSelection);
     const owner = ownsConversation(v, host);
-    const current = owner && host.threads.get(v.ref.threadId);
+    const current = owner && threadOf(host, v.ref.threadId);
     v.lastPullRequests = current?.pullRequests;
     const move = moveAction(v, host);
     v.lastMoveBlock = move?.blocked;
@@ -884,10 +901,10 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
     const projectId = v.ref && live.projectId !== undefined ? live.projectId : v.projectId;
     const chosen = choiceFor(v, host);
     const commandRow = v.mode === "thread" && !v.threadTab && v.ref && granted(host) &&
-      host.threads.get(v.ref.threadId);
+      threadOf(host, v.ref.threadId);
     v.lastCommands = commandRow?.backgroundCommands;
     v.lastDictation = canDictate(v);
-    const handoff = direct(v) ? handoffStatus(v.stream?.projection()?.thread.handoff) : undefined;
+    const handoff = hasThread(v) ? handoffStatus(v.stream?.projection()?.thread.handoff) : undefined;
     return {
       backgroundCommands: v.lastCommands, commandAccess: !!owner,
       handoff: handoff && { ...handoff, label: hosts.get(handoff.environmentId)?.name ?? handoff.label },
@@ -900,6 +917,7 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
       helper: direct(v) && !homeOffline ? catalog?.assignments.find(a => a.spaceId === spaceId && same(a.ref, v.ref))?.helper : undefined,
       integrationActions: v.mode === "tet" && catalog?.contact && !homeOffline ?
         catalog.integrationActions?.filter(a => a.origin?.threadId === catalog.contact.threadId) : undefined,
+      entrusted: v.mode === "tet" && !homeOffline ? catalog?.entrusted : v.panel.entrusted,
       pageRevision: v.mode === "tet" ? catalog?.pageRevision : undefined,
       memoryRevision: memoryRevision(v), guidanceHome: guidanceHome(v),
       requests: v.contactOnly && !catalog?.tetQuestions ? [] :
@@ -915,7 +933,7 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
       unreadEvents: v.mode === "tet" ? catalog?.unreadEvents : undefined,
       recordKind: hasThread(v) || v.prefix?.recordKind === "conversation" ? undefined : v.prefix?.recordKind, archived: live.archived ?? v.prefix?.archived,
       ...chosen.view, ...statusView(v, host, owner, chosen), permissions: permissionsFor(v, host, chosen),
-      loading: v.contactOnly ? v.contactOffline === undefined : !!v.ref && (direct(v) || !!v.stream) && !modelSelection && !live.error,
+      loading: v.contactOnly ? v.contactOffline === undefined && !v.live.messages.length : !!v.ref && (direct(v) || !!v.stream) && !modelSelection && !live.error,
       title: v.mode === "tet" ? "Tet" : host?.threads.get(v.ref?.threadId)?.title || v.prefix?.title || live.title || "New thread",
       host: host?.name || "Seszat", spaceId, spaces: catalog?.spaces ?? [personal],
       activeProjects: v.mode === "spaces" ? activeProjects() : undefined,
@@ -925,9 +943,11 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
       offline: (v.contactOnly ? !catalog?.available || v.contactOffline :
         !connectedTab && !(homeConfig?.remote && (v.mode === "spaces" || archive)) && !host?.ready) ||
         !!(needsHome(v) && (!catalog || homeOffline)), readOnly: readOnly(v), continuable: continuable(v) || undefined,
+      ...(paused(v) && { reconnecting: true }),
       // Only another computer can be asleep. This one is restarting its host.
       remoteHost: !!(v.contactOnly || (homeOffline && needsHome(v)) ? homeConfig?.remote : host?.routeId && !host.loopback),
       unconfirmed: v.outbox.pending?.unconfirmed,
+      canWait: canWait(v) || undefined, waiting: waitingFor(v),
       homeOffline: !!(homeOffline && needsHome(v)), guidanceOffline: homeOffline || !!editorFor(v)?.offline,
       canManageStorage: v.mode === "spaces" && canManageStorage(v),
       storageTransport: v.mode === "spaces" && homeOffline ? home?.transport() : undefined,
@@ -973,7 +993,7 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
   }
   // An approval is drawn from the catalog, so its card has no message to ask the home for.
   const isCard = id => !!id?.startsWith("integration/");
-  function close(id, clear = false) {
+  function close(id, clear = false, keepDraft = false) {
     const v = views.get(id) ?? browserViews.get(id);
     if (!v) return;
     browserViews.delete(id);
@@ -984,7 +1004,7 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
     v.pendingRun?.abort();
     v.cancel.abort();
     for (const abort of v.uploads?.values() ?? []) void abort().catch(() => {});
-    if (clear) emit("view", { id, update: { type: "clear" } });
+    if (clear) emit("view", { id, update: { type: "clear", ...(keepDraft && { keepDraft }) } });
   }
   async function panel(v) {
     if (!catalog || v.mode === "guidance" || v.mode === "thread" || v.mode === "space") return;
@@ -994,9 +1014,23 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
     v.panel = data;
     push(v);
   }
-  async function history(v, older = false) {
-    const page = await library("history", currentSpace(v), older ? v.prefix.cursor : { ref: v.originRef }, v.cancel.signal);
-    ensure(v);
+  // A synced tab or a thread that just arrived here names only the thread. The home knows which imported chat it continues.
+  async function joinArchive(v) {
+    if (!direct(v) || !v.ref || v.parentThreadId || v.threadTab || v.joining || v.prepared || v.outbox.sending || v.outbox.pending || homeOffline) return;
+    const row = catalog?.history?.find(row => same(row.live, v.ref) && ["chatgpt", "backup"].includes(row.ref.source));
+    if (!row) return;
+    v.joining = true;
+    try {
+      const page = await library("history", currentSpace(v), { ref: row.ref }, v.cancel.signal);
+      ensure(v);
+      if (!same(page.live, v.ref) || v.prepared || v.outbox.sending || v.outbox.pending) return;
+      historical(page);
+      v.originRef = row.ref;
+      v.prefix = page;
+      push(v);
+    } finally { v.joining = false; }
+  }
+  function historical(page) {
     // Imported text, authors and cards are records. Only live messages supply actionable citations.
     for (const message of page.messages) {
       message.historical = true;
@@ -1004,10 +1038,21 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
       message.canReact = false;
       delete message.citations;
     }
+  }
+  async function history(v, older = false) {
+    const page = await library("history", currentSpace(v), older ? v.prefix.cursor : { ref: v.originRef }, v.cancel.signal);
+    ensure(v);
+    historical(page);
     if (older) {
       v.prefix.messages.unshift(...page.messages);
       v.prefix.cursor = page.cursor;
     } else {
+      // The chat moved on to another computer. This tab still shows the thread it left there.
+      if (v.asked && page.live && !same(page.live, v.asked)) {
+        v.originRef = undefined;
+        v.ref = v.asked;
+        return;
+      }
       v.prefix = page;
       // A home archive can name a continuation on a separately granted host.
       v.ref = isDocument(page) ? null : page.live;
@@ -1056,41 +1101,83 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
       const { files, ...rest } = data;
       if (files) entry.files = files;
       Object.assign(entry.live, rest);
-    });
+    }, copyOf(host, threadId));
     warmed.set(key, entry);
     return true;
+  }
+  const copyOf = (host, threadId) => saved?.keeps(host) ? saved.thread(host, threadId) : undefined;
+  async function showCopy(v, host) {
+    const current = () => active(v) && !v.stream && !v.live.modelSelection && granted(host) && hosts.get(v.environmentId) === host;
+    const { threadId } = v.ref;
+    const copy = current() && await copyOf(host, threadId);
+    const live = copy && await savedThread(host, copy);
+    if (!live || !current() || v.ref?.threadId !== threadId) return;
+    Object.assign(v.live, live);
+    push(v);
+  }
+  // Tet's last known conversation, from before this launch or from a view closed since.
+  let contactCopy;
+  function showContact(v) {
+    if (v.mode !== "tet" || v.originRef || !contactCopy || !homeConfig?.remote || !same(catalog?.contact, contactCopy.page.ref)) return false;
+    const { ref, ...live } = contactCopy.page;
+    Object.assign(v, { contactOnly: true, environmentId: catalog.homeEnvironmentId, ref, live, work: contactCopy.work });
+    return true;
+  }
+  function keepContact(v) {
+    if (!saved || !homeConfig?.remote || v.originRef || !v.ref) return;
+    const { focusId, ...live } = v.live;
+    const messages = live.messages.slice(-contactKept);
+    contactCopy = { page: { ...live, ref: v.ref, messages, hasOlder: live.hasOlder || messages.length < live.messages.length }, work: v.work };
+    saved.saveHome("contact", contactCopy);
   }
   function subscribe(v) {
     const host = hosts.get(v.environmentId);
     if (!active(v) || v.mode === "spaces" || v.mode === "space") return;
     if (v.mode === "tet" && catalog && (homeConfig.remote || catalog.tetOnly || !granted(host) || v.contactOnly)) {
-      if (v.contactOnly && v.stream) return;
+      if ((v.contactOnly && v.stream) || !home) return;
       v.stream?.stop();
       v.resume = undefined;
       v.contactOnly = true;
       v.contactOffline = undefined;
       v.environmentId = catalog.homeEnvironmentId;
       v.stream = followContact(home, v.spaceId, v.originRef ? undefined : v.focusId, page => {
+        const back = page && v.contactOffline;
         v.contactOffline = !page;
         if (page) {
           const { ref, version, ...live } = page;
           v.ref = ref;
           v.live = live;
+          keepContact(v);
         }
         push(v);
-      }, () => close(v.id, true));
+        if (back) leaveAll(entry => entry.mode === "tet");
+      }, () => {
+        contactCopy = undefined;
+        saved?.forgetHome();
+        dropMessages(entry => entry.mode === "tet" && entry.environmentId === v.environmentId);
+        close(v.id, true);
+      });
       return;
     }
-    if (!v.ref || !host?.ready || v.stream?.threadId === v.ref.threadId) return;
+    if (!v.ref || v.stream?.threadId === v.ref.threadId) return;
+    if (!host?.ready) return void showCopy(v, host).catch(() => {});
     // Tet can return a reserved ID before launch. The host's shell update calls subscribe again.
     if ((v.mode === "tet" || v.originRef) && !host.threads.has(v.ref.threadId)) return;
     v.stream?.stop();
     const id = v.ref.threadId;
     const focus = v.originRef?.messageId ? undefined : v.focusId;
+    const keep = ({ messages, reconnecting, running }) => {
+      const checkpoint = messages && !reconnecting && saved?.keeps(host) && v.stream.checkpoint();
+      if (checkpoint) saved.saveThread(host, id, checkpoint, !running);
+    };
     const handle = data => {
       if (!active(v) || v.ref?.threadId !== id) return;
-      if (data.removed) return close(v.id, true);
+      if (data.removed) {
+        saved?.forget(host.environmentId, id);
+        return close(v.id, true);
+      }
       const { files, ...rest } = data;
+      keep(rest);
       if (files && (files.length || v.documents)) {
         const refs = rest.messages.flatMap(message => message.files).filter(file => file.version).map(file => file.ref);
         const documents = { environmentId: v.environmentId, threadId: id, files, refs };
@@ -1119,11 +1206,12 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
         emit("documents", documents);
       }
       Object.assign(v.live, pre.live);
+      keep(pre.live);
       if (ownsConversation(v, host)) host.threadTabs?.edited(id, pre.live.workLog);
       if (focus && !v.live.messages.some(message => message.id === focus)) v.stream.focus(focus);
       return;
     }
-    v.stream = followThread(host, id, focus, handle, v.resume, v.parentThreadId);
+    v.stream = followThread(host, id, focus, handle, v.resume ?? copyOf(host, id), v.parentThreadId);
     v.resume = undefined;
   }
 
@@ -1214,7 +1302,9 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
   }
   async function loadCatalog(current) {
     const threads = visibleThreads();
-    const next = await library("catalog", "personal", { notices: true, ...(!homeConfig.remote && { threads }) });
+    const next = await library("catalog", "personal", { notices: true, ...(!homeConfig.remote && { threads }) },
+      // A read stuck on a lost channel must not hold the old list for minutes. The web app gives it as long.
+      AbortSignal.timeout(20_000));
     // A cold web channel can open History while navigation or a change
     // notification refreshes the same catalog. Wait for the winning read.
     if (current !== latestRefresh) return latestRefresh?.done;
@@ -1231,6 +1321,33 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
     personalFiles = hash(next.files ?? []);
     homeOffline = false;
     reconcileMoves();
+    publishCatalog(threads);
+    keepCatalog = () => saved?.saveHome("catalog", { owner: next.owner, homeEnvironmentId: next.homeEnvironmentId, routeId: homeConfig.routeId, operator: homeConfig.operator,
+      catalog: { ...next, notices: undefined }, threads });
+    if (homeConfig.remote) keepCatalog();
+    for (const v of views.values()) {
+      resolveContact(v);
+      if (v.mode !== "space" && !next.spaces.some(space => space.id === currentSpace(v))) {
+        close(v.id, true);
+        continue;
+      }
+      if ((v.mode === "tet" && (!previous || !v.prefix || !v.stream)) || (v.originRef && !v.prefix)) {
+        history(v).then(() => { subscribe(v); push(v); }).catch(() => {});
+      }
+      joinArchive(v).catch(() => {});
+      if (reconnected && v.outbox.pending && v.outbox.pending.kind !== "thread") void recoverSend(v);
+      panel(v).catch(() => {});
+      push(v);
+    }
+    dropMessages(entry => entry.mode === "tet" && entry.environmentId === next.homeEnvironmentId && entry.addressee !== addressee(entry));
+    if (reconnected) leaveAll(entry => entry.mode === "tet");
+  }
+  function homeInterrupted() {
+    for (const v of views.values()) if (v.contactOnly) push(v);
+    if (!homeConfig?.interrupted?.()) leaveAll(entry => entry.mode === "tet");
+  }
+  function publishCatalog(threads) {
+    const next = catalog;
     const { owner, unreadEvents = [], ...metadata } = next;
     placement.clear();
     // Keep every helper in the access and search indexes. Only the default chat list uses this flag.
@@ -1253,31 +1370,51 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
       for (const c of space.id) hue = (hue * 31 + c.charCodeAt(0)) % 360;
       return { ...space, hue: space.id === "personal" ? 215 : hue, open: isOpen(space) };
     });
-    emit("catalog", { catalog: { ...metadata, unread: unreadEvents.length, remote: homeConfig.remote, guidance: !!homeConfig.guidance, spaces,
+    emit("catalog", { catalog: { ...metadata, unread: unreadEvents.length, remote: homeConfig.remote, guidance: !!homeConfig.guidance,
+      operator: native ? homeConfig.operator : undefined, spaces,
       threadSpaces: listed, hiddenHelpers, account: hash([owner, next.homeEnvironmentId]) } });
-    for (const v of views.values()) {
-      resolveContact(v);
-      if (v.mode !== "space" && !next.spaces.some(space => space.id === currentSpace(v))) {
-        close(v.id, true);
-        continue;
-      }
-      if ((v.mode === "tet" && (!previous || !v.prefix)) || (v.originRef && !v.prefix)) {
-        history(v).then(() => { subscribe(v); push(v); }).catch(() => {});
-      }
-      if (reconnected && v.outbox.pending && v.outbox.pending.kind !== "thread") void recoverSend(v);
-      panel(v).catch(() => {});
-      push(v);
-    }
+  }
+  function restoreHome({ owner, homeEnvironmentId, routeId, operator, catalog: next, threads, contact }) {
+    if (homeConfig) return;
+    homeConfig = { owner, homeEnvironmentId, routeId, operator, remote: true, restored: true };
+    contactCopy = contact ?? undefined;
+    catalog = next;
+    homeOffline = true;
+    knownSpaces = new Map(next.spaces.map(space => [space.id, space]));
+    publishCatalog(threads);
+    offline();
+  }
+  function forgetRestored(routes) {
+    if (homeConfig?.restored && !routes.has(homeConfig.routeId)) setHome(null);
   }
 
-  function scheduleRefresh() {
+  function scheduleRefresh(wait = 140) {
     if (!home || metadataTimer) return;
     metadataTimer = setTimeout(() => {
       metadataTimer = null;
-      refresh().catch(() => {});
-    }, 140);
+      // Overlapping reads would only hold each other up on a slow connection.
+      if (refreshing) { changedMeanwhile = true; return; }
+      refreshing = true;
+      const source = home;
+      // The next change may be far off, so a failed read is tried again.
+      refresh().then(() => { refreshDelay = 4000; }, () => {
+        if (home !== source) return;
+        scheduleRefresh(refreshDelay);
+        refreshDelay = Math.min(30_000, refreshDelay * 2);
+      }).finally(() => {
+        refreshing = false;
+        if (changedMeanwhile) scheduleRefresh();
+        changedMeanwhile = false;
+      });
+    }, wait);
   }
+  let keepCatalog;
   function offline() {
+    // Even an unchanged catalog was confirmed until now.
+    if (saved && catalog && !homeOffline && homeConfig?.remote) {
+      keepCatalog();
+      saved.flush();
+    }
     homeOffline = true;
     emit("homeOffline");
     for (const v of views.values()) push(v);
@@ -1287,10 +1424,13 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
       v.stream?.stop();
       v.stream = null;
     }
+    disconnectHome();
+    offline();
+  }
+  function disconnectHome() {
     home?.close();
     latestRefresh = null;
     home = null;
-    offline();
   }
   function setStorageHost(hostId, handle, { revoked = false, name } = {}) {
     if (!hostId) return;
@@ -1365,6 +1505,11 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
       case "spaceFilesMkdir": return handle.mkdir(sp, params.path, signal);
       case "spaceFilesMove": return handle.move(sp, params.from, params.to, { baseRevisionId: params.baseRevisionId, expectedKind: params.expectedKind }, signal);
       case "spaceFilesRemove": return handle.remove(sp, params.path, { baseRevisionId: params.baseRevisionId, expectedKind: params.expectedKind, recursive: params.recursive === true }, signal);
+      case "spaceFilesTrash": return handle.trash(sp, params.path, { baseRevisionId: params.baseRevisionId, expectedKind: params.expectedKind, operationId: params.operationId ?? null }, signal);
+      case "spaceFilesDeletePreview": return handle.deletePreview(sp, params.path, { expectedKind: params.expectedKind }, signal);
+      case "spaceFilesDeletePermanently": return handle.deletePermanently(sp, params.path, { confirmToken: params.confirmToken, operationId: params.operationId ?? null }, signal);
+      case "spaceFilesDeletionStatus": return handle.deletionStatus(sp, { operationId: params.operationId ?? null, path: params.path }, signal);
+      case "spaceFilesDeletedTexts": return handle.deletedTexts(sp, { cursor: params.cursor ?? null, limit: params.limit }, signal);
       case "spaceFilesUploadStart": return handle.uploadStart(sp, params, signal);
       case "spaceFilesUploadStatus": return handle.uploadStatus(sp, params.uploadId, signal);
       case "spaceFilesUploadChunk": {
@@ -1391,7 +1536,10 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
       case "spaceFilesUploadAbort": return handle.uploadAbort(sp, params.uploadId, signal);
       case "spaceFilesUndoList": return handle.undoList(sp, params.path, signal);
       case "spaceFilesUndoRead": return handle.undoRead(sp, params.path, params.revisionId, signal);
-      case "spaceFilesUndoRestore": return handle.undoRestore(sp, params.path, params.revisionId, { baseRevisionId: params.baseRevisionId ?? null }, signal);
+      case "spaceFilesUndoRestore": return handle.undoRestore(sp, params.path, params.revisionId, {
+        baseRevisionId: params.baseRevisionId ?? null,
+        ...(params.toPath !== undefined ? { toPath: params.toPath } : {}),
+      }, signal);
       default: fail(400, "Unknown Space file operation.");
     }
   }
@@ -1427,29 +1575,39 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
     }
     return { ...base, remoteHosts: [...byId.values()] };
   }
-  function setHome(spec) {
+  function setHome(spec, lost) {
     if (spec && home && homeConfig === spec) return;
     const previous = homeConfig;
     if (home) suspendHome();
-    homeConfig = catalog = null;
-    homeOffline = false;
+    // The same home keeps its last catalog, so a reconnection takes nothing off the screen.
+    const known = spec && previous && spec.owner === previous.owner && spec.homeEnvironmentId === previous.homeEnvironmentId && catalog;
+    homeConfig = null;
+    catalog = known || null;
+    homeOffline = !!known;
     if (!spec || (previous && (spec.owner !== previous.owner || spec.homeEnvironmentId !== previous.homeEnvironmentId))) {
+      if (previous) {
+        contactCopy = undefined;
+        saved?.forgetHome();
+      }
       knownSpaces.clear();
       for (const v of views.values()) {
-        if (v.originRef || needsHome(v)) close(v.id, true);
+        if (v.originRef || needsHome(v) || currentSpace(v) !== "personal") close(v.id, true, true);
         else push(v);
       }
-      emit("catalog", { catalog: null });
+      emit("catalog", { catalog: null, lost });
       placement.clear();
       listed = {};
     }
     // The same home keeps its Spaces and placements until the next catalog, so a reconnect never moves an open thread.
     if (!spec) return;
     homeConfig = spec;
-    if (native) emit("catalogPending");
+    if (native && !known) emit("catalogPending");
     home = connectHome(spec, status => {
       if (spec !== homeConfig) return;
-      if (status.denied) return setHome(null);
+      if (status.denied) {
+        dropMessages(entry => entry.mode === "tet" && entry.environmentId === spec.homeEnvironmentId);
+        return setHome(null, spec.homeEnvironmentId);
+      }
       if (status.ready) {
         libraryRevision++;
         scheduleRefresh();
@@ -1506,6 +1664,13 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
     const gone = !hosts.has(host.environmentId) || host.denied;
     if (gone || !host.ready) dropWarmForHost(host.environmentId);
     else if (removed.length) dropWarmForHost(host.environmentId, removed);
+    // The computer may be gone only from here, as when Fleet is locked.
+    const lost = refused(host);
+    dropMessages(entry => entry.mode === "thread" && entry.environmentId === host.environmentId &&
+      (lost || removed.includes(entry.threadId) || (host.ready && !updates && entry.addressee !== addressee(entry))));
+    const resumed = host.paused && !host.interrupted?.();
+    host.paused = !!host.interrupted?.();
+    for (const id of gone ? [] : removed) saved?.forget(host.environmentId, id);
     if (gone || removed.length) {
       access.abort();
       access = new AbortController();
@@ -1520,7 +1685,7 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
       }
       if (gone || removed.includes(v.ref?.threadId) ||
           (v.parentThreadId && host.ready && agentParent(host, v.ref.threadId) !== v.parentThreadId)) {
-        close(v.id, true);
+        close(v.id, true, gone && !lost);
         continue;
       }
       if (v.fork && (!host.ready || host.threads.has(v.fork.threadId))) v.fork.resolve();
@@ -1545,6 +1710,7 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
             row.backgroundCommands !== v.lastCommands || moveAction(v, host)?.blocked !== v.lastMoveBlock)) ||
           v.lastSuggestion !== v.stream?.promptSuggestion()) push(v);
     }
+    if (host.ready && (!updates || resumed)) leaveAll(entry => entry.mode === "thread" && entry.environmentId === host.environmentId);
     if (!updates || removed.length || updates.some(row => row.settledAt || row.archivedAt ||
         !Object.hasOwn(listed, threadKey(liveRef(host.environmentId, row.id))))) scheduleRefresh();
     if (updates?.length && catalog) {
@@ -1588,14 +1754,19 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
     const v = { id, environmentId, parentThreadId, spaceId: spaceId || "personal", projectId, originRef,
       outbox: peer?.outbox ?? { pending },
       ...(isCard(focusId) ? { focusCard: focusId } : { focusId }), mode: spec.mode || "thread", ref: threadId && !originRef ? liveRef(environmentId, threadId) : null,
+      asked: threadId && originRef ? liveRef(environmentId, threadId) : undefined,
       query: spec.query, section: spec.section, threadTab: native ? spec.threadTab : undefined,
       cancel: new AbortController(), live: empty(),
       panel: { watches: [], notifications: [], jobs: [], helpers: [] } };
     if (parentThreadId) {
-      if (!direct(v) || v.threadTab || agentParent(host, threadId) !== parentThreadId) fail(404, "Subagent unavailable.");
+      if (!direct(v) || v.threadTab) fail(404, "Subagent unavailable.");
+      if (agentParent(host, threadId) !== parentThreadId) {
+        await host?.loadThread?.(threadId).catch(() => {});
+        if (agentParent(host, threadId) !== parentThreadId) fail(404, "Subagent unavailable.");
+      }
       // Mount the right composer with its saved draft while the first projection loads.
-      v.live.readOnly = host.threads.get(threadId).providerNative;
-    } else if (host?.threads.get(threadId)?.nested) fail(404, "Thread unavailable.");
+      v.live.readOnly = threadOf(host, threadId).providerNative;
+    } else if (threadOf(host, threadId)?.nested) fail(404, "Thread unavailable.");
     const sameView = previous?.mode === v.mode && previous.environmentId === environmentId &&
       previous.ref?.threadId === v.ref?.threadId && previous.spaceId === v.spaceId;
     const choice = spec.choice !== undefined ? spec.choice : sameView ? previous.choice : pending?.choice;
@@ -1614,17 +1785,24 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
       // Refresh new drafts after Fleet edits without waiting for the host to reply.
       void loadRoutingPreview(v, host, !v.ref);
     }
-    if (home && !catalog) {
-      if (v.mode === "thread" && !originRef) scheduleRefresh();
+    if (catalog) resolveContact(v);
+    // What is known shows at once, and the home completes it when it answers.
+    const shown = showContact(v);
+    if (home && (!catalog || (homeOffline && (v.mode === "tet" || originRef)))) {
+      if (shown || (v.mode === "thread" && !originRef)) scheduleRefresh();
       else await refresh().catch(() => {});
     }
     ensure(v);
     if (v.mode === "space") return state(v);
-    if (catalog) {
+    if (catalog && !homeOffline && shown) {
+      history(v).then(() => push(v)).catch(() => {});
+      panel(v).catch(() => {});
+    } else if (catalog && !homeOffline) {
       resolveContact(v);
       if (v.mode === "tet" || originRef) await history(v);
       // A work host can answer first and push this view without its history. The page keeps the last push.
       if (originRef) push(v);
+      else joinArchive(v).catch(() => {});
       if (v.mode !== "thread") await panel(v);
     }
     ensure(v);
@@ -1659,7 +1837,7 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
     }
     const host = online(hosts, ref.environmentId);
     if (catalog && !homeConfig.remote) await library("reference", spaceId, { ref });
-    if (!host.threads.has(ref.threadId)) fail(404, "Thread unavailable.");
+    if (!threadOf(host, ref.threadId)) fail(404, "Thread unavailable.");
     const result = await readAttachment(host, ref, { ...transfer, signal });
     online(hosts, ref.environmentId);
     if (catalog && !homeConfig.remote) await library("reference", spaceId, { ref });
@@ -1696,12 +1874,29 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
     await host.client.threads.react(v.ref.threadId, message.itemId, reaction);
   }
 
-  async function reserveThread(v, spaceId, signal, { fork = false, reservedThreadId, repeat } = {}) {
+  // A deleted thread leaves the list like one that never started, but its ID can't start again. Only its computer can tell.
+  const isDeleted = (host, threadId) => host.client.threads.getSnapshot(threadId, { bounded: true })
+    .then(({ projection }) => projection.thread.id === threadId && projection.thread.deletedAt != null, () => false);
+  async function deletedContinuation(v, host) {
+    if (imported(v) && v.ref && host?.ready && !host.threads.has(v.ref.threadId) && await isDeleted(host, v.ref.threadId)) return v.ref;
+  }
+  function continueIn(v, ref, spaceId) {
+    ensure(v);
+    Object.assign(v, { ref, spaceId, asked: undefined, live: empty() });
+    // Another window may have started this thread already.
+    subscribe(v);
+    push(v);
+  }
+
+  async function reserveThread(v, spaceId, signal, { fork = false, reservedThreadId, repeat, continues } = {}) {
     const host = online(hosts, v.environmentId);
     const { environmentId } = host;
-    if (!fork && v.ref) return { ref: v.ref, create: pairedArchive(v) && !host.threads.has(v.ref.threadId) };
+    const replaces = !fork && await deletedContinuation(v, host);
+    if (!fork && v.ref && !replaces) return { ref: v.ref, create: pairedArchive(v) && !host.threads.has(v.ref.threadId) };
     // A split portal reserves on its Tet channel before preparing the host's create.
     if (reservedThreadId !== undefined) {
+      if (continues && !repeat && typeof reservedThreadId === "string" && !host.threads.has(reservedThreadId) &&
+          await isDeleted(host, reservedThreadId)) fail(409, "The thread that continued this conversation was deleted.");
       if (native || home || standaloneLibrary || typeof reservedThreadId !== "string" ||
           !/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(reservedThreadId) || (!repeat && host.threads.has(reservedThreadId)))
         fail(409, "Invalid thread reservation.");
@@ -1714,36 +1909,40 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
     const again = repeat?.create && !archive && repeat.ref;
     if (again && (again.environmentId !== environmentId || typeof again.threadId !== "string")) fail(409, "Invalid thread reservation.");
     const ref = again ? liveRef(environmentId, again.threadId) :
-      connected ? await library("reserve", spaceId, { environmentId, archive }, signal) : liveRef(environmentId);
+      connected ? await library("reserve", spaceId, { environmentId, archive, ...(replaces && { replaces }) }, signal) : liveRef(environmentId);
+    if (replaces) continueIn(v, ref, spaceId);
     return { ref, create: true };
   }
 
   // A web view owns a single prepared operation. Only this view can consume it.
   // Reopening a view may read the outcome, but cannot dispatch the saved IDs.
-  async function prepareSend(v, { operationId, method, targetEnvironmentId, reservedThreadId, archive, repeat }) {
+  async function prepareSend(v, { operationId, method, targetEnvironmentId, reservedThreadId, archive, title, repeat }) {
     if (v.outbox.sending || readOnly(v) || v.mode === "spaces" || !["send", "askMemory", "startWork"].includes(method) ||
         (targetEnvironmentId !== undefined && (method !== "startWork" || typeof targetEnvironmentId !== "string")) ||
         typeof operationId !== "string" || !/^[\da-f-]{36}$/i.test(operationId)) fail(409, "Cannot prepare this send.");
     if (repeat && ![repeat.commandId, repeat.messageId].every(id => typeof id === "string" && /^[\da-f-]{36}$/i.test(id)))
       fail(400, "Invalid send operation.");
-    const pending = await reserveSend(v, method, targetEnvironmentId, { reservedThreadId, repeat });
+    const pending = await reserveSend(v, method, targetEnvironmentId, { reservedThreadId, repeat, continues: !!archive });
     v.prepared = { operationId, ...pending };
     if (!archive) return v.prepared;
     // The home's own record of an imported chat, relayed by a split portal. An older host never confirms it.
     if (!reservedThreadId || typeof archive !== "object" || !Array.isArray(archive.entries)) fail(400, "Invalid thread context.");
     v.prepared.archive = true;
     v.preparedArchive = archive;
+    v.preparedTitle = typeof title === "string" && title.trim() ? title : undefined;
     return v.prepared;
   }
 
   // The engine replays a command it already accepted. Repeating an unconfirmed message under its own IDs never sends it twice.
-  async function reserveSend(v, method, targetEnvironmentId, { reservedThreadId, repeat, commandId = repeat?.commandId ?? randomUUID() } = {}) {
+  async function reserveSend(v, method, targetEnvironmentId, { reservedThreadId, repeat, continues, commandId = repeat?.commandId ?? randomUUID() } = {}) {
     const spaceId = currentSpace(v);
     const kind = method === "startWork" ? "work" : v.mode === "tet" ? "tet" : v.originRef && !pairedArchive(v) ? "archive" : "thread";
     const { signal } = v.cancel;
+    const replaces = kind === "archive" ? await deletedContinuation(v, hosts.get(v.environmentId)) : undefined;
     const { ref, messageId, create } = kind === "thread" ?
-      { ...await reserveThread(v, spaceId, signal, { reservedThreadId, repeat }), messageId: repeat?.messageId ?? randomUUID() } :
-      await library("preparePost", spaceId, { kind, commandId, origin: v.originRef, targetEnvironmentId }, signal);
+      { ...await reserveThread(v, spaceId, signal, { reservedThreadId, repeat, continues }), messageId: repeat?.messageId ?? randomUUID() } :
+      await library("preparePost", spaceId, { kind, commandId, origin: v.originRef, targetEnvironmentId, ...(replaces && { replaces }) }, signal);
+    if (replaces) continueIn(v, ref, spaceId);
     ensure(v);
     if (spaceId !== currentSpace(v)) fail(409, "The thread changed.");
     const destination = targetEnvironmentId ?? v.environmentId;
@@ -1770,7 +1969,11 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
     const host = online(hosts, v.environmentId);
     const person = host.person?.subject ?? null;
     const generation = host.generation;
-    const { thread, target } = await host.client.threads.readMessageContext({ threadId: ref.threadId, messageId, before: 0, after: 0 })
+    const includeQuestionAnswers = host.config?.environment?.capabilities?.questionAnswerSearch === true;
+    const { thread, target } = await host.client.threads.readMessageContext({
+      threadId: ref.threadId, messageId, before: 0, after: 0,
+      ...(includeQuestionAnswers && { includeQuestionAnswers: true }),
+    })
       .catch(error => {
         if (error?._tag === "SeszatMessageNotFoundError") return {};
         throw error;
@@ -1828,10 +2031,17 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
         fail(409, "This run ended. Your draft is still here.");
       }
     }
-    checkTarget();
     const preview = feedback(v, input.point);
     if (typeof text !== "string" || !(text.trim() || quote || reply || source || files.length)) fail(400, "Write a message first.");
     const spaceId = currentSpace(v);
+    const special = prepared?.method !== "retryMessage" && !steering && !queue && !freshContext && !files.length && !quote && !reply && !source && !preview && !asking && reactions.has(text.trim());
+    const last = special && v.live.messages.findLast(row => row.canReact);
+    const message = canWait(v) && !asking && !prepared && !last && { text, quote, reply, source, point: input.point, preview, freshContext,
+      excludePersonalGuidance: input.excludePersonalGuidance === true,
+      files: files.map(entry => entry.ref ? { ...entry, ref: visibleFile(v, entry.ref).ref } : entry) };
+    if (special && view.offline) fail(503, (v.contactOnly ? "Tet" : view.host) + " is offline. Your draft is still here.");
+    if (message && (view.offline || paused(v))) return keepWaiting(v, message);
+    checkTarget();
     const contact = v.mode === "tet";
     if (v.contactOnly && view.offline) fail(503, "Tet is offline. Your draft is still here.");
     const host = v.contactOnly ? null : online(hosts, v.environmentId);
@@ -1850,8 +2060,6 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
     const signal = AbortSignal.any([v.cancel.signal, controller.signal, ...(cancel ? [cancel] : []),
       ...((asking || contact) ? [access.signal] : [])]);
     const retry = prepared?.method === "retryMessage";
-    const special = !retry && !steering && !queue && !freshContext && !files.length && !quote && !reply && !source && !preview && !asking && reactions.has(text.trim());
-    const last = special && v.live.messages.findLast(row => row.canReact);
     if (last) {
       await react(v, last, text.trim());
       return native?.("ack", { id: v.id, clearDraft: true });
@@ -1864,14 +2072,27 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
       ensure(v);
       signal.throwIfAborted();
       checkTarget();
-      if (spaceId !== currentSpace(v) || (v.contactOnly ? home !== currentHome : host !== online(hosts, v.environmentId))) {
-        fail(409, "The thread changed. Review your message.");
+      const reconnected = v.contactOnly ? home !== currentHome : host !== online(hosts, v.environmentId);
+      if (spaceId !== currentSpace(v) || reconnected) {
+        fail(message && spaceId === currentSpace(v) ? 503 : 409, "The thread changed. Review your message.");
       }
     };
     let posted = false, checkpointed = false;
+    // A dead connection can look alive for a while. After this long the message goes on by itself, under the same IDs.
+    // Files keep their upload.
+    const { promise: stalled, reject } = Promise.withResolvers();
+    stalled.catch(() => {});
+    const timer = message && !files.length ? setTimeout(() => reject(Object.assign(new Error("No answer yet."), { status: 504 })), patience) : undefined;
+    const answer = request => Promise.race([request, stalled]);
     // Once the message left, an error alone does not say whether it arrived. Only a refusal does, or the host.
     async function settle(error) {
-      if (!posted || !native || retry || error.name === "AbortError") throw error;
+      if (!posted || retry || error.name === "AbortError") throw error;
+      // The web page recovers lost replies itself. Only the host can distinguish an engine refusal from a transport error.
+      if (!native && (prepared?.kind !== "thread" || !error._tag || !refuses(error))) throw error;
+      if (message && !refuses(error)) {
+        pending.unconfirmed = true;
+        throw error;
+      }
       if (error.status >= 400 && error.status < 500 && error.status !== 410) {
         posted = false;
         throw error;
@@ -1880,6 +2101,7 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
       if (found) return found;
       if (found === null && error._tag && !isRpcClientError(error) && !isSeszatConnectionError(error)) {
         posted = pending.unconfirmed = false;
+        if (!native) fail(409, "The computer refused the message.");
         throw new Error("Refused");
       }
       pending.unconfirmed = true;
@@ -1894,7 +2116,7 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
     }
     try {
       if (native && !pending.ref && (direct(v) || catalog?.postCheckpoints)) {
-        Object.assign(pending, await reserveSend(v, asking ? "askMemory" : "send", undefined, { commandId: pending.commandId }));
+        Object.assign(pending, await answer(reserveSend(v, asking ? "askMemory" : "send", undefined, { commandId: pending.commandId })));
       } else if (!contact && !archive && !pending.ref) {
         Object.assign(pending, await reserveThread(v, spaceId, signal));
       }
@@ -1916,19 +2138,17 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
       let ref;
       if (contact || archive) {
         posted = true;
-        const result = await library(contact ? "sendTet" : "continueArchive", spaceId, {
+        const result = await answer(library(contact ? "sendTet" : "continueArchive", spaceId, {
           text, quote, reply, source, preview, modelSelection, targetRunId, queue, files: attachments, origin: v.originRef,
           commandId: pending.commandId, askMemory: asking,
-        }, signal).catch(async error => ({ ref: await settle(error) }));
+        }, signal)).catch(async error => ({ ref: await settle(error) }));
         ref = result.ref;
       } else {
         ref = pending.ref;
         const context = [];
         const history = prepared?.archive ? v.preparedArchive : pairedArchive(v) && v.prefix.context;
         if (pending.create && history) context.push(["archive", "Historical reference only", history]);
-        if (reply) context.push(["selection", "Reply", reply]);
-        if (quote || source) context.push(["selection", "Shared selection", { text: quote || "", ...(source && { source }) }]);
-        if (preview) context.push(["selection", "Preview feedback", preview]);
+        context.push(...selections({ reply, quote, source, preview }));
         if (asking || attachments.length) {
           await checkReplyModel(host, { threadId: v.ref?.threadId, projectId: view.projectId, modelSelection, runtimeMode, signal });
           check();
@@ -1938,18 +2158,13 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
           context.push(["memory", "Answer and sources", result]);
         }
         check();
-        const message = contextMessage(text, context);
-        const space = knownSpaces.get(spaceId);
-        if (input.excludePersonalGuidance === true ||
-            (spaceId !== "personal" && (!space || space.archived || space.seesOthers === false))) {
-          message.context = { version: 1, records: [], ...message.context, excludePersonalGuidance: true };
-        }
-        message.attachments = await outgoing(attachments, host, signal);
+        const body = compose(text, context, spaceId, input.excludePersonalGuidance === true);
+        body.attachments = await outgoing(attachments, host, signal);
         check();
         try {
-          await send(host, ref, message, { ...pending, title: v.prefix?.title, projectId: v.projectId ?? null, modelSelection, routedComplexity, runtimeMode, freshContext,
-            delivery: steering ? "steer" : queue ? "queue" : "auto", targetRunId, signal,
-            posting: () => { posted = true; } });
+          await answer(send(host, ref, body, { ...pending, title: v.prefix?.title ?? (prepared?.archive ? v.preparedTitle : undefined), projectId: v.projectId ?? null, modelSelection, routedComplexity, runtimeMode, freshContext, fromApp: true,
+            delivery: steering ? "steer" : queue ? "queue" : "auto", targetRunId, signal, projection: pending.create ? undefined : liveThread(ref),
+            posting() { signal.throwIfAborted(); posted = true; } }));
         } catch (error) {
           if (error?.threadIdTaken) fail(409, "This conversation already continues in another window.");
           if (routedComplexity) loadRoutingPreview(v, host, true);
@@ -1969,6 +2184,12 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
       subscribe(v);
       scheduleRefresh();
     } catch (error) {
+      // The message is written, so a lost connection only delays it. Under its own IDs it can't arrive twice.
+      if (message && active(v) && error.name !== "AbortError" && (posted ? pending.unconfirmed : !refuses(error))) {
+        // An attempt that has not left yet must not leave beside the waiting one.
+        if (!posted) controller.abort();
+        return await keepWaiting(v, message, { id: pending.commandId, messageId: pending.messageId, tried: posted });
+      }
       if (posted || retry || error.name === "AbortError") throw error;
       // This message never left, but the one before it may still arrive.
       if (previous?.unconfirmed && previous !== pending) {
@@ -1979,6 +2200,7 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
       if (error.status && (native || error.status < 500)) throw error;
       fail(409, error.status ? error.message : "The message wasn’t sent. Send it again.");
     } finally {
+      clearTimeout(timer);
       v.outbox.sending = false;
       v.pendingRun = null;
       if (active(v)) {
@@ -1988,11 +2210,193 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
     }
   }
 
+  const selections = ({ reply, quote, source, preview }) => [
+    ...(reply ? [["selection", "Reply", reply]] : []),
+    ...(quote || source ? [["selection", "Shared selection", { text: quote || "", ...(source && { source }) }]] : []),
+    ...(preview ? [["selection", "Preview feedback", preview]] : []),
+  ];
+  function compose(text, context, spaceId, excludePersonalGuidance) {
+    const message = contextMessage(text, context);
+    if (excludePersonalGuidance || !guided(spaceId)) {
+      message.context = { version: 1, records: [], ...message.context, excludePersonalGuidance: true };
+    }
+    return message;
+  }
+
+  // Messages to an existing conversation that its computer has not confirmed yet, oldest first. They need no open view.
+  // Each one keeps its command ID, which the engine and Tet accept once.
+  const waiting = new Map();
+  const leaving = new Map(), announced = new Set();
+  const conversation = ({ mode, environmentId, threadId }) => JSON.stringify([mode, environmentId, mode === "tet" ? null : threadId]);
+  const shownConversation = v => conversation({ mode: v.mode, environmentId: v.environmentId, threadId: v.ref?.threadId });
+  // Whose conversation it was. Another person's grant for the same computer never sees or sends the message.
+  const addressee = ({ mode, environmentId }) => hash(mode === "tet" ? [catalog?.owner, catalog?.homeEnvironmentId] :
+    [environmentId, hosts.get(environmentId)?.person?.subject]);
+  const waitingIn = key => [...waiting.values()].filter(entry => conversation(entry) === key && entry.addressee === addressee(entry));
+  // The channels outlive a lost connection for a while, and requests simply wait in them.
+  const paused = v => !!(v.contactOnly ? homeConfig : hosts.get(v.environmentId))?.interrupted?.();
+  function canWait(v) {
+    return !!saved && !v.originRef && !readOnly(v) &&
+      (v.mode === "tet" ? !!catalog : hasThread(v) && !!v.live.modelSelection && !v.live.error);
+  }
+  function waitingFor(v) {
+    const rows = saved && waitingIn(shownConversation(v)).map(({ id, text, quote, reply, files, tried, stopped, error }) =>
+      ({ id, text, quote, reply, files: files.map(({ name }) => ({ name })), tried, stopped, error }));
+    return rows?.length ? rows : undefined;
+  }
+  function showWaiting(entry) {
+    for (const v of views.values()) if (shownConversation(v) === conversation(entry)) push(v);
+  }
+  async function keepWaiting(v, message, sent) {
+    if (message.files.reduce((sum, file) => sum + (file.base64?.length ?? 0), 0) > waitingFiles)
+      fail(413, "These files are too large to wait for a connection. Your draft is still here.");
+    const entry = { id: randomUUID(), messageId: randomUUID(), ...sent, ...message, at: Date.now(), mode: v.mode, environmentId: v.environmentId,
+      threadId: v.ref?.threadId, spaceId: currentSpace(v), addressee: addressee(v), choice: v.choice,
+      operator: v.mode === "tet" ? homeConfig?.operator : hosts.get(v.environmentId)?.browserOperator, latestRunId: v.live.latestRun?.id };
+    v.outbox.sending = true;
+    try {
+      await saved.saveMessage(entry);
+      waiting.set(entry.id, entry);
+      v.outbox.pending = null;
+      await native("ack", { id: v.id, clearDraft: true });
+    } finally {
+      v.outbox.sending = false;
+      if (active(v)) emit("finished", { id: v.id });
+      showWaiting(entry);
+      void leave(conversation(entry));
+    }
+  }
+  function dropWaiting(entry) {
+    if (!waiting.delete(entry.id)) return;
+    void saved.forgetMessage(entry);
+    showWaiting(entry);
+  }
+  function dropMessages(matches) {
+    for (const entry of [...waiting.values()].filter(matches)) {
+      const going = leaving.get(conversation(entry));
+      if (going?.entry === entry) going.stop.abort();
+      dropWaiting(entry);
+    }
+  }
+  // `routes` are all the grants this computer has left. A message outlives a locked Fleet, but not its grant.
+  // `kept` are computers of a Connect server that the browser left and can return to.
+  function endAccess(routes, kept = []) {
+    dropMessages(({ mode, operator }) => operator && !kept.includes(operator) && !routes.some(route => route.side === "device" && route.host === operator &&
+      route.service === (mode === "tet" ? "tet" : "host")));
+  }
+  const forgetMessages = environmentId => dropMessages(entry => entry.environmentId === environmentId);
+  function leaveAll(matches) {
+    for (const key of new Set([...waiting.values()].filter(matches).map(conversation))) {
+      clearTimeout(leaving.get(key)?.timer);
+      if (!leaving.get(key)?.entry) leaving.delete(key);
+      void leave(key);
+    }
+  }
+  async function leave(key) {
+    const previous = leaving.get(key);
+    if (previous?.entry) return void Object.assign(previous, { again: true, failures: 0, strange: 0 });
+    const going = { failures: previous?.failures ?? 0, strange: previous?.strange ?? 0 };
+    leaving.set(key, going);
+    let lost = false;
+    for (let entry; !lost && (entry = waitingIn(key)[0]) && !entry.stopped;) {
+      const tet = entry.mode === "tet", host = hosts.get(entry.environmentId);
+      if (tet ? !home || homeOffline || homeConfig.interrupted?.() : !(host?.ready && !host.interrupted?.()) && !host?.parked) break;
+      Object.assign(going, { entry, stop: new AbortController(), again: false, posted: false });
+      const signal = AbortSignal.any([going.stop.signal, access.signal]);
+      function posting() {
+        signal.throwIfAborted();
+        going.posted = true;
+        if (entry.tried) return;
+        entry.tried = true;
+        void saved.saveMessage(entry).catch(() => {});
+      }
+      try {
+        if (tet) await sendToTet(entry, posting, signal);
+        else await useHost(host, () => sendToThread(entry, posting, signal));
+        dropWaiting(entry);
+        if (tet) scheduleRefresh();
+      } catch (error) {
+        if (!waiting.has(entry.id) || entry.stopped) continue;
+        going.failures++;
+        // Losing access meanwhile says nothing about the message. A slow connection fails in ways that are known, and
+        // a reconnection starts counting anew, so this many other failures have another reason.
+        if (!signal.aborted && (refuses(error) || (!isLate(error) && ++going.strange > 5))) {
+          Object.assign(entry, { stopped: true, error: error.status && !error._tag ? error.message : "The message wasn’t sent. Send it again." });
+          void saved.saveMessage(entry).catch(() => {});
+          showWaiting(entry);
+        } else lost = !going.again;
+      }
+    }
+    going.entry = undefined;
+    // Its tab may be closed, also since before a restart. Once in each run is enough.
+    const [first] = waitingIn(key);
+    if (first?.error && !announced.has(first.id)) {
+      announced.add(first.id);
+      emit("unsent", { mode: first.mode, environmentId: first.environmentId, threadId: first.threadId });
+    }
+    if (!lost) return leaving.delete(key);
+    // Reconnecting starts the next attempt at once. This one is for a connection that stays up and still fails.
+    going.timer = setTimeout(() => void leave(key), Math.min(30_000, 1000 * 2 ** going.failures)).unref();
+  }
+  async function waitingUploads({ files, spaceId }) {
+    const uploads = [];
+    for (const entry of files) uploads.push(entry.ref ? await file({ ref: entry.ref, spaceId }) :
+      await pickedFile(entry).catch(error => fail(error.status ?? 409, error.status ? error.message : "This attachment is unavailable.")));
+    return uploads;
+  }
+  async function sendToTet(entry, posting, signal) {
+    const { id, spaceId, text, quote, reply, source, preview } = entry;
+    const files = await waitingUploads(entry);
+    posting();
+    await library("sendTet", spaceId, { text, quote, reply, source, preview, files, commandId: id }, signal);
+  }
+  // An open conversation follows its thread, so it needs no other look before a message leaves.
+  function liveThread(ref) {
+    const v = [...views.values()].find(v => hasThread(v) && same(v.ref, ref) && v.stream && !v.live.reconnecting && !paused(v));
+    return v?.stream.projection?.();
+  }
+  async function sendToThread(entry, posting, signal) {
+    const { environmentId, threadId, spaceId, choice } = entry;
+    const host = online(hosts, environmentId);
+    if (await host.catalogSynced !== true) fail(503, host.name + " is offline.");
+    const row = host.threads.get(threadId);
+    if (!row) return;
+    if (row.readOnly) fail(409, "This thread is read-only.");
+    const projection = liveThread(entry) ?? (await host.client.threads.getSnapshot(threadId, { bounded: true })).projection;
+    signal.throwIfAborted();
+    const { thread, runs, messages } = projection;
+    if (messages.some(message => message.id === entry.messageId)) return;
+    // Rewound past what the person was answering.
+    if (runs.some(run => run.id === entry.latestRunId && run.status === "rolled_back")) fail(409, "This conversation changed.");
+    const chosen = choice && picker(host, { spaceId, live: { projectId: thread.projectId, modelSelection: thread.modelSelection,
+      workspace: { runtimeMode: thread.runtimeMode } } }, false, choice);
+    if (chosen && !chosen.view.currentModel?.available) fail(409, "Choose an available model before sending.");
+    const body = compose(entry.text, selections(entry), spaceId, entry.excludePersonalGuidance);
+    body.attachments = await outgoing(await waitingUploads(entry), host, signal);
+    await send(host, liveRef(environmentId, threadId), body, { commandId: entry.id, messageId: entry.messageId,
+      modelSelection: chosen?.selection, freshContext: entry.freshContext, fromApp: true, signal, posting, projection });
+  }
+  // The browser puts the message back into the draft, and only then is it dropped here.
+  async function takeWaiting(v, id) {
+    const entry = waiting.get(id), key = shownConversation(v);
+    if (!entry || conversation(entry) !== key) fail(409, "This message is no longer queued.");
+    const going = leaving.get(key);
+    if (going?.entry === entry && going.posted) fail(409, "This message is being sent.");
+    entry.stopped = true;
+    if (going?.entry === entry) going.stop.abort();
+    await saved.saveMessage(entry);
+    const { text, quote, reply, source, point, files, tried } = entry;
+    return { text, quote, reply, source, point, files, tried };
+  }
+  function restoreMessages(entries) {
+    for (const entry of entries) waiting.set(entry.id, entry);
+  }
+
   // A split portal uses a temporary home view because the worker has no Tet catalog.
   async function addHelper(space, ref, { matterId, commandId }, signal) {
     const helper = catalog?.assignments.find(a => a.spaceId === space && same(a.ref, ref))?.helper;
     if (homeOffline || !catalog?.contact || !matterId || helper?.matterId !== matterId ||
-        !catalog.spaces.some(s => s.id === space && !s.archived)) fail(409, "This matter changed.");
+        !catalog.spaces.some(s => s.id === space)) fail(409, "This matter changed.");
     const result = await library("writeMatter", space, { targetThreadId: catalog.contact.threadId,
       id: matterId, spaceId: space, commandId, addToChats: true }, signal);
     await refresh();
@@ -2010,7 +2414,7 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
       ensure(v);
       if (!threadId || v.ref?.threadId !== threadId || currentSpace(v) !== space || readOnly(v) ||
           (v.contactOnly ? !catalog?.tetQuestions || v.contactOffline || homeOffline :
-            host !== online(hosts, v.environmentId) || host.generation !== generation || !host.threads.has(threadId)))
+            host !== online(hosts, v.environmentId) || host.generation !== generation || !threadOf(host, threadId)))
         fail(409, "This conversation changed.");
     }
     function pending() {
@@ -2053,7 +2457,7 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
         if (!params.environmentId) fail(400, "Invalid destination.");
         const action = checkMove(v, host, !!requestId);
         let reservation = !homeConfig && !native && params.handoff && params.reservation;
-        if (homeConfig && space !== "personal") {
+        if (homeConfig && reservesMove(v)) {
           reservation = await library("reserve", space, { environmentId: params.environmentId, handoffFrom: v.ref }, signal);
         }
         if (reservation && (!action.reservation || !/^[a-f0-9]{32}$/.test(reservation.handoffId) ||
@@ -2286,7 +2690,9 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
       const { tabId, hostId, deviceId } = tab;
       return tab.kind === "preview"
         ? host.client.rpc(WS_METHODS.previewClose, { threadId: tab.sessionThreadId ?? threadId, tabId, source: "tab-button" }, AbortSignal.any(signals))
-        : host.client.rpc(WS_METHODS.deviceClose, { threadId: tab.sessionThreadId ?? threadId, hostId, deviceId }, AbortSignal.any(signals));
+        // Without a shutdown a Simlock lease goes on, and its device is no longer listed anywhere here.
+        : host.client.rpc(WS_METHODS.deviceClose, { threadId: tab.sessionThreadId ?? threadId, hostId, deviceId,
+          ...(tab.serveSim && { shutdown: true }) }, AbortSignal.any(signals));
     }
     stopViewer(v);
     const stop = new AbortController();
@@ -2367,21 +2773,22 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
         await transfer.write(bytes);
         return metadata;
       }
-      if (method === "resolveTask") return library(method, v.spaceId, { uid: params.uid }, v.cancel.signal);
+      if (method === "resolveTask") return library(method, v.spaceId, { uid: params.uid, paused: params.paused }, v.cancel.signal);
       if (method === "spaceStorageBindings") return library(method, v.spaceId, {}, v.cancel.signal);
       if (method === "spaceStorageStatus" || method === "recreateSpaceFolder") return storageCall(v, method, {});
       if (method === "taskBoard") return library(method, v.spaceId, {}, v.cancel.signal);
-      if (method === "changeTasks") return library(method, v.spaceId, { changes: params.changes }, v.cancel.signal);
-      if (method === "caretaker") return library(method, v.spaceId, { mode: params.mode, language: params.language }, v.cancel.signal);
+      // What the person just did shows without waiting for word from the home.
+      if (method === "changeTasks") return library(method, v.spaceId, { changes: params.changes }, v.cancel.signal).finally(scheduleRefresh);
+      if (method === "caretaker") return library(method, v.spaceId, { mode: params.mode, threads: params.threads, reviews: params.reviews }, v.cancel.signal);
       if (method === "answerTask") {
-        const { project, ref, action, text } = params;
-        return library(method, v.spaceId, { project, ref, action, text }, v.cancel.signal);
+        const { project, ref, action, text, asked } = params;
+        return library(method, v.spaceId, { project, ref, action, text, asked }, v.cancel.signal).finally(scheduleRefresh);
       }
       if (["spaceTasks", "spaceDocuments"].includes(method) && !space.kataProject) return library(method, v.spaceId, {}, v.cancel.signal);
       // The page of a Space opens the tasks of its projects in place.
       const project = params.project === undefined ? space :
         catalog.spaces.find(s => s.id === params.project && s.parentId === v.spaceId);
-      if (!["projectTasks", "projectDocuments", "resolveTaskProposal"].includes(method) || !project?.kataProject || project.archived)
+      if (!["projectTasks", "projectDocuments", "resolveTaskProposal"].includes(method) || !project?.kataProject)
         fail(403, "Project unavailable.");
       if (method === "resolveTaskProposal")
         return library(method, project.id, { id: params.id, action: params.action }, v.cancel.signal);
@@ -2476,7 +2883,7 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
         if (threadRead(v) !== read) fail(403, "File access changed.");
         return value;
       }
-      case "inspectThread": case "changePermissions": {
+      case "inspectThread": case "changePermissions": case "prepareLocation": case "retryLocation": {
         const { threadId, mode } = params;
         const host = online(hosts, v.environmentId);
         const { generation } = host;
@@ -2497,6 +2904,23 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
           const panel = await inspect(host, projection, writable(), accessSignal);
           current();
           return panel;
+        }
+        if (method === "prepareLocation" || method === "retryLocation") {
+          if (!writable() || !sessionGrantsScope(await host.client.getSessionState(), AuthOrchestrationOperateScope))
+            fail(403, "Workspace preparation unavailable.");
+          current();
+          if (method === "prepareLocation") {
+            const sourceLocationId = typeof params.sourceLocationId === "string" ? params.sourceLocationId.trim() : "";
+            if (!sourceLocationId) fail(400, "Select a location to prepare.");
+            return host.client.locations.change({
+              commandId: `location:prepare:${randomUUID()}`,
+              threadId,
+              change: { type: "prepare", sourceLocationId },
+            });
+          }
+          const commandId = typeof params.commandId === "string" ? params.commandId.trim() : "";
+          if (!commandId) fail(400, "Select a location operation to retry.");
+          return host.client.locations.retry(threadId, commandId);
         }
         if (!writable() || !(await allowedModes(host, projection.thread, accessSignal)).includes(mode) ||
             current().thread.runtimeMode !== params.previous || !writable() ||
@@ -2540,16 +2964,17 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
       case "searchSettings":
         if (v.mode !== "tet" || readOnly(v) || memoryRevision(v) === undefined) fail(403, "Use your own Tet conversation.");
         return action(method, { provider: params.provider, apiKey: params.apiKey });
-      case "resolveTask": return action(method, { uid: params.uid });
+      case "resolveTask": return action(method, { uid: params.uid, paused: params.paused });
       case "spaceStorageBindings": return action(method, {});
       case "spaceStorageStatus": return storageCall(v, method, {});
       case "recreateSpaceFolder":
         if (v.mode !== "spaces") fail(403, "Open Spaces to recreate the folder.");
         return storageCall(v, method, { spaceId: params.spaceId });
       case "spaceFilesList": case "spaceFilesStat": case "spaceFilesRead": case "spaceFilesReadStream":
-      case "spaceFilesUndoList": case "spaceFilesUndoRead":
+      case "spaceFilesUndoList": case "spaceFilesUndoRead": case "spaceFilesDeletionStatus": case "spaceFilesDeletedTexts":
         return callSpaceFiles(v, method, params, signal);
       case "spaceFilesWrite": case "spaceFilesMkdir": case "spaceFilesMove": case "spaceFilesRemove":
+      case "spaceFilesTrash": case "spaceFilesDeletePreview": case "spaceFilesDeletePermanently":
       case "spaceFilesUploadStart": case "spaceFilesUploadStatus": case "spaceFilesUploadChunk":
       case "spaceFilesUploadBuffer": case "spaceFilesUploadCommit": case "spaceFilesUploadAbort":
       case "spaceFilesUndoRestore":
@@ -2802,6 +3227,12 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
         } finally { v.fork = null; }
       }
       case "sendOutcome": return sendOutcome(v, params);
+      case "takeWaiting": return takeWaiting(v, params.id);
+      case "dropWaiting": {
+        const entry = waiting.get(params.id);
+        if (entry?.stopped && conversation(entry) === shownConversation(v)) dropWaiting(entry);
+        return void leave(shownConversation(v));
+      }
       case "send": case "askMemory": return deliver(v, params, method === "askMemory", transfer?.signal, prepared);
       case "focusMessage": {
         const { messageId } = params;
@@ -2869,20 +3300,26 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
         const host = online(hosts, v.environmentId);
         const ready = () => ownsConversation(v, host) && !v.live.running && !v.outbox.pending &&
           !v.outbox.sending && !v.prepared && v.live.latestRun?.id === latestRunId;
-        if (!ready() || !runId || typeof restoreFiles !== "boolean") fail(409, "This conversation changed.");
+        if (!ready() || !runId || typeof restoreFiles !== "boolean") return { changed: true };
         const threadId = v.ref.threadId;
         const api = thread();
         const projection = await api.get(threadId);
         ensure(v);
-        const target = rewindTargets(projection, host.person?.subject).get(messageId);
+        const target = rewindTargets(projection, viewer(host)).get(messageId);
         if (!ready() || target?.runId !== runId || target.latestRunId !== latestRunId ||
             target.checkpointId !== checkpointId || (restoreFiles && !target.files))
-          fail(409, "This conversation changed.");
+          return { changed: true };
         const commandId = randomUUID();
         v.outbox.sending = true;
         try {
-          await api.dispatch({ type: "checkpoint.rollback", commandId, threadId, scopeId: target.scopeId,
-            checkpointId, restoreFiles });
+          try {
+            await api.dispatch({ type: "checkpoint.rollback", commandId, threadId, scopeId: target.scopeId,
+              checkpointId, restoreFiles, expectedLatestRunId: latestRunId });
+          } catch (reason) {
+            if (reason?.message?.includes("The thread received another run before rollback."))
+              return { changed: true };
+            throw reason;
+          }
           // Dispatch acknowledges scheduling only. Wait for the provider's result on our live stream.
           for (let i = 0; i < 150; i++) {
             const current = v.stream?.projection();
@@ -2942,12 +3379,25 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
         }
         return;
       }
-      case "editQueued": case "cancelQueued": {
+      // Seszat has no way to start one held message and keep holding the others.
+      case "resumeQueue":
+        if (!hasThread(v) || readOnly(v) || v.live.archived || !v.live.messages.some(row => row.held))
+          fail(409, "This message is no longer queued.");
+        await thread().resumeQueue(v.ref.threadId);
+        return;
+      case "editQueued": case "promoteQueued": case "cancelQueued": {
         const { targetRunId, messageId } = params;
         const message = v.live.messages.find(row => row.id === messageId);
         if (!v.ref || readOnly(v) || v.live.archived || !targetRunId ||
             message?.queuedRunId !== targetRunId || !same(message.ref, v.ref))
           fail(409, "This message is no longer queued.");
+        if (method === "promoteQueued") {
+          if (!hasThread(v) || !message.promoteToRunId || params.activeRunId !== message.promoteToRunId)
+            fail(409, "This message cannot be sent now.");
+          await thread().dispatch({ type: "queued-message.promote-to-steer", commandId: randomUUID(),
+            threadId: v.ref.threadId, queuedRunId: targetRunId, targetRunId: message.promoteToRunId });
+          return;
+        }
         if (method === "editQueued") {
           const { text } = params;
           const original = v.stream?.projection()?.messages.find(row => row.id === messageId && row.threadId === v.ref.threadId);
@@ -3026,7 +3476,7 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
           if (!hasThread(v)) fail(403, "Access to this computer is unavailable.");
           return { ref: visibleFile(v, ref).ref, spaceId: space };
         }
-        const move = direct(v) && v.stream?.projection()?.thread.handoff;
+        const move = hasThread(v) && v.stream?.projection()?.thread.handoff;
         if (move?.state === "departed" && same(ref, move) && !ref.fileId && !ref.messageId) return resolve(ref, space);
         if (catalog) return action("reference", { ref });
         if (!readable(ref)) fail(403, "Access to this computer is unavailable.");
@@ -3070,25 +3520,32 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
         result = await library(method, event?.spaceId ?? space, params, signal);
         break;
       }
-      case "changeReminder": case "steerWork": case "stopWork": case "watch": case "pause": case "resume": case "cancel":
-      case "helper": case "createSpace": case "editSpace": case "deleteSpace":
+      case "changeReminder":
+        result = await library(method, params.spaceId ?? space, params, signal);
+        break;
+      case "steerWork": case "stopWork": case "watch": case "pause": case "resume": case "cancel":
+      case "helper": case "createSpace": case "editSpace": case "spaceDeletePreview": case "deleteSpace":
         result = await action(method, params);
         break;
       case "previewMove": case "move": case "moveSaved": {
         const saved = method === "moveSaved" || (method === "previewMove" && params.id !== undefined);
         const ref = v.originRef ?? v.ref;
         if (!saved && (!ref || v.parentThreadId || v.outbox.sending)) fail(409, "This thread is not ready to move.");
-        const to = params.spaceId;
-        const target = saved ? { id: params.id } : { ref };
-        result = await action(method, { ...target, to, preview: v.movePreview });
-        if (method === "previewMove") { v.movePreview = result.preview; return result; }
+        const { spaceId: to, preview } = params;
+        // Files also lists items of other Spaces. Each one moves, and takes back its save, in the Space that holds it.
+        result = saved ? await library(method, params.from ?? space, { id: params.id, to, preview }, signal) :
+          await action(method, { ref, to, preview });
+        if (method === "previewMove") return result;
         if (saved) break;
         v.spaceId = to;
         if (v.ref) placement.set(threadKey(v.ref), to);
         await native?.("placement", { id: v.id, spaceId: to });
         break;
       }
-      case "saveFile": case "saveNote": case "undoSave":
+      case "undoSave":
+        result = await library(method, params.from ?? space, { id: params.id, revisionId: params.revisionId }, signal);
+        break;
+      case "saveFile": case "saveNote":
         result = await action(method, params);
         break;
       default: fail(400, "Unknown view request.");
@@ -3100,11 +3557,12 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
   }
   function dispose() {
     clearTimeout(metadataTimer);
+    for (const { timer, stop } of leaving.values()) { clearTimeout(timer); stop?.abort(); }
     for (const key of [...warmed.keys()]) dropWarm(key);
     for (const id of views.keys()) close(id);
     for (const id of browserViews.keys()) close(id);
     for (const id of editors.keys()) setGuidance(id, null);
-    home?.close();
+    disconnectHome();
   }
-  return { routingSettings, setHome, setBrowserHost, browserAdmin, setStorageHost, suspendStorageHost, setStandalone, suspendHome, refresh, setGuidance, changed, warm, open, close, update, call, file, resolve, resolveConversation, searchConversations, similarThreads, stopListedThread, peekThreads, resolveIntegrationAction, dispose };
+  return { routingSettings, setHome, restoreHome, homeInterrupted, restoreMessages, endAccess, forgetMessages, forgetRestored, setBrowserHost, browserAdmin, setStorageHost, suspendStorageHost, setStandalone, suspendHome, refresh, setGuidance, changed, warm, open, close, update, call, file, resolve, resolveConversation, searchConversations, similarThreads, stopListedThread, peekThreads, resolveIntegrationAction, dispose };
 }

@@ -6,7 +6,8 @@ import { ArrowDown, ArrowLeft, ChevronDown, Ellipsis, Eye, Folder, Layers, Messa
 import { makeWorkspaceFileDropHandlers } from "../t3/workspaceFileDrop";
 import { useTimelineFollow } from "../t3/useTimelineFollow";
 import { flash, hostError, report, request, run, sendLater, t } from "./ui.js";
-import { chooseSpace, currentSpace, notifications, onlySpaces } from "./spaces.js";
+import { currentSpace, notifications, onlySpaces } from "./spaces.js";
+import { spaceLabel } from "./integration.js";
 import { withGuidance } from "./guidance-data.js";
 import { BackgroundCommands } from "./background-commands.jsx";
 import { GuidanceRequests } from "./guidance-cards.jsx";
@@ -67,8 +68,8 @@ function Header({ state, details, select, canDetail, preview, toggle, focus, pan
     state.running ? t("Working…", "Pracuję…") : t("Available", "Dostępny") : [source || host,
     details && state.readOnly && state.model,
     state.archived && t("Archived", "Archiwum")].filter(Boolean).join(" · ");
-  const space = !tet && (state.libraryAvailable || !!state.spaceMove) &&
-    onlySpaces(state.spaceMove?.spaces ?? state.spaces).filter(s => !s.archived).length > 1 && currentSpace(state);
+  const space = !tet && state.threadId && (state.libraryAvailable || !!state.spaceMove) &&
+    (currentSpace(state)?.archived || onlySpaces(state.spaceMove?.spaces ?? state.spaces).filter(s => !s.archived).length > 1) && currentSpace(state);
   const busy = state.running || state.requests.length > 0;
   const attention = state.threadTabs?.some(tab => tab.attention) &&
     <span className="tab-attention" aria-label={t("Waiting for you", "Czeka na Ciebie")} />;
@@ -108,10 +109,10 @@ function Header({ state, details, select, canDetail, preview, toggle, focus, pan
           </select>
         </label> : null}
         {(!chooseHost || lost) && <span className="truncate" title={subtitle} role={lost ? "status" : undefined}>{subtitle}</span>}
-        {!lost && space && <button title={space.name + (state.threadId ? t(" · Move to…", " · Przenieś do…") : t(" · Choose Space", " · Wybierz Space"))}
-          disabled={offline || !!state.parentThreadId || state.readOnly || (!!state.threadId && busy)}
-          onClick={e => run(e.currentTarget, () => chooseSpace(state))}>
-          <Layers /><span className="truncate">{space.name}</span>
+        {!lost && space && <button title={t("Open ", "Otwórz ") + spaceLabel(space, t)}
+          disabled={offline}
+          onClick={e => run(e.currentTarget, () => request("openSpace", { spaceId: space.id }))}>
+          <Layers /><span className="truncate">{spaceLabel(space, t)}</span>
         </button>}
         {!lost && !tet && details && !recordKind && (!web || state.threadId || state.projectId) && (!state.readOnly || state.projectId) &&
           <button className="thread-project" title={folder + t(" · Choose folder", " · Wybierz folder")} disabled={offline || busy || !!state.parentThreadId || state.readOnly}
@@ -173,7 +174,7 @@ function Status({ state, isDocument, focus, live }) {
     waiting: t("Waiting…", "Czekam…") }[activity] || activity || t("Working…", "Pracuję…");
   return <div className="status" role="status">
     {error && <p className="warning">{hostError(error)}</p>}
-    {lost ? !readOnly && <p className="warning">{sendLater}{state.localHost && <>{" "}
+    {lost ? !readOnly && (!state.canWait || state.localHost) && <p className="warning">{!state.canWait && sendLater}{state.localHost && <>{" "}
       <button className="accent" onClick={e => run(e.currentTarget, () => request("openLocalSettings"))}>{t("Check local AI", "Sprawdź lokalne AI")}</button></>}</p> :
       state.handoff ? <HandoffNotice state={state} /> :
       readOnly ? !error && !state.loading && <p className="muted">{state.providerNative ?
@@ -402,9 +403,9 @@ function Conversation({ ref, state }) {
   const working = helpers.filter(m => m.state === "working").length +
     (jobs ? state.jobs?.filter(job => job.running).length ?? 0 : 0);
   const updates = libraryAvailable && !!(remaining.length || (!tet && jobs));
-  const empty = !rows.length && !requests.length && !state.running && !updates && !offline && !state.error;
+  const empty = !rows.length && !requests.length && !state.running && !updates && (!offline || state.loading) && !state.error;
   const flags = { offline, readOnly, libraryAvailable, spaceId, feeds, isDocument,
-    tet, threadId: state.threadId, canFork: state.canFork, canRetry: state.canFork && !state.running && !state.limit };
+    tet, entrusted: tet ? state.entrusted : undefined, threadId: state.threadId, canFork: state.canFork, canRetry: state.canFork && !state.running && !state.limit };
   const signature = JSON.stringify(flags);
   const artifacts = useMemo(() => messages.flatMap(m => m.historical ? [] : m.files || [])
     .concat(state.matters?.flatMap(m => [
@@ -796,9 +797,8 @@ function Conversation({ ref, state }) {
 
 function ConversationView({ state, ref, page }) {
   const quiet = useGrace(!!state.loading);
-  const dropped = !!(state.away || state.reconnecting);
-  const brief = useGrace(dropped, 3000);
-  const lost = state.offline || (dropped && !brief);
+  const dropped = !!(state.offline || state.away || state.reconnecting);
+  const lost = !useGrace(dropped, 3000, state.nativeTabs) && dropped;
   if (quiet || lost) state = { ...state, quiet, lost };
   return state.nativeTabs === true && state.threadTab ?
     <NativeThreadTab state={state} ref={page} /> : <Conversation state={state} ref={ref} />;
@@ -830,7 +830,7 @@ export function conversation(main) {
       if (prepend) ref.current?.capture();
       if (!previous || prepend || state.focusId || state.requests.length || previous.requests.length ||
           (previous.messages.at(-1)?.streaming && !state.messages.at(-1)?.streaming) ||
-          ["threadId", "accessRevision", "readRevision", "readOnly", "loading", "offline", "away", "reconnecting", "running", "steerRunId", "error"]
+          ["threadId", "accessRevision", "readRevision", "readOnly", "loading", "offline", "away", "reconnecting", "waiting", "running", "steerRunId", "error"]
             .some(key => previous[key] !== state[key])) return flush();
       frame ??= requestAnimationFrame(render);
     },

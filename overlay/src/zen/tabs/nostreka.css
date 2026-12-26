@@ -858,6 +858,11 @@ nostreka-files {
     padding: 7px 12px; border-radius: 10px; background: light-dark(white, #33415f);
     box-shadow: 0 0 0 1px light-dark(#8ea5d42e, #a9c4ff24), 0 3px 10px -3px #0a1c4040;
   }
+  &:has(button) { max-width: 320px; pointer-events: auto; -moz-window-dragging: no-drag; }
+  & button {
+    margin-inline-start: 8px; padding: 0; border: 0; background: none;
+    color: light-dark(#245aea, #90b3ff); font: inherit; font-weight: 600; cursor: pointer;
+  }
 }
 :is(#nostreka-conversations, .nostreka-tabbar, #nostreka-remote-tabs) {
   font: 400 13.5px/18px NostrekaInter, system-ui;
@@ -877,6 +882,7 @@ nostreka-files {
   }
   & button[hidden] { display: none; }
   & :is(.spaces, .threads, .find):hover { background: color-mix(in srgb, currentColor 7%, transparent); color: inherit; }
+  & .spaces.active { background: color-mix(in srgb, currentColor 9%, transparent); }
   & button:not(.tet):is(:active, [aria-pressed=true], [aria-expanded=true]) {
     background: color-mix(in srgb, var(--blue) 22%, transparent);
   }
@@ -1383,8 +1389,6 @@ nostreka-files {
 #nostreka-recent .integration-buttons.choices button { width: auto; max-width: 100%; white-space: normal; }
 #nostreka-recent .integration-buttons button { padding: 8px 18px; background: var(--pale); }
 #nostreka-recent .integration-buttons button.primary { color: var(--blue); background: var(--tint); }
-#nostreka-recent .private-thread { display: flex; align-items: center; }
-#nostreka-recent .private-thread button + button { color: var(--blue); padding: 10px; }
 #nostreka-recent .sheet-query {
   color: var(--dim); background: var(--pale); padding: 0 11px; height: 41px;
   border: 1px solid var(--line); margin-right: 5px; border-radius: 11px;

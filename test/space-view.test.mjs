@@ -92,7 +92,7 @@ const thread = (threadId, more) => ({ environmentId: "pc", threadId, title: thre
 function openPages(answers = {}) {
   const page = fakePage();
   const { document, el } = page;
-  const asked = [], boxes = [];
+  const asked = [], boxes = [], places = [];
   const replies = { spaceTasks: () => ({ projects: [project("plan", "p"), project("shop", "s")], partial: false }),
     spaceDocuments: () => ({ documents: [{ spaceId: "shop", name: "prices.md" }, { spaceId: "home", name: "lease.md" }] }), peekThreads: () => [], ...answers };
   const view = runInNewContext(source("client/view/space-page.js").replace(/^import .*$/gm, "").replace(/^export /gm, "") +
@@ -104,10 +104,11 @@ function openPages(answers = {}) {
     storageView: () => ({ bar: el("div", "storage-bar"), refresh() {}, update() {}, dispose() {} }), spaceFiles: () => () => {},
     caretaker: () => ({ node: Object.assign(el("section"), { hidden: true }), on: false, load() {}, show() {}, place() {}, reset() {} }),
     currentSpace: state => state.spaces.find(s => s.id === state.spaceId),
+    tellPlace: (...place) => places.push(place),
     async details({ ref }, current) {
       await tick();
       if (!current()) return;
-      const box = Object.assign(el("dialog", "", ref), { close() { this.closed = true; this.dispatchEvent(new Event("close")); } });
+      const box = Object.assign(el("dialog", "", ref), { ariaLabel: ref, close() { this.closed = true; this.dispatchEvent(new Event("close")); } });
       boxes.push(box);
       return box;
     },
@@ -127,7 +128,7 @@ function openPages(answers = {}) {
       rows: () => main.querySelectorAll("[data-key]").map(node => node.textContent),
       close() { shown.dispose(); main.remove(); } };
   }
-  return { ...page, open, asked, boxes, forget: () => view.forgetSpacePages?.() };
+  return { ...page, open, asked, boxes, places, forget: () => view.forgetSpacePages?.() };
 }
 
 // Catches titles of a project that moved to another Space staying on this page, in its filter or in an open dialog.
@@ -149,16 +150,63 @@ test("a project that left the Space takes its tasks and documents along", async 
   await tick();
   await tick();
   page.find("button", "s1").click();
-  for (const gone of [spaces.map(s => s.id === "shop" ? { ...s, parentId: "other" } : s), spaces.map(s => s.id === "shop" ? { ...s, archived: true } : s)]) {
+  // An archived project leaves the lists. Only one that moved away also closes its open task.
+  for (const [gone, closed] of [[spaces.map(s => s.id === "shop" ? { ...s, archived: true } : s)], [spaces.map(s => s.id === "shop" ? { ...s, parentId: "other" } : s), true]]) {
     page.set({ spaces: gone });
     assert.deepEqual(page.rows().filter(row => /^(s\d|prices)/.test(row)), []);
     assert.deepEqual(select.children.map(node => node.value), ["", "plan"]);
     assert.equal(select.value, "");
     assert.ok(page.rows().some(row => row.startsWith("p1")));
+    assert.equal(pages.boxes[1].closed, closed);
   }
-  assert.equal(pages.boxes[1].closed, true);
   await tick();
   assert.equal(pages.boxes.length, 2, "a task that was still loading does not open");
+});
+
+// Catches an archived Space that hides its tasks or takes no new thread, and a decision in an archived project that does not open.
+test("an archived Space keeps its page working", async () => {
+  const filed = spaces.map(s => ["home", "plan", "shop"].includes(s.id) ? { ...s, archived: true } : s);
+  const started = [];
+  const pages = openPages({ startThread: params => { started.push(params); } }), page = pages.open({ spaces: filed });
+  await tick();
+  assert.match(page.main.textContent, /Archived\./);
+  assert.ok(page.rows().includes("s1shop") && page.rows().includes("prices.mdshop"));
+  page.input.value = "Update the estimate";
+  page.input.oninput();
+  page.input.onkeydown({ key: "Enter", preventDefault() {} });
+  await tick();
+  assert.deepEqual(JSON.parse(JSON.stringify(started)), [{ spaceId: "home", text: "Update the estimate" }]);
+  page.close();
+  // Only the project is archived. Its tasks leave the list, and what waits for the person stays.
+  const other = pages.open({ spaces: spaces.map(s => s.id === "shop" ? { ...s, archived: true } : s),
+    activity: { threads: [], decisions: [{ project: "shop", issue: "ab", title: "Choose", name: "shop", archived: true }] } });
+  await tick();
+  assert.ok(!other.rows().includes("s1shop"));
+  assert.match(other.main.textContent, /Archived\. A task in the project shop/);
+  other.find("button", "Choose").click();
+  await tick();
+  await tick();
+  assert.deepEqual([pages.boxes.map(box => box.ariaLabel), pages.boxes[0].closed], [["ab"], undefined]);
+});
+
+// Catches an address that does not say where the person is, and Back that leaves the Space instead of its files or a task.
+test("the page tells its path and goes back inside itself first", async () => {
+  const pages = openPages(), page = pages.open();
+  await tick();
+  const [name] = pages.places.at(-1)[0];
+  const at = () => JSON.parse(JSON.stringify(pages.places.at(-1)));
+  assert.deepEqual(at(), [[name], name, false]);
+  page.find("button", "All files").click();
+  assert.deepEqual(at(), [[name, "Files"], "Files · " + name, true]);
+  page.back();
+  assert.deepEqual(at(), [[name], name, false]);
+  page.find("button", "s1").click();
+  await tick();
+  await tick();
+  assert.deepEqual(at(), [[name, "s1"], "s1", true]);
+  page.back();
+  assert.equal(pages.boxes[0].closed, true);
+  assert.deepEqual(at(), [[name], name, false]);
 });
 
 // Catches the page starting over after a visit to a project, and one that shows remembered titles after access changed.
@@ -197,7 +245,7 @@ test("the field shows what happens to its text", async () => {
   const page = pages.open({ draft: { text: "Compare" } }), send = page.main.querySelector(".primary");
   const note = () => page.main.querySelector(".space-note").textContent;
   assert.equal(page.input.value, "Compare");
-  assert.equal(page.input.placeholder, "Start a thread in this Space");
+  assert.equal(page.input.placeholder, "Ask, decide or hand something over");
   page.input.value = "Compare offers";
   page.input.oninput();
   page.flushDraft();
@@ -226,6 +274,30 @@ test("the field shows what happens to its text", async () => {
   assert.deepEqual(field(), ["Compare offers", true, true, "Sending…"]);
   page.draft({ text: "" });
   assert.deepEqual(field(), ["", false, true, ""]);
+});
+
+// Catches the ready question replacing what the person typed, asked twice, or lost when no computer takes it.
+test("the question how things stand goes the way of a typed text", async () => {
+  const gate = Promise.withResolvers();
+  const pages = openPages({ startThread: () => gate.promise }), page = pages.open();
+  const ask = page.main.querySelector(".space-ask");
+  await tick();
+  assert.equal(ask.hidden, false);
+  page.input.value = "Compare offers";
+  page.input.oninput();
+  assert.equal(ask.hidden, true);
+  page.input.value = "";
+  page.input.oninput();
+  const sent = ask.click();
+  ask.click();
+  assert.deepEqual([page.input.value, ask.hidden], ["How do things stand in the Space Home?", true]);
+  gate.reject(new Error("Studio is offline."));
+  await sent;
+  assert.deepEqual([page.input.value, pages.failures], ["How do things stand in the Space Home?", ["Studio is offline."]]);
+  assert.deepEqual(pages.asked.filter(([method]) => method === "startThread").map(([, params]) => params.text), ["How do things stand in the Space Home?"]);
+  const quiet = pages.open({ spaces: spaces.filter(s => !s.parentId) });
+  await tick();
+  assert.equal(quiet.main.querySelector(".space-ask").hidden, true);
 });
 
 // Catches the focus lost after Undo, and an Undo that would reopen a thread somebody has closed again elsewhere.

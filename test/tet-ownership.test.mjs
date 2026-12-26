@@ -1,16 +1,44 @@
 // SPDX-License-Identifier: MPL-2.0
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { runInNewContext } from "node:vm";
 import { createAssistant } from "../build/seszat/tet/assistant.mjs";
 import { createCatalog } from "../build/seszat/tet/catalog.mjs";
 import { createLibrary } from "../build/seszat/tet/library.mjs";
-import { listThreads, sourceThread } from "../build/seszat/tet/lineage.mjs";
+import { listThreads, loadThreads, sourceThread } from "../build/seszat/tet/lineage.mjs";
+import { liveRef } from "../build/seszat/shared/seszat.mjs";
 import { createMemory } from "../build/seszat/tet/memory.mjs";
 import { createEmbeddings } from "../build/seszat/tet/embeddings.mjs";
 import { serveWork } from "../build/seszat/connect/work.mjs";
 import { agentThreads } from "../build/seszat/tet/threads.mjs";
 import { workHosts } from "../build/seszat/tet/work-hosts.mjs";
+
+// Catches a subagent that asks right after its start and gets Personal instead of the Space of its parent.
+test("a new subagent belongs to its parent's Space from its first question", async () => {
+  using db = new DatabaseSync(":memory:");
+  const rows = [{ id: "talk" }];
+  let lists = 0;
+  const readers = new Map([["pc", { environmentId: "pc", ready: true, config: {}, client: { threads: { async list() { lists++; return [...rows]; } } } }]]);
+  const lib = createLibrary(db, sourceThread.bind(null, readers));
+  const work = lib.createSpace({ name: "Work" });
+  await listThreads(readers.get("pc"));
+  lib.assign(liveRef("pc", "talk"), work.id);
+  const source = readFileSync(new URL("../tet/service.mjs", import.meta.url), "utf8");
+  const take = name => source.match(new RegExp(`^  (?:async )?function ${name}\\([\\s\\S]*?^  }`, "m"))[0];
+  const { agentSpace, meetThread } = runInNewContext(take("agentSpace") + take("meetThread") + "\n({ agentSpace, meetThread })", { lib, liveRef, loadThreads, readers });
+  const ask = async threadId => {
+    await meetThread({ environmentId: "pc", threadId });
+    return agentSpace("pc", threadId).id;
+  };
+  rows.push({ id: "helper", lineage: { relationshipToParent: "subagent", parentThreadId: "talk" } }, { id: "other" });
+  assert.equal(agentSpace("pc", "helper").id, "personal");
+  assert.equal(await ask("helper"), work.id);
+  assert.equal(await ask("other"), "personal");
+  assert.equal(await ask("talk"), work.id);
+  assert.equal(lists, 2);
+});
 
 // Operator visibility, explicit sharing and a stale Personal binding must not put another person's job into a prompt.
 test("Tet lists, quotes and searches only the current person's threads", async () => {
@@ -226,7 +254,7 @@ test("search_history applies the request Space and turn allowlist without genera
   const post = db.prepare("INSERT INTO tet_posts VALUES (?, 'tet', 'tet', ?, 1)");
   post.run(id, "work");
   post.run("personal", "private");
-  const agent = createAssistant(db, { home, hosts, lib, memory: createMemory({ lib, hosts, home }),
+  const agent = createAssistant(db, { home, hosts, lib, memory: createMemory({ db, contact: () => ref, lib, hosts, home }),
     config: {}, changed() {}, work: { list: () => [] }, conversation: { contact: () => ref } });
   agent.attach({ feeds: [], list: async () => [], updateWake: async () => new Date(Date.now() + 60_000).toISOString() });
   t.after(async () => { await agent.close(); db.close(); });
@@ -459,11 +487,15 @@ function pairedWorkHost(t, readers, db, { sent = [], snapshots = [] } = {}) {
     ["hidden", "member", "Wiertarka jako dowód", "Pozew"], ["theirs", undefined, "Moja wiertarka", "Obiad"],
     ["child", "member", "Plan krok 1", "Plan krok 2"]]
     .map(([id, ownerSubject, ...texts]) => ({ id, title: id, ownerSubject, updatedAt: createdAt, itemCount: 3,
-      ...(id === "child" && { delegatedFrom: { environmentId: "home", threadId: "plan" } }),
+      ...(id === "child" && { delegatedFrom: { environmentId: "home", threadId: "plan" },
+        blockedOnThreadWait: true, runningSubagentCount: 1, pendingBackgroundTasks: [{ title: "Private" }] }),
+      ...(id === "mine" && { status: "cancelled", latestRunStartedAt: null, latestRunStopRequested: false,
+        pullRequests: [{ host: "github.com", repository: "o/r", number: 1, source: "agent", snapshot: { state: "open", title: "Private words" } }] }),
       messages: texts.map((text, i) => ({ messageId: id + (i + 1), text, role: "user", turnItemId: id + i, createdAt })) }));
   const messages = threads.flatMap(row => row.messages.map(message => ({ row, message })));
-  const item = (threadId, { messageId, text }) => ({ sourceThreadId: threadId,
-    item: { type: "user_message", messageId, runId: messageId, inputIntent: "turn_start", text, streaming: false } });
+  const item = (threadId, { messageId, text, createdBy = "user", senderThreadId, scheduledTaskId }) => ({ sourceThreadId: threadId,
+    item: { type: "user_message", messageId, runId: messageId, inputIntent: "turn_start", text, streaming: false,
+      createdBy, ...(senderThreadId && { senderThreadId }), ...(scheduledTaskId && { scheduledTaskId }) } });
   const thread = id => threads.find(row => row.id === id);
   const client = {
     getConfig: async () => ({ environment: {} }),
@@ -473,6 +505,7 @@ function pairedWorkHost(t, readers, db, { sent = [], snapshots = [] } = {}) {
     threads: {
       get: async id => ({ thread: thread(id) }),
       list: async () => { lists++; return threads; },
+      getTurnUsage: async ({ threadIds }) => Object.fromEntries(threadIds.map(id => [id, { turns: [] }])),
       // An engine without scoped search returns matches from every thread.
       search: async ({ query }) => ({ matches: messages.filter(({ message }) => message.text.toLowerCase().includes(query))
         .map(({ row, message }) => ({ threadId: row.id, messageId: message.messageId, createdAt })) }),
@@ -495,8 +528,9 @@ function pairedWorkHost(t, readers, db, { sent = [], snapshots = [] } = {}) {
       async getHistoryPage(threadId, { cursor }) {
         assert.equal(cursor, "older");
         const own = thread(threadId).messages[0];
-        return { items: [item(threadId, own)], messages: [{ ...own, threadId, id: own.messageId, createdBy: "user" }],
-          nextCursor: null, hasMoreHistory: false };
+        const system = { messageId: threadId + "-older-system", createdBy: "system", text: "system prompt" };
+        // Real Seszat conversation history pages omit `messages` for user_message items and carry creation fields on the item.
+        return { items: [item(threadId, own), item(threadId, system)], nextCursor: null, hasMoreHistory: false };
       },
     },
   };
@@ -559,6 +593,16 @@ test("agent history and adoption share ownership and Space limits", async t => {
   lib.assign({ source: "seszat", environmentId: "work", threadId: "hidden" }, id);
   const peer = pairedWorkHost(t, readers, db);
   await peer.connect();
+  // The caretaker needs both to tell a message dropped from the queue from work that the person stopped.
+  const shells = await readers.get("work").client.threads.list();
+  const child = shells.find(row => row.id === "child");
+  assert.deepEqual([child.blockedOnThreadWait, child.runningSubagentCount, child.hasBackgroundTasks, child.pendingBackgroundTasks], [true, 1, true, undefined]);
+  const { latestRunStartedAt, latestRunStopRequested, pullRequests } = shells.find(row => row.id === "mine");
+  assert.deepEqual([latestRunStartedAt, latestRunStopRequested], [null, false]);
+  // The report of a Space needs the state of pull requests and the turns, and only of the person's own threads.
+  assert.deepEqual(pullRequests.map(row => [row.number, row.snapshot.state, row.snapshot.title]), [[1, "open", undefined]]);
+  const usage = await readers.get("work").client.threads.getTurnUsage({ threadIds: ["mine", "theirs"], since: "2026-12-01", until: "2026-12-02" });
+  assert.deepEqual(Object.keys(usage), ["mine"]);
   const known = new Map();
   const threads = agentThreads({ readers, work: peer.work, lib, conversation: { isContact: () => false },
     matters: { threadMatters: () => known } });
@@ -594,6 +638,42 @@ test("agent history and adoption share ownership and Space limits", async t => {
   assert.equal((await peer.work.call("old", "result", fields, signal)).runId, "existing");
   await assert.rejects(peer.work.call("old", "adopt", fields, signal), /Update the work host/);
   await assert.rejects(threads.find("personal", { ...mine, environmentId: "old" }, signal), /Update the work host/);
+});
+
+// A list of threads must recheck the matter's Space visibility after awaiting waiting-thread snapshots.
+test("listing threads drops a matter whose Space became hidden while the list was being read", async () => {
+  using db = new DatabaseSync(":memory:");
+  const updatedAt = new Date().toISOString();
+  const thread = { id: "waiting-thread", title: "Waiting", status: "waiting", updatedAt };
+  let onSnapshot = null;
+  const host = {
+    environmentId: "work", ready: true, config: {},
+    client: { threads: {
+      list: async () => [thread],
+      async getSnapshot(id) {
+        if (onSnapshot) onSnapshot();
+        return { projection: { thread, messages: [], runs: [], visibleTurnItems: [], requests: [] } };
+      },
+    } },
+  };
+  const readers = new Map([["work", host]]);
+  const lib = createLibrary(db, ref => sourceThread(readers, ref));
+  const { id: matterSpace } = lib.createSpace({ name: "Client", visibleToOthers: true });
+  const known = new Map([["waiting-thread", { id: "matter-1", spaceId: matterSpace, added: true }]]);
+  const threads = agentThreads({
+    readers, lib,
+    work: { list: () => [{ environmentId: "work", name: "Worker", ready: true, adopt: true }] },
+    conversation: { isContact: () => false },
+    matters: { threadMatters: () => known },
+  });
+  const signal = AbortSignal.timeout(5000);
+  // While the matter's Space is visible, the thread is offered with its matterId.
+  const visible = await threads.list("personal", {}, signal);
+  assert.deepEqual(visible.threads.map(row => [row.threadId, row.matterId]), [["waiting-thread", "matter-1"]]);
+  // If the matter's Space becomes hidden while the waiting snapshot is in flight, it is not offered.
+  onSnapshot = () => lib.updateSpace(matterSpace, { visibleToOthers: false });
+  const hidden = await threads.list("personal", {}, signal);
+  assert.deepEqual(hidden.threads, []);
 });
 
 // A --tet-only home read history only from its configured SDK hosts, so Tet's memory missed every work-host thread.
