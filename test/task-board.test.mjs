@@ -201,6 +201,28 @@ test("only the result the person saw is accepted", { timeout: 30000 }, async t =
   assert.equal((await accept(asked)).stage, "done");
   assert.equal((await accept(asked)).stage, "done");
   await assert.rejects(accept("another"), { status: 409 });
+
+  // Two devices disagree. Whichever comes first counts, and a refusal keeps its words.
+  await ledger("POST", path + "/actions/reopen", {});
+  await Promise.allSettled([ask("answerTask", { project: id, ref, action: "answer", text: "Not yet.", asked }), accept(asked)])
+    .then(rows => assert.deepEqual(rows.map(row => row.status), ["fulfilled", "rejected"]));
+  assert.deepEqual([(await read()).stage, (await read()).comments.at(-1).body], ["answered", "Not yet."]);
+
+  // Somebody else closes the task with another result just before. It stays closed.
+  await say("Works on the phone.");
+  const last = (await read()).asked;
+  tasks.request = async (method, pathname, options) => {
+    if (pathname.endsWith("/actions/close")) {
+      tasks.request = request;
+      await say("Not needed any more.");
+      const closed = await ledger("POST", path + "/actions/close", { reason: "wontfix",
+        message: "The person no longer needs this, as they said in today's conversation about the board." });
+      assert.equal(closed.status, 200);
+    }
+    return request(method, pathname, options);
+  };
+  await assert.rejects(accept(last), { status: 409 });
+  assert.equal((await read()).stage, "done");
 });
 
 // Catches a decided task that stays in Your turn until every project was read again, and a slow read that brings it back.

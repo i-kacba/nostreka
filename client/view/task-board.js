@@ -135,13 +135,13 @@ export function taskWork(task, { changed, start, caretaker, close, reread }) {
     } catch (error) {
       if (error.status !== 409) throw error;
       const now = await reread();
-      refused = now.stage === "accept" && now.children?.open ? t("The task still has open subtasks.", "Zadanie ma jeszcze otwarte podzadania.") :
+      refused = action === "accept" && now.asked === task.asked && now.children?.open ? t("The task still has open subtasks.", "Zadanie ma jeszcze otwarte podzadania.") :
         t("The task changed in the meantime. This is how it stands now.", "Zadanie zmieniło się w międzyczasie. Tak wygląda teraz.");
       return adopt(now);
     }
     draft = "";
     askedAt = undefined;
-    if (next.stage === "done") {
+    if (action === "accept") {
       close();
       changed();
       return notice(t("Accepted and closed: ", "Odebrane i zamknięte: ") + task.title);

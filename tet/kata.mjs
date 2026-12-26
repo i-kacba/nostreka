@@ -71,6 +71,7 @@ async function recent(tasks, project, show, signal) {
 
 export function createKata(tasks) {
   let linked = new Map();
+  let answering = Promise.resolve();
 
   async function activeProjects(signal, query = "") {
     const { data } = await tasks.request("GET", "/api/v1/projects" + query, { signal });
@@ -233,6 +234,74 @@ export function createKata(tasks) {
     return next;
   }
 
+  // The person accepts the result, or says what they decided. The words stay on the task for whoever takes it up.
+  // `asked` names the question or the result they saw. Clients from before it send none.
+  async function takeAnswer(space, { ref, action, text, asked }, signal) {
+    signal.throwIfAborted();
+    if (!validRef(ref) || !["accept", "answer"].includes(action) || [text, asked].some(value => value !== undefined && typeof value !== "string"))
+      fail(400, "Invalid task answer.");
+    const said = text?.trim() ?? "";
+    if ((action === "answer" && !said) || said.length > 10_000) fail(400, "Invalid task answer.");
+    const project = await resolveProject(space, signal);
+    const path = `/api/v1/projects/${project.id}/issues/${ref}`;
+    const actor = "owner", changed = "The task has changed. Open it again.";
+    const read = async () => await showIssue(project, ref, signal) ?? fail(404, "Task unavailable.");
+    // A question that is no longer on the task takes no answer.
+    const check = issue => {
+      const { stage } = taskState(issue);
+      if (issue.status !== "open") fail(409, "The task is already closed.");
+      if (!awaitsPerson(stage) || (action === "accept" && stage !== "accept") || (asked !== undefined && asked !== askedOf(issue))) fail(409, changed);
+    };
+    let issue = await read();
+    if (action === "accept") {
+      // A repeat after a lost reply finds the task closed with the same result.
+      if (issue.status === "open" || asked === undefined || asked !== askedOf(issue)) {
+        check(issue);
+        if (issue.child_counts.open) fail(409, "The task has open subtasks.");
+        // The ledger refuses a closing message under 40 characters, whatever the person or the agent wrote.
+        const message = "The person accepted the result in Nostreka. " + (said || taskState(issue).text || issue.title);
+        const { data } = await tasks.request("POST", path + "/actions/close", { signal, body: { actor, reason: "done", message,
+          evidence: [{ type: "external", account: message }] } });
+        // The ledger closes a task whatever its revision. A result that changed just before that was never accepted.
+        if (askedOf(await read()) !== askedOf(issue)) {
+          // Unless somebody else had closed it.
+          if (data?.changed) await tasks.request("POST", path + "/actions/reopen", { signal, body: { actor } });
+          fail(409, changed);
+        }
+      }
+    } else {
+      const words = digest(said);
+      let to = asked;
+      // Already on the task: written just now, or before a reply that got lost.
+      const repeated = () => {
+        const last = issue.metadata?.["nostreka.answered"];
+        return last?.words === words && (to === undefined ? taskState(issue).stage === "answered" : last.to === to);
+      };
+      for (let tries = 0; !repeated(); tries++) {
+        check(issue);
+        if (tries === 5) fail(409, changed);
+        to ??= askedOf(issue);
+        const at = new Date().toISOString();
+        await tasks.request("POST", path + "/metadata", { signal, revision: issue.revision, body: { actor, patch: {
+          "nostreka.now": { state: "answered", text: said.slice(0, 2000), at },
+          "nostreka.answered": { to, words, at },
+        } } });
+        // Shows this answer, or what somebody else wrote first.
+        issue = await read();
+      }
+      // The comment comes last, so a repeat knows whether the rest was done. An agent that went on needs neither.
+      const { at } = issue.metadata["nostreka.answered"];
+      if (issue.status === "open" && issue.metadata["nostreka.now"]?.state === "answered" &&
+          !issue.comments.some(row => row.author === actor && row.body === said && Date.parse(row.created_at) >= Date.parse(at))) {
+        if (labelsOf(issue).includes("needs-decision")) await tasks.request("DELETE", `${path}/labels/needs-decision?actor=${actor}`, { signal });
+        await tasks.request("POST", path + "/comments", { signal, body: { actor, body: said } });
+      }
+    }
+    const row = (await board(space, project, signal)).find(row => row.uid === issue.uid);
+    if (!row || (action === "accept" && row.stage !== "done")) fail(502, "Unconfirmed task answer.");
+    return row;
+  }
+
   return {
     // What helps recognize an idle or legacy project, by Space ID.
     async overview(spaceIds, signal) {
@@ -349,70 +418,11 @@ export function createKata(tasks) {
       return { tasks: rows.flat().filter(row => wanted.has(row.project + "#" + row.ref)), failed };
     },
 
-    // The person accepts the result, or says what they decided. The words stay on the task for whoever takes it up.
-    // `asked` names the question or the result they saw. Clients from before it send none.
-    async answer(space, { ref, action, text, asked }, signal) {
-      if (!validRef(ref) || !["accept", "answer"].includes(action) || [text, asked].some(value => value !== undefined && typeof value !== "string"))
-        fail(400, "Invalid task answer.");
-      const said = text?.trim() ?? "";
-      if ((action === "answer" && !said) || said.length > 10_000) fail(400, "Invalid task answer.");
-      const project = await resolveProject(space, signal);
-      const path = `/api/v1/projects/${project.id}/issues/${ref}`;
-      const actor = "owner", changed = "The task has changed. Open it again.";
-      const read = async () => await showIssue(project, ref, signal) ?? fail(404, "Task unavailable.");
-      // A question that is no longer on the task takes no answer.
-      const check = issue => {
-        const { stage } = taskState(issue);
-        if (issue.status !== "open") fail(409, "The task is already closed.");
-        if (!awaitsPerson(stage) || (action === "accept" && stage !== "accept") || (asked !== undefined && asked !== askedOf(issue))) fail(409, changed);
-      };
-      let issue = await read();
-      if (action === "accept") {
-        // A repeat after a lost reply finds the task closed with the same result.
-        if (issue.status === "open" || asked === undefined || asked !== askedOf(issue)) {
-          check(issue);
-          if (issue.child_counts.open) fail(409, "The task has open subtasks.");
-          // The ledger refuses a closing message under 40 characters, whatever the person or the agent wrote.
-          const message = "The person accepted the result in Nostreka. " + (said || taskState(issue).text || issue.title);
-          await tasks.request("POST", path + "/actions/close", { signal, body: { actor, reason: "done", message,
-            evidence: [{ type: "external", account: message }] } });
-          // The ledger closes a task whatever its revision. A result that changed just before that was never accepted.
-          if (askedOf(await read()) !== askedOf(issue)) {
-            await tasks.request("POST", path + "/actions/reopen", { signal, body: { actor } });
-            fail(409, changed);
-          }
-        }
-      } else {
-        const words = digest(said);
-        let to = asked;
-        // Already on the task: written just now, or before a reply that got lost.
-        const repeated = () => {
-          const last = issue.metadata?.["nostreka.answered"];
-          return last?.words === words && (to === undefined ? taskState(issue).stage === "answered" : last.to === to);
-        };
-        for (let tries = 0; !repeated(); tries++) {
-          check(issue);
-          if (tries === 5) fail(409, changed);
-          to ??= askedOf(issue);
-          const at = new Date().toISOString();
-          await tasks.request("POST", path + "/metadata", { signal, revision: issue.revision, body: { actor, patch: {
-            "nostreka.now": { state: "answered", text: said.slice(0, 2000), at },
-            "nostreka.answered": { to, words, at },
-          } } });
-          // Shows this answer, or what somebody else wrote first.
-          issue = await read();
-        }
-        // The comment comes last, so a repeat knows whether the rest was done. An agent that went on needs neither.
-        const { at } = issue.metadata["nostreka.answered"];
-        if (issue.status === "open" && issue.metadata["nostreka.now"]?.state === "answered" &&
-            !issue.comments.some(row => row.author === actor && row.body === said && Date.parse(row.created_at) >= Date.parse(at))) {
-          if (labelsOf(issue).includes("needs-decision")) await tasks.request("DELETE", `${path}/labels/needs-decision?actor=${actor}`, { signal });
-          await tasks.request("POST", path + "/comments", { signal, body: { actor, body: said } });
-        }
-      }
-      const row = (await board(space, project, signal)).find(row => row.uid === issue.uid);
-      if (!row || (action === "accept" && row.stage !== "done")) fail(502, "Unconfirmed task answer.");
-      return row;
+    // One at a time, so an acceptance and a refusal from two devices never mix.
+    answer(...args) {
+      const result = answering.then(() => takeAnswer(...args));
+      answering = result.catch(() => {});
+      return result;
     },
 
     // The caretaker's own note on how a task stands.

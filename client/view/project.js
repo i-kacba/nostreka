@@ -51,14 +51,16 @@ export async function details({ ref, message, project }, current, reload, start,
   const { owner, comments = [], body, stage } = task;
   // An older home sends only the task itself.
   const described = el("p", "passage", body);
+  described.hidden = !body;
   const reread = async () => {
     const next = await read();
     described.textContent = next.body;
+    described.hidden = !next.body;
     return next;
   };
   const work = stage && taskWork(task, { reread, changed: () => void reload(), start, caretaker, close: () => box.close() });
   const box = dialog(task.title, el("small", "", "#" + ref, owner && " · " + owner), task.proposal && proposal(task.proposal, project, reload), work,
-    ...(task.links ?? []), body && described, message && el("section", "stack",
+    ...(task.links ?? []), described, message && el("section", "stack",
       el("h3", "", t("Closing message", "Potwierdzenie zamknięcia")), el("p", "passage", message)),
     comments.length > 0 && el("details", "task-history", el("summary", "", t("Latest comments", "Ostatnie komentarze"), el("small", "", String(comments.length))),
       ...comments.toReversed().map(({ author, body, createdAt }) => el("section", "", el("small", "", [author, date(createdAt)].filter(Boolean).join(" · ")), el("p", "passage", body)))));
