@@ -222,17 +222,14 @@ export function createCaretaker(db, { kata, spaces, projectsIn, readers, taskHos
   }
   // The thread of the person's own that asked about this task. Agents add themselves to the list when they write on a task.
   function leading(task, states) {
-    for (const id of (task.threadIds ?? []).toReversed()) {
-      const state = states.get(id);
-      // A subagent worked for a thread that is on the list too, and a look through old tasks asks nothing.
-      if (state?.child) continue;
-      if (sql.get`SELECT 1 FROM tet_care_threads WHERE threadId=${id} AND theirs=0`) {
-        const row = sql.get`SELECT data->>'$.reason' AS reason FROM tet_care_work WHERE data->>'$.ref.threadId'=${id} ORDER BY rowid DESC`;
-        if (["review", "pull"].includes(row?.reason)) continue;
-        return;
-      }
-      return state && !state.stopped && !state.closed ? { source: "seszat", environmentId: state.environmentId, threadId: id } : undefined;
-    }
+    const ours = id => !!sql.get`SELECT 1 FROM tet_care_threads WHERE threadId=${id} AND theirs=0`;
+    const reason = id => sql.get`SELECT data->>'$.reason' AS reason FROM tet_care_work WHERE data->>'$.ref.threadId'=${id} ORDER BY rowid DESC`?.reason;
+    // A subagent worked for a thread that is on the list too, and a look through old tasks asks nothing.
+    const asking = (task.threadIds ?? []).filter(id => !states.get(id)?.child && !(ours(id) && ["review", "pull"].includes(reason(id))));
+    // The task does not say which of several asked. What the person leads must not go on in the wrong one.
+    if (alone(task) && asking.length > 1) return;
+    const id = asking.at(-1), state = states.get(id);
+    return state && !ours(id) && !state.stopped && !state.closed ? { source: "seszat", environmentId: state.environmentId, threadId: id } : undefined;
   }
   function end(job, status) {
     sql.run`UPDATE tet_care_work SET ended=${now()} WHERE id=${job.id}`;
@@ -310,6 +307,8 @@ export function createCaretaker(db, { kata, spaces, projectsIn, readers, taskHos
       const faults = job.id.startsWith("faults:"), taken = !job.answer && board.tasks.some(task => alone(task) && job.tasks.some(({ uid }) => uid === task.uid));
       // Faults of a review reach their author whatever the mode, and whoever leads the task.
       if (faults ? off(job.spaceId) && !reviews(job.spaceId) : off(job.spaceId) || taken) end(job);
+      // Without the task nobody knows who leads it by now.
+      else if (!faults && !job.answer && board.partial && !job.tasks.every(({ uid }) => board.tasks.some(task => task.uid === uid))) return true;
       else await dispatch(job);
       return !job.answer;
     }

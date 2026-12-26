@@ -165,7 +165,7 @@ export function taskWork(task, { changed, start, caretaker, close, reread }) {
       t("It stays on the task for agents.", "Zostanie przy zadaniu dla agentów."));
     if (task.stage === "answered" && caretaker && task.together === undefined) return el("small", "", t("The caretaker takes this up in a moment.", "Opiekun zaraz się tym zajmie."));
     // Nothing wakes the agent that worked on this, so the next step is right here.
-    if (task.stage === "answered" && start) return el("div", "row end", el("small", "grow", caretaker ? t("The conversation that asked gets this if it is still open.", "Trafi do rozmowy, która o to pytała, jeśli jest jeszcze otwarta.") :
+    if (task.stage === "answered" && start) return el("div", "row end", el("small", "grow", caretaker ? t("Your answer is on the task. Go on in the conversation that asked, or hand it to an agent.", "Odpowiedź jest przy zadaniu. Wróć do rozmowy, która pytała, albo przekaż je agentowi.") :
       t("An agent takes this up when you hand it over.", "Agent zajmie się tym, gdy mu to przekażesz.")),
       button(t("Hand to an agent", "Przekaż agentowi"), () => start(task), "primary", "threads"));
     if (task.stage !== "accept") return;

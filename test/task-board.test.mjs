@@ -110,6 +110,13 @@ test("a plan worked on only with the person covers everything under it", { timeo
   const far = (await ledger("POST", `/api/v1/projects/${project.id}/issues`, { title: "Elsewhere", links: [{ type: "parent", to_ref: "studio#" + step }] })).data.issue;
   const garden = { id: "kata-" + project.uid.toLowerCase(), kataProject: "garden" };
   assert.deepEqual((await createKata(tasks).board([garden], t.signal)).tasks.map(task => [task.ref, task.together]), [[far.short_id, ""]]);
+  // A closed plan still covers what is opened again under it.
+  const close = ref => ledger("POST", `${issues}/${ref}/actions/close`, { reason: "done", message: "Everything works and was checked on production.",
+    evidence: [{ type: "external", account: "Checked by hand on production." }] });
+  await ledger("POST", `/api/v1/projects/${project.id}/issues/${far.short_id}/actions/close`, { reason: "wontfix", message: "Nobody needs this any more, because the garden is sold and the servers moved." });
+  for (const ref of [step, late, part, plan]) assert.equal((await close(ref)).status, 200);
+  await ledger("POST", `${issues}/${step}/actions/reopen`, {});
+  assert.equal((await together())[step], title);
   await ask("changeTasks", { changes: undo });
   assert.deepEqual(Object.values(await together()).filter(value => value !== undefined), []);
 });

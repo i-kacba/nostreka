@@ -26,7 +26,8 @@ async function openSpace(t, titles) {
   const space = { id: "work", name: "Work" };
   const clock = { now: Date.now() }, threads = new Map(), sent = [];
   const world = { away: false, lose: false };
-  const kata = createKata(tasks);
+  const kata = createKata(tasks), { board } = kata;
+  kata.board = async (...args) => world.unread ? { projects: [], tasks: [], partial: true } : board(...args);
   const open = () => createCaretaker(db, {
     kata: { ...kata, async board(...args) {
       const board = await kata.board(...args);
@@ -270,15 +271,18 @@ test("an answer goes to the person's thread that asked", { timeout: 30000 }, asy
 // of theirs that starts an agent of its own.
 test("what is done only with the person stays with them", { timeout: 30000 }, async t => {
   const { refs, sent, world, say, set, join, stop, answer, mode, pass, work } =
-    await openSpace(t, ["First", "Stopped", "Finished", "Next", "Asked", "Asked and closed", "Waiting to start"]);
-  const [first, stopped, finished, , asked, closed, unsent] = refs;
+    await openSpace(t, ["First", "Stopped", "Finished", "Next", "Asked", "Asked and closed", "Waiting to start", "Two talks"]);
+  const [first, stopped, finished, , asked, closed, unsent, two] = refs;
   for (const ref of refs) await set(ref, { involve: "together" });
   await set(first, { priority: 0 });
   await say(stopped, { state: "working" });
   await say(finished, { state: "check" });
   await join(asked, "mine");
   await join(closed, "gone", { settledAt: new Date().toISOString() });
-  for (const ref of [asked, closed]) {
+  // One of them asked and was closed, the other only left a note.
+  await join(two, "asker", { settledAt: new Date().toISOString() });
+  await join(two, "passer-by");
+  for (const ref of [asked, closed, two]) {
     await say(ref, { state: "decide", next: "Wipe the disks?" });
     await answer(ref, "Not yet.");
   }
@@ -292,6 +296,10 @@ test("what is done only with the person stays with them", { timeout: 30000 }, as
   await set(unsent, { involve: "together" });
   world.lose = false;
   const { length } = sent;
+  // Nor does it start while the ledger can't be read.
+  world.unread = true;
+  await pass(minute);
+  world.unread = false;
   for (let i = 0; i < 3; i++) await pass(minute);
   assert.deepEqual([length, sent.length, work()], [2, 2, []]);
   // Handed back, it goes on like any other task.

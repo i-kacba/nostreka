@@ -169,9 +169,10 @@ export function createKata(tasks) {
     };
   }
 
-  // Everything under a plan that the person works on only together with an agent belongs to it, also what is added later.
+  // Everything under a plan that the person works on only together with an agent belongs to it, also what is added later
+  // or opened again below a part that is closed.
   async function underPlans(rows, project, signal) {
-    const { data } = await tasks.request("GET", "/api/v1/issues?status=open&meta=nostreka.involve", { signal });
+    const { data } = await tasks.request("GET", "/api/v1/issues?meta=nostreka.involve", { signal });
     if (!Array.isArray(data?.issues)) fail(502, "Invalid Tasks list.");
     // A plan of another project keeps its title to itself, because not everybody here may see that project.
     const plans = new Map(data.issues.filter(issue => taskState(issue).together).map(issue => [issue.uid, issue.project_id === project.id ? issue.title : ""]));
