@@ -16,6 +16,8 @@ function history(uid, steps) {
     if (what === "created") return { ...base, type: "issue.created", payload: { title: "Task " + uid, metadata: {} } };
     if (what === "done") return { ...base, type: "issue.closed", payload: { reason: "done" } };
     if (what === "reopened") return { ...base, type: "issue.reopened", payload: {} };
+    if (what.verdict) return { ...base, type: "issue.metadata_updated", payload: { diff: {
+      "nostreka.reviews": { from: null, to: { "https://x/pull/1": { head: "h", ...what } } }, ...(what.now && { "nostreka.now": { from: before, to: before = what.now } }) } } };
     if (Array.isArray(what)) return { ...base, type: "issue.metadata_updated", payload: { diff: { "seszat.threads": { from: null, to: what } } } };
     const to = typeof what === "string" ? { state: what } : what;
     const event = { ...base, type: "issue.metadata_updated", payload: { diff: { "nostreka.now": { from: before, to } } } };
@@ -35,6 +37,7 @@ test("work on several tasks and threads counts once", () => {
     { threadId: "child", parentId: "one", pullRequests: [pull(1, { state: "open", syncedAt: at(20, "11:00") })],
       usage: { role: "reviewer", turns: [turn(at(20, "03:00"), at(20, "04:00"))] } },
     { threadId: "both", pullRequests: [merged, pull(2), { ...merged, number: 3, source: "stack-dismissed" }], usage: { turns: [turn(at(21, "00:00"), at(21, "03:00"), { status: "failed", usage: undefined })] } },
+    { threadId: "pull", reviews: true, usage: { turns: [] } },
     { threadId: "visit", visit: true, usage: { turns: [turn(at(21, "05:00"), at(21, "06:00"))] } },
     { threadId: "unread" },
   ];
@@ -48,7 +51,7 @@ test("work on several tasks and threads counts once", () => {
   assert.deepEqual(results.pullRequests, { merged: 1, open: 0, closedUnmerged: 0 });
   assert.equal(returns.technical.failedTurns, 1);
   assert.deepEqual([coverage.threads, coverage.turns, coverage.pullRequestsWithoutState],
-    [{ read: 4, unread: 1, linkedButNotHere: 0 }, { total: 4, withFullUsage: 3 }, 1]);
+    [{ read: 5, unread: 1, linkedButNotHere: 0 }, { total: 4, withFullUsage: 3 }, 1]);
   assert.deepEqual(days.map(row => [row.day, row.averageAtWork]), [["2026-12-20", 0.1], ["2026-12-21", 0.2]]);
 });
 
@@ -73,6 +76,16 @@ test("only work that went back counts as a return, with its cause when somebody 
   assert.equal(coverage.returnsWithCause, 1);
   const later = report(events, [], { since: Date.parse(at(22)), until: Date.parse(at(24)) });
   assert.deepEqual([later.returns.total, later.returns.regressions.map(row => row.task), later.returns.checksWithUnclearEnd], [1, ["plan#broken"], 0]);
+});
+
+// Catches faults of an arranged review that count twice when the author says it too, or a passed review that counts.
+test("a verdict of faults is a return with its cause", () => {
+  const task = (uid, steps) => history(uid, [[at(20, "01:00"), "working"], [at(20, "02:00"), "review"], ...steps]);
+  const { returns } = report([
+    task("tool", [[at(20, "03:00"), { verdict: "faults" }], [at(20, "04:00"), { state: "working", back: "review" }], [at(20, "05:00"), "review"], [at(20, "06:00"), { verdict: "ok" }]]),
+    task("home", [[at(20, "03:00"), { verdict: "faults", now: { state: "working" } }], [at(20, "05:00"), "review"], [at(20, "06:00"), { verdict: "faults", now: { state: "working", again: 1 } }]]),
+  ], []);
+  assert.deepEqual([returns.total, returns.byCause.review, returns.repeated.map(row => [row.task, row.times])], [3, 3, [["plan#home", 2]]]);
 });
 
 // Catches a project charged with the work of its neighbours, and a review on another computer taken for building.

@@ -28,9 +28,9 @@ export function taskHistories(events) {
     if (!tasks.has(uid)) tasks.set(uid, { uid, ref, threadIds: new Set(), steps: [], returns: [], unclear: [] });
     const task = tasks.get(uid);
     const step = (stage, more) => task.steps.push({ at, stage, ...more });
-    const say = (to, from) => {
-      if (!to || typeof to !== "object") return;
-      const cause = causes.includes(to.back) && to.back !== from?.back ? to.back : undefined;
+    const say = (to, from, faults) => {
+      if (!to || typeof to !== "object") to = {};
+      const cause = faults ? "review" : causes.includes(to.back) && to.back !== from?.back ? to.back : undefined;
       const last = task.steps.at(-1)?.stage;
       // A note on a closed task does not open it again.
       if (last === "done" ? cause : typeof to.state === "string" || cause) step(last === "done" ? last : to.state ?? last, { cause });
@@ -41,7 +41,10 @@ export function taskHistories(events) {
       say(payload.metadata?.["nostreka.now"]);
       link(payload.metadata?.["seszat.threads"]);
     } else if (type === "issue.metadata_updated") {
-      say(payload.diff?.["nostreka.now"]?.to, payload.diff?.["nostreka.now"]?.from);
+      // The verdict of a review that the caretaker arranged is a stated cause too.
+      const verdicts = payload.diff?.["nostreka.reviews"], before = verdicts?.from ?? {};
+      say(payload.diff?.["nostreka.now"]?.to, payload.diff?.["nostreka.now"]?.from,
+        Object.entries(verdicts?.to ?? {}).some(([url, review]) => review?.verdict === "faults" && (before[url]?.verdict !== "faults" || before[url].head !== review.head)));
       link(payload.diff?.["seszat.threads"]?.to);
     } else if (type === "issue.assigned") {
       if (!task.steps.length || task.steps.at(-1).stage === "open") step("assigned");
@@ -57,14 +60,14 @@ export function taskHistories(events) {
 // A visit that only checks a delivered change sets `working` too. It counts as a return only when the change went
 // through building again, or when somebody said so.
 function findReturns(task) {
-  let checking, last, unnamed;
+  let checking, last, latest;
   for (const { at, stage, cause, reopened } of task.steps) {
     const add = (from, why) => {
-      task.returns.push(unnamed = { at, from, cause: why });
+      task.returns.push(latest = { at, from, cause: why });
       checking = undefined;
     };
     // Work that was taken back a moment ago gets its cause with the next update, and stays one return.
-    if (cause && unnamed?.cause === "unrecorded") unnamed.cause = cause;
+    if (cause && latest && ["unrecorded", cause].includes(latest.cause)) latest.cause = cause;
     else if (cause) add(last ?? "open", cause);
     else if (reopened) add("done", "unrecorded");
     else if (last === "accept" && ["answered", "working"].includes(stage)) add("accept", "unrecorded");
@@ -74,7 +77,7 @@ function findReturns(task) {
       if (stage !== "done") task.unclear.push(at);
       checking = undefined;
     }
-    if (!["open", "answered", "working"].includes(stage)) unnamed = undefined;
+    if (!["open", "answered", "working"].includes(stage) && !cause) latest = undefined;
     last = stage;
   }
 }
@@ -97,7 +100,7 @@ function addTokens(sum, { inputTokens = 0, cachedInputTokens = 0, outputTokens =
   sum.output += outputTokens + (otherUsage?.outputTokens ?? 0);
 }
 
-// `events` are lists by project ID. A thread has its `parentId`, `visit` when the caretaker only checked or released with it, its `pullRequests`
+// `events` are lists by project ID. A thread has its `parentId`, `visit` when the caretaker only checked or released with it, `reviews` when it reviewed for it, its `pullRequests`
 // and `usage` with the turns in the period, or no `usage` when they could not be read. `limits` tells the caretaker's settings, oldest first,
 // and `resumed` the task of each piece of work it started again. `only` is the ID of the one project to report on.
 export function spaceReport({ projects, events, threads, limits = [], resumed = [], caretakerSince, only, since, until, now }) {
@@ -123,7 +126,7 @@ export function spaceReport({ projects, events, threads, limits = [], resumed = 
   }
   const kindOf = thread => {
     const line = above(thread);
-    if (line.some(row => row.usage?.role === "reviewer" || remoteReviews.has(row.threadId))) return "review";
+    if (line.some(row => row.reviews || row.usage?.role === "reviewer" || remoteReviews.has(row.threadId))) return "review";
     if (line.at(-1).visit) return "coordination";
     return leads.has(thread.threadId) ? "leading" : "execution";
   };

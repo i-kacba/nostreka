@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 import { parallel } from "../shared/parallel.mjs";
 import { fail } from "../shared/seszat.mjs";
+import { pullsOf } from "./pull-reviews.mjs";
 import { awaitsPerson, labelsOf, taskChange, taskState } from "./task-board.mjs";
 
 const validRef = ref => typeof ref === "string" && /^[a-z0-9]+$/i.test(ref);
@@ -404,6 +405,48 @@ export function createKata(tasks) {
       const project = await resolveProject(space, signal);
       await tasks.request("POST", `/api/v1/projects/${project.id}/issues/${ref}/metadata`,
         { signal, body: { actor: "caretaker", patch: { "nostreka.now": now } } });
+    },
+
+    // Every task with a pull request that was handed over and is not merged yet.
+    async handed(signal) {
+      const { data } = await tasks.request("GET", "/api/v1/issues?meta=nostreka.pulls", { signal });
+      const found = (Array.isArray(data?.issues) ? data.issues : []).map(issue => ({ issue, pulls: pullsOf(issue.metadata) })).filter(row => row.pulls.length);
+      if (!found.length) return [];
+      const active = await activeProjects(signal);
+      return found.flatMap(({ issue, pulls }) => {
+        const owner = active.find(row => row.id === issue.project_id || row.name === issue.project_name);
+        return owner ? [{ ...boardRow(issue, spaceId(owner.uid)), pulls }] : [];
+      });
+    },
+    // Writes what `change` makes of the pull requests and the state of a task. Somebody else may write at the same moment, so
+    // it builds on the revision it has read and starts again when there is a newer one. Nothing is written without a patch.
+    async changePulls(space, ref, change, signal) {
+      const project = await resolveProject(space, signal);
+      const path = `/api/v1/projects/${project.id}/issues/${ref}`;
+      for (let tries = 0; ; tries++) {
+        const issue = await showIssue(project, ref, signal);
+        if (!issue) fail(404, "Task unavailable.");
+        const patch = change({ issue, metadata: issue.metadata ?? {}, pulls: pullsOf(issue.metadata) });
+        if (!patch) return;
+        const { status } = await tasks.request("POST", path + "/metadata", { signal, ifMatch: `"rev-${issue.revision}"`, body: { actor: "nostreka", patch } });
+        if (status !== 412) return;
+        if (tries === 9) fail(409, "The task keeps changing. Try again.");
+      }
+    },
+    async create(space, { title, body, metadata, once }, signal) {
+      const project = await resolveProject(space, signal);
+      const { data } = await tasks.request("POST", `/api/v1/projects/${project.id}/issues`, { signal, once, body: { title, body, actor: "agent", metadata, force_new: true } });
+      if (!validRef(data?.issue?.short_id)) fail(502, "Invalid Tasks issue.");
+      return data.issue.short_id;
+    },
+    // A repository's first task needs a project. A name that another repository uses gets the owner in front.
+    async createProject(repository, signal) {
+      const [owner, name] = repository.split("/").slice(-2);
+      const taken = new Set((await activeProjects(signal)).map(row => row.name));
+      const { data } = await tasks.request("POST", "/api/v1/projects", { signal,
+        body: { name: taken.has(name) ? `${owner}-${name}` : name, alias: { identity: repository, kind: "git" }, actor: "agent" } });
+      if (!data?.project?.uid) fail(502, "Invalid Tasks project.");
+      return spaceId(data.project.uid);
     },
 
     async candidates(space, select, signal) {

@@ -2779,7 +2779,7 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
       if (method === "taskBoard") return library(method, v.spaceId, {}, v.cancel.signal);
       // What the person just did shows without waiting for word from the home.
       if (method === "changeTasks") return library(method, v.spaceId, { changes: params.changes }, v.cancel.signal).finally(scheduleRefresh);
-      if (method === "caretaker") return library(method, v.spaceId, { mode: params.mode, threads: params.threads }, v.cancel.signal);
+      if (method === "caretaker") return library(method, v.spaceId, { mode: params.mode, threads: params.threads, reviews: params.reviews }, v.cancel.signal);
       if (method === "answerTask") {
         const { project, ref, action, text } = params;
         return library(method, v.spaceId, { project, ref, action, text }, v.cancel.signal).finally(scheduleRefresh);

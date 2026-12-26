@@ -52,8 +52,8 @@ ntsk --project <project> meta set <ref> nostreka.now --json-value \
   '{"state":"waiting","text":"What is true now.","next":"What happens next.","at":"<UTC time>"}'
 ```
 
-- `state` is `working`, `review`, `waiting` (for a result outside your
-  control), `check` (you still have to verify it), `release` (merged, only a
+- `state` is `working`, `review` (a pull request is handed over and somebody
+  reads it), `waiting` (for a result outside your control), `check` (you still have to verify it), `release` (merged, only a
   release is missing), `live`, `decide` (the person has to choose) or
   `accept` (ready for the person to try).
 - `text` says in one to three sentences what works, what does not and since
@@ -75,7 +75,8 @@ ntsk --project <project> meta set <ref> nostreka.now --json-value \
 - `answered` means the person has decided. Their words are in `text` and in
   the last comment. Follow them and set `working` when you take it up.
 - When reviewed or delivered work has to be done again, add `"back"` to the
-  update that takes it up: `review` for what a review found, `assumption`
+  update that takes it up: `review` for what a review found (a recorded
+  verdict counts by itself), `assumption`
   when the task was understood wrongly, `regression` when a delivered change
   is confirmed to have broken something, or `technical` for a failed run or
   build. Say the cause in `text`. Leave `back` out of later updates and out
@@ -92,7 +93,14 @@ start work that somebody already does. Before you end a turn to wait for a
 check or a build, set `waiting`.
 
 When the person says to get on with a Space without naming a task, set its
-`caretaker` to `act` with `edit_space`. Set it back when they ask.
+`caretaker` to `act` with `edit_space`. Set it back when they ask. When they
+want agents' pull requests reviewed there, or no longer, set
+`reviewPullRequests`. It works whatever the caretaker's mode.
+
+Handing over a pull request writes its version and `review` on the task by
+itself. Name the task when you do. Without one, give a title that says what
+changes for people, and it becomes a task. `nostreka.pulls` and
+`nostreka.reviews` belong to that exchange, so don't edit them.
 
 Record a merge, a release or a finding on the ticket it concerns. Message
 another thread only when it has a step to take, never just to inform it.

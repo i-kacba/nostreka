@@ -487,7 +487,8 @@ function pairedWorkHost(t, readers, db, { sent = [], snapshots = [] } = {}) {
     ["hidden", "member", "Wiertarka jako dowód", "Pozew"], ["theirs", undefined, "Moja wiertarka", "Obiad"],
     ["child", "member", "Plan krok 1", "Plan krok 2"]]
     .map(([id, ownerSubject, ...texts]) => ({ id, title: id, ownerSubject, updatedAt: createdAt, itemCount: 3,
-      ...(id === "child" && { delegatedFrom: { environmentId: "home", threadId: "plan" } }),
+      ...(id === "child" && { delegatedFrom: { environmentId: "home", threadId: "plan" },
+        blockedOnThreadWait: true, runningSubagentCount: 1, pendingBackgroundTasks: [{ title: "Private" }] }),
       ...(id === "mine" && { status: "cancelled", latestRunStartedAt: null, latestRunStopRequested: false,
         pullRequests: [{ host: "github.com", repository: "o/r", number: 1, source: "agent", snapshot: { state: "open", title: "Private words" } }] }),
       messages: texts.map((text, i) => ({ messageId: id + (i + 1), text, role: "user", turnItemId: id + i, createdAt })) }));
@@ -593,7 +594,10 @@ test("agent history and adoption share ownership and Space limits", async t => {
   const peer = pairedWorkHost(t, readers, db);
   await peer.connect();
   // The caretaker needs both to tell a message dropped from the queue from work that the person stopped.
-  const { latestRunStartedAt, latestRunStopRequested, pullRequests } = (await readers.get("work").client.threads.list()).find(row => row.id === "mine");
+  const shells = await readers.get("work").client.threads.list();
+  const child = shells.find(row => row.id === "child");
+  assert.deepEqual([child.blockedOnThreadWait, child.runningSubagentCount, child.hasBackgroundTasks, child.pendingBackgroundTasks], [true, 1, true, undefined]);
+  const { latestRunStartedAt, latestRunStopRequested, pullRequests } = shells.find(row => row.id === "mine");
   assert.deepEqual([latestRunStartedAt, latestRunStopRequested], [null, false]);
   // The report of a Space needs the state of pull requests and the turns, and only of the person's own threads.
   assert.deepEqual(pullRequests.map(row => [row.number, row.snapshot.state, row.snapshot.title]), [[1, "open", undefined]]);
