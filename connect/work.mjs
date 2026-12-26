@@ -126,12 +126,13 @@ async function readHistory(host, action, { threadId, messageId, query, threadIds
   if (action === "historyThreads") {
     result = (await listThreads(host)).map(({ id, title, createdAt, updatedAt, archivedAt, itemCount, lineage, delegatedFrom,
       applicationAgent, activeRunId, status, pendingRuntimeRequest, pendingBackgroundTasks, handoff, linkOrigin, settledAt, latestUserAuthoredMessageAt,
-      latestRunStartedAt, latestRunStopRequested }) => ({
+      latestRunStartedAt, latestRunStopRequested, activityRunStartedAt, activityRunStatus, blockedOnThreadWait, runningSubagentCount }) => ({
       // Tet can settle a reserved move from its regular owner history read. Never send the continuation prompt.
       handoff: handoff ? { state: handoff.state, environmentId: handoff.environmentId, handoffId: handoff.handoffId, threadId: handoff.threadId } : null,
       ...(linkOrigin && id.startsWith("thread:import:") && { arrived: true }),
       id, title, createdAt, updatedAt, archivedAt, settledAt, latestUserAuthoredMessageAt, itemCount, applicationAgent: !!applicationAgent,
       activeRunId, status, latestRunStartedAt, latestRunStopRequested, pendingRuntimeRequest: !!pendingRuntimeRequest,
+      activityRunStartedAt, activityRunStatus, blockedOnThreadWait, runningSubagentCount, hasBackgroundTasks: !!pendingBackgroundTasks?.length,
       busy: busy({ activeRunId, pendingRuntimeRequest, pendingBackgroundTasks }),
       lineage: lineage && { relationshipToParent: lineage.relationshipToParent, parentThreadId: lineage.parentThreadId,
         sideChat: !!lineage.sideChat, workflowStep: !!lineage.workflowStep },

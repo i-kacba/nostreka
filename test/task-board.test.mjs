@@ -284,6 +284,16 @@ test("the status of a Space says what waits, goes on and is missing", { timeout:
   assert.deepEqual([working.tasks.map(row => row.threadAtWork), threads.total], [[true, false], 2]);
 });
 
+test("quiet threads stay visible beyond the latest thirty, even without a task", () => {
+  const quietSince = "2026-12-24T10:00:00Z";
+  const threads = Array.from({ length: 30 }, (_, i) => ({ threadId: String(i), status: "ended its turn" }));
+  for (const threadId of ["worker", "conversation"]) threads.push({ threadId, title: threadId, status: "running", quietSince });
+  const result = spaceStatus({ projects: [], threads, now: Date.now(),
+    board: { tasks: [{ stage: "working", threadIds: ["worker"] }] } });
+  assert.equal(result.working.tasks[0].noVisibleProgress, true);
+  assert.deepEqual(result.threads.noVisibleProgress.map(row => row.link), ["t3-thread://v1/worker", "t3-thread://v1/conversation"]);
+});
+
 // Catches a link in a message that shows an old state, or a pause from there that does not reach the ledger.
 test("a linked task tells its state and can be put on hold", { timeout: 30000 }, async t => {
   const { id, issues, refs, ledger, ask } = await openHome(t, ["Drag with the mouse"]);
