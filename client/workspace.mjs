@@ -2781,8 +2781,8 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
       if (method === "changeTasks") return library(method, v.spaceId, { changes: params.changes }, v.cancel.signal).finally(scheduleRefresh);
       if (method === "caretaker") return library(method, v.spaceId, { mode: params.mode, threads: params.threads, reviews: params.reviews }, v.cancel.signal);
       if (method === "answerTask") {
-        const { project, ref, action, text } = params;
-        return library(method, v.spaceId, { project, ref, action, text }, v.cancel.signal).finally(scheduleRefresh);
+        const { project, ref, action, text, asked } = params;
+        return library(method, v.spaceId, { project, ref, action, text, asked }, v.cancel.signal).finally(scheduleRefresh);
       }
       if (["spaceTasks", "spaceDocuments"].includes(method) && !space.kataProject) return library(method, v.spaceId, {}, v.cancel.signal);
       // The page of a Space opens the tasks of its projects in place.
