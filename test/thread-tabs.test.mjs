@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
-import { groupOpenThreads, pageRequestOf, sees, tetOfflineMoveNote } from "../client/view/integration.js";
+import { groupOpenThreads, pageRequestOf, sees, spaceLabel, tetOfflineMoveNote } from "../client/view/integration.js";
 import { setImmediate } from "node:timers/promises";
 import { backgroundCommands, controlCommand } from "../client/background-commands.mjs";
 import { threadStates } from "../build/seszat/client/hosts.mjs";
@@ -28,21 +28,24 @@ function sidebar(restored = new Promise(() => {})) {
   const remotes = new Map([["host", owner]]);
   const catalog = { account: "home", threadSpaces: { [key]: "personal" }, assignments: [],
     spaces: [{ id: "personal", name: "Personal", visibleToOthers: true }] };
+  const prefs = new Map();
   // This computer's own local AI, which is not set up here.
-  const context = { host: { environmentId: "" }, catalog, catalogPending: false, homeOffline: false, sees, tetOfflineMoveNote, hostFor: id => remotes.get(id), hostRoutes: new Set(["route"]),
-    viewOrigin: "local", sync: { computerNames: {} }, updateNotifications() {}, browserStopped() {}, browserParent() {}, detachBrowserTabs() {}, locale: "en", pl: false, t: en => en,
-    Services: { locale: { acceptLanguages: "en-US, en" }, obs: { addObserver() {}, notifyObservers() {} }, prefs: { deleteBranch() {} } }, PathUtils: { join() {} },
+  const context = { host: { environmentId: "" }, catalog, catalogPending: false, homeOffline: false, sees, spaceLabel, tetOfflineMoveNote, hostFor: id => remotes.get(id), hostRoutes: new Set(["route"]),
+    viewOrigin: "local", sync: { computerNames: {}, keptOperators: [] }, updateNotifications() {}, browserStopped() {}, browserParent() {}, detachBrowserTabs() {}, locale: "en", pl: false, t: en => en,
+    Services: { locale: { acceptLanguages: "en-US, en" }, obs: { addObserver() {}, notifyObservers() {} }, prefs: { getStringPref: (name, otherwise) => prefs.get(name) ?? otherwise,
+      setStringPref: (name, value) => prefs.set(name, value), deleteBranch(name) { for (const key of prefs.keys()) if (key.startsWith(name)) prefs.delete(key); } } }, PathUtils: { join() {} },
+    settingsURL: "about:preferences", isSettings: () => false, isScreen: () => false, wantsTab: () => false, hideScreen() {},
     catalogTopic: "", hostsTopic: "", statusTopic: "", guidanceRevokedTopic: "", SessionStore: { promiseAllWindowsRestored: restored,
       setCustomTabValue(tab, key, value) { tab.saved = value; }, getCustomTabValue: tab => tab.saved,
       deleteCustomTabValue(tab) { delete tab.saved; } } };
   context.allHosts = () => [...remotes.values()];
   context.createTetBrowser = runInNewContext(chrome("Tet") + "\ncreateTetBrowser", { pl: false });
-  const api = runInNewContext(chrome("") + "\n({ windows, remember, restore, forget, viewFor, mark, tabSpaceId, topLevelSpaces, moveTabToSpace, browserReason, status, activeBrowserRun, threadParent, closeThreadTabs," +
-    " tabLabelChanged, disconnected, homeRemoved, adoptThread, keepVisible, holdClose, canStopOnSettle, canClearThread, clearThread, closeSettled, showWork, refreshWork, tetView, persist, sessions," +
-    " handle, bound, page, release, threadTabDescriptor, decorateState, receive, openNotice, openWaitingThread, listen(next) { bridge = next; }," +
+  const api = runInNewContext(chrome("") + "\n({ windows, remember, restore, forget, claimBrowser, browserClaimedAt, viewFor, mark, tabSpaceId, topLevelSpaces, moveTabToSpace, browserReason, status, activeBrowserRun, threadParent, closeThreadTabs," +
+    " tabLabelChanged, disconnected, registered, endAccess, homeRemoved, adoptThread, keepVisible, holdClose, canStopOnSettle, canClearThread, clearThread, closeSettled, showWork, refreshWork, tetView, persist, sessions," +
+    " handle, bound, page, release, hostLabel, threadTabDescriptor, decorateState, receive, openNotice, openWaitingThread, listen(next) { bridge = next; }," +
     " sharedReference, sharedDestination, bindReference, canAutoOpenThread, remoteTabsFor, publicAddress, pickInvite, newRemoteTab })", context);
   const host = { ...context, setTimeout, clearTimeout, remotes, managed: false, documents: () => ({}), notify() {},
-    callbacks: { ...api, connected: layout, refreshAvailability: layout, catalog() { context.hostRoutes = host.hostRoutes; layout(); } },
+    callbacks: { signedOut: () => !!context.signedOut, keptOperators: () => context.sync.keptOperators, ...api, connected: layout, refreshAvailability: layout, catalog() { context.hostRoutes = host.hostRoutes; layout(); } },
     loaded: true, usingConnect: false, verified: null, selectedHome: null, broker() {} };
   const { receive, connectRoutes } = runInNewContext(chrome("Host").match(/^async function connectRoutes\([\s\S]*?^function receive\([\s\S]*?^}/m)[0] +
     "\n({ receive, connectRoutes })", host);
@@ -91,11 +94,11 @@ function sidebar(restored = new Promise(() => {})) {
   }
   const event = (event, denied) => receive({ event, denied, environmentId: "host", routeId: "route",
     projects: [...owner.projects.values()], threads: [...owner.threads.values()] });
-  return { api, owner, catalog, context, key, ref, parent, child, add, layout, parentOf, toggle, restart, event, connectRoutes, node };
+  return { api, owner, catalog, context, prefs, receive, key, ref, parent, child, add, layout, parentOf, toggle, restart, event, connectRoutes, node };
 }
 
 test("the sidebar opens just the named subagent page and rejects an old worker or missing route", async () => {
-  const { api, context, owner, parent, catalog, add } = sidebar();
+  const { api, context, owner, parent, catalog, key, add } = sidebar();
   const tabs = api.remoteTabsFor(parent.ownerDocument.defaultView);
   const remote = { browser: "firefox", worker: "boot", peer: "computer", thread: "child", tab: "page" };
   const page = { remote, environmentId: "host", title: "Timetable", controller: "agent" };
@@ -114,8 +117,12 @@ test("the sidebar opens just the named subagent page and rejects an old worker o
   assert.equal(tabs.describe(page).title, "Timetable");
   assert.match(tabs.describe(page).detail, /Work/);
   catalog.spaces[0].visibleToOthers = false;
+  assert.equal(tabs.describe(page).title, "Timetable");
+  // Tet can no longer say where the thread is.
+  catalog.threadSpaces[key] = null;
   assert.equal(tabs.describe(page).locked, true);
   assert.doesNotMatch(JSON.stringify(tabs.describe(page)), /Timetable|Work/);
+  catalog.threadSpaces[key] = "personal";
   catalog.spaces[0].visibleToOthers = true;
   assert.doesNotMatch(JSON.stringify(tabs.describe({ ...page, private: true })), /Timetable|Work/);
   const opened = [];
@@ -132,6 +139,8 @@ test("the sidebar opens just the named subagent page and rejects an old worker o
   assert.equal(shown.mode, "browser");
   assert.equal(shown.routeId, route.id);
   assert.equal(shown.threadTab.remoteBrowser, remote);
+  assert.equal(api.threadTabDescriptor(shown).title, "Timetable");
+  assert.equal(opened[0].label, "Timetable");
   assert.doesNotMatch(opened[0].saved, /Timetable|Work/);
   thread.notices = [{ tag: JSON.stringify(["page", "host", "page"]) }];
   assert.equal(tabs.describe(page).waiting, true);
@@ -143,8 +152,42 @@ test("the sidebar opens just the named subagent page and rejects an old worker o
   owner.ready = false;
   await tabs.open(page);
   assert.equal(api.threadTabDescriptor(shown).remoteBrowser, remote);
-  assert.doesNotMatch(JSON.stringify(tabs.describe(page)), /Timetable|Work/);
+  // With no hidden Space, an offline computer still shows the page name (matching web).
+  assert.equal(tabs.describe(page).title, "Timetable");
+  assert.equal(tabs.describe(page).locked, false);
+  assert.doesNotMatch(tabs.describe(page).detail, /Work/);
   assert.match(tabs.describe(page).detail, /offline/);
+  // With a hidden Space, an offline subagent whose parent Space is known in Tet still shows its name,
+  // while an unknown offline thread stays masked.
+  catalog.spaces.push({ id: "secret", name: "Secret", visibleToOthers: false });
+  assert.equal(tabs.describe(page).title, "Timetable");
+  assert.equal(tabs.describe(page).locked, false);
+  const unknownOffline = { ...page, remote: { ...remote, thread: "other-subagent" } };
+  assert.equal(tabs.describe(unknownOffline).title, "Remote tab");
+  assert.equal(tabs.describe(unknownOffline).locked, true);
+  assert.doesNotMatch(JSON.stringify(tabs.describe(unknownOffline)), /Timetable|Work/);
+  // When placement is null and a hidden Space exists, the page is masked both online and offline.
+  catalog.threadSpaces[key] = null;
+  assert.equal(tabs.describe(page).title, "Remote tab");
+  assert.equal(tabs.describe(page).locked, true);
+  assert.equal(api.threadTabDescriptor(shown).title, "Remote tab");
+  // When placement is null and no hidden Space exists, the page name is shown (matching web).
+  catalog.spaces.pop();
+  assert.equal(tabs.describe(page).title, "Timetable");
+  assert.equal(tabs.describe(page).locked, false);
+  catalog.threadSpaces[key] = "personal";
+  // Reconcile updates open remote tab titles in the Tabs section, respects generation order, and masks private sign-in.
+  tabs.reconcile([{ ...page, title: "Departures", generation: 2 }]);
+  assert.equal(api.threadTabDescriptor(shown).title, "Departures");
+  assert.equal(opened[0].label, "Departures");
+  tabs.reconcile([{ ...page, title: "Bank", private: true, generation: 3 }]);
+  assert.equal(api.threadTabDescriptor(shown).title, "Private tab");
+  assert.equal(opened[0].label, "Private tab");
+  // An older-generation catalog row must not undo the private mask.
+  tabs.reconcile([{ ...page, title: "Departures", private: false, generation: 2 }]);
+  assert.equal(api.threadTabDescriptor(shown).title, "Private tab");
+  assert.equal(opened[0].label, "Private tab");
+  assert.doesNotMatch(opened[0].saved, /Departures|Bank/);
   context.sync.services = [];
   assert.equal(api.threadTabDescriptor(shown), undefined);
   await assert.rejects(tabs.open(page), /unavailable/);
@@ -194,8 +237,111 @@ test("new remote tabs use only the default Browser, retry once with the same ID 
   assert.equal(api.viewFor(win.gBrowser.selectedTab).threadTab.remoteBrowser, remote);
 });
 
-test("the invite picker filters hidden threads and unauthorized peers and offers a personal tab first", () => {
-  const { api, context, parent, owner, ref, catalog } = sidebar();
+test("opened remote tabs keep distinct labels in the Tabs section and address bar without saving them", async () => {
+  const { api, context, parent, add } = sidebar();
+  const win = parent.ownerDocument.defaultView;
+  const route = { id: "owner", service: "browser", device: "me", host: "firefox" };
+  const first = { remote: { browser: "firefox", worker: "boot", peer: "@personal", thread: "mine", tab: "a" },
+    environmentId: "personal", title: "Timetable", origin: "https://rail.example", personal: true, controller: "you", generation: 1 };
+  const second = { remote: { browser: "firefox", worker: "boot", peer: "@personal", thread: "mine", tab: "b" },
+    environmentId: "personal", title: "", origin: "https://billing.example/invoices", personal: true, controller: "you", generation: 1 };
+  const pages = [first, second];
+  Object.assign(context.sync, { services: [route], fleet: { recipient: "me" },
+    browserAdmin: async () => pages });
+  context.ensureClient = () => {};
+  const opened = [];
+  win.gBrowser.addTrustedTab = () => {
+    const tab = add();
+    tab.linkedBrowser.focus = () => {};
+    opened.push(tab);
+    return tab;
+  };
+  const tabs = api.remoteTabsFor(win);
+  await tabs.open(first);
+  await tabs.open(second);
+  assert.deepEqual(opened.map(tab => tab.label), ["Timetable", "billing.example"]);
+  assert.deepEqual(opened.map(tab => api.threadTabDescriptor(api.viewFor(tab)).title), ["Timetable", "billing.example"]);
+  win.gBrowser.getTabForBrowser = browser => opened.find(tab => tab.linkedBrowser === browser);
+  for (const [tab, expected] of [[opened[0], "Timetable"], [opened[1], "billing.example"]]) {
+    const view = api.viewFor(tab);
+    view.id = "view-" + expected;
+    const spec = api.page(view);
+    const uri = { spec, specIgnoringRef: spec, equals: other => other.spec === spec };
+    const principal = { originNoSuffix: "local", originAttributes: { privateBrowsingId: 0 }, equals: other => other === principal };
+    const browsingContext = { embedderElement: tab.linkedBrowser, currentWindowGlobal: { documentURI: uri, documentPrincipal: principal } };
+    browsingContext.top = browsingContext;
+    tab.linkedBrowser.ownerDocument = { defaultView: win };
+    tab.linkedBrowser.browsingContext = browsingContext;
+    assert.equal(api.hostLabel(tab.linkedBrowser, uri), expected);
+    assert.doesNotMatch(tab.saved, /Timetable|billing\.example|rail\.example/);
+    // Client state keeps generic labels so document.title never leaks into Firefox session history.
+    const state = {};
+    api.decorateState({ view }, state);
+    assert.equal(state.threadTab.title, "Remote tab");
+    assert.equal(state.host, "Personal tab");
+  }
+  // Catalog pending masks both tab label and address bar for non-personal tabs, and threadMediaRead
+  // private control updates the mask and advances generation immediately.
+  const agentPage = { remote: { browser: "firefox", worker: "boot", peer: "computer", thread: "parent", tab: "c" },
+    environmentId: "host", title: "Portal", origin: "https://portal.example", controller: "agent", generation: 1 };
+  pages.push(agentPage);
+  await tabs.open(agentPage);
+  const agentTab = opened[2];
+  const agentView = api.viewFor(agentTab);
+  agentView.id = "view-agent";
+  const agentSpec = api.page(agentView);
+  const agentUri = { spec: agentSpec, specIgnoringRef: agentSpec, equals: other => other.spec === agentSpec };
+  const agentPrincipal = { originNoSuffix: "local", originAttributes: { privateBrowsingId: 0 }, equals: other => other === agentPrincipal };
+  const agentContext = { embedderElement: agentTab.linkedBrowser, currentWindowGlobal: { documentURI: agentUri, documentPrincipal: agentPrincipal } };
+  agentContext.top = agentContext;
+  agentTab.linkedBrowser.ownerDocument = { defaultView: win };
+  agentTab.linkedBrowser.browsingContext = agentContext;
+  agentTab.linkedBrowser.currentURI = agentUri;
+  win.gBrowser.selectedTab = agentTab;
+  win.gBrowser.selectedBrowser = agentTab.linkedBrowser;
+  assert.equal(agentTab.label, "Portal");
+  assert.equal(api.hostLabel(agentTab.linkedBrowser, agentUri), "Portal");
+  const agentState = {};
+  api.decorateState({ view: agentView }, agentState);
+  assert.equal(agentState.threadTab.title, "Remote tab");
+  assert.equal(agentState.host, "Remote tab");
+  // Catalog pending masks label and address bar.
+  context.catalogPending = true;
+  api.mark(agentTab);
+  assert.equal(agentTab.label, "Remote tab");
+  assert.equal(api.hostLabel(agentTab.linkedBrowser, agentUri), "Remote tab");
+  context.catalogPending = false;
+  api.mark(agentTab);
+  assert.equal(agentTab.label, "Portal");
+  // Private control message via threadMediaRead masks immediately and advances generation.
+  context.broker = async () => ({ message: { type: "control", private: true, generation: 2 } });
+  await api.handle({ win, tab: agentTab, view: agentView }, "threadMediaRead", {}, () => true);
+  assert.equal(agentTab.label, "Private tab");
+  assert.equal(win.gURLBar.inputField.parentElement.getAttribute("nostreka-address"), "Private tab");
+  assert.equal(agentView.generation, 2);
+  // Stale generation-1 catalog row must not unmask it.
+  tabs.reconcile([agentPage]);
+  assert.equal(agentTab.label, "Private tab");
+});
+
+test("remote tab setup distinguishes locked Fleet, missing Browser, revoked access and ready routes", () => {
+  const { api, context, parent } = sidebar();
+  const tabs = api.remoteTabsFor(parent.ownerDocument.defaultView);
+  Object.assign(context.sync, { connected: false, fleet: null, services: [] });
+  assert.deepEqual([tabs.connected(), !!tabs.configured(), tabs.routes().length], [false, false, 0]);
+  // Signed in to Connect with Fleet still locked must ask to unlock Fleet rather than to add a Browser.
+  context.sync.connected = true;
+  assert.deepEqual([tabs.connected(), !!tabs.configured(), tabs.routes().length], [false, false, 0]);
+  context.sync.fleet = { recipient: "me", hosts: [{ id: "work", services: ["host"] }] };
+  assert.deepEqual([tabs.connected(), !!tabs.configured(), tabs.routes().length], [true, false, 0]);
+  context.sync.fleet = { recipient: "me", hosts: [{ id: "firefox", services: ["browser"] }] };
+  assert.deepEqual([tabs.connected(), !!tabs.configured(), tabs.routes().length], [true, true, 0]);
+  context.sync.services = [{ id: "route", service: "browser", device: "me", host: "firefox" }];
+  assert.deepEqual([tabs.connected(), !!tabs.configured(), tabs.routes().length], [true, true, 1]);
+});
+
+test("the invite picker filters unverified threads and unauthorized peers and offers a personal tab first", () => {
+  const { api, context, parent, owner, ref, catalog, key } = sidebar();
   const win = parent.ownerDocument.defaultView;
   owner.threadMenu = { operate: true };
   Object.assign(context.sync, { services: [{ id: "route", device: "me", host: "computer", service: "host" }],
@@ -212,6 +358,17 @@ test("the invite picker filters hidden threads and unauthorized peers and offers
   assert.deepEqual({ ...api.pickInvite(win, ref) }, { ...ref, routeId: "route", peer: "computer" });
   pick = 0;
   catalog.spaces[0].visibleToOthers = false;
+  assert.equal(api.pickInvite(win).create, true);
+  assert.deepEqual(choices, ["New thread · Hephaistos", "Work · Hephaistos"]);
+  // A thread of an archived Space follows the others and says where it is.
+  const second = JSON.stringify([ref.environmentId, "second"]);
+  owner.threads.set("second", { id: "second", title: "Everyday" });
+  catalog.spaces.push({ id: "old", name: "Flat", archived: true });
+  Object.assign(catalog.threadSpaces, { [key]: "old", [second]: "personal" });
+  api.pickInvite(win);
+  assert.deepEqual(choices, ["New thread · Hephaistos", "Everyday · Hephaistos", "Work · Flat · Archived · Hephaistos"]);
+  owner.threads.delete("second");
+  catalog.threadSpaces[key] = null;
   assert.equal(api.pickInvite(win).create, true);
   assert.deepEqual(choices, ["New thread · Hephaistos"]);
   context.sync.fleet.devices.computer.household = true;
@@ -890,16 +1047,23 @@ test("offline SessionStore restore waits for the matching host grant and home", 
 });
 
 // Losing Tet must not reveal private titles from an online host or revive an explicitly unverified thread.
-test("private and unverified placements clear both labels and the saved placement", () => {
+test("a hidden Space keeps its titles for the owner, while an unverified placement clears labels and the saved placement", () => {
   const { context, catalog, ref, key, api, parent, child, layout } = sidebar();
   catalog.assignments = [{ ref, spaceId: "private" }];
-  catalog.spaces.push({ id: "private", visibleToOthers: false });
-  for (const id of [null, "private"]) {
+  catalog.spaces = [...catalog.spaces, { id: "private", name: "Case", visibleToOthers: false }];
+  // The home could not verify the thread, or its Space is gone.
+  for (const id of [null, "removed"]) {
+    catalog.threadSpaces[key] = "private";
+    layout();
+    assert.deepEqual([parent.label, child.label, parent.marker.textContent], ["Work", "Review", "Case"]);
+    assert.equal(JSON.parse(parent.saved).lastPlacement.spaceId, "private");
     catalog.threadSpaces[key] = id;
     layout();
     assert.deepEqual([parent.label, child.label, parent.marker], ["Finished", "Unavailable", undefined]);
     assert.equal(JSON.parse(parent.saved).lastPlacement, undefined);
   }
+  catalog.threadSpaces[key] = "private";
+  layout();
   context.catalog = null;
   api.homeRemoved(catalog);
   layout();
@@ -910,6 +1074,7 @@ test("private and unverified placements clear both labels and the saved placemen
 test("a confirmed empty directory masks the retained host and clears its saved placement", async () => {
   const { context, parent, child, event, toggle, connectRoutes, api } = sidebar();
   api.viewFor(child).sealedDraft = "saved";
+  api.registered("host", { ...context.hostFor("host"), operator: "operator" });
   event("disconnected", false);
   await connectRoutes({ directory: {}, routes: [] });
   assert.equal(context.hostFor("host"), undefined);
@@ -975,7 +1140,7 @@ test("a missing lookup masks briefly without invalidating the last verified offl
 test("Connect retries transient attachment failures without discarding the approved routes", async () => {
   const method = chrome("Sync").match(/^  async #endpoint\([\s\S]*?^  }/m)[0];
   const client = { id: "device", origin: "https://example.com", attach: async () => ({ instance: "test" }) };
-  const sync = runInNewContext("new class { #client = client; #lostAt; fleet = true; " + method.replace("#endpoint", "endpoint") + " }", { client });
+  const sync = runInNewContext("new class { #client = client; #ticket; fleet = true; " + method.replace("#endpoint", "endpoint") + " }", { client });
   let lost;
   const changes = [];
   const connect = runInNewContext("(" + connectedServices + ")", {
@@ -1161,8 +1326,55 @@ test("disconnect and revocation have distinct sidebar lifetimes", t => {
     layout();
     assert.deepEqual([parent.label, child.label, parent.marker], ["Unavailable", "Unavailable", undefined]);
     assert.equal(toggle.getAttribute("aria-label"), "Threads");
-    assert.equal(JSON.parse(child.saved).sealedDraft, undefined);
+    // The computer can be gone only from here, as when Fleet is locked. Only a refusal ends the draft.
+    assert.equal(JSON.parse(child.saved).sealedDraft, revoke === "removed" ? "saved" : undefined);
   }
+});
+
+// Locking Fleet once deleted every unsent text. It has to wait for the unlock, and still go with the grant or the person.
+test("a draft waits out a locked Fleet and goes only with the access to its computer", async () => {
+  const thread = [{ side: "device", service: "host", host: "operator", id: "route" }], home = [{ ...thread[0], service: "tet", host: "tet-operator" }];
+  // The person's own computer has no account.
+  for (const account of ["user", undefined]) for (const [end, kept] of [
+    [s => s.connectRoutes({ directory: {}, routes: [...thread, ...home] }), [true, true]],
+    [s => s.connectRoutes({ directory: {}, routes: home }), [false, true]],
+    [s => s.connectRoutes({ directory: {}, routes: thread }), [true, false]],
+    [s => s.connectRoutes({ routes: [] }), [true, true]],
+    [s => { s.context.signedOut = true; return s.connectRoutes({ routes: [] }); }, [false, false]],
+    // Another Connect server knows nothing about these computers.
+    [s => { s.context.signedOut = true; s.context.sync.keptOperators = ["operator", "tet-operator"]; return s.connectRoutes({ routes: [] }); }, [true, true]],
+    [s => { s.context.sync.keptOperators = ["operator", "tet-operator"]; return s.connectRoutes({ directory: {}, routes: [] }); }, [true, true]],
+    [s => s.receive({ event: "registered", environmentId: "host", routeId: "route", account: "another", operator: "operator" }), [false, true]],
+    [s => s.api.homeRemoved(null, "home-host"), [true, false]],
+  ]) {
+    const s = sidebar(), { api, context, prefs, catalog, add } = s, tetDraft = "nostreka.tetDraft.home.home-host.personal";
+    s.owner.account = account;
+    const draft = add({ threadId: "parent", account, sealedDraft: "saved" });
+    s.receive({ event: "registered", environmentId: "host", routeId: "route", account, operator: "operator" });
+    api.registered("tet", { environmentId: "home-host", account: "home", operator: "tet-operator" });
+    prefs.set(tetDraft, "{}");
+    context.catalog = null;
+    api.homeRemoved(catalog);
+    await s.connectRoutes({ routes: [] });
+    s.event("removed");
+    assert.equal(context.hostFor("host"), undefined);
+    assert.equal(draft.label, "Unavailable");
+    assert.deepEqual([JSON.parse(draft.saved).sealedDraft, prefs.has(tetDraft)], ["saved", true]);
+    await end(s);
+    assert.deepEqual([!!JSON.parse(draft.saved).sealedDraft, prefs.has(tetDraft)], kept);
+  }
+});
+
+// After an unlock the computer can answer before Tet, and its subagent tabs have nothing to show yet.
+test("a subagent tab with a draft stays when its computer comes back before Tet", async () => {
+  const { api, context, catalog, child, key, ref, layout } = sidebar(Promise.resolve());
+  catalog.assignments = [{ ref, spaceId: "garden" }];
+  Object.assign(api.viewFor(child), { sealedDraft: "saved", spaceId: "garden", id: "open" });
+  context.catalog = null;
+  layout();
+  await setImmediate();
+  assert.equal(child.closing, undefined);
+  assert.equal(JSON.parse(child.saved).sealedDraft, "saved");
 });
 
 // Closing a folded parent must leave the saved child reachable without attaching it to a different account or host.
@@ -1259,6 +1471,13 @@ test("host updates only the owning thread and reconciles events arriving during 
   await setImmediate();
   assert.deepEqual(parent.tabs.map(tab => tab.kind), ["device", "agent"]);
   assert.equal(parent.tabs[0].sessionThreadId, "child");
+  assert.equal(parent.tabs[0].serveSim, undefined);
+  feeds.get("subscribeDeviceState").enqueue({ hosts: [{ id: "pool", kind: "simlock" }],
+    devices: [{ hostId: "pool", id: "emulator-5554", platform: "android" }],
+    sessions: [{ threadId: parent.id, hostId: "pool", deviceId: "emulator-5554", platform: "android" }] });
+  await setImmediate();
+  assert.equal(parent.tabs[0].platform, "android");
+  assert.equal(parent.tabs[0].serveSim, true);
   // Settling the parent must leave the child's tab reachable without keeping the device open.
   parent.settledAt = new Date().toISOString();
   tabs.refresh([]);
@@ -1331,6 +1550,34 @@ test("subagent previews use the original thread for watch, navigation, zoom and 
     ["preview.adjust", { threadId: child.id, tabId: page.tabId, zoomFactor: 1.1 }],
     ["preview.close", { threadId: child.id, tabId: page.tabId, source: "tab-button" }],
   ]);
+});
+
+// A Simlock lease that outlives its tab blocks the pool, and nothing here lists it any more.
+test("closing a device's tab returns a leased one to its pool and leaves the person's own running", async t => {
+  const parent = { id: "parent" }, calls = [];
+  const device = hostId => ({ threadId: parent.id, hostId, deviceId: "phone", platform: "android" });
+  const state = { hosts: [{ id: "pool", kind: "simlock" }, { id: "mac", kind: "ssh" }],
+    devices: ["pool", "mac"].map(hostId => ({ hostId, id: "phone", platform: "android" })), sessions: ["pool", "mac"].map(device) };
+  const host = { environmentId: "host", ready: true, generation: 1, controller: new AbortController(), projects: [],
+    config: { environment: { capabilities: { serverBrowser: true } }, providers: [], settings: {} },
+    threads: new Map([[parent.id, parent]]),
+    client: {
+      subscribe: method => new ReadableStream({ start(c) { if (method === "subscribeDeviceState") c.enqueue(state); } }),
+      async rpc(method, input) {
+        if (method === "preview.list") return { serverEpoch: "A", revision: 1, sessions: [] };
+        calls.push([method, input]);
+      },
+    } };
+  t.after(() => host.controller.abort());
+  host.threadTabs = threadTabs(host, () => {});
+  await setImmediate();
+  const app = workspace({ hosts: new Map([[host.environmentId, host]]), native: true, emit() {},
+    followThread: (_, threadId) => ({ threadId, stop() {}, projection: () => ({ thread: parent }) }) });
+  t.after(() => app.dispose());
+  await app.open({ id: "view", environmentId: host.environmentId, threadId: parent.id });
+  for (const tab of parent.tabs) await app.call("view", "threadSessionClose", { threadId: parent.id, tab });
+  const closed = { threadId: parent.id, deviceId: "phone" };
+  assert.deepEqual(calls, [["device.close", { ...closed, hostId: "pool", shutdown: true }], ["device.close", { ...closed, hostId: "mac" }]]);
 });
 
 // A sign-in window that never comes to the front, or a view left on a closed one, strands the person.
@@ -1927,4 +2174,31 @@ test("moveTabToSpace reports Tet offline when homeOffline is set", async () => {
   const moved = await api.moveTabToSpace(parent.ownerDocument.defaultView, parent, "nostreka", msg => notices.push(msg));
   assert.equal(moved, false);
   assert.deepEqual(notices, ["Tet must be online to move a thread."]);
+});
+
+test("late placement offers an active thread without claiming it until an explicit choice", () => {
+  const { api, context, owner, catalog, parent, add } = sidebar();
+  const thread = { id: "late", title: "Work", createdBy: "user", activeRunId: "run" };
+  const win = parent.ownerDocument.defaultView;
+  win.gBrowser.addTrustedTab = () => add(null);
+  owner.standingBrowserTabs = true;
+  owner.threads.set(thread.id, thread);
+  const offers = [];
+  context.offerAgentTabs = (source, threads, selected) => offers.push([source, ...threads, selected]);
+  api.refreshWork();
+  assert.equal(offers.length, 0);
+  catalog.threadSpaces[JSON.stringify([owner.environmentId, thread.id])] = "personal";
+  api.refreshWork();
+  const tab = win.gZenWorkspaces.allStoredTabs.at(-1);
+  assert.deepEqual(offers, [[owner, thread, undefined]]);
+  assert.equal(api.browserClaimedAt(tab), 0);
+  thread.activeRunId = null;
+  api.claimBrowser(tab);
+  assert.ok(api.browserClaimedAt(tab) > 0);
+  assert.equal(JSON.parse(tab.saved).browserClaimedAt, api.browserClaimedAt(tab));
+  assert.equal(offers.at(-1)[2], tab);
+  api.claimBrowser(tab);
+  assert.equal(offers.at(-1)[2], undefined);
+  api.claimBrowser(tab, true);
+  assert.equal(offers.at(-1)[2], tab);
 });

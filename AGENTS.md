@@ -17,3 +17,7 @@ People use Nostreka in the desktop browser, the web app and the [mobile app](htt
 - Decide about the phone before you start, not after the desktop version ships. It makes sense there unless it depends on something a phone doesn't have, such as browser tabs, browser chrome or a local host. A small screen calls for a different layout, not for leaving the feature out.
 - A task that belongs on the phone is done when the pull requests for every client are merged. Link them to each other. If the phone is left out, say why in the pull request.
 - Changes to Tet's API, `shared/` or Connect grants reach phones that already have the app installed. Check that the mobile client still handles them. It keeps adapted copies of `NostrekaConnect.sys.mjs` and of files from `shared/`, `client/` and `web/`. Before you finish a fix in one of those, search the mobile repository for `nostreka/nostreka@`, which marks every copy with its source file, and port the fix there too.
+
+# Releases
+
+A merged change does not need a release of its own. Nostreka AI, the fast browser channel and the nightly public browser are released on a schedule. Don't run `./updates/publish-channel.sh`, `./release.sh` or the **Release Nostreka AI** workflow after a merge unless you are asked to. A new worker for remote tabs is not on that schedule. [RELEASING.md](RELEASING.md#browser-runtime-for-remote-tabs) describes how to sign and publish it.

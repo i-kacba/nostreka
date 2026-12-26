@@ -171,6 +171,39 @@ export function readLocal(ciphertext) {
   return JSON.parse(vault().decryptString(ciphertext));
 }
 
+// Copies for reading without a connection and messages that wait for one. The client decides what to keep and names it,
+// but only this process can open it. They are large, so unlike a draft they are sealed off the main thread.
+const copies = PathUtils.join(PathUtils.profileDir, "nostreka-saved");
+async function savedCopy({ folder, name, value }) {
+  if ([folder, name].some(part => part !== undefined && !/^[\w-]{1,64}$/.test(part))) throw new Error("Invalid copy");
+  if (!folder) return Promise.all((await IOUtils.getChildren(copies, { ignoreAbsent: true })).map(async path => {
+    const files = await Promise.all((await IOUtils.getChildren(path)).filter(file => !file.endsWith(".tmp")).map(async file =>
+      ({ name: PathUtils.filename(file), at: (await IOUtils.stat(file)).lastModified })));
+    return { folder: PathUtils.filename(path), names: files.sort((a, b) => a.at - b.at).map(file => file.name) };
+  }));
+  const parent = PathUtils.join(copies, folder);
+  if (value === null) return IOUtils.remove(name ? PathUtils.join(parent, name) : parent, { recursive: true, ignoreAbsent: true });
+  const path = PathUtils.join(parent, name);
+  if (value === undefined) {
+    if (!(await IOUtils.exists(path))) return null;
+    return (await vault().asyncDecryptStrings([await IOUtils.readUTF8(path)]))[0] || null;
+  }
+  for (const directory of [copies, parent]) await IOUtils.makeDirectory(directory, { permissions: 0o700 });
+  const [sealed] = await vault().asyncEncryptStrings([value]);
+  await IOUtils.writeUTF8(path, sealed, { tmpPath: path + ".tmp" });
+  await IOUtils.setPermissions(path, 0o600);
+}
+
+// Locking Fleet or losing access removes this file. Without it a restarted browser has no right to the other computers.
+const fleetUnlock = PathUtils.join(PathUtils.profileDir, "nostreka-fleet-unlock.json");
+async function restoreSaved() {
+  const signedOut = callbacks.signedOut();
+  if (signedOut && !managed) callbacks.endAccess([]);
+  await broker("restoreSaved", { connect: await IOUtils.exists(fleetUnlock), signedOut, kept: callbacks.keptOperators() }).catch(() => {});
+}
+
+export const draftOperators = () => callbacks?.draftOperators() ?? [];
+
 async function saveRemotes(list) {
   if (managed) throw new Error();
   const rows = list.filter(owner => !owner.routeId).map((owner) => ({
@@ -333,7 +366,7 @@ async function forget(owner) {
   disconnected(owner, true);
   remotes.delete(owner.environmentId);
   credentials.delete(owner);
-  if (processHandle) await broker("detach", { environmentId: owner.environmentId }).catch(() => {});
+  if (processHandle) await broker("detach", { environmentId: owner.environmentId, forget: true }).catch(() => {});
 }
 
 export async function removeHost(owner) {
@@ -352,6 +385,7 @@ async function loadRemotes() {
   // even when the directory is offline on this first start.
   if (usingConnect && !verified) throw new Error("Missing verified host assignments.");
   if (verified || selectedHome) await broker("routes", { ...initial, local: undefined });
+  await restoreSaved();
   if (initial.local) void connectRoutes(initial).catch(() => {});
   if (!(await IOUtils.exists(registry))) return;
   const saved = await IOUtils.readJSON(registry);
@@ -429,7 +463,7 @@ export async function connectRoutes(args) {
       // A restarted broker cannot report removal of its predecessor’s hosts.
       for (const owner of remotes.values()) {
         if (owner.routeId && !args.routes.some(route => route.id === owner.routeId)) {
-          disconnected(owner, true);
+          disconnected(owner, true, false);
           remotes.delete(owner.environmentId);
         }
       }
@@ -437,11 +471,15 @@ export async function connectRoutes(args) {
     }
   }
   const languages = Services.locale.acceptLanguages.split(",").map(s => s.trim()).filter(Boolean);
-  const payload = { ...args, languages };
+  // Locking Fleet empties the list too. Only a directory or a sign-out says that access is gone.
+  const signedOut = callbacks.signedOut();
+  if (signedOut || args.directory) callbacks.endAccess(args.routes);
+  const payload = { ...args, languages, signedOut, kept: callbacks.keptOperators() };
   return broker("routes", args.local && localAvailable ? { ...payload, root, personalHome: host.enabled ? home : undefined } : payload);
 }
 
 async function native(frame) {
+  if (frame.action === "saved") return savedCopy(frame);
   if (frame.action === "browserStarted") return callbacks.browserStarted(frame);
   if (frame.action === "browserRequest") {
     try {
@@ -474,7 +512,8 @@ function cancelOffline(target) {
   delete target.offlineTimer;
 }
 
-function disconnected(owner, denied = false) {
+// Without access nothing stays on the screen. Only `lost` access also ends the drafts, unlike a locked Fleet.
+function disconnected(owner, denied = false, lost = denied) {
   if (!owner) return;
   if (denied) cancelOffline(owner);
   else if (owner.ready && owner.routeId) deferOffline(owner);
@@ -489,7 +528,7 @@ function disconnected(owner, denied = false) {
     owner.projects.clear();
     Object.assign(owner, documents());
   }
-  callbacks.disconnected(owner);
+  callbacks.disconnected(owner, lost);
   notify();
 }
 
@@ -536,14 +575,32 @@ export function sharedPanel(routeId, onClose) {
   return providerPanel(routeId, () => {}, onClose);
 }
 
-export async function hostUpdate(routeId, operation) {
+async function manageHost(routeId, work) {
   if (!routeId) throw new Error("Management unavailable.");
   const panel = sharedPanel(routeId, () => {});
   try {
-    return await panel.request("hostUpdate." + operation, {});
+    return await work(panel);
   } finally {
     panel.close();
   }
+}
+
+export function hostUpdate(routeId, operation) {
+  return manageHost(routeId, panel => panel.request("hostUpdate." + operation, {}));
+}
+
+// The route serves one channel at a time, so one channel reads both. `addons` is empty for a host
+// that does not offer them and undefined when this read failed.
+export function hostStatus(routeId) {
+  return manageHost(routeId, async panel => ({
+    update: await panel.request("hostUpdate.status", {}),
+    addons: await panel.request("addons.list", {}).catch(async () =>
+      (await panel.request("capabilities", {})).methods.includes("addons.list") ? undefined : []).catch(() => undefined),
+  }));
+}
+
+export function switchAddon(routeId, name, enabled) {
+  return manageHost(routeId, panel => panel.request("addons.set", { name, enabled }));
 }
 
 function receive(frame) {
@@ -581,6 +638,7 @@ function receive(frame) {
           ...documents(), ready: false, projects: new Map(), threads: new Map() };
         remotes.set(environmentId, owner);
       }
+      if (owner) callbacks.registered("host", { ...frame, direct: !managed && !routeId });
       if (owner) {
         owner.loopback = !!frame.loopback;
         owner.name = frame.name;
@@ -610,12 +668,23 @@ function receive(frame) {
     case "providerSignIn":
       if (owner) owner.signIn = frame.providers;
       break;
+    // The last known list, before its computer answers. It stays as quiet as after a brief drop.
+    case "saved":
+      if (!owner || owner.ready) return;
+      owner.projects = new Map(frame.projects.map(row => [row.id, row]));
+      owner.threads = new Map(frame.threads.map(row => [row.id, row]));
+      cancelOffline(owner);
+      deferOffline(owner);
+      callbacks.refreshAvailability();
+      notify();
+      break;
     case "snapshot":
       if (!owner) return;
       owner.projects = new Map(frame.projects.map(row => [row.id, row]));
       owner.threads = new Map(frame.threads.map(row => [row.id, row]));
       cancelOffline(owner);
       owner.ready = true;
+      owner.standingBrowserTabs = frame.standingBrowserTabs === true;
       owner.denied = false;
       callbacks.connected(owner);
       notify();
@@ -672,11 +741,11 @@ function receive(frame) {
         // Keep the binding so a pairing cannot replace a rejected person.
         saveRemotes([...remotes.values()]).catch(() => console.warn("Nostreka: could not clear host access"));
       }
-      disconnected(owner, frame.denied);
+      disconnected(owner, frame.denied, frame.lost);
       break;
     case "removed":
       hostRoutes?.delete(routeId);
-      disconnected(owner, true);
+      disconnected(owner, true, managed || !routeId);
       if (managed || routeId) remotes.delete(environmentId);
       notify();
       break;
@@ -690,7 +759,8 @@ function receive(frame) {
       const previous = catalog;
       cancelOffline(previous);
       catalog = frame.catalog;
-      if (!catalog) callbacks.homeRemoved(previous);
+      if (catalog) callbacks.registered("tet", { ...catalog, environmentId: catalog.homeEnvironmentId });
+      else callbacks.homeRemoved(previous, frame.lost);
       catalogChanged(previous);
       break;
     }
@@ -877,7 +947,8 @@ async function start(ready) {
       throw new Error("Unexpected conversation client");
     }
     viewOrigin = hello.origin;
-    loaded = managed ? broker("configure", { path: config }) : loadRemotes();
+    // The servers this profile left decide which waiting messages stay.
+    loaded = managed ? callbacks.initialRoutes().then(restoreSaved).then(() => broker("configure", { path: config })) : loadRemotes();
     loaded.then(() => {
       if (client !== processHandle) return;
       // Bind saved drafts to the encrypted registry even when the SDK is offline.
@@ -1010,7 +1081,7 @@ async function takenPort() {
 }
 
 // The helper explains only some failures, so look for the usual reasons on this computer first.
-async function findProblem(reason, startedAt) {
+async function findProblem(reason) {
   if (!(await refreshLocalHost())) return { kind: "missing" };
   const port = await takenPort();
   if (port) return { kind: "port", detail: String(port) };
@@ -1020,7 +1091,7 @@ async function findProblem(reason, startedAt) {
   if (folder && folder.diskSpaceAvailable < 100 * 1024 * 1024) return { kind: "disk" };
   if (reason.includes("No running local service")) return { kind: "service" };
   if (reason.includes("Local service failed to start")) return { kind: "stopped" };
-  if (Date.now() - startedAt > 44_000) return { kind: "slow" };
+  if (reason.includes("Local service startup stalled")) return { kind: "slow" };
   return { kind: "unknown", detail: reason.includes("Nostreka local service unavailable") ? "" : reason.trim() };
 }
 
@@ -1047,7 +1118,6 @@ export async function connect(owner) {
       url: owner.origin, auth: { type: "bearer", token }, person: owner.person, personal: !owner.person } });
   }
   if (startingLocal || retryLocal || installingLocal || !host.enabled) return;
-  const startedAt = Date.now();
   let connectedAt, reason = "";
   startingLocal = true;
   const process = processHandle;
@@ -1087,7 +1157,7 @@ export async function connect(owner) {
   } catch {
     if (!stopped && host.enabled) {
       console.warn("Nostreka: local service unavailable", reason.trim());
-      host.problem = await findProblem(reason, startedAt).catch(() => ({ kind: "unknown" }));
+      host.problem = await findProblem(reason).catch(() => ({ kind: "unknown" }));
     }
   } finally {
     monitor?.stdin.close().catch(() => {});

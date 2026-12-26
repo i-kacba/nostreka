@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 import { device, leaveDevice } from "./device.js";
-import { browserSlot, defaultHost, forgetDevice, saveDefaultHost, saveDevice, signInSlot } from "./profile.js";
+import { browserSlot, choices, defaultHost, forgetDevice, loadDevice, markTemporaryTabHidden, saveChoice, saveDefaultHost, saveDevice, saveThreadView, signInSlot, threadViews } from "./profile.js";
 import { connectRoute, readHosts, reconcileHandoffs, storageRoute } from "./transport.mjs";
 import { attachControl } from "./control.mjs";
 import { binaryExchange, excludesPersonalGuidance, guidanceSpace, dictationHosts, portalNavigation, remoteTabPlace, searchResults, storageExchange } from "./exchange.js";
@@ -77,10 +77,7 @@ export function connectPortal({ gate, resetView, renderNav, open, active, restor
   function awake() {
     const slept = Date.now() - tick > 90_000;
     tick = Date.now();
-    if (!slept || !control) return;
-    const previous = control;
-    detached();
-    previous.close();
+    if (slept) control?.probe(3000);
   }
   // A proxy reload or a short network gap drops the control socket for a moment.
   // Requests wait for the next one instead of failing.
@@ -110,7 +107,14 @@ export function connectPortal({ gate, resetView, renderNav, open, active, restor
     stop();
     forget();
     if (id) await leaveDevice(id, remember, client);
-    location.replace("/app/");
+    const offlineNote = typeof navigator === "object" && navigator.onLine === false
+      ? " " + t("This session stays listed in Fleet until you log it out there or 30 days pass.",
+        "Ta sesja pozostanie na liście we Flocie, dopóki nie wylogujesz jej z innego urządzenia lub nie minie 30 dni.")
+      : "";
+    gate(remember ? t("This browser is locked", "Ta przeglądarka jest zablokowana")
+      : t("This tab is locked", "Ta karta jest zablokowana"),
+      t("You’re still signed in to your account.", "Nadal jesteś zalogowany na konto.") + offlineNote,
+      button(t("Sign in", "Zaloguj się"), () => location.reload(), "primary"));
   }
   const lockLabel = () => trusted || !client && localStorage.getItem(browserSlot)
     ? t("Lock this browser", "Zablokuj przeglądarkę") : t("Lock this tab", "Zablokuj kartę");
@@ -189,11 +193,13 @@ export function connectPortal({ gate, resetView, renderNav, open, active, restor
       const id = assigned ? assigned.spaceId : placed?.get(key) ?? known?.threads.find(row => threadKey(row) === key)?.spaceId;
       const space = id && (known?.spaces.find(space => space.id === id) ?? (id === "personal" && { id }));
       if (space) return space;
+      // The home put it in a Space that this page doesn't know.
+      if (id && placing(home)) return null;
     }
   }
 
-  // Without the home, a message goes only to Personal or an open Space, and a fork only to Personal.
-  // A home that is still connecting gets a moment to say where the thread is.
+  // While the home is offline, messages still leave, but only a thread in Personal can fork. Once access to the home ended,
+  // threads it kept in a closed Space take neither. A home that is still connecting gets a moment to say where the thread is.
   async function requireSpace(view, fork, signal) {
     const closed = space => !space || (space.id !== "personal" && (fork || !space.open));
     function blocked() {
@@ -202,14 +208,15 @@ export function connectPortal({ gate, resetView, renderNav, open, active, restor
       // Without any home there are no Spaces, unless one had this thread before its grant ended. If several did, the strictest counts.
       if (!home) return [...formerHomes.values()].map(former => lastSpace(view, [former])).some(space => space !== undefined && closed(space));
       const last = lastSpace(view);
-      return closed(last === undefined ? view.space : last);
+      const space = last === undefined ? view.space : last;
+      return fork ? closed(space) : !space;
     }
     for (const until = Date.now() + 5000; blocked() && Date.now() < until &&
         grants("tet").some(home => home.request && !home.nav?.home);) {
       await new Promise(resolve => setTimeout(resolve, 100));
       signal?.throwIfAborted();
     }
-    if (blocked()) throw fork ? keepSpace() : failure(503, t("Tet is offline.", "Tet jest offline.") + draftStays());
+    if (blocked() && (fork || !grants("tet").length)) throw fork ? keepSpace() : failure(503, t("Tet is offline.", "Tet jest offline.") + draftStays());
   }
 
   function executor(environmentId) {
@@ -249,13 +256,14 @@ export function connectPortal({ gate, resetView, renderNav, open, active, restor
 
   // The host and the home can live on different computers. Ask each
   // current grant directly and discard replies from any replaced channel.
-  async function search({ query, spaceId, similar, wait }, signal) {
+  // The person searches every Space, whichever conversation is open.
+  async function search({ query, similar, wait }, signal) {
     const nav = navigation();
     if (similar) {
       const home = nav.home && grants("tet").find(h => h.route.host === nav.split);
       if (!home?.request) return { refs: [] };
       // An older home ignores `similar` and answers with word matches, which carry no refs.
-      const { value } = await limited(() => home.request("search", { query, spaceId, similar }, signal));
+      const { value } = await limited(() => home.request("search", { query, similar }, signal));
       return { refs: value.refs ?? [] };
     }
     const sources = [...grants("host"), ...(nav.home ? grants("tet") : [])];
@@ -263,8 +271,7 @@ export function connectPortal({ gate, resetView, renderNav, open, active, restor
       const request = host.request;
       if (!request || !host.nav) throw offline();
       try {
-        const scope = host.route.service === "tet" ? { query, spaceId } : { query };
-        const { session, value } = await limited(() => request("search", scope, deadline));
+        const { session, value } = await limited(() => request("search", { query }, deadline));
         return { host, request, session, value };
       } catch (error) {
         if (error.status === 401 && host.request === request) revoke(host);
@@ -273,7 +280,7 @@ export function connectPortal({ gate, resetView, renderNav, open, active, restor
     }, signal, 9000, wait ? 9000 : 1500);
     signal?.throwIfAborted();
     const current = navigation();
-    return searchResults(results, current, !!grants("tet").length, spaceId);
+    return searchResults(results, current, !!grants("tet").length);
   }
 
   const keepSpace = () => failure(503, t("Tet must be online to keep this thread in its Space.",
@@ -393,9 +400,9 @@ export function connectPortal({ gate, resetView, renderNav, open, active, restor
     const from = row => row.environmentId === view.environmentId && row.threadId === view.threadId;
     const row = nav.threads.find(from);
     if (other || !request || !nav.home || !row?.spaceId || row.unplaced) throw keepSpace();
-    if (row.originRef || view.archive || nav.assignments.some(a => a.helper && from(a.ref))) throw ended();
-    if (row.spaceId === "personal") return;
-    if (!view.moveAction?.reservation || !home.nav.handoffs) throw failure(409, t("Update Nostreka AI on this computer and Tet’s computer.",
+    if (nav.assignments.some(a => a.helper && from(a.ref))) throw ended();
+    if (row.spaceId === "personal" && !row.originRef) return;
+    if (!view.moveAction?.reservation || !home.nav.handoffs || (row.originRef && !home.nav.continuationsFollow)) throw failure(409, t("Update Nostreka AI on this computer and Tet’s computer.",
       "Zaktualizuj Nostreka AI na tym komputerze i komputerze Teta."));
     const handoffFrom = { environmentId: view.environmentId, threadId: view.threadId };
     const reservation = await request("reserve", { environmentId, spaceId: row.spaceId, handoffFrom }, signal);
@@ -416,15 +423,10 @@ export function connectPortal({ gate, resetView, renderNav, open, active, restor
     const id = nav.home && historyRow(view.archive)?.spaceId;
     const fromHistory = id && nav.spaces.find(space => space.id === id);
     const key = view.threadId && threadKey({ environmentId: view.environmentId, threadId: view.parentThreadId ?? view.threadId });
-    const movedOrAssigned = key && (grants("tet").some(h => h.moves?.has(key)) ||
+    const placed = key && (!nav.home || grants("tet").some(h => h.moves?.has(key)) ||
       nav.assignments.some(({ ref }) => threadKey(ref) === key));
-    const resolved = movedOrAssigned ? lastSpace(view) : fromHistory;
-    view.space = resolved === null ? null : (resolved ?? view.space);
-    if (!view.space) throw failure(503, t("Tet is offline.", "Tet jest offline.") + draftStays());
-    if (view.space.archived) {
-      throw failure(409, t("This Space is archived. Restore it to reply.", "Ten Space jest w archiwum. Przywróć go, żeby odpowiedzieć.") + draftStays());
-    }
-    return view.space;
+    const resolved = placed ? lastSpace(view) : fromHistory;
+    return view.space = resolved === null ? null : (resolved ?? view.space);
   }
 
   // The work host that answers an imported chat: where it already continues, the chosen computer or the only one.
@@ -470,16 +472,17 @@ export function connectPortal({ gate, resetView, renderNav, open, active, restor
     return id;
   }
 
-  async function prepareReply(view, { repeat, bytes = 0, ...params }, signal) {
-    const { host: home, archive } = view;
-    const spaceId = chatSpace(view).id;
+  async function prepareReply(view, { repeat, bytes = 0, ...params }, signal, replaces) {
+    const { host: home, archive } = view, sent = params;
+    const spaceId = chatSpace(view)?.id;
+    if (!spaceId) throw failure(503, t("Tet is offline.", "Tet jest offline.") + draftStays());
     const environmentId = replyHost(archive);
     if (params.method !== "send" || !environmentId) throw failure(409, "Cannot prepare this send.");
     closeReply(view);
     // Reach the host first. The home ties the chat to it for good.
     let id = await openReply(view, environmentId, undefined, signal);
     try {
-      const { context, contextFiles = [], ...ref } = await home.request("reserve", { environmentId, spaceId, archive }, signal);
+      const { context, contextFiles = [], ...ref } = await home.request("reserve", { environmentId, spaceId, archive, replaces }, signal);
       if (ref.environmentId !== environmentId || !ref.threadId) throw ended();
       const files = [];
       // Repeating the message that starts the thread stays a start, even when the thread turned up meanwhile.
@@ -501,7 +504,7 @@ export function connectPortal({ gate, resetView, renderNav, open, active, restor
           const { bytes } = await home.request("call", { id: view.id, method: "openFile", params: { ref } }, signal);
           files.push({ name, mime, file: new Blob([bytes], { type: mime }) });
         }
-        params = { ...params, reservedThreadId: ref.threadId, archive: context };
+        params = { ...params, reservedThreadId: ref.threadId, archive: context, title: historyRow(archive)?.title };
       }
       if (repeat && (exists || repeat.create)) params.repeat = repeat;
       const { value } = await post("call", { id, method: "prepareSend", params }, signal);
@@ -512,6 +515,9 @@ export function connectPortal({ gate, resetView, renderNav, open, active, restor
       return { value };
     } catch (error) {
       void post("close", { id }).catch(() => {});
+      if (!replaces && error.message === "The thread that continued this conversation was deleted.") {
+        return prepareReply(view, { repeat, bytes, ...sent }, signal, { source: "seszat", environmentId, threadId: params.reservedThreadId });
+      }
       throw error;
     }
   }
@@ -733,6 +739,8 @@ export function connectPortal({ gate, resetView, renderNav, open, active, restor
         case "spaceFilesReadStream": return exchange.readStream(space, path, { ...params, signal });
         case "spaceFilesUndoList": return exchange.undoList(space, path, signal);
         case "spaceFilesUndoRead": return exchange.undoRead(space, path, revisionId, signal);
+        case "spaceFilesDeletionStatus": return exchange.deletionStatus(space, params, signal);
+        case "spaceFilesDeletedTexts": return exchange.deletedTexts(space, params, signal);
       }
       if (view.readOnly) throw failure(403, "Read-only Space.");
       switch (method) {
@@ -740,6 +748,9 @@ export function connectPortal({ gate, resetView, renderNav, open, active, restor
         case "spaceFilesMkdir": return exchange.mkdir(space, path, signal);
         case "spaceFilesMove": return exchange.move(space, params.from, params.to, params, signal);
         case "spaceFilesRemove": return exchange.remove(space, path, params, signal);
+        case "spaceFilesTrash": return exchange.trash(space, path, params, signal);
+        case "spaceFilesDeletePreview": return exchange.deletePreview(space, path, params, signal);
+        case "spaceFilesDeletePermanently": return exchange.deletePermanently(space, path, params, signal);
         case "spaceFilesUploadStart": return exchange.uploadStart(space, params, signal);
         case "spaceFilesUploadStatus": return exchange.uploadStatus(space, uploadId, signal);
         case "spaceFilesUploadChunk": {
@@ -761,7 +772,8 @@ export function connectPortal({ gate, resetView, renderNav, open, active, restor
     if (!route) throw Object.assign(failure(403, "No Browser access."), { code: "browser-access" });
     if (!control) await reattached(signal);
     if (route.mode === "offline") throw failure(503, "Browser unavailable.");
-    browserModule ??= import("./browser.js").then(m => m.browserTabs((route, options) => connectRoute(route, { control, ...options })));
+    browserModule ??= import("./browser.js").then(m => m.browserTabs((route, options, { background = false } = {}) =>
+      connectRoute(route, { control, background, ...options })));
     browser = await browserModule.catch(() => {
       browserModule = null;
       throw failure(426, "This tab opens in Nostreka on a computer.");
@@ -830,6 +842,15 @@ export function connectPortal({ gate, resetView, renderNav, open, active, restor
       if (views.get(data.id) !== view) throw ended();
       return { value };
     }
+    if (action === "call" && body.method === "createSpace" && view?.host.route.service === "host") {
+      const [home, other] = grants("tet");
+      if (other || !home?.request || !home.nav?.homeId) throw offline();
+      if (view.threadId || view.readOnly || view.archive) throw ended();
+      const value = await callHome(home, view, "personal", body.method, body.params, signal);
+      readNavigation(home);
+      if (views.get(data.id) !== view) throw ended();
+      return { value };
+    }
     if (action === "call" && ["previewMove", "move"].includes(body.method) && view?.host.route.service === "host") {
       if (body.params.id !== undefined || view.readOnly) throw ended();
       const value = await moveLiveThread(body.method, view, body.params.spaceId, body.params.preview, signal);
@@ -839,8 +860,9 @@ export function connectPortal({ gate, resetView, renderNav, open, active, restor
     if (action === "call" && ["resolveTask", "resolveIntegrationAction"].includes(body.method) && view?.host.route.service === "host") {
       const [home, other] = grants("tet");
       if (other || !home?.request || !home.nav?.homeId) throw offline();
-      const { id, approve, choice, uid } = body.params;
-      const params = body.method === "resolveTask" ? { uid } : { id, approve, ...(choice !== undefined && { choice }) };
+      const { id, approve, choice, always, uid, paused } = body.params;
+      const params = body.method === "resolveTask" ? { uid, ...(paused !== undefined && { paused }) } :
+        { id, approve, ...(choice !== undefined && { choice }), ...(always !== undefined && { always }) };
       const value = await callHome(home, view, "personal", body.method, params, signal);
       if (views.get(data.id) !== view) throw ended();
       return { value };
@@ -877,20 +899,10 @@ export function connectPortal({ gate, resetView, renderNav, open, active, restor
       }));
       return { value: results.flat() };
     }
-    if (action === "call" && body.method === "stopListedThread") {
-      const { environmentId, threadId, spaceId } = body.params;
-      const nav = navigation();
-      if (!view || !nav.spaces.some(s => s.id === spaceId && !s.archived && s.visibleToOthers === false) ||
-          !nav.threads.some(t => t.environmentId === environmentId && t.threadId === threadId && t.spaceId === spaceId && t.running)) throw ended();
-      const host = executor(environmentId);
-      await host.request("stopListedThread", { threadId }, signal);
-      readNavigation(host);
-      return {};
-    }
     if (action === "call" && body.method === "peekThreads") {
       const { environmentId, threadIds } = body.params;
       const { threads, spaces } = navigation();
-      const shown = new Set(spaces.filter(s => s.visibleToOthers !== false).map(s => s.id));
+      const shown = new Set(spaces.map(s => s.id));
       if (!view || !threadIds.every(id => threads.some(t => t.environmentId === environmentId && t.threadId === id && !t.unplaced && shown.has(t.spaceId)))) throw ended();
       return { value: await executor(environmentId).request("peekThreads", { threadIds }, signal) };
     }
@@ -931,7 +943,7 @@ export function connectPortal({ gate, resetView, renderNav, open, active, restor
     }
     const request = host.request;
     if (action === "call" && body.method === "respond" && host.route.service === "host" && body.params.handoff && !body.params.dismiss) {
-      if (view.archive || !view.threadId || view.threadId !== body.params.threadId || view.readOnly) throw ended();
+      if (!view.threadId || view.threadId !== body.params.threadId || view.readOnly) throw ended();
       const reservation = await reserveMove(view, body.params.environmentId, signal);
       if (request !== host.request || views.get(data.id) !== view) throw ended();
       body.params = { ...body.params, reservation };
@@ -945,7 +957,7 @@ export function connectPortal({ gate, resetView, renderNav, open, active, restor
       const route = view.starts ?? active().route;
       const spaceId = route.spaceId || "personal";
       // The same message again keeps the thread that was reserved for it.
-      const again = view.starts && body.params.repeat?.create && body.params.repeat.ref?.threadId;
+      const again = !fork && body.params.repeat?.create && body.params.repeat.ref?.threadId;
       if (again && !spaceKnown(spaceId)) throw keepSpace();
       const reservedThreadId = again || await reserveThread(route, fork, signal);
       if (request !== host.request || !current()) throw ended();
@@ -961,7 +973,7 @@ export function connectPortal({ gate, resetView, renderNav, open, active, restor
     }
     if (action === "call" && host.route.service === "host" && view.archive && messages.includes(body.method)) {
       const space = chatSpace(view);
-      if (body.method !== "prepareSend" && excludesPersonalGuidance({ home: true, spaces: [space] }, { spaceId: space.id })) {
+      if (body.method !== "prepareSend" && (!space || excludesPersonalGuidance({ home: true, spaces: [space] }, { spaceId: space.id }))) {
         body.params = { ...body.params, excludePersonalGuidance: true };
       }
     } else if (action === "call" && host.route.service === "host" && grants("tet").length &&
@@ -1015,8 +1027,8 @@ export function connectPortal({ gate, resetView, renderNav, open, active, restor
         starts: starts ? { environmentId: data.environmentId, spaceId: data.spaceId } : undefined,
         archive: archive ?? (["chatgpt", "backup"].includes(data.originRef?.source) ? data.originRef : undefined) });
       value.id = id;
-      // Later sends keep these rules even if the home goes away first. A missing Space is reported then.
-      if (archive) try { chatSpace(views.get(id)); } catch {}
+      // Later sends keep these rules even if the home goes away first.
+      if (archive) chatSpace(views.get(id));
     }
     if (action === "open" || action === "poll") {
       const fields = value.state ?? value.delta?.set;
@@ -1192,9 +1204,11 @@ export function connectPortal({ gate, resetView, renderNav, open, active, restor
     const startedAt = moveEpoch;
     void limited(async () => {
       if (request !== host.request || signal.aborted) return;
-      const nav = await request("navigation", {}, AbortSignal.timeout(20000));
+      const nav = await request("navigation", { partial: !host.nav }, AbortSignal.timeout(20000));
       if (request !== host.request) return;
       host.nav = nav;
+      // Threads closed long ago follow in a second read.
+      if (nav.partial) host.changed = true;
       if (host.moves?.size) {
         for (const [key, entry] of host.moves) {
           if (entry.settled !== null && entry.settled <= startedAt) host.moves.delete(key);
@@ -1391,6 +1405,7 @@ export function connectPortal({ gate, resetView, renderNav, open, active, restor
       syncManagement(routes);
       verify();
       await saveDevice(client, trusted, signal, true);
+      if (trusted) localStorage.setItem("nostreka.scope." + client.id, String(Date.now()));
     },
     get authorized() { return client.authorized; },
     proof(id, challenge) {
@@ -1489,6 +1504,7 @@ export function connectPortal({ gate, resetView, renderNav, open, active, restor
             if (document.hidden && !notifying()) host.stale = true;
             else readNavigation(host);
           },
+          onwaiting() { refresh(); },
           onlost(code, source) {
             if (source !== control || signal.aborted) return;
             if (code === 4003) return end();
@@ -1499,7 +1515,7 @@ export function connectPortal({ gate, resetView, renderNav, open, active, restor
         control = endpoint;
         attached.resolve();
       }
-      if (control && control.version !== status.version) dirty = true;
+      if (control && !control.waiting && control.version !== status.version) dirty = true;
       ({ sessionManage, browserSessions } = status);
       sync(routes, initial);
       delay = Math.min(20_000, ...routes.filter(r => r.expires).map(r => r.expires - Date.now()));
@@ -1532,13 +1548,34 @@ export function connectPortal({ gate, resetView, renderNav, open, active, restor
         return gate(t("Secure connection required", "Wymagane bezpieczne połączenie"),
           t("Open this page over HTTPS.", "Otwórz tę stronę przez HTTPS."));
       }
-      window.addEventListener("pagehide", stop, { once: true });
+      window.addEventListener("pagehide", () => {
+        try {
+          if (!trusted && client?.id && typeof markTemporaryTabHidden === "function") {
+            markTemporaryTabHidden(client.id);
+          }
+        } finally {
+          stop();
+        }
+      }, { once: true });
       const tabs = new BroadcastChannel("nostreka.sign-out");
       signal.addEventListener("abort", () => tabs.close(), { once: true });
       tabs.onmessage = end;
       window.addEventListener("storage", event => {
-        if (trusted && (event.key === browserSlot || event.key === null) &&
-            localStorage.getItem(browserSlot) !== client.id) end();
+        if (!trusted || !client) return;
+        if ((event.key === browserSlot || event.key === null) &&
+            localStorage.getItem(browserSlot) !== client.id) return end();
+        if (event.key === "nostreka.scope." + client.id && !client.canManageFleet && typeof loadDevice === "function") {
+          const current = client;
+          void loadDevice(current.id, true).then(async profile => {
+            if (!profile?.hosts || signal.aborted || client !== current || client.canManageFleet) return;
+            const next = await current.constructor.restore(profile.credentials);
+            await next.resumeWeb(profile.hosts, signal);
+            if (signal.aborted || client !== current || client.canManageFleet) { next.lock(); return; }
+            client = next;
+            names = new Map(profile.hosts.map(h => [h.id, h.name]));
+            verify();
+          }).catch(() => {});
+        }
       }, { signal });
       const access = await device(gate, signal);
       if (!access || signal.aborted) return;
@@ -1551,6 +1588,7 @@ export function connectPortal({ gate, resetView, renderNav, open, active, restor
         awake();
         verify();
       }, { signal });
+      window.addEventListener("online", () => control?.probe(3000), { signal });
       const clock = setInterval(awake, 15_000);
       signal.addEventListener("abort", () => clearInterval(clock), { once: true });
       if (document.hidden) return;
@@ -1579,43 +1617,147 @@ export function connectPortal({ gate, resetView, renderNav, open, active, restor
   }
   async function hostLoad(routeId, signal) {
     const host = hosts.get(routeId);
-    if (!client?.unlocked || !["host", "tet"].includes(host?.route.service) || !host.request || document.hidden) return null;
+    if (!client?.unlocked || !["host", "tet", "storage"].includes(host?.route.service) || !host.request || document.hidden) return null;
     const value = await host.request("hostLoad", {}, signal).catch(() => null);
     return client.unlocked && hosts.get(routeId) === host && host.request && !document.hidden ? value : null;
   }
+  async function syncSessionRoutes(stop) {
+    if (!client?.canManageFleet) return;
+    const routes = await client.syncSessionRoutes(stop).catch(() => null);
+    if (!routes || signal.aborted) return;
+    ++revision;
+    names = new Map(client.webProfile().hosts.map(h => [h.id, h.name]));
+    syncManagement(routes);
+    verify();
+    await saveDevice(client, trusted, signal, true).catch(() => {});
+    if (trusted) localStorage.setItem("nostreka.scope." + client.id, String(Date.now()));
+  }
+  const fleet = {
+    signal,
+    origin: typeof location === "object" ? location.origin : "",
+    selfId: () => client?.id,
+    trusted: () => trusted,
+    canManage: () => !!client?.canManageFleet,
+    authorized: () => !!client?.authorized,
+    supported: () => sessionManage === 1,
+    lockLabel,
+    leave,
+    knownNames: () => new Map(names),
+    subscribe(update, stop) {
+      settings.add(update);
+      stop.addEventListener("abort", () => settings.delete(update), { once: true });
+    },
+    status: stop => client.status(stop, { sessionManage: 1 }),
+    refresh: () => client.refreshFleet(),
+    async unlock(phrase, attempt) {
+      const stop = AbortSignal.any([signal, attempt]);
+      const before = new Set(client.webProfile().hosts.map(h => h.id));
+      let changed = false;
+      if (client.canManageFleet) {
+        const res = await client.confirmFleet(phrase, stop);
+        changed = !!res.changed;
+        await syncSessionRoutes(stop);
+      } else {
+        const routes = await client.confirmWeb(phrase, stop);
+        stop.throwIfAborted();
+        ++revision;
+        names = new Map(client.webProfile().hosts.map(h => [h.id, h.name]));
+        syncManagement(routes);
+        verify();
+        await saveDevice(client, trusted, signal, true);
+        if (trusted) localStorage.setItem("nostreka.scope." + client.id, String(Date.now()));
+      }
+      const after = client.webProfile().hosts;
+      const added = after.filter(h => !before.has(h.id)).map(h => h.name);
+      return { changed, added };
+    },
+    inspectHost: id => client.inspectFleetHost(id),
+    async addHost(input, stop) {
+      const result = await client.addFleetHost(input);
+      await client.grantComputers(input.id).catch(() => {});
+      await client.reconcileFleetRoles().catch(() => {});
+      await syncSessionRoutes(stop);
+      return result;
+    },
+    async setDevice(id, meta) {
+      const result = await client.setFleetDevice(id, meta);
+      if (names.has(id) && meta.name) names.set(id, meta.name);
+      for (const update of settings) update();
+      return result;
+    },
+    async removeDevice(id, stop) {
+      const result = await client.removeFleetDevice(id);
+      await syncSessionRoutes(stop);
+      return result;
+    },
+    async removeComputer(id, stop) {
+      await client.removeComputer(id);
+      await client.removeFleetDevice(id);
+      await syncSessionRoutes(stop);
+    },
+    fleetStatus: async () => client.fleetStatus(),
+    setStun: enabled => client.setStun(enabled),
+    async saveRoles(changes, stop) {
+      await client.saveFleetRoles(changes);
+      const roles = await client.reconcileFleetRoles();
+      await syncSessionRoutes(stop);
+      return roles;
+    },
+    async reconcileRoles(stop) {
+      const roles = await client.reconcileFleetRoles();
+      await syncSessionRoutes(stop);
+      return roles;
+    },
+    async saveBrowserAccess(changes, stop) {
+      await client.saveBrowserAccess(changes);
+      await syncSessionRoutes(stop);
+    },
+    personContacts: () => client.personContacts(),
+    withdrawPerson: id => client.withdrawPerson(id),
+    hostLoad(hostId, stop) {
+      const match = [...hosts.values()].find(h => h.route.host === hostId &&
+        ["host", "tet", "storage"].includes(h.route.service) && h.request);
+      return match ? hostLoad(match.route.id, stop) : Promise.resolve(null);
+    },
+  };
   function guidanceAccess(state) {
     const view = active();
     const nav = navigation();
     const [contact] = grants("tet");
     const work = state.mode === "thread" && !state.parentThreadId && !state.recordKind;
-    if (!client?.unlocked || document.hidden || !contact || !view ||
+    if (!client?.unlocked || !contact || !view ||
         view.route.originRef || view.route.environmentId !== state.environmentId || state.readOnly ||
         contact.route.expires <= Date.now()) return;
-    if (!contact.request) {
+    if (!contact.request || !contact.nav) {
       const cached = state.guidanceAccess;
       if (cached?.contactId !== contact.route.id) return;
+      if (!cached.direct && document.hidden) return;
       if (work ? cached.workEnvironmentId !== state.environmentId || cached.workThreadId !== state.threadId :
           state.mode !== "tet" || state.spaceId !== cached.spaceId || !selected(contact)) return;
-      if (!cached.grant || hosts.get(cached.grant)?.route.expires > Date.now()) return { ...cached, offline: true };
+      if (!cached.grant || cached.direct || hosts.get(cached.grant)?.route.expires > Date.now()) return { ...cached, offline: true };
       return;
     }
     if (!nav.homeId || !(work || state.mode === "tet" && state.contactOnly && selected(contact) && nav.homeId === state.environmentId)) return;
     const placed = guidanceSpace(nav, state);
-    // A thread in an open Space follows the Rules & Skills of Personal. Any other Space keeps its threads out of them.
-    const space = work ? placed?.open && nav.spaces.find(s => s.id === "personal") : placed;
+    // A thread in any active Space follows the Rules & Skills of Personal.
+    const space = work ? placed && nav.spaces.find(s => s.id === "personal") : placed;
     if (!space) return;
-    const editor = grants("guidance").find(({ route: r }) => r.host === contact.route.host &&
+    // Tet access is enough for a current home. An older one needs a separate 30-minute grant per Space.
+    const direct = contact.nav.guidance === true;
+    if (!direct && document.hidden) return;
+    const editor = direct ? contact : grants("guidance").find(({ route: r }) => r.host === contact.route.host &&
       r.device === contact.route.device && r.tetRouteId === contact.route.id &&
       r.expires <= (contact.route.expires ?? Infinity) && r.expires > Date.now() &&
       r.guidance.homeEnvironmentId === nav.homeId && r.guidance.spaceId === space.id);
     return { host: names.get(contact.route.host), space: space.name, spaceId: space.id, homeId: nav.homeId,
       contactId: contact.route.id, threadId: nav.contact?.threadId,
       ...(work && { workEnvironmentId: state.environmentId, workThreadId: state.threadId }),
+      ...(direct && { direct: true }),
       grant: editor?.route.id, ready: !!editor?.request, offline: !!editor && !editor.request };
   }
   async function changeGuidance(view, state, passphrase) {
     const access = guidanceAccess(state);
-    if (active() !== view || !access || access.contactId !== state.guidanceAccess?.contactId ||
+    if (active() !== view || !access || access.direct || access.contactId !== state.guidanceAccess?.contactId ||
         access.spaceId !== state.guidanceAccess.spaceId || access.grant !== state.guidanceAccess.grant) throw ended();
     if (access.grant) {
       await client.revoke(access.grant);
@@ -1654,6 +1796,7 @@ export function connectPortal({ gate, resetView, renderNav, open, active, restor
     const host = hosts.get(routeId);
     const request = host?.request;
     if (!routeId || !host || view !== active() || routeId !== state.guidanceAccess?.grant ||
+        !!access.direct !== !!state.guidanceAccess?.direct ||
         params.environmentId !== state.environmentId || params.spaceId !== state.guidanceAccess.spaceId ||
         params.instanceId !== undefined) throw failure(403, "Editing access ended.");
     if (!request || access.offline) throw offline();
@@ -1669,14 +1812,25 @@ export function connectPortal({ gate, resetView, renderNav, open, active, restor
       ...gitMethods,
     ];
     const call = { method, spaceId, params: passthroughMethods.includes(method) ? fields : { context: fields.context } };
+    if (access.direct) {
+      const value = await request("guidance", call, view.controller.signal);
+      const latest = guidanceAccess(state);
+      if (active() !== view || latest?.grant !== routeId || !latest.direct || request !== host.request) throw ended();
+      return value;
+    }
     const { status, data } = await request("guidance", call, view.controller.signal);
-    if (active() !== view || guidanceAccess(state)?.grant !== routeId || request !== host.request) throw ended();
+    const latest = guidanceAccess(state);
+    if (active() !== view || latest?.grant !== routeId || latest.direct || request !== host.request) throw ended();
     if (status !== 200) throw failure(status, data.error);
     return data.value;
   }
-  // New tabs go to the default Browser. An earlier one only keeps those it has.
-  const browserNames = () => [...browsers].map(([id, route]) => ({ id, name: "Browser " + id.slice(0, 8),
-    opens: route.browser?.placement === "open" }));
+  // The grant of this session names the default Browser. One from an older Nostreka names none until the owner next enters the Fleet passphrase.
+  const browserNames = () => {
+    const list = [...browsers].map(([id, route]) => ({ id, name: "Browser " + id.slice(0, 8),
+      opens: route.browser?.placement === "open" }));
+    if (list.length && !list.some(row => row.opens)) list[0].opens = true;
+    return list;
+  };
   // An older Connect gives no web page access, so there is nothing to offer.
   const signIns = () => browserSessions === 1 ? {
     browsers: browserNames(),
@@ -1699,8 +1853,8 @@ export function connectPortal({ gate, resetView, renderNav, open, active, restor
   const watcher = {};
   const remoteTabs = () => browserSessions === 1 ? {
     browsers: browserNames(),
-    list: id => onBrowser(id, route => browser.catalog(route)),
-    capabilities: id => onBrowser(id, route => browser.capabilities(route)),
+    list: (id, background = false) => onBrowser(id, route => browser.catalog(route, { background })),
+    capabilities: (id, background = false) => onBrowser(id, route => browser.capabilities(route, { background })),
     personal: (id, url, ref) => onBrowser(id, route => browser.personal(route, url, ref)),
     invite: (id, tab, target, ref) => onBrowser(id, route => browser.invite(route, tab, target, ref)),
     end: (id, { remote, environmentId }) => onBrowser(id, route => browser.end(route, remote, environmentId)),
@@ -1724,12 +1878,20 @@ export function connectPortal({ gate, resetView, renderNav, open, active, restor
       });
     },
   } : undefined;
-  return { start, post, wake, target, resume: refresh, browserAccess, signIns, remoteTabs, leave, lockLabel, unavailable, lead, navigation, hostLoad, guidance, computers,
+  return { start, post, wake, target, resume: refresh, browserAccess, signIns, remoteTabs, leave, lockLabel, unavailable, lead, navigation, hostLoad, guidance, computers, fleet,
     replyHost, homeGrant: () => grants("tet")[0]?.route.grant, spaceOf: archive => historyRow(archive)?.spaceId,
     defaultHost: () => defaultHost(client.id, trusted),
     saveDefaultHost: environmentId => saveDefaultHost(client.id, trusted, environmentId),
+    threadView(threadId) {
+      const { last, threads } = threadViews(client.id, trusted);
+      return threads.get(threadId) ?? last ?? false;
+    },
+    saveThreadView: (...choice) => saveThreadView(client.id, trusted, ...choice),
+    choice: name => choices(client.id, trusted)[name] ?? null,
+    saveChoice: (name, value) => saveChoice(client.id, trusted, name, value),
     // Until its first reply, a granted computer can still turn out to be the chosen one.
     connecting: () => grants("host").some(host => host.request && !host.nav),
+    interrupted: () => !!control?.waiting,
     threadSources() {
       const all = [...grants("tet"), ...grants("host")];
       return { loading: all.some(host => host.request && !host.nav),

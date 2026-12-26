@@ -34,7 +34,7 @@ function time(iso, className) {
   return node;
 }
 
-function stageMark(task) {
+export function stageMark(task) {
   const [label, symbol, tone] = stages[stageOf(task)];
   return el("span", "task-stage " + (tone ?? ""), icon(symbol), label);
 }
@@ -102,11 +102,11 @@ function settingsForm(values, change) {
 
 const valuesOf = tasks => Object.fromEntries(settings.map(key => [key, common(tasks, key)]));
 
-// What the details of a task say about the work, with everything the person can do there.
-export function taskWork(task, { changed, start, caretaker, close }) {
+// What the details of a task say about the work, with everything the person can do there. `reread` gets the task anew.
+export function taskWork(task, { changed, start, caretaker, close, reread }) {
   const node = el("div", "stack task-work");
   const adopt = next => {
-    Object.assign(task, { text: undefined, next: undefined, at: undefined, priority: undefined, watch: undefined, deep: undefined,
+    Object.assign(task, { text: undefined, next: undefined, at: undefined, asked: undefined, children: undefined, priority: undefined, watch: undefined, deep: undefined,
       paused: undefined, involve: undefined }, next);
     draw();
     changed();
@@ -121,9 +121,27 @@ export function taskWork(task, { changed, start, caretaker, close }) {
   // One change at a time, in the order the person made them.
   let queue = Promise.resolve();
   const set = (key, value) => { queue = queue.then(() => change({ [key]: value })).catch(error => { report(error); if (node.isConnected) draw(); }); };
+  // What the person has written, and why their answer was not taken.
+  let draft = "", refused;
   const answer = async (action, text) => {
-    const next = await request("answerTask", { project: task.project, ref: task.ref, action, text });
-    if (next.stage === "done") {
+    refused = undefined;
+    // A failure of the last try would stay beside an answer that got through.
+    const failure = node.closest("dialog")?.querySelector(":scope > [role=alert]");
+    if (failure) failure.textContent = "";
+    let next;
+    try {
+      // `asked` names what is on the screen, so the answer cannot land on anything newer.
+      next = await request("answerTask", { project: task.project, ref: task.ref, action, text, asked: task.asked });
+    } catch (error) {
+      if (error.status !== 409) throw error;
+      const now = await reread();
+      refused = action === "accept" && now.asked === task.asked && now.children?.open ? t("The task still has open subtasks.", "Zadanie ma jeszcze otwarte podzadania.") :
+        t("The task changed in the meantime. This is how it stands now.", "Zadanie zmieniło się w międzyczasie. Tak wygląda teraz.");
+      return adopt(now);
+    }
+    draft = "";
+    askedAt = undefined;
+    if (action === "accept") {
       close();
       changed();
       return notice(t("Accepted and closed: ", "Odebrane i zamknięte: ") + task.title);
@@ -132,10 +150,10 @@ export function taskWork(task, { changed, start, caretaker, close }) {
   };
   // The words stay in the field until the home has them.
   function reply(label, placeholder, note, extra) {
-    const input = Object.assign(el("textarea"), { rows: 3, placeholder, ariaLabel: placeholder });
+    const input = Object.assign(el("textarea"), { rows: 3, placeholder, ariaLabel: placeholder, value: draft });
     const send = button(label, () => answer("answer", input.value.trim()), "primary");
-    send.disabled = true;
-    input.oninput = () => { send.disabled = !input.value.trim(); };
+    send.disabled = !draft.trim();
+    input.oninput = () => { draft = input.value; send.disabled = !draft.trim(); };
     return el("div", "stack", input, el("div", "row end", el("small", "grow", note), extra, send));
   }
   function asks() {
@@ -146,9 +164,11 @@ export function taskWork(task, { changed, start, caretaker, close }) {
     if (task.stage === "answered" && start) return el("div", "row end", el("small", "grow", t("An agent takes this up when you hand it over.", "Agent zajmie się tym, gdy mu to przekażesz.")),
       button(t("Hand to an agent", "Przekaż agentowi"), () => start(task), "primary", "threads"));
     if (task.stage !== "accept") return;
+    const sendBack = () => reply(t("Send back", "Oddaj do poprawy"), t("What still needs to change?", "Co trzeba jeszcze poprawić?"), "");
+    if (draft) return el("div", "", sendBack());
     const place = el("div", "row end");
     place.append(button(t("Not yet", "Jeszcze nie"), () => {
-      const form = reply(t("Send back", "Oddaj do poprawy"), t("What still needs to change?", "Co trzeba jeszcze poprawić?"), "");
+      const form = sendBack();
       place.replaceWith(form);
       form.querySelector("textarea").focus();
     }), button(t("Accept", "Akceptuję"), () => answer("accept"), "primary"));
@@ -168,13 +188,19 @@ export function taskWork(task, { changed, start, caretaker, close }) {
       settingsForm(valuesOf([task]), set));
     form.open = !!node.querySelector("details")?.open;
     const kept = document.activeElement?.closest?.(".task-work") === node && [...node.querySelectorAll("input,select,button")].indexOf(document.activeElement);
-    node.replaceChildren(...[
+    const alert = refused && el("p", "warning", refused);
+    if (alert) alert.role = "alert";
+    node.replaceChildren(...[alert,
       el("div", "row wrap", stageMark(task), task.at && time(task.at, "muted"), el("span", "grow"), watch,
         open && task.stage !== "answered" && start && button(t("Hand to an agent", "Przekaż agentowi"), () => start(task), "secondary", "threads")),
       task.text && el("p", "passage", task.text),
       !task.text && open && el("p", "muted", task.stage === "ready" ? t("Nobody has taken this on yet.", "Nikt jeszcze tego nie podjął.") :
         t("Nobody has written down how it stands.", "Nikt jeszcze nie zapisał, jak to stoi.")),
-      next, asked, open && form].filter(Boolean));
+      next, asked,
+      // The task takes no answer any more, but the words are still the person's.
+      refused && draft && task.stage !== "decide" && task.stage !== "accept" &&
+        Object.assign(el("textarea"), { rows: 3, readOnly: true, value: draft, ariaLabel: t("Your answer", "Twoja odpowiedź") }),
+      open && form].filter(Boolean));
     if (kept >= 0) node.querySelectorAll("input,select,button")[kept]?.focus({ preventScroll: true });
   }
   draw();

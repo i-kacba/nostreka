@@ -5,12 +5,12 @@ import { readHosts } from "../shared/transport.mjs";
 import { belongsToThread, outgoing, replySelection } from "../client/transcript.mjs";
 import { listThreads } from "./lineage.mjs";
 import { available } from "./catalog.mjs";
-import { adoptWork, jobRows, jobSummary, reportSchema, settledJob, stopWork, workBrief, workResult, writeWork, writtenMessage } from "./jobs.mjs";
+import { adoptWork, jobRows, jobSummary, reportSchema, settledJob, settleWork, stopWork, workBrief, workResult, writeWork, writtenMessage } from "./jobs.mjs";
 
 export function memoryContext({ answer, citations, gaps }) {
   // The investigation and adjacent excerpts never become a second transcript.
-  return { answer, gaps, citations: citations.map(({ ref, author, createdAt, sourceLabel, title }) =>
-    ({ ref, author, createdAt, sourceLabel, title })) };
+  return { answer, gaps, citations: citations.map(({ ref, author, createdAt, sourceLabel, title, archivedSpace }) =>
+    ({ ref, author, createdAt, sourceLabel, title, ...(archivedSpace && { archivedSpace }) })) };
 }
 
 export function createConversations(db, { lib, catalog, hosts, home, memory, changed }) {
@@ -180,7 +180,7 @@ export function createConversations(db, { lib, catalog, hosts, home, memory, cha
     return { ...page, live, cursor };
   }
 
-  function reserve(s, kind, commandId, origin, preparing = false) {
+  function reserve(s, kind, commandId, origin, preparing = false, replaces) {
     if (typeof commandId !== "string" || !/^[\da-f-]{36}$/i.test(commandId)) fail(400, "Invalid command ID.");
     if (kind === "archive") {
       available(["chatgpt", "backup"].includes(origin?.source) && lib.spaceOf(origin) === s);
@@ -200,7 +200,7 @@ export function createConversations(db, { lib, catalog, hosts, home, memory, cha
     if (kind === "tet") ref = preparing ? contact() ?? liveRef(home.environmentId) : reserveContact();
     else {
       ref = liveRef(home.environmentId);
-      if (kind === "archive") ref = lib.linkContinuation(origin, ref);
+      if (kind === "archive") ref = lib.linkContinuation(origin, ref, replaces);
       lib.assign(ref, s);
     }
     post = { commandId, threadId: ref.threadId, messageId: randomUUID() };
@@ -209,9 +209,9 @@ export function createConversations(db, { lib, catalog, hosts, home, memory, cha
     return post;
   }
 
-  function prepare(s, { kind, commandId, origin }) {
+  function prepare(s, { kind, commandId, origin, replaces }) {
     online(hosts, home.environmentId);
-    const { threadId, messageId } = reserve(s, kind, commandId, origin, true);
+    const { threadId, messageId } = reserve(s, kind, commandId, origin, true, replaces);
     return { ref: liveRef(home.environmentId, threadId), messageId };
   }
 
@@ -233,7 +233,11 @@ export function createConversations(db, { lib, catalog, hosts, home, memory, cha
         lib.continuation(origin)?.threadId === threadId);
     }
     check();
-    const { thread, target } = await home.client.threads.readMessageContext({ threadId, messageId, before: 0, after: 0 });
+    const { thread, target } = await home.client.threads.readMessageContext({ threadId, messageId, before: 0, after: 0 })
+      .catch(error => {
+        if (error?._tag === "SeszatMessageNotFoundError") return {};
+        throw error;
+      });
     check();
     if (thread?.id !== threadId || thread.deletedAt || target?.role !== "user" || target.messageId !== messageId) return null;
     return { ref, messageId };
@@ -294,7 +298,7 @@ export function createConversations(db, { lib, catalog, hosts, home, memory, cha
       signal.throwIfAborted();
       if (asking) memory.requireGeneration();
       available((kind === "tet" ? contact()?.threadId === threadId : lib.spaceOf(ref) === s) &&
-        lib.spaces().some(row => row.id === s && !row.archived));
+        lib.spaces().some(row => row.id === s));
       online(hosts, home.environmentId);
     };
     check();
@@ -316,7 +320,7 @@ export function createConversations(db, { lib, catalog, hosts, home, memory, cha
     let modelSelection = chosen ? chosen.pin : automatic || targetRunId ? undefined : params.modelSelection;
     check();
     const context = [];
-    let title;
+    let title = kind === "work" ? params.title : undefined;
     let applicationAgentId;
     if (kind === "tet") {
       title = contactTitle;
@@ -359,7 +363,7 @@ export function createConversations(db, { lib, catalog, hosts, home, memory, cha
     }
     const dispatch = freshContext => send(home, ref, message, { create, title, commandId, messageId, automatic: automatic && !chosen, modelSelection,
       routedComplexity: chosen?.complexity, applicationAgentId,
-      freshContext, delivery: targetRunId ? "steer" : queue ? "queue" : "auto", targetRunId, signal });
+      freshContext, fromApp: kind !== "work", delivery: targetRunId ? "steer" : queue ? "queue" : "auto", targetRunId, signal });
     try {
       if (kind === "tet") await assistant.dispatchTurn(s, fresh, dispatch, { commandId });
       else if (!landed) await dispatch(false);
@@ -500,7 +504,7 @@ export function createConversations(db, { lib, catalog, hosts, home, memory, cha
   }
 
   // The same protocol as a work host: stop the current run, or write by command ID.
-  async function control(s, action, { ref, text, files = [], commandId, runId, lookup, report }, signal) {
+  async function control(s, action, { ref, text, files = [], commandId, runId, lookup, report, known = [], settled }, signal) {
     if (commandId != null && (typeof commandId !== "string" || !/^[\da-f-]{36}$/i.test(commandId))) fail(400, "Invalid command ID.");
     const host = catalog.requireAccess(s, ref);
     available(sql.get`SELECT 1 FROM tet_work WHERE environmentId=${ref.environmentId} AND threadId=${ref.threadId}`);
@@ -514,6 +518,7 @@ export function createConversations(db, { lib, catalog, hosts, home, memory, cha
       changed();
       return result;
     }
+    if (action === "settle") return settleWork(host, ref.threadId, { known, settled }, signal);
     const { messageId } = available(sql.get`SELECT p.messageId FROM tet_work w JOIN tet_posts p USING(threadId)
       WHERE w.environmentId=${ref.environmentId} AND w.threadId=${ref.threadId} AND p.kind='work' AND p.spaceId=${s}`);
     const current = await workResult(host, { ...ref, messageId, statusOnly: true }, signal);
@@ -526,5 +531,5 @@ export function createConversations(db, { lib, catalog, hosts, home, memory, cha
     await stopWork(host, ref.threadId, current, commandId);
     changed();
   }
-  return { contact, personPost, storeFile, storeNotice, jobFiles, jobFile, forgetFiles, isContact, history, prior, prepare, outcome, submit, answer, withdraw, deliver, adopt, job, jobs, control };
+  return { contact, hasPost, personPost, storeFile, storeNotice, jobFiles, jobFile, forgetFiles, isContact, history, prior, prepare, outcome, submit, answer, withdraw, deliver, adopt, job, jobs, control };
 }

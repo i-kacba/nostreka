@@ -28,11 +28,11 @@ export function endpoint(value, local = false) {
 }
 
 export async function requirePersonal(client) {
-  const { people, environmentOwnerSubject, selfSubject } = await client.rpc("people.get", {});
-  // A formerly shared home can still contain another person’s archived threads.
-  if (environmentOwnerSubject !== null || selfSubject != null || people.length !== 0 || (await client.threads.list({
-    includeArchived: true, includeOlderSettled: true, includeSubagents: true,
-  })).some(thread => thread.ownerSubject != null)) {
+  const [{ people, environmentOwnerSubject, selfSubject }, threads] = await Promise.all([client.rpc("people.get", {}),
+    // A formerly shared home can still contain another person’s archived threads.
+    client.threads.list({ includeArchived: true, includeOlderSettled: true, includeSubagents: true })]);
+  if (environmentOwnerSubject !== null || selfSubject != null || people.length !== 0 ||
+      threads.some(thread => thread.ownerSubject != null)) {
     fail(403, "A shared host requires a grant for this person.");
   }
 }
@@ -320,12 +320,19 @@ export function providerMode(provider, requested) {
   return RuntimeMode.literals.findLast(mode => !isRuntimeModeAbove(mode, requested) && supported.includes(mode));
 }
 
-export function models(config, projectId = null, pools, runtimeMode = config?.settings.defaultRuntimeMode) {
+// A folder's own default wins over the computer's. Seszat already keeps both within an administrator's limit.
+export function defaultMode({ settings }, projectId) {
+  return settings.projectSettingsOverrides?.[projectId]?.defaultRuntimeMode ?? settings.defaultRuntimeMode;
+}
+
+export function models(config, projectId = null, pools, runtimeMode = config && defaultMode(config, projectId)) {
   if (!config) return [];
   const rows = [];
   for (const provider of config.providers) {
     const { instanceId } = provider;
-    if (provider.applicationOnly || !provider.enabled || !provider.installed || provider.status !== "ready" ||
+    // Seszat keeps offering the known models after a check that only failed for a moment.
+    if (provider.applicationOnly || !provider.enabled || !provider.installed ||
+        (provider.status !== "ready" && !provider.modelsRetained) ||
         provider.auth.status === "unauthenticated" || !isProviderAvailable(provider) ||
         (projectId === null && provider.supportsRepositoryFree === false) ||
         !resolveProjectProviderInstanceEnabled(config.settings, projectId, instanceId)) continue;
@@ -443,6 +450,10 @@ export function chooseModel(choices, complexity, family) {
 export async function send(host, ref, message, {
   create = false, projectId = null, modelSelection, routedComplexity, automatic = false, title, commandId, messageId, delivery = "auto", targetRunId, signal,
   applicationAgentId, freshContext = false, runtimeMode: shownMode,
+  // A person sends it from an app, so Seszat also starts the messages it held before.
+  fromApp = false,
+  // What the caller knows about the thread right now. Without it the whole thread is read again first.
+  projection,
   // Called right before the message itself leaves. An earlier error means that nothing was sent.
   posting,
 } = {}) {
@@ -481,7 +492,7 @@ export async function send(host, ref, message, {
       initialMessage: { ...message, messageId },
     });
   }
-  const { thread, runs } = await threads.get(threadId);
+  const { thread, runs } = projection ?? await threads.get(threadId);
   const active = runs.findLast(r => r.threadId === threadId && (r.status === "running" || r.status === "waiting"));
   if (delivery === "steer" && (!active || active.id !== targetRunId || thread.archivedAt || thread.settledAt)) {
     fail(409, "This run ended. Your draft is still here.");
@@ -497,7 +508,7 @@ export async function send(host, ref, message, {
   posting?.();
   return threads.send(threadId, {
     ...message, ...(modelSelection && { modelSelection }), ...(freshContext && { freshContext: true }),
-    commandId, messageId, delivery, targetRunId, retryOnLostAck: false,
+    commandId, messageId, delivery, targetRunId, retryOnLostAck: false, ...(fromApp && { creationSource: "web" }),
   });
 }
 

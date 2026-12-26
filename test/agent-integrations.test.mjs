@@ -15,7 +15,7 @@ import { z } from "../build/seszat/node_modules/zod/index.js";
 import { createTasksBridge } from "../build/seszat/connect/tasks-bridge.mjs";
 import { guidanceGrant } from "../build/seszat/shared/guidance.mjs";
 import { createHome } from "../build/seszat/tet/service.mjs";
-import { createTasksClient } from "../build/seszat/tet/tasks.mjs";
+import { createTasksClient, startTasksDaemon } from "../build/seszat/tet/tasks.mjs";
 
 const CLI_SCRIPT = new URL("../build/seszat/storage/files-cli.mjs", import.meta.url).pathname;
 const TOKEN_ENV = "NOSTREKA_TEST_INTEGRATION_TOKEN";
@@ -93,8 +93,8 @@ async function setup(t, tasks) {
       env: { NOSTREKA_HOME: pairedHome, SESZAT_THREAD_ID: "thread-owner", ...env } }));
     t.after(() => client.close());
     const names = (await client.listTools()).tools.map(tool => tool.name).sort();
-    assert.deepEqual(names, ["call_integration", "edit_model_policy", "edit_space", "find_integration_tools", "list_documents",
-      "list_spaces", "read_document", "read_model_policy", "write_document"]);
+    assert.deepEqual(names, ["call_integration", "edit_model_policy", "edit_space", "find_integration_tools", "hand_over_pull_request", "list_documents",
+      "list_spaces", "move_to_space", "read_document", "read_model_policy", "record_review", "space_report", "space_status", "write_document"]);
     return async (name, args) => {
       const result = await client.callTool({ name, arguments: args });
       responses.push(JSON.stringify(result));
@@ -105,6 +105,35 @@ async function setup(t, tasks) {
 }
 
 const parsed = result => JSON.parse(result.content[0].text);
+
+// Exercise the stdio tool, paired host and home together. Losing offset at any hop repeats page one.
+test("the Space report counts and reaches approvals and checks beyond the first page", { timeout: 20000 }, async t => {
+  const project = { id: 1, uid: "01H00000000000000000000001", name: "studio" };
+  const wakeAt = "2026-12-27T03:00:00.000Z";
+  const issues = Array.from({ length: 62 }, (_, i) => {
+    const state = i < 30 ? "waiting" : i === 30 ? "check" : i < 61 ? "decide" : "accept";
+    return { uid: String(i).padStart(26, "0"), short_id: String(i).padStart(4, "0"), title: "Task " + i,
+      status: "open", updated_at: "2026-12-26T00:00:00Z", metadata: { "nostreka.now": { state, wakeAt } } };
+  });
+  const { home, descriptor, connect } = await setup(t, { async request(method, path) {
+    if (path.startsWith("/api/v1/projects/1/issues?status=open")) return { status: 200, data: { issues } };
+    return { status: 200, data: { projects: [project], issues: [] } };
+  } });
+  home.start();
+  while (!home.getSpace("kata-" + project.uid.toLowerCase())) await new Promise(resolve => setTimeout(resolve, 10));
+  const call = await connect({ NTSK_SERVER: descriptor.url, NTSK_AUTH_TOKEN: descriptor.token });
+  const page = async args => parsed(await call("space_status", { space: "studio", ...args }));
+  const first = await page();
+  assert.deepEqual(first.waiting.byStage, { waiting: 30, check: 1 });
+  assert.deepEqual(first.waitsForPerson.byStage, { decide: 30, accept: 1 });
+  assert.equal(first.waiting.tasks[0].wakeAt, wakeAt);
+  assert.equal(first.waiting.nextOffset, 30);
+  const last = await page({ offset: first.waiting.nextOffset });
+  assert.deepEqual(last.waiting.tasks.map(task => task.stage), ["check"]);
+  assert.deepEqual(last.waitsForPerson.tasks.map(task => task.stage), ["accept"]);
+  assert.equal(last.waiting.nextOffset, undefined);
+  assert.equal((await call("space_status", { offset: -1 })).isError, true);
+});
 
 // Catches an owner conversation that cannot reach its Space's integrations, sees another Space's integration, runs a
 // confirm tool without approval, loses the calling thread from the pending action or receives the credential.
@@ -141,6 +170,50 @@ test("an owner turn on a paired host finds and calls its Space's integrations th
   assert.ok(responses.length && responses.every(text => !text.includes(secret)));
 });
 
+// Exercises both ends of a review through the agent's tools: the home creates what is missing, says whether anybody reviews
+// here, refuses the author's own verdict and tells the person when a change is ready to merge.
+test("an agent hands its pull request over and another one records the verdict", { timeout: 30000 }, async t => {
+  const dir = fs.mkdtempSync(join(tmpdir(), "nostreka-reviews-"));
+  const daemon = await startTasksDaemon({ dir });
+  t.after(async () => { await daemon.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const tasks = createTasksClient(daemon.endpoint);
+  const { home, descriptor, connect } = await setup(t, tasks);
+  home.start();
+  const env = { NTSK_SERVER: descriptor.url, NTSK_AUTH_TOKEN: descriptor.token };
+  const author = await connect(env), reviewer = await connect({ ...env, SESZAT_THREAD_ID: "thread-reviewer" });
+  const pull = "https://github.com/studio/app/pull/7", head = "a".repeat(40);
+  const change = { pull: pull + "?tab=files", head, title: "Aplikacja uruchamia się szybciej" };
+
+  assert.equal(parsed(await author("hand_over_pull_request", change)).review, false);
+  assert.equal((await tasks.request("GET", "/api/v1/issues")).data.issues?.length ?? 0, 0);
+  assert.equal(parsed(await author("edit_space", { space: "personal", reviewPullRequests: true })).reviewPullRequests, true);
+
+  const handed = parsed(await author("hand_over_pull_request", change));
+  assert.equal(handed.review, true);
+  // The answer got lost, so the agent asks again.
+  assert.equal(parsed(await author("hand_over_pull_request", change)).task, handed.task);
+  assert.equal((await tasks.request("GET", "/api/v1/issues")).data.issues.length, 1);
+  assert.match(handed.task, /^app#/);
+  const task = async () => (await tasks.request("GET", "/api/v1/issues")).data.issues.find(issue => handed.task.endsWith("#" + issue.short_id));
+  assert.equal((await task()).metadata["nostreka.now"].state, "review");
+  assert.equal((await author("record_review", { pull, head, verdict: "ok" })).isError, true);
+  assert.equal((await reviewer("record_review", { pull, head: "c".repeat(40), verdict: "ok" })).isError, true);
+  assert.equal((await reviewer("record_review", { pull, head, verdict: "faults" })).isError, true);
+  assert.equal((await reviewer("record_review", { pull: "https://github.com/studio/app/pull/8", head, verdict: "ok" })).isError, true);
+
+  parsed(await reviewer("record_review", { pull, head, verdict: "faults", text: "It starts twice." }));
+  assert.equal((await task()).metadata["nostreka.now"].state, "working");
+  // The same task again, without naming it twice.
+  assert.equal(parsed(await author("hand_over_pull_request", { pull, head: "b".repeat(40), task: handed.task })).task, handed.task);
+  // A tool named an older version of it on another task. The verdict belongs to the task with this one.
+  await tasks.request("POST", `/api/v1/projects/${(await task()).project_id}/issues`, { body: { title: "Druga sprawa", body: "", actor: "agent", force_new: true,
+    metadata: { "nostreka.pulls": { [pull]: { head: "d".repeat(40), at: "2026-01-01T00:00:00Z", merges: "ship" } } } } });
+  parsed(await reviewer("record_review", { pull, head: "b".repeat(40), verdict: "ok", text: "Read the start-up path." }));
+  const { state, next } = (await task()).metadata["nostreka.now"];
+  assert.equal(state, "accept");
+  assert.match(next, /^Scal, [^]*pull\/7$/);
+});
+
 // Catches a guest, shared or linked-sender turn that reaches integrations through the bridge descriptor any local
 // process can read, the server Seszat starts for owner turns falling back to it for documents, or a server whose tool
 // list changes with eligibility.
@@ -149,7 +222,8 @@ test("a turn without the owner bridge environment is refused integrations and ke
   const call = await connect({});
 
   for (const [name, args] of [["find_integration_tools", {}], ["call_integration", { integration: "house", tool: "forecast", args: { city: "Jasionna" } }],
-    ["list_spaces", {}], ["edit_space", { space: null, name: "Intruder" }],
+    ["list_spaces", {}], ["space_status", {}], ["space_report", {}], ["edit_space", { space: null, name: "Intruder" }], ["move_to_space", { to: "personal" }],
+    ["hand_over_pull_request", { pull: "https://github.com/studio/app/pull/1", head: "a".repeat(40), title: "Faster start" }],
     ["read_model_policy", {}], ["edit_model_policy", { expectedRevision: null, policy: {} }]]) {
     const refused = await call(name, args);
     assert.equal(refused.isError, true);
@@ -164,10 +238,106 @@ test("a turn without the owner bridge environment is refused integrations and ke
   assert.match(documents.content[0].text, /only in the owner's own conversations/);
 });
 
+// Catches an agent that cannot carry out the person's move, repeats it, guesses between two targets, reaches a hidden Space,
+// or moves after the consequences the person agreed to have changed.
+test("an owner turn moves one thread or saved item to the Space the person names", { timeout: 20000 }, async t => {
+  const { home, descriptor, connect } = await setup(t);
+  const own = (method, params) => home.call(method, "personal", params, t.signal, true);
+  const [work, secret] = [await own("createSpace", { name: "Work" }), await own("createSpace", { name: "Case", visibleToOthers: false })];
+  const key = (threadId, environmentId = "paired-env") => JSON.stringify({ source: "seszat", environmentId, threadId });
+  const place = (id, space = "personal") => home.db.prepare("INSERT INTO lib_threads(key,spaceId) VALUES (?,?)").run(id, space);
+  const spaceOf = id => home.db.prepare("SELECT spaceId FROM lib_threads WHERE key=?").get(id).spaceId;
+  for (const id of ["thread-owner", "other"]) place(key(id));
+  place(key("hidden"), secret.id);
+  const call = await connect({ NTSK_SERVER: descriptor.url, NTSK_AUTH_TOKEN: descriptor.token });
+  const move = async args => parsed(await call("move_to_space", args));
+  const refused = async (args, reason) => {
+    const result = await call("move_to_space", args);
+    assert.equal(result.isError, true);
+    assert.match(result.content[0].text, reason);
+    return result.content[0].text;
+  };
+
+  // A saved item goes with every version, once.
+  const first = await own("saveNote", { title: "Lease", text: "Draft" });
+  await own("saveNote", { title: "Lease", text: "Signed", id: first.id, baseRevisionId: first.revisionId });
+  const lease = { space: "Personal", name: "Lease.md" };
+  assert.deepEqual(await move({ to: "work", item: lease }), { moved: true, title: "Lease.md", from: "Personal", to: "Work", readers: [], unavailable: [] });
+  const [saved] = (await home.call("library", work.id, {}, t.signal, true)).filter(item => item.id === first.id);
+  assert.deepEqual([saved.spaceId, saved.versions.length], [work.id, 2]);
+  assert.equal((await move({ to: "Work", item: { ...lease, space: "Work" } })).moved, false);
+  await refused({ to: "Work", item: lease }, /unavailable/);
+
+  // A hidden Space is neither a target nor a source.
+  await refused({ to: "Case" }, /not visible/);
+  await refused({ to: secret.id, item: { space: "Work", name: "Lease.md" } }, /not visible/);
+  await refused({ to: "Work", thread: { threadId: "hidden" } }, /not visible/);
+  assert.equal(spaceOf(key("hidden")), secret.id);
+
+  // Two items or two Spaces with one name need the person's answer.
+  for (const id of ["one", "two"]) home.db.prepare("INSERT INTO lib_revisions(id,revisionId,spaceId,data) VALUES (?,?,'personal',?)")
+    .run(id, id + "-1", JSON.stringify({ id, revisionId: id + "-1", name: "Scan", kind: "note", text: id, createdAt: "2026-12-2" + (id === "one" ? "1" : "2") + "T10:00:00.000Z" }));
+  const scans = await refused({ to: "Work", item: { space: "Personal", name: "Scan" } }, /Several saved items/);
+  assert.match(scans, /one \(2026-12-21.*two \(2026-12-22|two \(2026-12-22.*one \(2026-12-21/);
+  assert.equal((await move({ to: "Work", item: { space: "Personal", name: "Scan", id: "two" } })).moved, true);
+  assert.equal(home.db.prepare("SELECT spaceId FROM lib_revisions WHERE id='one'").get().spaceId, "personal");
+  const twin = await own("createSpace", { name: "Work" });
+  const names = await refused({ to: "Work" }, /Ambiguous/);
+  for (const { id } of [work, twin]) assert.ok(names.includes(id));
+
+  // Another thread, a plan that no longer holds, and a matter of Tet's that stays.
+  home.db.prepare("INSERT INTO tet_matters(id,spaceId,kind,data,status) VALUES ('m','personal','job',?,'delivered')")
+    .run(JSON.stringify({ title: "Offer", work: { ref: { source: "seszat", environmentId: "paired-env", threadId: "other" } } }));
+  const thread = { threadId: "other" };
+  const { plan, ...shown } = await move({ to: work.id, thread, preview: true });
+  assert.deepEqual(shown, { moved: false, from: "Personal", to: "Work", readers: [], unavailable: [], matter: { space: "Personal", continues: true }, busy: false });
+  await own("editSpace", { id: "personal", visibleToOthers: false });
+  await refused({ to: work.id, thread, plan }, /Access changed/);
+  assert.equal(spaceOf(key("other")), "personal");
+  const now = await move({ to: work.id, thread, preview: true });
+  // Case sees other Spaces, so it gains access as well. The agent learns that someone does, not who.
+  assert.deepEqual([now.readers, now.hiddenReaders], [["Work", "Work"], 1]);
+  assert.equal((await move({ to: work.id, thread, plan: now.plan })).moved, true);
+  assert.equal(home.db.prepare("SELECT spaceId FROM tet_matters WHERE id='m'").get().spaceId, "personal");
+
+  // Without a target it is this conversation. A thread nobody has heard of and Tet's conversation stay.
+  assert.equal((await move({ to: work.id })).moved, true);
+  assert.equal(spaceOf(key("thread-owner")), work.id);
+  await refused({ to: work.id, thread: { threadId: "made-up" } }, /not found/);
+  await refused({ to: work.id, thread, item: lease }, /either/);
+  home.db.exec("INSERT INTO tet_contact VALUES (1,'tet')");
+  await own("editSpace", { id: "personal", visibleToOthers: true });
+  place(key("tet", "athena-home"));
+  await refused({ to: work.id, thread: { threadId: "tet", environmentId: "athena-home" } }, /Tet conversation cannot be moved/);
+});
+
+// Catches the name of a hidden Space given away because a visible one is called the same.
+test("a move tells an agent only how many hidden Spaces gain access, also when one shares a visible name", { timeout: 20000 }, async t => {
+  const { home, descriptor, connect } = await setup(t);
+  const own = (method, params) => home.call(method, "personal", params, t.signal, true);
+  const work = await own("createSpace", { name: "Work", seesOthers: false });
+  // The visible Garden sees nothing else, so only the hidden one gains access.
+  await own("createSpace", { name: "Garden", seesOthers: false });
+  const hidden = await own("createSpace", { name: "Garden", visibleToOthers: false });
+  await own("editSpace", { id: "personal", visibleToOthers: false });
+  const ref = { source: "seszat", environmentId: "paired-env", threadId: "thread-owner" };
+  home.db.prepare("INSERT INTO lib_threads(key,spaceId) VALUES (?,'personal')").run(JSON.stringify(ref));
+  home.db.prepare("INSERT INTO tet_matters(id,spaceId,kind,data,status) VALUES ('m',?,'job',?,'active')")
+    .run(hidden.id, JSON.stringify({ title: "Beds", work: { ref } }));
+  const call = await connect({ NTSK_SERVER: descriptor.url, NTSK_AUTH_TOKEN: descriptor.token });
+  const told = { readers: ["Work"], hiddenReaders: 1, unavailable: [], matter: { continues: true } };
+  const { plan, ...shown } = parsed(await call("move_to_space", { to: "Work", preview: true }));
+  assert.deepEqual(shown, { moved: false, from: "Personal", to: "Work", busy: false, ...told });
+  // The person sees every name.
+  const full = await own("previewMove", { ref, to: work.id });
+  assert.deepEqual([full.readers.toSorted(), full.matter], [["Garden", "Work"], { space: "Garden", continues: true }]);
+  assert.deepEqual(parsed(await call("move_to_space", { to: "Work", plan })), { moved: true, from: "Personal", to: "Work", ...told });
+});
+
 // Catches a thread that loses the person's integrations when it leaves Personal, or keeps them in a Space that must
 // not see Personal.
 test("a thread in another Space keeps the integrations connected in Personal while its Space sees Personal", { timeout: 20000 }, async t => {
-  const { home, descriptor, connect } = await setup(t);
+  const { home, fake, descriptor, connect } = await setup(t);
   const space = await home.call("createSpace", "personal", { name: "Infrastructure" }, t.signal, true);
   home.db.prepare("INSERT INTO lib_threads(key,spaceId) VALUES (?,?)")
     .run(JSON.stringify({ source: "seszat", environmentId: "paired-env", threadId: "thread-owner" }), space.id);
@@ -176,13 +346,30 @@ test("a thread in another Space keeps the integrations connected in Personal whi
   assert.deepEqual(await names(), ["forecast", "open_gate"]);
   const forecast = { integration: "house", tool: "forecast", args: { city: "Jasionna" } };
   assert.equal(parsed(await call("call_integration", forecast)).sky, "clear");
-  // What it does there belongs to the thread's own Space, so a hidden one does not show through Personal.
-  await home.call("editSpace", "personal", { id: space.id, visibleToOthers: false }, t.signal, true);
+  // What it does there belongs to the thread's own Space. The owner's list names it although Personal cannot see it, and
+  // only the owner's: any other reader learns that something waits.
+  // Filing the Space away changes nothing here.
+  await home.call("editSpace", "personal", { id: space.id, visibleToOthers: false, archived: true }, t.signal, true);
+  assert.deepEqual(await names(), ["forecast", "open_gate"]);
   const { actionId } = parsed(await call("call_integration", { integration: "house", tool: "open_gate", args: { gate: "front" } }));
-  const action = async from => (await home.call("catalog", from, {}, t.signal, true)).integrationActions.find(row => row.id === actionId);
-  assert.deepEqual([(await action("personal")).spaceId, (await action("personal")).summary], [space.id, undefined]);
-  assert.match((await action(space.id)).summary, /front/);
+  const action = async (from, owner = true) => (await home.call("catalog", from, {}, t.signal, owner)).integrationActions.find(row => row.id === actionId);
+  assert.deepEqual([(await action("personal", false)).spaceId, (await action("personal", false)).summary], [space.id, undefined]);
+  for (const from of ["personal", space.id]) {
+    const { summary, args, origin } = await action(from);
+    assert.match(summary, /front/);
+    assert.deepEqual([args, origin.threadId], [{ gate: "front" }, "thread-owner"]);
+  }
+  // The owner answers from Personal without showing the Space to it. Two devices at once open the gate once.
+  const approve = (id, owner = true) => home.call("resolveIntegrationAction", "personal", { id, approve: true }, t.signal, owner);
+  await assert.rejects(approve(actionId, false), { status: 403 });
+  await Promise.all([approve(actionId), approve(actionId)]);
+  assert.equal((await approve(actionId)).status, "done");
+  assert.deepEqual([fake.gates, (await action("personal")).status, home.getSpace(space.id).visibleToOthers, home.getSpace(space.id).archived], [["front"], "done", false, true]);
+  // The Space loses the integration while the next request is on screen.
+  const late = parsed(await call("call_integration", { integration: "house", tool: "open_gate", args: { gate: "back" } }));
   await home.call("editSpace", "personal", { id: space.id, seesOthers: false }, t.signal, true);
+  await assert.rejects(approve(late.actionId));
+  assert.deepEqual(fake.gates, ["front"]);
   assert.deepEqual(await names(), []);
   assert.equal((await call("call_integration", forecast)).isError, true);
 });
@@ -241,6 +428,7 @@ test("an owner turn describes, renames and archives Spaces and still reads the a
   assert.equal((await edit({ space: "personal", caretaker: "act" })).caretaker, "act");
   assert.equal((await list()).find(row => row.id === "personal").caretaker, "act");
   assert.equal((await edit({ space: "personal", caretaker: "off" })).caretaker, "off");
+  assert.deepEqual((({ caretaker, caretakerThreads }) => [caretaker, caretakerThreads])(await edit({ space: "personal", caretakerThreads: 6 })), ["off", 6]);
   await refused({ space: "old-studio", caretaker: "act" }, /active Space/);
 
   const created = await edit({ space: null, name: "Renovation" });

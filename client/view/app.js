@@ -47,13 +47,13 @@ function openGuidance(settings = true, intent) {
   else report(new Error(t("Connect to access Rules & Skills.", "Połącz się, żeby otworzyć Zasady i umiejętności.")));
 }
 
-function replace() {
+function replace(sameThread = false) {
   clearTimeout(gap?.timer);
   gap = null;
   guidance?.close();
   guidance = resumeGuidance = null;
   view?.dispose?.();
-  reset();
+  reset(sameThread);
   const next = el("main");
   main.replaceWith(next);
   main = next;
@@ -75,8 +75,9 @@ function receive(state) {
     }, 45_000) };
     gap.state = state;
     if (["tet", "thread"].includes(state.mode) && !state.threadTab &&
-        ["offline", "homeOffline", "remoteHost", "unconfirmed"].some(key => previous.away?.[key] !== state[key]))
-      render({ ...previous, away: state, unconfirmed: state.unconfirmed, focusId: undefined });
+        ["offline", "homeOffline", "remoteHost", "unconfirmed", "waiting"].some(key =>
+          JSON.stringify(previous.away?.[key]) !== JSON.stringify(state[key])))
+      render({ ...previous, away: state, unconfirmed: state.unconfirmed, waiting: state.waiting, focusId: undefined });
     return;
   }
   clearTimeout(gap?.timer);
@@ -93,16 +94,18 @@ function render(state) {
     (previous.issue !== state.issue || JSON.stringify(previous.document) !== JSON.stringify(state.document))) ||
     previous.environmentId !== state.environmentId || previous.spaceId !== state.spaceId ||
     (previous.threadId && previous.threadId !== state.threadId);
+  const sameThread = previous?.mode === "thread" && state.mode === "thread" &&
+    previous.environmentId === state.environmentId && previous.threadId === state.threadId;
+  // A move goes on through the redraw it causes, but never past the access it began with.
+  const canMove = sameThread && !!state.threadId && previous.accessRevision === state.accessRevision && !state.offline && !state.readOnly;
   if (changed) {
-    const sameThread = previous?.mode === "thread" && state.mode === "thread" &&
-      previous.environmentId === state.environmentId && previous.threadId === state.threadId;
     const draft = sameThread ? view.currentDraft() : null;
-    replace();
+    replace(canMove);
     main.className = state.tetPopover ? "tet popover" : state.mode;
     view = state.mode === "space" ? (state.document ? documentView(main) : state.threadTasks ? projectView(main) : spacePage(main)) :
       state.mode === "spaces" ? spacesView(main, state) : conversation(main);
     if (draft && !state.draft && !state.readOnly) state = { ...state, draft };
-  }
+  } else if (state.mode === "thread" && !canMove && document.querySelector("dialog.move[open]")) reset();
   document.title = state.mode === "space" ? state.document?.name || state.spaces.find(s => s.id === state.spaceId)?.name || "Space" :
     state.threadTab ? tabTitle(state.threadTab) : state.mode === "tet" ? "Tet" :
     state.mode === "spaces" ? "Spaces" : !state.threadId && !state.recordKind ?
@@ -203,6 +206,11 @@ subscribe(event => {
       if (!cleared && !event.computers.signal.aborted) webComputers(event);
     }).catch(report);
   }
+  else if (event.type === "fleetSettings") {
+    import("./web-fleet.js").then(({ webFleet }) => {
+      if (!cleared && !event.fleet.signal.aborted) webFleet(event);
+    }).catch(report);
+  }
   else if (event.type === "usageSettings") {
     const root = el("div");
     const box = dialog(t("Limits & usage", "Limity i zużycie"), root);
@@ -219,6 +227,7 @@ subscribe(event => {
       section.querySelector("details").open = true;
     }).catch(report);
   }
+  else if (event.type === "back") view.back?.();
   else if (event.type === "tetMemory") showMemory();
   else if (event.type === "integrationSettings") integrationDialog(previous.spaces, event.id, event.signIns);
   else if (event.type === "scheduledTasks") scheduledTasksDialog(event);

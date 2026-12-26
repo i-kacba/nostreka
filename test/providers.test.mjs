@@ -1,10 +1,18 @@
 // SPDX-License-Identifier: MPL-2.0
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { registerHooks } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
+import { setImmediate } from "node:timers/promises";
 import { runInNewContext } from "node:vm";
 import { workHosts } from "../build/seszat/tet/work-hosts.mjs";
+import { hostAddons } from "../build/seszat/connect/addons.mjs";
 import { serve, serveHost } from "../build/seszat/connect/listener.mjs";
 import { remoteProviders } from "../build/seszat/client/remote-providers.mjs";
+import { webAddons } from "../client/view/web-addons.js";
 import { webPanel } from "../client/view/web-panel.js";
 import { providerManager } from "../build/seszat/shared/providers.mjs";
 import { MANAGE_SCOPES, requireManagement } from "../build/seszat/shared/seszat.mjs";
@@ -68,6 +76,116 @@ test("management checks both effective scope lists and the environment owner", a
     await assert.rejects(check(), { status: 403 });
     session[field] = MANAGE_SCOPES;
   }
+});
+
+// Anyone but the owner on a management grant must not see or switch add-ons, and a host without them keeps serving.
+test("only the owner's management channel lists and switches add-ons", async t => {
+  const home = mkdtempSync(join(tmpdir(), "addon-fleet-")), folder = join(home, "source");
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  mkdirSync(folder);
+  writeFileSync(join(folder, "addon.json"), JSON.stringify({ name: "screen", run: ["private-command"], access: ["tet:read"] }));
+  execFileSync(new URL("../build/seszat/nostreka-ai", import.meta.url).pathname, ["addon", "add", folder],
+    { env: { ...process.env, NOSTREKA_HOME: home } });
+  const hooks = registerHooks({ resolve: (name, context, next) => name === "@seszat/sdk" && context.parentURL?.endsWith("?addons")
+    ? { url: "data:text/javascript,export const createSeszatClient = () => globalThis.addonClient", shortCircuit: true }
+    : next(name, context) });
+  t.after(() => { hooks.deregister(); delete globalThis.addonClient; });
+  const { serveProviders } = await import("../build/seszat/shared/providers.mjs?addons");
+  const expiresAt = new Date(Date.now() + 60000).toISOString();
+  async function open(subject, scopes, operations) {
+    const person = { subject, expiresAt };
+    t.mock.method(globalThis, "fetch", async () => Response.json({ authenticated: true, sessionMethod: "bearer-access-token",
+      expiresAt, scopes, permissions: scopes }));
+    globalThis.addonClient = { async connect() {}, async close() {}, async rpc(method) {
+      return method === "people.get" ? { environmentOwnerSubject: "owner", selfSubject: subject, people: [person] }
+        : { environment: { capabilities: {} }, providers: [] };
+    } };
+    const channel = { async send(reply) { this.reply = reply; } };
+    await serveProviders(channel, { person, auth: {} }, () => true, () => {}, operations);
+    return async (method, input) => {
+      await channel.onmessage({ id: 1, method, input });
+      return channel.reply;
+    };
+  }
+  const operations = { hostAddons: (method, input) => hostAddons(home, method, input) };
+  const row = { name: "screen", access: ["tet:read"], enabled: true, state: "starting" };
+  await assert.rejects(open("visitor", MANAGE_SCOPES, operations));
+  await assert.rejects(open("owner", ["orchestration:read", "orchestration:operate"], operations));
+
+  const ask = await open("owner", MANAGE_SCOPES, operations);
+  assert.ok((await ask("capabilities")).value.methods.includes("addons.set"));
+  assert.deepEqual((await ask("addons.list", {})).value, [row]);
+  for (const input of [{ name: "screen" }, { name: "other", enabled: false }, { name: "--json", enabled: false },
+    { name: "screen", enabled: false, run: ["sh"] }, null, [], "screen"]) {
+    assert.deepEqual(await ask("addons.set", input), { id: 1, error: true });
+  }
+  // Names that every object has must reach neither these operations nor a reply.
+  for (const method of ["addons.remove", "addons", "toString", "constructor", "__proto__", "valueOf.x"]) {
+    assert.deepEqual(await ask(method, {}), { id: 1, error: true }, method);
+  }
+  assert.deepEqual((await ask("addons.set", { name: "screen", enabled: false })).value, [{ ...row, enabled: false, state: "off" }]);
+  assert.deepEqual((await ask("addons.set", { name: "screen", enabled: true })).value, [row]);
+
+  const older = await open("owner", MANAGE_SCOPES, {});
+  assert.ok((await older("addons.list", {})).error);
+  assert.deepEqual((await older("listProviders", {})).value, []);
+});
+
+// Timers that pile up flood the computers with channels, and a lost read must not hide add-ons or end the wait for a start.
+test("the web Fleet follows each host once and keeps its last add-ons through a failed read", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const reads = { a: 0, b: 0, old: 0 }, controller = new AbortController();
+  const row = { name: "screen", access: [], enabled: true, state: "starting" };
+  let refuse = false, offline = false, answer = Promise.resolve(), open = 0;
+  const computers = {
+    list: () => Object.keys(reads).map(id => ({ id, route: { id, offline } })),
+    async open(id, signal) {
+      assert.equal(++open, 1, "one channel at a time for these reads");
+      const channel = { active: true, async send({ id: request, method, input }) {
+        if (method === "addons.list") reads[id]++;
+        if (method === "addons.set") await answer;
+        const value = method === "capabilities" ? { methods: id === "old" ? [] : ["addons.list"] }
+          : method === "addons.set" ? [{ ...row, enabled: input.enabled, state: "off" }] : [row];
+        channel.onmessage(method.startsWith("addons.") && (refuse || id === "old") ? { id: request, error: true } : { id: request, value });
+      } };
+      signal.addEventListener("abort", () => { channel.active = false; open--; channel.onclose?.(); });
+      return channel;
+    },
+  };
+  const settle = async () => { for (let i = 0; i < 10; i++) await setImmediate(); };
+  const addons = webAddons(computers, controller.signal, () => true, () => {});
+  const wait = async () => { for (const step of [1500, 1500]) { t.mock.timers.tick(step); await settle(); } };
+  for (const id of ["a", "a", "old"]) await addons.read(id);
+  assert.deepEqual(reads, { a: 2, b: 0, old: 1 });
+  assert.deepEqual(addons.list("old"), []);
+  for (let round = 1; round <= 3; round++) {
+    await wait();
+    assert.deepEqual(reads, { a: 2 + round, b: 0, old: 1 });
+  }
+  refuse = true;
+  await wait();
+  offline = true;
+  await wait();
+  assert.equal(addons.list("a")[0].name, "screen");
+  refuse = offline = false;
+  const before = reads.a;
+  await wait();
+  assert.equal(reads.a, before + 1);
+
+  const reply = Promise.withResolvers();
+  answer = reply.promise;
+  const change = addons.set("a", "screen", false);
+  await settle();
+  assert.deepEqual(addons.list("a"), [{ ...row, enabled: false, pending: true }]);
+  reply.resolve();
+  await change;
+  assert.deepEqual(addons.list("a"), [{ ...row, enabled: false, state: "off", pending: false }]);
+
+  await addons.read("b");
+  controller.abort();
+  const last = { ...reads };
+  await wait();
+  assert.deepEqual(reads, last);
 });
 
 // Both transports must preserve host-only config, restrict mutations and cancel the live auth flow at teardown.
@@ -324,6 +442,36 @@ test("management projects settings and rejects out-of-scope writes before dispat
       worktreeAfterDays: null, browserArtifactsAfterDays: 14 } };
   assert.equal(await request("setHostSettings", patch), true);
   assert.deepEqual(writes, [{ patch }]);
+  // Toggling shared sign-in works; removing or changing an HTTP server's address signs out first.
+  assert.equal(await request("setHostSettings", { mcpGatewayEnabled: true }), true);
+  assert.deepEqual(writes.at(-1), { patch: { mcpGatewayEnabled: true } });
+  const signOuts = [];
+  let failSignOut = false;
+  const gatewayMgr = providerManager({ async rpc(method, input) {
+    if (method === "server.getSettings") return settings;
+    if (method === "mcpGateway.signOut") {
+      if (failSignOut) throw new Error("sign-out failed");
+      signOuts.push(input);
+      return;
+    }
+    writes.push({ method, input });
+    return settings;
+  } });
+  // Toggling enabled or headers on the same address keeps the sign-in.
+  await gatewayMgr.request("setHostSettings", { mcpServers: { remote: { enabled: false, transport: { ...http, headers: [] } } } });
+  assert.deepEqual(signOuts, []);
+  // Changing the URL or removing signs out before updating settings.
+  await gatewayMgr.request("setHostSettings", { mcpServers: { remote: { enabled: true, transport: { ...http, url: "https://other.example.org" } } } });
+  await gatewayMgr.request("setHostSettings", { mcpServers: { remote: null } });
+  assert.deepEqual(signOuts, [
+    { server: "remote", removingFrom: null },
+    { server: "remote", removingFrom: null },
+  ]);
+  // If sign-out fails, the settings update must not run.
+  const writesBefore = writes.length;
+  failSignOut = true;
+  await assert.rejects(gatewayMgr.request("setHostSettings", { mcpServers: { remote: null } }));
+  assert.equal(writes.length, writesBefore);
 });
 
 // Catches leaks from provider snapshots, unsafe account mutations and forwarding management operations under the wrong RPC.
@@ -358,6 +506,10 @@ test("management adapts install progress, ACP, accounts, Codex resets and MCP si
     ["provider.mcpSignIn.complete", { threadId: "thread", providerThreadId: "provider", server: "docs",
       callbackUrl: "https://example.org" }],
     ["provider.mcpStartupMessage", { instanceId, name: "docs", definedBy: "settings", projectId: null }],
+    ["mcpGateway.servers", {}],
+    ["mcpGateway.signIn.start", { server: "docs" }],
+    ["mcpGateway.signIn.complete", { server: "docs", callbackUrl: "https://example.org" }],
+    ["mcpGateway.signOut", { server: "docs" }],
     ["provider.consumeResetCredit", { instanceId }],
     ["provider.consumeResetCredit", { sourceId: "hub", accountId: "account", creditId: "credit" }],
   ]) {
@@ -432,6 +584,11 @@ test("managed storage stays separate from manual cleanup and requires host suppo
   assert.equal(view.managedStorage.managedRetention.buildHours, 3);
   assert.equal(view.managedStorage.managedRetention.tempHours, 2);
   assert.ok(!("unknown" in view.managedStorage.managedRetention));
+  assert.ok(!("discardLocalChanges" in view.managedStorage.managedRetention));
+  assert.ok(!("scratchHours" in view.managedStorage.managedRetention));
+  const unsupported = { storageCleanup: { managedRetention: { scratchHours: 48, discardLocalChanges: true } } };
+  await assert.rejects(request("setHostSettings", unsupported));
+  await assert.rejects(request("server.previewStorageCleanup", { ...unsupported, includeManagedStorage: true }));
   assert.ok(!("managedRetention" in view.storageCleanup));
   await assert.rejects(request("server.runStorageCleanup", { storageCleanup }));
   for (const managedRetention of [{ unknown: true }, { tempHours: 0 }, { buildHours: 1.5 }]) {
@@ -443,6 +600,36 @@ test("managed storage stays separate from manual cleanup and requires host suppo
   assert.deepEqual(calls, [
     { method: "server.previewStorageCleanup", input: preview },
     { method: "server.updateSettings", input: { patch: { storageCleanup } } },
+  ]);
+});
+
+test("managed previews and saves distinguish a scratch clear from an unchanged limit", async t => {
+  const calls = [];
+  const { request } = providerManager({ async rpc(method, input) {
+    if (method === "server.getConfig") return { environment: { capabilities: {
+      storageCleanupPreview: true, managedStorage: true, disposableRetention: true } } };
+    if (method === "server.getSettings") return { usageLimitSources: {}, mcpServers: {}, storageCleanup: {} };
+    calls.push({ method, input });
+    return {};
+  } });
+  await request("capabilities");
+  const { managedStorage: { managedRetention } } = await request("getHostSettings");
+  if (!("scratchHours" in managedRetention)) {
+    await assert.rejects(request("setHostSettings", { storageCleanup: { managedRetention: { scratchHours: 48 } } }));
+    return t.diagnostic("Pinned contracts predate disposable retention. Checked rejection.");
+  }
+  assert.equal(managedRetention.discardLocalChanges, false);
+  assert.equal(managedRetention.scratchHours, null);
+  const preview = { includeManagedStorage: true, storageCleanup: { managedRetention: { scratchHours: 48, discardLocalChanges: true } } };
+  await request("server.previewStorageCleanup", preview);
+  const clear = { storageCleanup: { managedRetention: { scratchHours: null } } };
+  const keep = { storageCleanup: { managedRetention: { discardLocalChanges: false } } };
+  await request("setHostSettings", clear);
+  await request("setHostSettings", keep);
+  assert.deepEqual(calls, [
+    { method: "server.previewStorageCleanup", input: preview },
+    { method: "server.updateSettings", input: { patch: clear } },
+    { method: "server.updateSettings", input: { patch: keep } },
   ]);
 });
 
@@ -460,4 +647,32 @@ test("an agent preview does not cancel the regular storage section's usage scan"
   assert.deepEqual(signals.map(signal => signal.aborted), [false, false]);
   await request("server.previewStorageCleanup", {});
   assert.deepEqual(signals.map(signal => signal.aborted), [true, false, false]);
+  await request("cancelStoragePreview", { includeManagedStorage: true });
+  assert.deepEqual(signals.map(signal => signal.aborted), [true, true, false]);
+});
+
+// The engine's message can name private paths and accounts, so a manager only learns which known problem it is.
+test("a provider problem leaves the host as a reason without the engine's message", async () => {
+  const cases = [
+    ["error", "Claude Agent CLI is installed but failed to run.", "failed"],
+    ["error", "Codex app-server provider probe failed: spawn /home/private/bin EACCES.", "failed"],
+    ["error", "Could not start Codex CLI (`/home/private/codex`). Check Settings. Make sure the configured executable exists and can be run.", "path"],
+    ["error", "Timed out while checking Codex app-server provider status.", "timeout"],
+    ["warning", 'Claude Code could not read its local credentials from the macOS Keychain. Run with CLAUDE_CONFIG_DIR set to "/home/private".', "keychain"],
+    ["warning", "Claude Code could not read its local credentials from the local credential store.", "credentials"],
+    ["error", "Muse Code CLI version check timed out.", "timeout"],
+    ["warning", "Codex provider status has not been checked in this session yet.", "checking"],
+    ["warning", "Checking Cursor SDK availability...", "checking"],
+    ["error", "Couldn't reach the configured OpenCode server at https://private.example. Check that the server is running.", "server"],
+    ["error", "Something new about private@example.org", "unknown"],
+    ["warning", undefined, "unknown"],
+    ["ready", "private", undefined],
+  ];
+  const providers = cases.map(([status, message]) => ({ instanceId: "a", driver: "codex", enabled: true, installed: true, auth: {}, status, message }));
+  providers.push({ ...providers[0], enabled: false }, { ...providers[0], availability: "unavailable" });
+  const manager = providerManager({ rpc: async () => ({ providers }), async close() {} }, () => {});
+  const rows = await manager.request("listProviders");
+  assert.deepEqual(rows.map(row => row.problem), [...cases.map(c => c[2]), undefined, undefined]);
+  assert.ok(!JSON.stringify(rows).includes("private"));
+  await manager.close();
 });

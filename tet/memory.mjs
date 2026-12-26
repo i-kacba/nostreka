@@ -49,12 +49,12 @@ function saved(item, project, terms) {
     const at = terms.map(term => body.indexOf(term)).find(i => i >= 0) ?? 0;
     const start = Math.max(0, at - 240, item.text.lastIndexOf('\n', at) + 1);
     const line = item.text.slice(0, at).split('\n').length;
-    return { ref, title: `${item.name}:${line}`, sourceLabel: project, files: [], before: [], after: [],
+    return { ref, spaceId: item.spaceId, title: `${item.name}:${line}`, sourceLabel: project, files: [], before: [], after: [],
       text: item.text.slice(start, start + 1100), author: '', createdAt: item.createdAt };
   }
   const files = item.kind === 'note' ? [] : [{ ref, id: item.revisionId, name: item.name,
     mime: item.mime, sha256: item.sha256, searchable: item.searchable }];
-  return { ref, title: item.name, sourceLabel: 'Spaces', files, before: [], after: [],
+  return { ref, spaceId: item.spaceId, title: item.name, sourceLabel: 'Spaces', files, before: [], after: [],
     text: item.text ?? item.statement?.text ?? '', author: item.statement?.author ?? '',
     role: item.statement?.role, createdAt: item.statement?.createdAt ?? item.createdAt };
 }
@@ -118,7 +118,7 @@ Use the exact file revision and statement when known. A filename is not evidence
 State material gaps. If ambiguous, say what is uncertain and ask one concrete question if useful.
 If no claim is supported return empty answer and citations.`;
 
-function evidenceFor(hits, terms) {
+function evidenceFor(hits, terms, archived) {
   // Neighbours can supply the actual decision, so give each its own citation target.
   const byKey = new Map(hits.map(hit => [key(hit.ref), hit]));
   for (const hit of hits) {
@@ -136,7 +136,7 @@ function evidenceFor(hits, terms) {
     const start = Math.max(0, at - Math.min(300, Math.floor(width / 3)));
     const text = (start ? '…' : '') + hit.text.slice(start, start + width) +
       (start + width < hit.text.length ? '…' : '');
-    return { id: id(hit), source: hit.sourceLabel, title: hit.title.slice(0, 180),
+    return { id: id(hit), source: hit.sourceLabel, ...(archived(hit) && { archivedSpace: true }), title: hit.title.slice(0, 180),
       author: hit.author, role: hit.role, createdAt: hit.createdAt, text,
       files: hit.files.map(({ id, name, missing }) => ({ id, name, missing })),
       before: hit.before.map(id), after: hit.after.map(id) };
@@ -146,7 +146,11 @@ function evidenceFor(hits, terms) {
 
 async function context(host, ref, canRead, around, posts) {
   const { threadId, messageId } = ref;
-  const result = await host.client.threads.readMessageContext({ threadId, messageId, ...around });
+  const includeQuestionAnswers = host.config?.environment?.capabilities?.questionAnswerSearch === true;
+  const result = await host.client.threads.readMessageContext({
+    threadId, messageId, ...around,
+    ...(includeQuestionAnswers && { includeQuestionAnswers: true }),
+  });
   const { thread, target, before, after } = result;
   if (thread.id !== threadId || !ownsThread(host, thread) || thread.deletedAt != null || target.messageId !== messageId ||
     target.streaming || !canRead(ref)) fail('Conversation unavailable.');
@@ -165,20 +169,40 @@ async function context(host, ref, canRead, around, posts) {
     const files = (row.attachments ?? []).map(({ id, name, mimeType }) =>
       ({ id, name, mime: mimeType, ref: { ...at, fileId: id } })).filter(file => canRead(file.ref));
     return { ref: at, files, text: row.text, role: row.role, createdAt: iso(row.createdAt),
-      author: row.author || (row.role === 'assistant' ? 'Assistant' : 'User') };
+      author: row.author ?? '' };
   }
   // System wake prompts have no message item to open from a citation.
   const nearby = rows => rows.filter(row => !row.streaming && (row.role !== 'user' || row.turnItemId != null) &&
     !row.messageId.startsWith(eventPrefix) && canRead({ ...ref, messageId: row.messageId })).map(message);
-  return passage(thread.title, host.name, message(target), nearby(before), nearby(after));
+  const parentThreadId = thread.lineage?.relationshipToParent === 'subagent' &&
+    !thread.lineage.sideChat && !thread.lineage.workflowStep ? thread.lineage.parentThreadId : undefined;
+  return { ...passage(thread.title, host.name, message(target), nearby(before), nearby(after)),
+    ...(parentThreadId && { parentThreadId }) };
 }
 
 function titleHit(host, shell) {
+  const parentThreadId = shell.lineage?.relationshipToParent === 'subagent' &&
+    !shell.lineage.sideChat && !shell.lineage.workflowStep ? shell.lineage.parentThreadId : undefined;
   return { ref: liveRef(host.environmentId, shell.id), title: shell.title, sourceLabel: host.name,
+    ...(parentThreadId && { parentThreadId }),
     text: '', author: '', createdAt: iso(shell.updatedAt), files: [], before: [], after: [] };
 }
 
-export function createMemory({ lib, hosts, home, embeddings }) {
+// Whether Space s may read a post of the Tet conversation, by the Space it was made in.
+export const readablePost = (sql, s, threadId) => id => !!sql.get`SELECT 1 FROM tet_posts p JOIN lib_access a ON a.source=p.spaceId
+  WHERE a.reader=${s} AND p.threadId=${threadId} AND p.kind='tet' AND p.messageId=${id}`;
+
+export function createMemory({ db, contact, lib, hosts, home, embeddings }) {
+  // Tet's one conversation sits in Personal with posts from every Space. What Tet or an agent looks up there never
+  // includes a post from a Space hidden from the one that asks.
+  const sql = contact && db.createTagStore();
+  const within = (spaceId, options) => {
+    const tet = contact?.();
+    return tet ? { ...options, contact: tet, canReadPost: readablePost(sql, spaceId, tet.threadId) } : options;
+  };
+  // People and agents see which results come from a Space filed away.
+  const inArchive = ({ ref, spaceId = lib.spaceOf(ref) }) => !!spaceId && lib.space(spaceId).archived;
+  const marked = ({ spaceId, ...hit }) => inArchive({ ...hit, spaceId }) ? { ...hit, archivedSpace: true } : hit;
   const unavailable = 'Tet cannot answer from memory right now. Use Search history, or check Tet’s model in Settings.';
   function requireGeneration() {
     if (home.config?.environment?.capabilities?.ephemeralGeneration !== true) {
@@ -213,6 +237,14 @@ export function createMemory({ lib, hosts, home, embeddings }) {
       return listed(host, ref.threadId) && session?.host === host && session.client === host.client &&
         session.auth === host.auth && session.config === host.config &&
         (inContact(ref) ? !!lib.spaceOf(ref) : lib.canRead(spaceId, ref));
+    }
+    const readable = row => posts.has(row.ref.messageId) && canReadPost(posts.get(row.ref.messageId));
+    const restored = ref => ref.source !== 'backup' || lib.canReadRestored(spaceId, ref);
+    // A passage without the messages this Space may not read. The person's own search shows everything in place.
+    function permitted(hit) {
+      if (!hit || manual) return hit;
+      const allowed = inContact(hit.ref) ? readable : row => restored(row.ref);
+      return allowed(hit) ? { ...hit, before: hit.before.filter(allowed), after: hit.after.filter(allowed) } : null;
     }
     function candidate(ref, rank, date, index = 0, snippet) {
       // A matter check from the home is never shown, so it is never found either.
@@ -291,8 +323,11 @@ export function createMemory({ lib, hosts, home, embeddings }) {
         // A delegated thread whose parent host is unreachable stays unreadable. The rest of this host is searched.
         await loadThreads(hosts, shells.flatMap(row => row.delegatedFrom ?? [])).catch(() => {});
         signal?.throwIfAborted();
+        const isPermitted = row => !permitted || permitted.has(row.id) ||
+          (row.lineage?.relationshipToParent === 'subagent' && !row.lineage.sideChat && !row.lineage.workflowStep &&
+            permitted.has(row.lineage.parentThreadId));
         const visible = shells.filter(row => !row.deletedAt && (!thread || row.id === thread.threadId) &&
-          (!permitted || permitted.has(row.id)) &&
+          isPermitted(row) &&
           canRead(liveRef(environmentId, row.id)));
         if (!visible.length) {
           if (thread) {
@@ -321,7 +356,11 @@ export function createMemory({ lib, hosts, home, embeddings }) {
             return [];
           }
           try {
-            const { matches } = await client.threads.search({ query, threadIds: ids, limit: 50 });
+            const includeQuestionAnswers = config.environment.capabilities.questionAnswerSearch === true;
+            const { matches } = await client.threads.search({
+              query, threadIds: ids, limit: 50,
+              ...(includeQuestionAnswers && { includeQuestionAnswers: true }),
+            });
             return matches;
           } catch {
             signal?.throwIfAborted();
@@ -353,7 +392,7 @@ export function createMemory({ lib, hosts, home, embeddings }) {
       if (thread && selected.length && !listed(selected[0], thread.threadId)) {
         await loadThreads(hosts, [thread]).catch(() => {});
       }
-      if (thread && (!selected.length || !lib.canRead(spaceId, thread))) {
+      if (thread && (!selected.length || !(inContact(thread) || lib.canRead(spaceId, thread)))) {
         partial = true;
         gaps.add('The conversation is unavailable.');
       } else if (multiple) {
@@ -381,14 +420,15 @@ export function createMemory({ lib, hosts, home, embeddings }) {
     // A person's search already requires every word. Tet's terms are stems that must start a word.
     if (mode === 'history' || (manual && question)) {
       const allowed = ref => permittedThreads.has(key(ref)) && canRead(ref);
-      const meaning = question && await embeddings?.search(spaceId, question, allowed, canReadPost, signal).catch(() => undefined);
+      const meaning = question && await embeddings?.search(spaceId, question, allowed, canReadPost, signal)
+        .then(rows => manual ? rows : rows?.filter(row => restored(row.ref))).catch(() => undefined);
       signal?.throwIfAborted();
       if (question && !meaning) gaps.add('Word matches only. Semantic search is not ready or unavailable.');
       // Rank the SDK snippets and local matches first. Only the shortlist needs neighbours.
       const prefix = new RegExp(`(?<![\\p{L}\\p{N}])(?:${terms.map(RegExp.escape).join('|')})`, 'u');
       startsWithTerm = manual ? () => true : hit => [hit.text, hit.title, hit.author, ...hit.files.map(file => file.name)]
         .some(value => prefix.test(fold(value)));
-      const local = localHits(lib, spaceId, queries, thread, { before: 0, after: 0 }, terms);
+      const local = localHits(lib, spaceId, queries, thread, { before: 0, after: 0 }, terms).filter(permitted);
       const words = local.filter(startsWithTerm).map(hit =>
         ({ ref: hit.ref, rank: score(hit, terms), date: Date.parse(hit.createdAt) }));
       for (const { ref, date, snippet, index } of ranked) {
@@ -441,14 +481,7 @@ export function createMemory({ lib, hosts, home, embeddings }) {
     signal?.throwIfAborted();
     const visible = hit => hit && [hit, ...hit.before, ...hit.after].every(row =>
       canRead(row.ref) && row.files.every(file => canRead(file.ref)));
-    const readable = row => posts.has(row.ref.messageId) && canReadPost(posts.get(row.ref.messageId));
-    const results = live.filter(visible).filter(hit => {
-      if (!inContact(hit.ref)) return true;
-      if (!readable(hit)) return false;
-      hit.before = hit.before.filter(readable);
-      hit.after = hit.after.filter(readable);
-      return true;
-    });
+    const results = live.filter(visible).map(permitted).filter(Boolean);
     for (const hit of titles.filter(visible)) {
       if (!results.some(other => other.ref.environmentId === hit.ref.environmentId &&
         other.ref.threadId === hit.ref.threadId)) results.push(hit);
@@ -458,14 +491,14 @@ export function createMemory({ lib, hosts, home, embeddings }) {
       const byKey = new Map(results.map(hit => [key(hit.ref), hit]));
       const passages = [];
       for (const { ref, semantic, word } of shortlist) {
-        const hit = ref.source === 'seszat' ? byKey.get(key(ref)) : localHit(lib.readHit(spaceId, ref, around), terms);
+        const hit = ref.source === 'seszat' ? byKey.get(key(ref)) : permitted(localHit(lib.readHit(spaceId, ref, around), terms));
         if (hit && (semantic || startsWithTerm(hit))) passages.push({ hit, first: !manual || word });
       }
       // Conversations matched only by title follow the word matches and precede passages found by meaning alone.
       hits = [...passages.filter(row => row.first).map(row => row.hit), ...results.filter(hit => !hit.ref.messageId),
         ...passages.filter(row => !row.first).map(row => row.hit)].slice(0, limit);
     } else {
-      const local = localHits(lib, spaceId, queries, thread, around, terms);
+      const local = localHits(lib, spaceId, queries, thread, around, terms).map(permitted).filter(Boolean);
       hits = [...results, ...local].map(hit => ({ hit, rank: score(hit, terms) }))
         .sort((a, b) => b.rank - a.rank || Date.parse(b.hit.createdAt) - Date.parse(a.hit.createdAt))
         .slice(0, limit).map(row => row.hit);
@@ -480,11 +513,11 @@ export function createMemory({ lib, hosts, home, embeddings }) {
       const unchanged = await Promise.all(originals.map(async hit => {
         if (!visible(hit)) return false;
         const { host } = sessions.get(hit.ref.environmentId);
-        return isDeepStrictEqual(hit, await context(host, hit.ref, canRead, around));
+        return isDeepStrictEqual(hit, permitted(await context(host, hit.ref, canRead, around, inContact(hit.ref) ? posts : undefined)));
       }));
       signal?.throwIfAborted();
       return unchanged.every(Boolean) && used.every(hit => hit.ref.source === 'seszat'
-        ? visible(hit) : isDeepStrictEqual(hit, localHit(lib.readHit(spaceId, hit.ref, around), terms)));
+        ? visible(hit) : isDeepStrictEqual(hit, permitted(localHit(lib.readHit(spaceId, hit.ref, around), terms))));
     }
     return { hits, gaps: [...gaps], partial, missed: [...missed], terms, recheck };
   }
@@ -499,7 +532,7 @@ export function createMemory({ lib, hosts, home, embeddings }) {
     const { hits, gaps, partial, missed } = await interruptible(retrieve(spaceId, [terms.join(' ')], { ...options, terms, phrase: query,
       ...meaning && { question: query, canReadPost: () => true } }, 'manual'), options.signal);
     options.signal?.throwIfAborted();
-    return { hits, gaps, partial, ...(missed.length && { missed }) };
+    return { hits: hits.map(marked), gaps, partial, ...(missed.length && { missed }) };
   }
 
   // The threads closest in meaning, best first, for a list that already shows word matches.
@@ -516,9 +549,9 @@ export function createMemory({ lib, hosts, home, embeddings }) {
   async function history(spaceId, input, options) {
     // Both indexes already fold accents and match substrings.
     const queries = [...new Set(input.map(word => stem(checkQuery(word))))];
-    const { hits: matches, terms, gaps } = await interruptible(retrieve(spaceId, queries, options, 'history'), options.signal);
+    const { hits: matches, terms, gaps } = await interruptible(retrieve(spaceId, queries, within(spaceId, options), 'history'), options.signal);
     options.signal?.throwIfAborted();
-    const { originals, evidence } = evidenceFor(matches, terms);
+    const { originals, evidence } = evidenceFor(matches, terms, inArchive);
     const passages = evidence.map((row, i) => ({ ...row, ref: originals[i].ref,
       files: row.files.slice(0, 5), match: i < matches.length }));
     return { passages, gaps };
@@ -559,11 +592,11 @@ export function createMemory({ lib, hosts, home, embeddings }) {
     const identifiers = (question.match(/[\p{L}\p{N}]+(?:[-_.][\p{L}\p{N}]+)*/gu) ?? [])
       .filter(word => word.length <= 120 && /\p{L}/u.test(word) && /\p{N}/u.test(word));
     const queries = [...new Set([question, ...identifiers, ...output.queries.map(q => q.trim()).filter(Boolean)])].slice(0, 9);
-    const { hits, terms, gaps, recheck } = await interruptible(retrieve(spaceId, queries, options), signal);
+    const { hits, terms, gaps, recheck } = await interruptible(retrieve(spaceId, queries, within(spaceId, options)), signal);
     authorized();
     const used = hits.slice(0, 18);
     if (!used.length) return { answer: '', citations: [], gaps: [...gaps, 'No supporting passages found.'] };
-    const { originals, evidence } = evidenceFor(used, terms);
+    const { originals, evidence } = evidenceFor(used, terms, inArchive);
     const prompt = `${synthesize}\n${JSON.stringify({ question, evidence, gaps })}`;
     if (prompt.length > 128000) fail('Too much evidence. Narrow the question.', 400);
     const result = await run(prompt, answerSchema);
@@ -575,7 +608,7 @@ export function createMemory({ lib, hosts, home, embeddings }) {
     authorized();
     if (!unchanged) fail('Memory sources changed. Search again.');
     if (!citations.length) gaps.push('No supporting passages found.');
-    return { answer: answer.trim(), citations: [...new Set(citations)].map(id => originals[id - 1]),
+    return { answer: answer.trim(), citations: [...new Set(citations)].map(id => marked(originals[id - 1])),
       gaps, modelSelection: result.modelSelection };
   }
   return { search, similar, history, ask, requireGeneration };

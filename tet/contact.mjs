@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 import { createHash } from "node:crypto";
 import { applyThreadHistoryPage } from "@seszat/sdk";
+import { viewer } from "../client/hosts.mjs";
 import { excerpt, searchQuery, searchTerms, searchThreads } from "../client/search.mjs";
 import { eventPrefix, expandTranscript, outgoing, ownQueuedMessage, readAttachment, transcript } from "../client/transcript.mjs";
 import { answerError } from "../shared/answer.mjs";
@@ -14,6 +15,23 @@ import { contactPresence } from "./presence.mjs";
 export function createContactReader({ home, lib, conversation, assistant }) {
   const { client, environmentId } = home;
   const answering = new Set();
+  let seenContact = null;
+  const emptyContact = () => ({ ref: null, version: "empty", title: "Tet", messages: [], workLog: [], requests: [],
+    running: false, readOnly: false, hasOlder: false });
+
+  // A first send or notice reserves the contact ID before the engine creates the thread.
+  // Until the thread appears on the engine, treat the conversation as empty instead of failing.
+  async function contactExists(ref, generation) {
+    if (conversation.hasPost?.(ref.threadId) ||
+        (seenContact?.threadId === ref.threadId && seenContact.generation === generation)) {
+      return true;
+    }
+    if (!client.threads.list) return true;
+    const list = await client.threads.list({ includeArchived: true, includeOlderSettled: true });
+    const exists = list.some(row => row.id === ref.threadId && !row.deletedAt);
+    if (exists) seenContact = { threadId: ref.threadId, generation };
+    return exists;
+  }
 
   // Only a question asked in this contact can be answered with its grant.
   // An approval in the same projection is never a contact operation.
@@ -45,7 +63,7 @@ export function createContactReader({ home, lib, conversation, assistant }) {
         // Only expand omitted detail for this entry, then apply full transcript visibility rules.
         const entry = await expandTranscript(client, projection, isTargetItem);
         check();
-        const { messages } = transcript(entry, environmentId, home.person?.subject);
+        const { messages } = transcript(entry, environmentId, viewer(home));
         const message = available(messages.find(row => row.id === messageId && row.ref.threadId === threadId));
         if (fileId && message.eventId) return conversation.jobFile(threadId, message.eventId, fileId, s);
         if (fileId) available(message.files.some(file => file.id === fileId));
@@ -87,7 +105,7 @@ export function createContactReader({ home, lib, conversation, assistant }) {
     check();
     // An event run itself has no visible activity. Its say and choice question remain in the projection.
     const { messages, workLog, running, activity, steerRunId, readOnly, archived, title } = transcript(
-      { ...projection, runs: projection.runs.filter(run => !run.applicationEvent) }, environmentId, home.person?.subject);
+      { ...projection, runs: projection.runs.filter(run => !run.applicationEvent) }, environmentId, viewer(home));
     for (const message of messages) message.canReact = false;
     for (const group of workLog) for (const step of group.entries) step.expandable = false;
     return { ref, title, messages, workLog, requests: questions(projection), lastMessageAt: messages.at(-1)?.createdAt,
@@ -154,10 +172,7 @@ export function createContactReader({ home, lib, conversation, assistant }) {
       const truncated = hits.length > 50;
       return { hits: hits.slice(0, 50), partial: partial || truncated, ...(truncated && !partial && { truncated: true }) };
     }
-    if (method === "contact" && !ref) {
-      return { ref: null, version: "empty", title: "Tet", messages: [], workLog: [], requests: [],
-        running: false, readOnly: !!space.archived, hasOlder: false };
-    }
+    if (method === "contact" && !ref) return emptyContact();
     check();
     const { threadId } = ref;
     if (method === "respondTet") {
@@ -173,7 +188,7 @@ export function createContactReader({ home, lib, conversation, assistant }) {
         check();
         const { thread } = projection;
         if (thread.id !== threadId || thread.deletedAt || thread.archivedAt ||
-            !lib.spaces().some(row => row.id === s && !row.archived)) stale();
+            !lib.spaces().some(row => row.id === s)) stale();
         const found = questions(projection).find(question => question.id === requestId);
         if (!found || (dismiss && !found.dismissible)) stale();
         return found;
@@ -236,12 +251,11 @@ export function createContactReader({ home, lib, conversation, assistant }) {
       }
       const { projection } = await client.threads.getSnapshot(threadId, { bounded: true });
       check();
-      if (lib.spaces().find(row => row.id === s)?.archived) fail(409, "Restore this Space to make changes.");
       const run = projection.runs.find(r => r.threadId === threadId && r.id === targetRunId);
       const message = projection.messages.find(m => m.id === messageId);
       if (projection.thread.id !== threadId || projection.thread.deletedAt || projection.thread.archivedAt ||
           projection.thread.handoff?.state === "departing" || projection.thread.handoff?.state === "departed" ||
-          run?.status !== "queued" || run.completedAt || !ownQueuedMessage(run, message, home.person?.subject)) {
+          run?.status !== "queued" || run.completedAt || !ownQueuedMessage(run, message, viewer(home))) {
         fail(409, "This message is no longer queued.");
       }
       await client.threads.cancelQueuedRun(threadId, targetRunId);
@@ -252,6 +266,11 @@ export function createContactReader({ home, lib, conversation, assistant }) {
     const { after, through, older } = params;
     if ((through !== undefined && (typeof through !== "string" || !through || through.length > 512)) ||
         (older && !through)) fail(400, "Invalid conversation position.");
+    if (!await contactExists(ref, generation)) {
+      check();
+      return emptyContact();
+    }
+    check();
     const deadline = AbortSignal.timeout(20000);
     const sub = AbortSignal.any([signal, deadline]);
     try {
@@ -261,12 +280,20 @@ export function createContactReader({ home, lib, conversation, assistant }) {
         const { thread } = state.projection;
         available(thread.id === threadId && !thread.deletedAt);
         const data = await view(ref, state, params, check);
-        data.readOnly ||= !!lib.spaces().find(row => row.id === s)?.archived;
         const version = createHash("sha256").update(JSON.stringify(data)).digest("base64url");
         if (version !== after || older) return { ...data, version };
       }
     } catch (error) {
-      if (!deadline.aborted) throw error;
+      if (!deadline.aborted) {
+        if (!signal.aborted && home.ready && granted(home) && home.generation === generation) {
+          seenContact = null;
+          if (!await contactExists(ref, generation)) {
+            check();
+            return emptyContact();
+          }
+        }
+        throw error;
+      }
     }
     check();
     if (deadline.aborted && after) return { version: after };

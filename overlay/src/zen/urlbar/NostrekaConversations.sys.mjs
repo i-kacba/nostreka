@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import { groupOpenThreads, spaceFoldSummary, waitingAction, waitingCount } from "./NostrekaIntegration.sys.mjs";
+import { groupOpenThreads, spaceChoices, spaceFoldSummary, spaceLabel, waitingAction, waitingCount } from "./NostrekaIntegration.sys.mjs";
 import { matchesShortcut, shortcutTooltip } from "./NostrekaShortcuts.sys.mjs";
 import { polish as pl, t } from "./NostrekaLanguage.sys.mjs";
 
@@ -205,7 +205,7 @@ export function showUndo(win, undo) {
 }
 
 
-export function installConversations(win, { locale, remoteTabs, parentOf, expand, canClearThread, clearThread, hasHome, openSpaces, openSpace, space, shortcutSpace, spaces, groupSpaces, spaceOfTab, moveTabToSpace, selectedSpaceMode, syncTooltip, entries, sources, selected: selectedView, waitingRows, decide, wake, search, similar, create, stop, onError }) {
+export function installConversations(win, { locale, remoteTabs, parentOf, expand, canClearThread, clearThread, hasHome, openSpaces, openSpace, space, shortcutSpace, spaces, groupSpaces, spaceOfTab, previewTabMove, moveTabToSpace, selectedSpaceMode, syncTooltip, entries, sources, selected: selectedView, waitingRows, decide, wake, search, similar, create, onError }) {
   const doc = win.document;
   const workspaces = win.gZenWorkspaces;
   const area = doc.getElementById("zen-tabbox-wrapper");
@@ -277,7 +277,29 @@ export function installConversations(win, { locale, remoteTabs, parentOf, expand
       input.focus({ preventScroll: true });
     }
   });
-  const spacesButton = button("spaces", "spaces", "Spaces", openSpaces, true);
+  const spacesButton = button("spaces", "spaces", "Spaces", event => {
+    const popup = doc.createXULElement("menupopup");
+    const add = (label, action) => {
+      const item = doc.createXULElement("menuitem");
+      item.setAttribute("label", label);
+      item.addEventListener("command", event => { try { action(event); } catch { onError(); } });
+      popup.append(item);
+      return item;
+    };
+    // Tet's own question belongs to the conversation with Tet, not to a Space.
+    const pending = waitingRows(new Set()).rows.filter(row => !row.tet || row.action);
+    const separate = event => event.metaKey || event.ctrlKey;
+    for (const { id, waiting: count, ...choice } of spaceChoices(spaces(), pending)) {
+      const item = add(spaceLabel(choice, t), event => openSpace(id, separate(event)));
+      if (count) item.setAttribute("acceltext", t(count + " waiting", "czeka " + count));
+    }
+    if (popup.childElementCount) popup.append(doc.createXULElement("menuseparator"));
+    add(t("Manage Spaces", "Zarządzaj Spaces"), event => openSpaces(separate(event)));
+    doc.getElementById("mainPopupSet").append(popup);
+    popup.addEventListener("popuphidden", () => popup.remove(), { once: true });
+    popup.openPopup(spacesButton, { position: "after_start", triggerEvent: event });
+  }, true);
+  spacesButton.setAttribute("aria-haspopup", "menu");
   spacesButton.hidden = !hasHome();
   const tetButton = element("button", "tet", element("span", "avatar"), element("span", "say"));
   tetButton.addEventListener("click", () => hide());
@@ -484,10 +506,19 @@ export function installConversations(win, { locale, remoteTabs, parentOf, expand
   const gapNode = element("div", "nostreka-space-gap");
   gapNode.setAttribute("role", "separator");
 
-  function notify(text, anchor = toggle, duration = 5000) {
+  function notify(text, anchor = toggle, duration = 5000, undo) {
     const top = anchor?.isConnected ? anchor.getBoundingClientRect().top : toggle.getBoundingClientRect().top;
     jumpNote.style.top = Math.max(8, top - area.getBoundingClientRect().top) + "px";
     jumpNote.textContent = text;
+    if (undo) {
+      const button = element("button", "", pl ? "Cofnij" : "Undo");
+      button.type = "button";
+      button.addEventListener("click", () => {
+        jumpNote.textContent = "";
+        undo();
+      });
+      jumpNote.append(button);
+    }
     win.clearTimeout(noteTimer);
     noteTimer = win.setTimeout(() => { jumpNote.textContent = ""; }, duration);
   }
@@ -514,7 +545,7 @@ export function installConversations(win, { locale, remoteTabs, parentOf, expand
       });
       const name = element("button", "name");
       name.type = "button";
-      name.addEventListener("click", () => { try { openSpace?.(spaceItem.id); } catch { onError(); } });
+      name.addEventListener("click", event => { try { openSpace?.(spaceItem.id, event.metaKey || event.ctrlKey); } catch { onError(); } });
       const sum = element("span", "sum");
       const plus = button("plus", "plus", "", () => start(spaceItem.id));
       const node = element("div", "nostreka-space-head", fold, name, sum, plus);
@@ -532,7 +563,10 @@ export function installConversations(win, { locale, remoteTabs, parentOf, expand
     if (next === activeSpace) return;
     activeSpace = next;
     for (const [id, entry] of headNodes) entry.node.classList.toggle("active", id === activeSpace);
+    markSpaces();
   }
+  // A Space without a heading here is found under Spaces.
+  const markSpaces = () => spacesButton.classList.toggle("active", activeSpace !== null && !headNodes.get(activeSpace)?.node.isConnected);
   function layout() {
     updateOffline(toggle, strip, title);
     const availableSpaces = groupSpaces?.() ?? [];
@@ -582,15 +616,15 @@ export function installConversations(win, { locale, remoteTabs, parentOf, expand
         entry.fold.setAttribute("aria-expanded", String(!shut));
         entry.fold.setAttribute("aria-label", foldLabel);
         entry.fold.setAttribute("tooltiptext", foldLabel);
-        if (entry.name.textContent !== spaceItem.name) entry.name.textContent = spaceItem.name;
-        entry.name.setAttribute("tooltiptext", spaceItem.name);
+        const label = spaceLabel(spaceItem, t);
+        if (entry.name.textContent !== label) entry.name.textContent = label;
+        entry.name.setAttribute("tooltiptext", label);
         entry.sum.hidden = !shut;
         if (shut) {
           const { waiting: w, text } = spaceFoldSummary(families, f => f.waiting, t);
           if (entry.sum.textContent !== text) entry.sum.textContent = text;
           entry.sum.classList.toggle("ask", w > 0);
         }
-        entry.plus.hidden = !!spaceItem.archived;
         entry.plus.setAttribute("aria-label", newLabel);
         entry.plus.setAttribute("tooltiptext", newLabel);
         desiredBoxChildren.push(entry.node);
@@ -619,6 +653,7 @@ export function installConversations(win, { locale, remoteTabs, parentOf, expand
     if (currentChildren.length !== desiredBoxChildren.length || desiredBoxChildren.some((n, i) => currentChildren[i] !== n)) {
       groupsBox.replaceChildren(...desiredBoxChildren);
     }
+    markSpaces();
     for (const row of ordered) {
       if (rows.has(row)) continue;
       row.style.removeProperty("--nostreka-thread-order");
@@ -675,6 +710,8 @@ export function installConversations(win, { locale, remoteTabs, parentOf, expand
 
   // Dragging a thread onto a Space heading or onto a target chip in the drag tray moves it.
   let draggedTab = null;
+  // What the dragged thread's move to each Space it passed over changes, and which of it the person has seen.
+  let looks = new Map();
   let tray = null;
   let dropTarget = null;
   let trayTimer = null;
@@ -689,31 +726,58 @@ export function installConversations(win, { locale, remoteTabs, parentOf, expand
     tray?.remove();
     tray = null;
     draggedTab = null;
+    looks = new Map();
+  }
+  const dropHint = pl ? "Upuść na Space" : "Drop on a Space";
+  function openTray(...chips) {
+    const hostBox = doc.getElementById("TabsToolbar") || doc.getElementById("navigator-toolbox");
+    if (!hostBox) return;
+    tray?.remove();
+    tray = element("div", "nostreka-space-tray", element("small", "", dropHint), element("div", "", ...chips));
+    hostBox.append(tray);
+  }
+  async function showReach(tab, target) {
+    const spaceId = target.dataset.spaceDrop, seen = looks;
+    if (tray) tray.firstElementChild.textContent = dropHint;
+    if (!seen.has(spaceId)) seen.set(spaceId, Promise.resolve(previewTabMove?.(tab, spaceId)).catch(() => {}));
+    const look = await seen.get(spaceId);
+    if (!look || seen !== looks || dropTarget !== target) return;
+    if (look.lines.length) {
+      if (!tray) openTray();
+      if (tray) tray.firstElementChild.textContent = look.lines.join(" · ");
+    }
+    look.shown = !look.lines.length || !!tray;
+  }
+  async function dropTab(tab, spaceId, anchor, looked) {
+    const say = text => notify(text, anchor);
+    const look = await looked;
+    const show = moved => {
+      if (!moved) return;
+      foldedSpaces.delete(spaceId);
+      layout();
+      if (moved.note) notify(moved.note, anchor, moved.undo ? 10_000 : undefined,
+        moved.undo && (() => moved.undo(say).then(show).catch(() => onError())));
+    };
+    show(await moveTabToSpace?.(tab, spaceId, say, look?.shown ? look.plan : undefined));
   }
   function showTray(tab) {
     if (draggedTab !== tab || doc.documentElement.getAttribute("zen-sidebar-expanded") !== "true") return;
+    // An archived Space stays out of this quick choice. “Move to…” offers it.
     const availableSpaces = (groupSpaces ? groupSpaces() : []).filter(s => !s.archived);
     const currentSpace = spaceOfTab?.(tab);
     const rest = availableSpaces.filter(s => !headNodes.has(s.id) && s.id !== currentSpace);
     if (!rest.length) return;
-    const hostBox = doc.getElementById("TabsToolbar") || doc.getElementById("navigator-toolbox");
-    if (!hostBox) return;
-    tray?.remove();
     const chips = rest.map(s => {
       const chip = element("span", "", s.name);
       chip.dataset.spaceDrop = s.id;
       return chip;
     });
-    tray = element("div", "nostreka-space-tray",
-      element("small", "", pl ? "Upuść na Space" : "Drop on a Space"),
-      element("div", "", ...chips));
-    hostBox.append(tray);
+    openTray(...chips);
   }
   function onDragStart(event) {
     const tab = event.target?.closest?.(".tabbrowser-tab[nostreka-thread]");
     if (!tab || tab.hasAttribute("nostreka-tet") || tab.multiselected) return;
-    const availableSpaces = (groupSpaces ? groupSpaces() : []).filter(s => !s.archived);
-    if (availableSpaces.length < 2) return;
+    if ((groupSpaces?.() ?? []).length < 2) return;
     draggedTab = tab;
     win.clearTimeout(trayTimer);
     trayTimer = win.setTimeout(() => showTray(tab), 0);
@@ -729,8 +793,7 @@ export function installConversations(win, { locale, remoteTabs, parentOf, expand
     }
     const targetId = target.dataset.spaceDrop;
     const currentSpace = spaceOfTab?.(draggedTab);
-    const availableSpaces = (groupSpaces ? groupSpaces() : []).filter(s => !s.archived);
-    if (!availableSpaces.some(s => s.id === targetId) || targetId === currentSpace) {
+    if (!(groupSpaces?.() ?? []).some(s => s.id === targetId) || targetId === currentSpace) {
       clearDrop();
       return;
     }
@@ -743,18 +806,14 @@ export function installConversations(win, { locale, remoteTabs, parentOf, expand
         clearDrop();
         dropTarget = target;
         target.classList.add("drop");
+        void showReach(draggedTab, target);
       }
       return;
     }
-    const tab = draggedTab;
+    const tab = draggedTab, looked = looks.get(targetId);
     const anchor = target.isConnected && !tray?.contains(target) ? target : toggle;
     endDrag();
-    Promise.resolve(moveTabToSpace?.(tab, targetId, msg => notify(msg, anchor))).then(moved => {
-      if (moved) {
-        foldedSpaces.delete(targetId);
-        layout();
-      }
-    }, () => onError());
+    dropTab(tab, targetId, anchor, looked).catch(() => onError());
   }
   win.gBrowser.tabContainer.addEventListener("dragstart", onDragStart, true);
   win.addEventListener("dragover", onSpaceDrag, true);
@@ -896,7 +955,7 @@ export function installConversations(win, { locale, remoteTabs, parentOf, expand
   }
 
   function marker(space) {
-    const label = element("span", "space-marker clip", space.name);
+    const label = element("span", "space-marker clip", spaceLabel(space, t));
     label.style.setProperty("--hue", space.hue ?? 215);
     return label;
   }
@@ -913,7 +972,7 @@ export function installConversations(win, { locale, remoteTabs, parentOf, expand
       showChoices(false);
       filterToggle.focus();
     };
-    choicesBox.replaceChildren(all, ...spaces().filter(s => !s.parentId).map(space => {
+    choicesBox.replaceChildren(all, ...spaces().filter(s => !s.parentId).sort((a, b) => !!a.archived - !!b.archived).map(space => {
       const check = element("input");
       check.type = "checkbox";
       check.checked = selected.has(space.id);
@@ -991,7 +1050,8 @@ export function installConversations(win, { locale, remoteTabs, parentOf, expand
   function refresh(id = select.value, preserve = false) {
     const pending = updateCount();
     const all = spaces();
-    const choices = all.length ? all.filter(s => !s.archived && !s.parentId) : [{ id: "personal", name: "Personal" }];
+    const choices = all.length ? all.filter(s => !s.parentId).sort((a, b) => !!a.archived - !!b.archived)
+      .map(s => ({ id: s.id, name: spaceLabel(s, t) })) : [{ id: "personal", name: "Personal" }];
     if (sharing && choices.length > 1) choices.unshift({ id: "", name: pl ? "Wszystkie Spaces" : "All Spaces" });
     const byId = new Map(all.map(space => [space.id, space]));
     // A project that moved into a Space is no longer a choice.
@@ -1017,7 +1077,7 @@ export function installConversations(win, { locale, remoteTabs, parentOf, expand
     if (sharing) {
       const scope = select.value || undefined;
       index = entries(scope, scope).filter(row => !row.tet && row.refs[0]?.source === "seszat" &&
-        (!all.length || byId.has(row.spaceId) && (scope || byId.get(row.spaceId).visibleToOthers !== false)));
+        (!all.length || byId.has(row.spaceId)));
     } else if (picking) index = entries(select.value, select.value).filter(row =>
       row.status !== "offline" && (row.tet || row.refs[0]?.source === "seszat"));
     else if (waiting) index = pending;
@@ -1030,8 +1090,6 @@ export function installConversations(win, { locale, remoteTabs, parentOf, expand
     const current = new Map();
     for (const row of index) {
       row.space = byId.get(row.spaceId);
-      row.private = !picking && row.space?.visibleToOthers === false;
-      if (row.private) continue;
       row.searchTitle = normalized(row.title || compose);
       if (sharing) row.searchSource = normalized([row.source, row.space?.name].join(" "));
       row.searchDraft = normalized(row.draft || "");
@@ -1061,10 +1119,12 @@ export function installConversations(win, { locale, remoteTabs, parentOf, expand
     list.scrollTop = 0;
     draw();
     if (query.length < 2) return;
+    // The person searches every Space, unless the picker shows just one.
+    const scope = picking && select.value || undefined;
     timer = win.setTimeout(async () => {
       for (const wait of [false, true]) {
         try {
-          const { hits, partial, truncated, missed } = await search(select.value || "personal", query, wait);
+          const { hits, partial, truncated, missed } = await search(scope, query, wait);
           if (generation !== current) return;
           results = { hits, partial, truncated, missed, waiting: !wait && partial };
         } catch {
@@ -1078,7 +1138,7 @@ export function installConversations(win, { locale, remoteTabs, parentOf, expand
     if (query.length < 3) return;
     meaningTimer = win.setTimeout(async () => {
       try {
-        const { refs } = await similar(select.value || "personal", query);
+        const { refs } = await similar(scope, query);
         if (generation !== current) return;
         alike = refs;
         draw();
@@ -1110,14 +1170,8 @@ export function installConversations(win, { locale, remoteTabs, parentOf, expand
       matched.add(row);
       messages.push({ row, hit, key });
     }
-    const seesOthers = spaces().find(s => s.id === select.value)?.seesOthers !== false;
     for (const row of index) {
       if (!query && !picking && !waiting && row.hiddenHelper) continue;
-      if (query && !sharing && row.spaceId !== select.value && !seesOthers) continue;
-      if (row.private) {
-        if (!query) yield { row };
-        continue;
-      }
       const byTitle = query && terms.every(term => row.searchTitle.includes(term) || row.searchSource?.includes(term));
       const draft = (!query || byTitle || row.searchDraft.includes(query)) && row.draft;
       if (query && !byTitle && !draft && (matched.has(row) || !row.searchPreview.includes(query))) continue;
@@ -1169,25 +1223,10 @@ export function installConversations(win, { locale, remoteTabs, parentOf, expand
         ref ? [pl ? "Podobne tematycznie" : "Similar in meaning", when(row.time)[1]] :
         query ? [title, when(row.time)[1]] : !row.time && !row.draft ? [pl ? "Pozostałe" : "Other", ""] : when(row.time);
       if (!(picking && row.tet) && day !== group) items.append(element("h2", "", day = group));
-      if (row.private) {
-        const status = labels[row.status] || (pl ? "Zakończone" : "Finished");
-        const b = element("button", "sheet-row", element("span", "glyph", icon("lock")), status);
-        b.setAttribute("aria-label", status);
-        b.setAttribute("tooltiptext", row.integration ? (pl ? "Otwórz integracje" : "Open integrations") :
-          pl ? "Otwórz prywatny wątek" : "Open private thread");
-        b.onclick = () => { hide(false); Promise.resolve(row.open()).catch(onError); };
-        const line = element("div", "private-thread", b);
-        if (!row.space.archived && row.stoppable && !row.tet && row.refs.length) {
-          const cancel = element("button", "", pl ? "Zatrzymaj" : "Stop");
-          cancel.onclick = () => stop(row.refs[0], row.spaceId).catch(onError);
-          line.append(cancel);
-        }
-        items.append(line);
-        continue;
-      }
       if (row.action) {
         const link = element("button", "sheet-row", row.open ? row.title || (pl ? "Otwórz wątek" : "Open thread") :
           pl ? "Wątek niedostępny" : "Thread unavailable");
+        if (row.space) link.append(marker(row.space));
         link.dataset.key = row.action.id;
         link.disabled = !row.open;
         link.onclick = async () => {
@@ -1215,7 +1254,7 @@ export function installConversations(win, { locale, remoteTabs, parentOf, expand
       highlight(sample, hit ? hit.text : draft || row.preview || (sharing ? "" : row.source) || "", query,
         hit ? undefined : draft ? row.searchDraft : row.preview ? row.searchPreview : undefined);
       const excerpt = hit ? sample : element("span", "excerpt", sample);
-      const unavailable = sharing && (row.shareUnavailable || row.space?.archived || row.status === "offline");
+      const unavailable = sharing && (row.shareUnavailable || row.status === "offline");
       const state = draft ? "draft" : row.status;
       if (sharing) {
         const prefix = row.status === "offline" ? labels.offline : unavailable ? (pl ? "Niedostępny" : "Unavailable") : "";

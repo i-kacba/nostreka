@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import * as Schema from "effect/Schema";
 import {
   AcpRegistryAcceptUrlAuthInput, AcpRegistryPrepareInput, AcpRegistrySearchInput,
+  McpGatewayServerInput, McpGatewaySignInCompleteInput,
   ProviderConsumeResetCreditInput, ProviderInstallCancelInput, ProviderMcpSignInCompleteInput,
   ProviderMcpSignInStartInput, ProviderSetupInput, ProviderUsageAccess, ServerProviderUpdateInput,
   CloudSpeechApiKey, CloudSpeechProvider, PeerLinkRequestAnswerInput, ServerSettingsPatch, SpeechLanguage, UsageSummaryInput, globalIdleCompaction,
@@ -10,7 +11,8 @@ import {
 import { localModel } from "./dictation.mjs";
 
 const settingsKeys = ["defaultRuntimeMode", "autoResumeLimitedThreads", "idleCompaction",
-  "promptSuggestionsEnabled", "storageCleanup", "autoUpdateProviders", "usageLimitSources", "mcpServers"];
+  "promptSuggestionsEnabled", "storageCleanup", "autoUpdateProviders", "usageLimitSources", "mcpServers",
+  "mcpGatewayEnabled"];
 const retention = ["worktreeAfterDays", "browserArtifactsAfterDays", "logsAfterDays"];
 const pick = (object, keys) => Object.fromEntries(keys.map(key => [key, object[key]]));
 const entries = (object, map) => Object.fromEntries(Object.entries(object).map(([id, value]) => [id, map(value)]));
@@ -21,18 +23,32 @@ const storageFields = ServerSettingsPatch.fields.storageCleanup.schema.fields;
 const cleanup = { storageCleanup: Schema.optionalKey(Schema.Struct(pick(storageFields, retention))) };
 const managedDefaults = { childTempMinutes: 30, tempHours: 2, buildHours: 24, dependencyHours: 24,
   finishedHours: 24, inactiveHours: 168 };
-const extended = storageFields.managedRetention && { storageCleanup: Schema.optionalKey(Schema.Struct({
-  ...pick(storageFields, [...retention, "managedBudgetGiB", "setupReserveGiB"]),
-  managedRetention: Schema.optionalKey(Schema.Struct(pick(storageFields.managedRetention.schema.fields, Object.keys(managedDefaults)))),
-})) };
 const settingsSchema = Schema.Struct({ ...pick(ServerSettingsPatch.fields, settingsKeys), ...cleanup });
-const managedSettings = extended && Schema.Struct({ ...pick(ServerSettingsPatch.fields, settingsKeys), ...extended });
-const managedPreview = extended && Schema.Struct({ ...extended, includeManagedStorage: Schema.optionalKey(Schema.Boolean) });
+function managedSchemas(defaults) {
+  const fields = storageFields.managedRetention?.schema.fields;
+  if (!fields || !Object.keys(defaults).every(key => fields[key])) return;
+  const extended = { storageCleanup: Schema.optionalKey(Schema.Struct({
+    ...pick(storageFields, [...retention, "managedBudgetGiB", "setupReserveGiB"]),
+    managedRetention: Schema.optionalKey(Schema.Struct(pick(fields, Object.keys(defaults)))),
+  })) };
+  return {
+    defaults,
+    settings: Schema.Struct({ ...pick(ServerSettingsPatch.fields, settingsKeys), ...extended }),
+    preview: Schema.Struct({ ...extended, includeManagedStorage: Schema.optionalKey(Schema.Boolean) }),
+  };
+}
+const standard = managedSchemas(managedDefaults);
+const disposable = managedSchemas({ ...managedDefaults, discardLocalChanges: false, scratchHours: null });
 const name = Schema.Trimmed.check(Schema.isMinLength(1), Schema.isMaxLength(128));
 const instance = ProviderSetupInput.fields;
 // McpStartupMessageInput in the engine's contracts, which a host pinned to an older engine doesn't have.
 const mcpFailure = Schema.Struct({ ...instance, name: Schema.String.check(Schema.isMaxLength(1024)),
   definedBy: Schema.Literals(["agent", "settings", "project"]), projectId: Schema.NullOr(name) });
+const gatewayServer = Schema.Struct({ server: McpGatewayServerInput.fields.server });
+const gatewayComplete = Schema.Struct({
+  server: McpGatewaySignInCompleteInput.fields.server,
+  callbackUrl: McpGatewaySignInCompleteInput.fields.callbackUrl,
+});
 
 // The engine already redacts secrets. Project again here so inline values, secret
 // references and later additions to the settings schema cannot reach the device.
@@ -69,7 +85,7 @@ function settingsView(settings, managed) {
     ...(managed && { managedStorage: {
       managedBudgetGiB: settings.storageCleanup.managedBudgetGiB ?? null,
       setupReserveGiB: settings.storageCleanup.setupReserveGiB ?? 5,
-      managedRetention: Object.fromEntries(Object.entries(managedDefaults).map(([key, fallback]) =>
+      managedRetention: Object.fromEntries(Object.entries(managed.defaults).map(([key, fallback]) =>
         [key, settings.storageCleanup.managedRetention?.[key] ?? fallback])),
     } }),
     worktreeRules: worktreeRules(settings),
@@ -143,12 +159,13 @@ export function hostManagement(client, rpc, signal, providerRow, { voice, answer
     { usageLimitSources: true, omitKeybindings: true }, "usageLimitSourcesUpdated")).sources;
 
   // Offering a method only where the engine supports it lets a page say why it's missing.
-  let managed = false;
+  let managed;
   const available = async () => {
     const { environment } = await config();
     const { storageCleanupPreview, dictationChoice } = environment?.capabilities ?? {};
-    managed = !!(extended && storageCleanupPreview && environment.capabilities.managedStorage);
-    return Object.keys(methods).filter(m => m === "server.previewStorageCleanup" ? storageCleanupPreview :
+    managed = storageCleanupPreview && environment.capabilities.managedStorage &&
+      (environment.capabilities.disposableRetention && disposable ? disposable : standard);
+    return Object.keys(methods).filter(m => m === "server.previewStorageCleanup" || m === "cancelStoragePreview" ? storageCleanupPreview :
       m.startsWith("dictation.") ? voice && dictationChoice : true);
   };
   const previews = {};
@@ -196,6 +213,17 @@ export function hostManagement(client, rpc, signal, providerRow, { voice, answer
     }] }),
     getHostSettings: [empty, async () => settingsView(await rpc("server.getSettings", {}), managed)],
     setHostSettings: [settingsSchema, async patch => {
+      // Removing a server or changing its address via settings leaves its gateway token behind;
+      // sign out first while the saved config still names the old address, keeping project-shared grants.
+      if (patch.mcpServers && Object.keys(patch.mcpServers).length) {
+        const { mcpServers = {} } = await rpc("server.getSettings", {});
+        for (const [id, next] of Object.entries(patch.mcpServers)) {
+          const prev = Object.hasOwn(mcpServers, id) ? mcpServers[id]?.transport : undefined;
+          if (prev?.type === "http" && (next === null || next.transport?.type !== "http" || next.transport.url !== prev.url)) {
+            await rpc("mcpGateway.signOut", { server: id, removingFrom: null });
+          }
+        }
+      }
       await rpc("server.updateSettings", { patch });
       return true;
     }],
@@ -249,6 +277,10 @@ export function hostManagement(client, rpc, signal, providerRow, { voice, answer
     "provider.mcpSignIn.complete": [ProviderMcpSignInCompleteInput],
     // The agent's own words, which can hold a secret. The engine gives them to the owner alone.
     "provider.mcpStartupMessage": [mcpFailure],
+    "mcpGateway.servers": [empty],
+    "mcpGateway.signIn.start": [gatewayServer],
+    "mcpGateway.signIn.complete": [gatewayComplete],
+    "mcpGateway.signOut": [gatewayServer],
     "server.getStorageCleanupReport": [empty, () => snapshot(client, signal, "server.getStorageCleanupReport", {})],
     "server.getDatabaseStorage": [empty, () => snapshot(client, signal, "server.getDatabaseStorage", {})],
     // The automatic usage scan and the agent preview each have their own reader.
@@ -257,6 +289,10 @@ export function hostManagement(client, rpc, signal, providerRow, { voice, answer
       previews[kind]?.abort();
       const preview = previews[kind] = new AbortController();
       return client.rpc("server.previewStorageCleanup", input, AbortSignal.any([signal, preview.signal]));
+    }],
+    cancelStoragePreview: [Schema.Struct({ includeManagedStorage: Schema.Boolean }), ({ includeManagedStorage }) => {
+      previews[includeManagedStorage ? "managed" : "regular"]?.abort();
+      return true;
     }],
     "server.runStorageCleanup": [Schema.Struct(cleanup), runCleanup],
     "dictation.state": [Schema.Struct(preference), dictation],
@@ -300,8 +336,8 @@ export function hostManagement(client, rpc, signal, providerRow, { voice, answer
     async request(method, input) {
       check(typeof method === "string" && Object.hasOwn(methods, method));
       const [base, handle] = methods[method];
-      const schema = managed && method === "setHostSettings" ? managedSettings :
-        managed && method === "server.previewStorageCleanup" ? managedPreview : base;
+      const schema = managed && method === "setHostSettings" ? managed.settings :
+        managed && method === "server.previewStorageCleanup" ? managed.preview : base;
       // Decode a copy before defaults are applied, so missing keys and explicit clears differ.
       if (method === "setHostSettings") input = await settingsPatch(structuredClone(input), rpc);
       signal.throwIfAborted();

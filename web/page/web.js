@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 import { applyViewDelta, bind, forgetGuidance, publish } from "./bridge.js";
-import { fileDraft, fileDraftKey, forgetSessionDrafts } from "./profile.js";
-import { freshNotices, groupOpenThreads, isWorkingMoveError, jobKey, jobRequest, moveReviewLines, noticeDefault, noticeKinds, noticeText, pageNeed, pageRequestOf, sees, spaceActivity, spaceFoldSummary, tetOfflineMoveNote, waitingAction, waitingCount, workingMoveNote } from "./integration.js";
+import { fileDraft, fileDraftKey, forgetSessionDrafts, savedTheme } from "./profile.js";
+import { freshNotices, groupOpenThreads, isWorkingMoveError, jobKey, jobRequest, moveByPlan, moveChangesAccess, movedNote, moveReviewLines, noticeDefault, noticeKinds, noticeText, pageNeed, pageRequestOf, sees, spaceActivity, spaceChoices, spaceFoldSummary, spaceLabel, tetOfflineMoveNote, waitingAction, waitingCount, workingMoveNote } from "./integration.js";
 import { jobPages, normalize, remoteAddress, searchTerms, waitingRows, waitingTabs } from "./exchange.js";
 import { button, confirm, dialog, el, field, flash, icon, locale, noBrowserAccess, noConfirmation, notice, notSent, openSpaceButton, report, reset, t, tool } from "./ui.js";
 
@@ -46,7 +46,7 @@ const foldedSpaces = new Set();
 let lastTopSpaces = [];
 let shownGroupHeadIds = new Set();
 let currentTopSpaces = [];
-let draggedRow = null;
+let draggedRow = null, rowDrag = null;
 let spaceTray = null;
 let spaceDropTarget = null;
 let trayTimer;
@@ -55,7 +55,7 @@ const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 const isPortal = !!document.querySelector('meta[name="portal"]');
 get("documents").firstElementChild.textContent = t("Licenses and source", "Licencje i kod źródłowy");
 // Connect and the sign-in page share an origin. Keep routes, pending
-// sends, per-host preferences and drafts private to the unlocked document.
+// sends and drafts private to the unlocked document.
 const memory = Object.create(null);
 const temporary = {
   getItem: name => memory[name] ?? null,
@@ -64,6 +64,15 @@ const temporary = {
 };
 const localStorage = isPortal ? temporary : window.localStorage;
 const sessionStorage = isPortal ? temporary : window.sessionStorage;
+// The theme and model choices last as long as access on this browser or tab.
+// When they can't be saved, they last as long as the page.
+const choices = isPortal ? {
+  getItem: name => temporary.getItem(name) ?? portal.choice(name),
+  setItem(name, value) {
+    if (portal.saveChoice(name, value)) temporary.removeItem(name);
+    else temporary.setItem(name, value);
+  },
+} : localStorage;
 const sessionKeys = () => Object.keys(isPortal ? memory : sessionStorage);
 const drafts = new Map();
 const opening = el("p", "empty muted", t("Loading…", "Wczytywanie…"));
@@ -116,7 +125,7 @@ const spaceFilter = tool(filterLabel, "filter", chooseSpaces);
 let threadSignature, shortcutSignature, listSignature;
 const systemDark = matchMedia("(prefers-color-scheme: dark)");
 const root = document.documentElement;
-root.dataset.theme = localStorage.getItem("nostreka.theme") || "";
+root.dataset.theme = (isPortal ? savedTheme() : localStorage.getItem("nostreka.theme")) || "";
 
 function gate(title, detail, ...controls) {
   get("desk").hidden = true;
@@ -179,9 +188,9 @@ function clear(message = "") {
   }
   key = null;
   drafts.clear();
-  const start = button("Request access", () => signIn(true), "primary");
-  gate(message || "Open this computer",
-    "Approve this browser on the computer to read threads and run agents.", start);
+  const start = button(t("Request access", "Poproś o dostęp"), () => signIn(true), "primary");
+  gate(message || t("Open this computer", "Otwórz ten komputer"),
+    t("Approve this browser on the computer to read threads and run agents.", "Zatwierdź tę przeglądarkę na komputerze, żeby czytać wątki i uruchamiać agentów."), start);
 }
 
 async function post(action, data = {}, signal, keepalive = false) {
@@ -196,7 +205,7 @@ async function post(action, data = {}, signal, keepalive = false) {
     body: JSON.stringify(data), referrerPolicy: "same-origin",
   });
   if (response.status === 401) {
-    if (credential === key) clear("Access ended");
+    if (credential === key) clear(t("Access ended", "Dostęp zakończony"));
     throw new DOMException("Access ended", "AbortError");
   }
   let result;
@@ -217,7 +226,7 @@ async function post(action, data = {}, signal, keepalive = false) {
 async function leave() {
   if (portal) return portal.leave();
   await post("logout");
-  clear("Disconnected");
+  clear(t("Disconnected", "Rozłączono"));
 }
 
 // Keep project names and the authenticated route out of the URL.
@@ -243,7 +252,7 @@ async function signIn(begin) {
       login = session.id;
       sessionStorage.setItem(slot + ".login", login);
       sessionExpires = session.expires;
-      loginTimer = setTimeout(() => clear("Access ended"), sessionExpires - Date.now());
+      loginTimer = setTimeout(() => clear(t("Access ended", "Dostęp zakończony")), sessionExpires - Date.now());
       const route = savedRoute();
       try { return await open(route); }
       catch (error) {
@@ -253,23 +262,27 @@ async function signIn(begin) {
     }
     if (get("actions").dataset.request !== session.id) {
       const command = "./nostreka-ai web approve " + session.id;
-      const copy = button("Copy", async () => {
+      const copy = button(t("Copy", "Kopiuj"), async () => {
         await navigator.clipboard.writeText(command);
-        copy.textContent = "Copied";
+        copy.textContent = t("Copied", "Skopiowano");
       }, "secondary");
-      gate("Approve this browser", "On the computer, run this command to allow threads and agent work for 24 hours.",
+      gate(t("Approve this browser", "Zatwierdź tę przeglądarkę"),
+        t("On the computer, run this command to allow threads and agent work for 24 hours.",
+          "Uruchom to polecenie na komputerze, żeby zezwolić na wątki i pracę agentów przez 24 godziny."),
         el("div", "command row", el("code", "grow", command), copy),
-        el("small", "", "Waiting for approval until " + new Date(session.expires).toLocaleTimeString([], {
+        el("small", "", t("Waiting for approval until ", "Oczekiwanie na zatwierdzenie do ") + new Date(session.expires).toLocaleTimeString(locale, {
           hour: "2-digit", minute: "2-digit",
-        }) + "."), button("Cancel", leave));
+        }) + "."), button(t("Cancel", "Anuluj"), leave));
       get("actions").dataset.request = session.id;
     }
     loginTimer = setTimeout(() => signIn(false), 2000);
   } catch (error) {
     if (error.name === "AbortError") return;
     delete get("actions").dataset.request;
-    gate("Couldn’t open this computer", error.status ? error.message : "Check the connection to your private network.",
-      button("Try again", () => signIn(false), "primary"), button("Start over", () => clear()));
+    gate(t("Couldn’t open this computer", "Nie udało się otworzyć tego komputera"),
+      error.status ? error.message : t("Check the connection to your private network.", "Sprawdź połączenie z prywatną siecią."),
+      button(t("Try again", "Spróbuj ponownie"), () => signIn(false), "primary"),
+      button(t("Start over", "Zacznij od nowa"), () => clear()));
   }
 }
 
@@ -299,6 +312,7 @@ function draft(key = view.draft) {
 }
 
 function moveDraft(from, to, route) {
+  if (from === to || filled(drafts.get(to)?.content) || sessionStorage.getItem(sendKey({ draft: to, route }))) return;
   drafts.set(to, drafts.get(from));
   drafts.delete(from);
   const pending = sessionStorage.getItem(sendKey({ draft: from, route }));
@@ -319,7 +333,9 @@ function edit(next) {
 }
 
 function storeDraft(next) {
-  drafts.set(view.draft, { content: next, choice: view.choice, runtimeMode: view.runtimeMode, grant: view.route.grant,
+  // Tet has one composer. Keep its original storage key and bind the destination to the unfinished message.
+  const tetSpaceId = view.route.mode === "tet" && filled(next) ? view.route.spaceId || "personal" : undefined;
+  drafts.set(view.draft, { tetSpaceId, content: next, choice: view.choice, runtimeMode: view.runtimeMode, grant: view.route.grant,
     answers: view.answers, cursor: view.cursor });
   if (portal) {
     sealReply(view);
@@ -327,11 +343,11 @@ function storeDraft(next) {
   }
   if (next.text) sessionStorage.setItem(view.draft, next.text);
   else sessionStorage.removeItem(view.draft);
-  if (next.point || next.reply || next.quote || next.source || next.files?.length || view.choice || view.runtimeMode) {
+  if (tetSpaceId || next.point || next.reply || next.quote || next.source || next.files?.length || view.choice || view.runtimeMode) {
     // Keep File objects in this page only. A reload must not silently send without them.
     const files = next.files?.map(({ id, name, mime }) => ({ id, name, mime, missing: true }));
     sessionStorage.setItem(view.draft + ".context", JSON.stringify({
-      point: next.point, reply: next.reply, quote: next.quote, source: next.source, files, choice: view.choice, runtimeMode: view.runtimeMode,
+      tetSpaceId, point: next.point, reply: next.reply, quote: next.quote, source: next.source, files, choice: view.choice, runtimeMode: view.runtimeMode,
     }));
   } else sessionStorage.removeItem(view.draft + ".context");
 }
@@ -390,13 +406,13 @@ function age(timestamp) {
 }
 
 function marker(space) {
-  const label = el("span", "space-marker truncate", space.name);
+  const label = el("span", "space-marker truncate", spaceLabel(space, t));
   label.style.setProperty("--hue", space.hue ?? 215);
   return label;
 }
 
 function chooseSpaces() {
-  const choices = nav.spaces.filter(s => !s.parentId).map(space => {
+  const choices = nav.spaces.filter(s => !s.parentId).sort((a, b) => !!a.archived - !!b.archived).map(space => {
     const check = Object.assign(el("input"), { type: "checkbox", checked: selectedSpaces.has(space.id) });
     check.onchange = () => {
       waiting = false;
@@ -420,7 +436,7 @@ function included(row) {
 }
 
 function taskThreads(ids) {
-  const reader = nav.spaces.find(s => s.id === current.spaceId && !s.archived);
+  const reader = nav.spaces.find(s => s.id === current.spaceId);
   return nav.threads.flatMap(row => {
     const { environmentId, spaceId, space, title } = row;
     const threadId = row.threadId || row.liveThreadId;
@@ -456,10 +472,31 @@ function endRowDrag() {
   spaceTray?.remove();
   spaceTray = null;
   draggedRow = null;
+  rowDrag?.mover.close();
+  rowDrag = null;
+}
+
+const dropHint = t("Drop on a Space", "Upuść na Space");
+
+// Says what a drop here changes while the person can still choose another Space.
+async function showDropReach(row, spaceId, name) {
+  const drag = rowDrag, note = spaceTray?.querySelector("small");
+  if (note) note.textContent = dropHint;
+  if (!drag || !nav?.home || row.running || row.waiting || row.stoppable) return;
+  if (!drag.looks.has(spaceId)) drag.looks.set(spaceId, drag.mover.preview(spaceId).then(plan => ({ plan }), () => undefined));
+  const look = await drag.looks.get(spaceId);
+  if (!look || rowDrag !== drag || spaceDropTarget?.dataset.spaceDrop !== spaceId) return;
+  const lines = moveReviewLines(look.plan, name, t);
+  if (lines.length) {
+    if (!spaceTray) get("side").append(spaceTray = el("div", "space-tray", el("small")));
+    spaceTray.querySelector("small").textContent = lines.join(" · ");
+  }
+  look.shown = true;
 }
 
 function showSpaceTray(row) {
   if (draggedRow !== row) return;
+  // An archived Space stays out of this quick choice. “Move to…” offers it.
   const rest = currentTopSpaces.filter(s => !s.archived && !shownGroupHeadIds.has(s.id) && s.id !== row.spaceId);
   if (!rest.length) return;
   spaceTray?.remove();
@@ -468,62 +505,107 @@ function showSpaceTray(row) {
     chip.dataset.spaceDrop = space.id;
     return chip;
   });
-  spaceTray = el("div", "space-tray", el("small", "", t("Drop on a Space", "Upuść na Space")), el("div", "", ...chips));
+  spaceTray = el("div", "space-tray", el("small", "", dropHint), el("div", "", ...chips));
   get("side").append(spaceTray);
 }
 
 function startRowDrag(event, row) {
   draggedRow = row;
+  rowDrag = { mover: rowMover(row), looks: new Map() };
   event.dataTransfer.effectAllowed = "move";
   event.dataTransfer.setData("text/plain", row.title || "");
   clearTimeout(trayTimer);
   trayTimer = setTimeout(() => showSpaceTray(row), 0);
 }
 
-async function moveRowToSpace(row, targetSpaceId) {
-  const target = currentTopSpaces.find(s => s.id === targetSpaceId && !s.archived);
-  if (!target || row.spaceId === targetSpaceId) return;
-  if (!nav?.home) return report(new Error(tetOfflineMoveNote(t)));
-  const workingNote = workingMoveNote(t);
-  if (row.running || row.waiting || row.stoppable) return report(new Error(workingNote));
+// The way to move a listed thread. The hosted portal asks the home itself, a computer's own page needs a view of the thread.
+function rowMover(row) {
   const portalLive = !!portal && !!row.threadId;
   const isCurrent = !portalLive && current?.mode === "thread" &&
     ((row.threadId && row.threadId === (current.parentThreadId || current.threadId) && row.environmentId === current.environmentId) ||
      (row.originRef && row.originRef.threadId === view?.route.originRef?.threadId));
-  let moveViewId = isCurrent ? view.id : null, tempId = null, keepTemp = false;
-  const closeTemp = () => { if (tempId) { const id = tempId; tempId = null; post("close", { id }).catch(() => {}); } };
-  try {
-    if (!portalLive && !moveViewId) {
+  let opened;
+  async function call(method, params) {
+    if (portalLive) return method === "move" ? portal.move(row, params.spaceId, params.preview) : portal.previewMove(row, params.spaceId);
+    if (!isCurrent && !opened) {
       const route = rowRoute(row);
       portal?.target(route);
-      tempId = moveViewId = (await post("open", route)).value.id;
+      opened = post("open", route).then(({ value }) => value.id);
     }
-    const preview = portalLive ? await portal.previewMove(row, targetSpaceId) :
-      (await post("call", { id: moveViewId, method: "previewMove", params: { spaceId: targetSpaceId } })).value;
-    const move = async () => {
-      try {
-        if (portalLive) await portal.move(row, targetSpaceId, preview.preview);
-        else await post("call", { id: moveViewId, method: "move", params: { spaceId: targetSpaceId } });
-        foldedSpaces.delete(targetSpaceId);
-        listSignature = undefined;
-        recent();
-      } catch (error) {
-        if (isWorkingMoveError(error)) throw new Error(workingNote);
-        if (error?.status === 503 && /tet/i.test(error.message || "")) throw new Error(tetOfflineMoveNote(t));
-        throw error;
-      }
-    };
-    const changes = moveReviewLines(preview, t);
-    if (!changes.length) return await move();
-    const box = confirm(t("Move to ", "Przenieść do ") + target.name + "?", changes.map(text => el("p", "warning", text)), t("Move", "Przenieś"), move);
-    if (tempId) { keepTemp = true; box.addEventListener("close", closeTemp, { once: true }); }
-  } catch (error) {
-    if (isWorkingMoveError(error)) report(new Error(workingNote));
-    else if (error?.status === 503 && /tet/i.test(error.message || "")) report(new Error(tetOfflineMoveNote(t)));
-    else report(error);
+    const id = isCurrent ? view.id : await opened;
+    return (await post("call", { id, method, params })).value;
   }
-  finally { if (!keepTemp) closeTemp(); }
+  return {
+    preview: spaceId => call("previewMove", { spaceId }),
+    move: (spaceId, preview) => call("move", { spaceId, preview }),
+    close() {
+      opened?.then(id => post("close", { id })).catch(() => {});
+      opened = undefined;
+    },
+  };
 }
+
+// `drag` holds the plans read while the row passed over each Space, and which of them the person has seen.
+async function moveRowToSpace(row, targetSpaceId, drag) {
+  const mover = drag?.mover ?? rowMover(row);
+  const target = currentTopSpaces.find(s => s.id === targetSpaceId);
+  const workingNote = workingMoveNote(t);
+  const explain = error => isWorkingMoveError(error) ? new Error(workingNote) :
+    error?.status === 503 && /tet/i.test(error.message || "") ? new Error(tetOfflineMoveNote(t)) : error;
+  let asking = false;
+  try {
+    if (!target || row.spaceId === targetSpaceId) return;
+    if (!nav?.home) return report(new Error(tetOfflineMoveNote(t)));
+    if (row.running || row.waiting || row.stoppable) return report(new Error(workingNote));
+    const look = await drag?.looks.get(targetSpaceId);
+    const move = async plan => {
+      const { moved, changed } = await moveByPlan(plan, () => mover.preview(targetSpaceId), preview => mover.move(targetSpaceId, preview));
+      if (changed) return ask(changed);
+      foldedSpaces.delete(targetSpaceId);
+      listSignature = undefined;
+      recent();
+      const there = { ...row, spaceId: targetSpaceId, space: target };
+      notice(movedNote(spaceLabel(target, t), plan, t), button(t("Undo", "Cofnij"), () => undoRowMove(there, row.spaceId, moved.undo)));
+    };
+    const ask = plan => {
+      asking = true;
+      const box = confirm(t("Move to ", "Przenieść do ") + spaceLabel(target, t) + "?",
+        moveReviewLines(plan, target.name, t).map(text => el("p", "warning", text)), t("Move", "Przenieś"), async () => {
+          try { await move(plan); } catch (error) { throw explain(error); }
+        });
+      box.addEventListener("close", mover.close, { once: true });
+    };
+    const plan = look?.plan ?? await mover.preview(targetSpaceId);
+    // A quick drop can come before the person sees what the move changes.
+    if (!look?.shown && moveChangesAccess(plan, target.name)) return ask(plan);
+    await move(plan);
+  } catch (error) {
+    report(explain(error));
+  } finally {
+    if (!asking) mover.close();
+  }
+}
+
+async function undoRowMove(row, spaceId, undo) {
+  if (!undo) return moveRowToSpace(row, spaceId);
+  const mover = rowMover(row);
+  try {
+    await mover.move(spaceId, undo);
+    listSignature = undefined;
+    recent();
+    flash(t("Move undone", "Cofnięto przeniesienie"));
+  } catch (error) {
+    if (error.status !== 409 || isWorkingMoveError(error)) throw isWorkingMoveError(error) ? new Error(workingMoveNote(t)) : error;
+    // Access changed since the move. The person decides about the way back as it is now.
+    await moveRowToSpace(row, spaceId);
+  } finally {
+    mover.close();
+  }
+}
+
+// A thread at rest in an archived Space leaves the everyday list with it, unless the filter names that Space.
+// One that needs the person or still works stays.
+const filedAway = row => !!row.space?.archived && !row.pinned && !row.waiting && !row.running && !row.background && !row.unread;
 
 function recent() {
   const desk = get("desk");
@@ -566,7 +648,7 @@ function recent() {
     const openRows = [], settledRows = [], archivedRows = [];
     for (const row of nav.threads.filter(included)) {
       if (row.hiddenHelper) continue;
-      if (row.archived) archivedRows.push(row);
+      if (row.archived || (filedAway(row) && !selectedSpaces.has(row.spaceId))) archivedRows.push(row);
       else if (row.settled && !row.pinned && !row.waiting && !row.running && !row.background && !row.unread) settledRows.push(row);
       else openRows.push(row);
     }
@@ -588,11 +670,11 @@ function recent() {
       fold.ariaExpanded = String(!shut);
       fold.title = fold.ariaLabel = (shut ? t("Expand ", "Rozwiń ") : t("Collapse ", "Zwiń ")) + space.name;
       fold.onclick = () => { foldedSpaces.has(space.id) ? foldedSpaces.delete(space.id) : foldedSpaces.add(space.id); recent(); };
-      const name = button(space.name, () => open({ mode: "space", spaceId: space.id }), "name");
-      name.title = space.name;
+      const name = button(spaceLabel(space, t), () => open({ mode: "space", spaceId: space.id }), "name");
+      name.title = name.textContent;
       const summary = shut && spaceFoldSummary(rows, r => !!r.waiting, t);
       const sum = summary ? el("span", "sum" + (summary.waiting ? " ask" : ""), summary.text) : null;
-      const plus = !space.archived ? Object.assign(tool(t("New thread · ", "Nowy wątek · ") + space.name, "add", () => newConversation(space.id)), { className: "plus" }) : null;
+      const plus = Object.assign(tool(t("New thread · ", "Nowy wątek · ") + space.name, "add", () => newConversation(space.id)), { className: "plus" });
       const head = el("div", "space-head" + (current.mode === "space" && current.spaceId === space.id ? " on" : ""), fold, name, sum, plus);
       head.dataset.spaceDrop = space.id;
       if (!pinned.length && !idx) head.dataset.first = "";
@@ -673,9 +755,9 @@ function closeTabs() {
   if (nav && current) refreshSelection();
 }
 
-async function listTabs(source, id) {
+async function listTabs(source, id, background = false) {
   try {
-    const [tabs, { personalTabs }] = await Promise.all([source.list(id), source.capabilities(id)]);
+    const [tabs, { personalTabs }] = await Promise.all([source.list(id, background), source.capabilities(id, background)]);
     return { tabs, personal: personalTabs };
   } catch (error) {
     return { problem: error.code === "browser-access" ? noBrowserAccess :
@@ -692,7 +774,7 @@ async function readTabs(fresh = true) {
   const read = tabsReading = ++tabsRead;
   renderTabs();
   await Promise.all(source?.browsers.map(async ({ id }) => {
-    const list = await listTabs(source, id);
+    const list = await listTabs(source, id, !fresh);
     if (read !== tabsRead) return;
     tabLists.set(id, list);
     renderTabs();
@@ -857,7 +939,7 @@ function tabNames({ title, origin, private: signingIn }, { own, row, space, agen
   const thread = own ? t("Only you", "Tylko Ty") : concealed ? row && t("Private thread", "Prywatny wątek") :
     row && [row.title || untitled, agent?.title].filter(Boolean).join(" › ");
   return { name, secret, where: [site !== name && site, thread,
-    !concealed && portal.navigation().spaces.length > 1 && space?.name].filter(Boolean).join(" · ") };
+    !concealed && portal.navigation().spaces.length > 1 && space && spaceLabel(space, t)].filter(Boolean).join(" · ") };
 }
 
 function remoteTabRow(browser, tab, place, asks) {
@@ -885,10 +967,11 @@ const tabsSetup = () => el("section", "tabs-setup", el("h2", "", t("Browse on on
   el("p", "muted", t("Remote tabs run in your own Browser on a server. They don’t get the sign-ins of this browser. A page can close after a long break or a restart.",
     "Zdalne karty działają w Twojej usłudze Browser na serwerze. Nie dostają logowań z tej przeglądarki. Strona może się zamknąć po dłuższej przerwie lub restarcie.")),
   el("h3", "", t("You already have Browser", "Masz już usługę Browser")), el("p", "", noBrowserAccess),
-  link(t("Manage devices", "Zarządzaj urządzeniami"), "/login"),
+  portal && button(t("Open Fleet", "Otwórz Flotę"), () => fleetSettings(), "secondary"),
   el("h3", "", t("You don’t have it yet", "Jeszcze jej nie masz")),
-  el("p", "", t("Install it on a Linux computer that stays on. In Nostreka on a computer, choose Fleet → Add computer → Remote browser.",
-    "Zainstaluj ją na stale włączonym komputerze z Linuksem. W Nostrece na komputerze wybierz Flota → Dodaj komputer → Zdalna przeglądarka.")),
+  el("p", "", t("Install it on a Linux computer that stays on, then pair it in Fleet.",
+    "Zainstaluj ją na stale włączonym komputerze z Linuksem, a potem sparuj we Flocie.")),
+  portal && button(t("Add remote browser", "Dodaj zdalną przeglądarkę"), () => fleetSettings("add-browser"), "primary"),
   link(t("Installation guide", "Instrukcja instalacji"), "https://github.com/nostreka/nostreka/blob/main/HOST.md#browse-with-an-agent"));
 
 function renderTabs() {
@@ -915,7 +998,7 @@ function renderTabs() {
   // Threads change all the time. Draw again only for what the list shows, so a click never loses its button.
   const signature = JSON.stringify([browsers, words, portal.navigation().spaces.length, groups.map(({ rows, ...group }) =>
     [group, rows?.map(({ tab: { generation, ...tab }, asks, place: { own, row, space, agent, concealed } }) =>
-      [tab, asks, own, !!row, row?.title, space?.name, agent?.title, concealed])])]);
+      [tab, asks, own, !!row, row?.title, space && spaceLabel(space, t), agent?.title, concealed])])]);
   if (signature === tabsSignature) return;
   tabsSignature = signature;
   const focused = tabsPage.contains(document.activeElement) && (document.activeElement.dataset.tab || document.activeElement === tabsFilter);
@@ -1030,7 +1113,7 @@ function inviteAgent() {
     const words = searchTerms(search.value);
     const found = rows.filter(({ title, space }) => words.every(word => normalize(title + " " + (space?.name ?? "")).includes(word)));
     list.replaceChildren(...found.slice(0, 40).map(({ environmentId, threadId, title, space, computer }) => {
-      const where = [spaces.length > 1 && space?.name, environments.length > 1 && computer].filter(Boolean).join(" · ");
+      const where = [spaces.length > 1 && space && spaceLabel(space, t), environments.length > 1 && computer].filter(Boolean).join(" · ");
       return button(el("span", "remote-tab", el("strong", "truncate", title), where && el("small", "truncate", where)), async () => {
         await bindShown(shown, portal.remoteTabs().threadTarget(environmentId, threadId));
         box.close();
@@ -1134,38 +1217,54 @@ async function openRemotely(url, thread) {
   if (problem) report(problem);
 }
 
-function linkMenu(link, url, { clientX, clientY }) {
+// A menu by `anchor`, where there is room, or at the pointer. An item is [label, symbol, action, note].
+function openMenu(anchor, items, { clientX, clientY } = {}, className = "") {
   document.querySelector(".link-menu")?.remove();
-  const { mode, threadId, parentThreadId, environmentId } = current;
-  const thread = mode === "thread" && threadId && !current.readOnly && !current.archived && { environmentId, threadId: parentThreadId || threadId };
-  const item = (label, symbol, action) => {
+  const menu = el("div", "link-menu " + className, ...items.filter(Boolean).map(([label, symbol, action, note]) => {
     const node = button(label, () => { menu.hidePopover(); return action(); }, "", symbol);
     node.role = "menuitem";
+    if (note) node.append(el("small", "", note));
     return node;
-  };
-  const menu = el("div", "link-menu", item(t("Open in a new tab", "Otwórz w nowej karcie"), "open", () => window.open(url, "_blank", "noopener,noreferrer")),
-    item(t("Open in a remote tab", "Otwórz w zdalnej karcie"), "globe", () => openRemotely(url)),
-    thread && item(t("Open remotely with this thread", "Otwórz zdalnie z tym wątkiem"), "threads", () => openRemotely(url, thread)),
-    item(t("Copy address", "Kopiuj adres"), "file", async () => {
-      await navigator.clipboard.writeText(url);
-      flash(t("Copied", "Skopiowano"));
-    }));
+  }));
   menu.role = "menu";
   menu.popover = "auto";
   menu.addEventListener("toggle", event => { if (event.newState === "closed") menu.remove(); });
   menu.onkeydown = event => {
     if (!["ArrowDown", "ArrowUp"].includes(event.key)) return;
     event.preventDefault();
-    const items = [...menu.children];
-    items.at((items.indexOf(document.activeElement) + (event.key === "ArrowDown" ? 1 : -1)) % items.length).focus();
+    const nodes = [...menu.children];
+    nodes.at((nodes.indexOf(document.activeElement) + (event.key === "ArrowDown" ? 1 : -1)) % nodes.length).focus();
   };
   document.body.append(menu);
   menu.showPopover();
   // The keyboard opens it without a pointer.
-  const { left, bottom } = link.getBoundingClientRect(), pointer = clientX || clientY;
+  const { left, top, bottom } = anchor.getBoundingClientRect(), pointer = clientX || clientY;
+  const below = bottom + menu.offsetHeight + 8 <= innerHeight ? bottom : top - menu.offsetHeight;
   menu.style.left = Math.max(8, Math.min(pointer ? clientX : left, innerWidth - menu.offsetWidth - 8)) + "px";
-  menu.style.top = Math.max(8, Math.min(pointer ? clientY : bottom, innerHeight - menu.offsetHeight - 8)) + "px";
+  menu.style.top = Math.max(8, Math.min(pointer ? clientY : below, innerHeight - menu.offsetHeight - 8)) + "px";
   menu.firstChild.focus();
+}
+
+function spacesMenu(anchor) {
+  openMenu(anchor, [
+    ...spaceChoices(nav.spaces, nav.waiting).map(({ id, waiting: count, ...space }) =>
+      [spaceLabel(space, t), "", () => open({ mode: "space", spaceId: id }), count && t(count + " waiting", "czeka " + count)]),
+    [t("Manage Spaces", "Zarządzaj Spaces"), "", () => open({ mode: "spaces", section: "spaces" })],
+  ], undefined, "spaces-menu");
+}
+
+function linkMenu(link, url, event) {
+  const { mode, threadId, parentThreadId, environmentId } = current;
+  const thread = mode === "thread" && threadId && !current.readOnly && !current.archived && { environmentId, threadId: parentThreadId || threadId };
+  openMenu(link, [
+    [t("Open in a new tab", "Otwórz w nowej karcie"), "open", () => window.open(url, "_blank", "noopener,noreferrer")],
+    [t("Open in a remote tab", "Otwórz w zdalnej karcie"), "globe", () => openRemotely(url)],
+    thread && [t("Open remotely with this thread", "Otwórz zdalnie z tym wątkiem"), "threads", () => openRemotely(url, thread)],
+    [t("Copy address", "Kopiuj adres"), "file", async () => {
+      await navigator.clipboard.writeText(url);
+      flash(t("Copied", "Skopiowano"));
+    }],
+  ], event);
 }
 
 function rowRoute({ environmentId, threadId, originRef, spaceId }) {
@@ -1188,13 +1287,12 @@ function appendThreads(list, rows, { grouped = false, inlineSpace = false, space
       const { environmentId, threadId, originRef, spaceId } = row;
       const space = spaceOfRow ? spaceOfRow.get(row) ?? row.space : row.space;
       if (row.action) {
-        const link = button(row.title || t("Open thread", "Otwórz wątek"), () =>
+        const link = button("", () =>
           open(row.tet ? { mode: "tet", focusId: "integration/" + row.action.id } :
             { environmentId, threadId, spaceId, parentThreadId: row.parentThreadId }), "accent");
-        if (!environmentId && !row.tet) {
-          link.disabled = true;
-          link.textContent = t("Thread unavailable", "Wątek niedostępny");
-        }
+        link.disabled = !environmentId && !row.tet;
+        link.append(el("span", "truncate grow", link.disabled ? t("Thread unavailable", "Wątek niedostępny") :
+          row.title || t("Open thread", "Otwórz wątek"), space && el("small", "truncate", spaceLabel(space, t))));
         list.append(waitingAction(row.action, link, el, t, async params => {
           const { value } = await post("call", { id: view.id, method: "resolveIntegrationAction", params }, view.controller.signal);
           return value;
@@ -1215,23 +1313,11 @@ function appendThreads(list, rows, { grouped = false, inlineSpace = false, space
         row.outcome === "failed" ? t("Failed", "Nieudane") :
         row.outcome === "limit" ? t("Limit reached", "Limit osiągnięty") :
         row.background ? t("In the background", "W tle") : t("Finished", "Zakończone");
-      if (space?.visibleToOthers === false) {
-        b.append(el("span", "truncate", status));
-        b.title = row.integration ? t("Open integrations", "Otwórz integracje") : t("Open private thread", "Otwórz prywatny wątek");
-        const line = el("div", "row private-thread", b);
-        const target = threadId || row.liveThreadId;
-        if ((row.stoppable ?? row.running) && target && host?.ready && !space.archived) {
-          line.append(button(t("Stop", "Zatrzymaj"), () => post("call", { id: view.id, method: "stopListedThread",
-            params: { environmentId, threadId: target, spaceId } }, view.controller.signal)));
-        }
-        list.append(line);
-        continue;
-      }
       const title = el("span", "truncate grow", row.title || t("Untitled", "Bez tytułu"));
-      b.title = title.textContent + (space ? " · " + space.name : "") + (row.date ? " · " + new Date(row.timestamp).toLocaleString(locale) : "");
+      b.title = title.textContent + (space ? " · " + spaceLabel(space, t) : "") + (row.date ? " · " + new Date(row.timestamp).toLocaleString(locale) : "");
       const source = row.tet && space ? "Tet" : row.issue ? "Kata" : row.integration ? t("Sign in required", "Wymagane logowanie") : originRef?.source === "backup" ? "Nostreka" : originRef ? "ChatGPT" : nav.environments.length > 1 && host?.name;
       if (!grouped && !inlineSpace && (space || source)) {
-        title.append(el("small", "truncate", space?.name, space && source && " · ", source));
+        title.append(el("small", "truncate", space && spaceLabel(space, t), space && source && " · ", source));
       } else if (source) {
         title.append(el("small", "truncate", source));
       }
@@ -1248,7 +1334,7 @@ function appendThreads(list, rows, { grouped = false, inlineSpace = false, space
       else if (row.outcome) b.append(el("span", "outcome " + row.outcome, icon(row.outcome)));
       else if (row.background) b.append(el("span", "clock", icon("background"), row.unread && el("span", "dot")));
       else if (row.date && !inlineSpace) b.append(el("time", "", age(row.timestamp)));
-      if (inlineSpace && space && space.visibleToOthers !== false) b.append(el("span", "space-name", space.name));
+      if (inlineSpace && space) b.append(el("span", "space-name", spaceLabel(space, t)));
       const info = [(row.waiting || row.running || row.background || row.outcome) && status,
         row.background && space?.open && row.backgroundDescription,
         row.background && !!row.lastRunEnded && t("Last run ended ", "Ostatni przebieg zakończony ") +
@@ -1271,7 +1357,8 @@ function appendThreads(list, rows, { grouped = false, inlineSpace = false, space
           linked.set(task.spaceId, (linked.get(task.spaceId) ?? 0) + (task.closed ? 0 : 1));
         }
         for (const [taskSpace, count] of linked) {
-          const label = [t("Tasks", "Zadania"), taskSpace !== spaceId && nav.spaces.find(s => s.id === taskSpace)?.name, count]
+          const other = taskSpace !== spaceId && nav.spaces.find(s => s.id === taskSpace);
+          const label = [t("Tasks", "Zadania"), other && spaceLabel(other, t), count]
             .filter(Boolean).join(" · ");
           list.append(button(el("span", "truncate", label),
             () => open({ mode: "space", spaceId: taskSpace, section: { threads: ids } }), "thread-task", "ready"));
@@ -1346,15 +1433,13 @@ function showSearch(query) {
   const shown = new Set();
   const untitled = t("Untitled", "Bez tytułu");
   const terms = searchTerms(query);
-  const seesOthers = nav.spaces.find(s => s.id === spaceId)?.seesOthers !== false;
   for (const row of nav.threads) {
     const key = resultKey(row.originRef || row);
     if (rows.has(key)) continue;
     rows.set(key, row);
     const live = row.liveThreadId || (row.originRef && row.threadId);
     if (live) rows.set(resultKey({ environmentId: row.environmentId, threadId: live }), row);
-    if (included(row) && (row.spaceId === spaceId || seesOthers) &&
-        row.space?.visibleToOthers !== false && terms.every(term => row.searchTitle.includes(term))) {
+    if (included(row) && terms.every(term => row.searchTitle.includes(term))) {
       titles.push(row);
       shown.add(row);
     }
@@ -1404,7 +1489,7 @@ function showSearch(query) {
   // A repeat with `wait` also reaches computers that were asleep, and replaces the first results.
   async function messages(wait = false) {
     try {
-      const { value } = await post("search", { id, spaceId, query, wait }, signal);
+      const { value } = await post("search", { id, query, wait }, signal);
       if (signal.aborted) return;
       const seen = new Set();
       found.replaceChildren();
@@ -1412,10 +1497,10 @@ function showSearch(query) {
         const key = resultKey(hit.ref);
         if (seen.has(key)) continue;
         const row = rows.get(resultKey({ ...hit.ref, messageId: undefined }));
-        if ((!row && !hit.contact) || row?.space?.visibleToOthers === false || !included(row ?? { spaceId })) continue;
+        if ((!row && !hit.contact) || !included(row ?? { spaceId })) continue;
         seen.add(key);
         shown.add(row);
-        const b = result(hit.ref, hit.title, () => resolve(hit), row, hit.contact);
+        const b = result(hit.ref, hit.title, () => resolve(hit, row), row, hit.contact);
         b.append(excerpt(hit.text, query));
         found.append(b);
       }
@@ -1442,26 +1527,29 @@ function showSearch(query) {
     try {
       await pause(500);
       if (signal.aborted) return;
-      const { value } = await post("search", { id, spaceId, query, similar: true }, signal);
+      const { value } = await post("search", { id, query, similar: true }, signal);
       await first;
       if (signal.aborted) return;
       const group = el("div", "", el("h3", "", t("Similar in meaning", "Podobne tematycznie")));
       for (const ref of value.refs ?? []) {
         const row = rows.get(resultKey({ ...ref, messageId: undefined }));
-        if (!row || row.hiddenHelper || shown.has(row) || row.space?.visibleToOthers === false || !included(row)) continue;
+        if (!row || row.hiddenHelper || shown.has(row) || !included(row)) continue;
         shown.add(row);
-        group.append(result(ref, row.title || untitled, () => resolve({ ref }), row));
+        group.append(result(ref, row.title || untitled, () => resolve({ ref }, row), row));
         if (group.childElementCount > 5) break;
       }
       if (group.childElementCount > 1) list.append(group);
     } catch { /* Tet is offline, older or still indexing. */ }
   }
   let selected;
-  async function resolve(hit) {
+  // A message opens from its own Space. The one of the open conversation may not see it.
+  async function resolve(hit, row) {
     selected = hit;
     const choice = generation;
     try {
-      const { value } = await post("resolve", { id, ref: hit.ref, spaceId, contact: !!hit.contact }, signal);
+      const { value } = await post("resolve", { id, ref: hit.ref,
+        spaceId: hit.ref?.source === "tet" ? "personal" : !hit.contact && row?.spaceId || spaceId,
+        contact: !!hit.contact }, signal);
       if (!signal.aborted && selected === hit && choice === generation) return openReference(value, signal);
     } catch {
       if (!signal.aborted && selected === hit && choice === generation) {
@@ -1473,8 +1561,8 @@ function showSearch(query) {
 
 function executorHelp() {
   if (!portal) return t("No computer is available.", "Żaden komputer nie jest dostępny.");
-  return t("To open agent threads, choose Account → " + portal.lockLabel() + ". Sign in and unlock Fleet again to reach newly added computers.",
-    "Aby otworzyć wątki agentów, wybierz Konto → " + portal.lockLabel() + ". Zaloguj się i odblokuj Fleet ponownie, żeby uzyskać dostęp do nowych komputerów.");
+  return t("To reach a newly added computer, open Account → Fleet and unlock it.",
+    "Żeby uzyskać dostęp do nowo dodanego komputera, otwórz Konto → Flota i ją odblokuj.");
 }
 
 // The portal's own storage is private to this document. Its choice of computer has to survive a reload.
@@ -1819,7 +1907,7 @@ function renderNav(data) {
 
 function connectionStatus() {
   const unavailable = nav.environments.filter(host => !host.ready).map(host => host.name);
-  get("account").querySelector("small").textContent = view.disconnected || view.reopening ? t("Reconnecting…", "Ponowne łączenie…") :
+  get("account").querySelector("small").textContent = view.disconnected || view.reopening || portal?.interrupted() ? t("Reconnecting…", "Ponowne łączenie…") :
     unavailable.length ? unavailable.join(", ") + " offline" : "";
 }
 
@@ -1870,8 +1958,9 @@ function refreshSelection() {
     actions.append(tabs);
   }
   if (nav.home) {
-    const library = button("Spaces", () => open({ mode: "spaces", section: "spaces" }), "", "spaces");
+    const library = button("Spaces", () => spacesMenu(library), "", "spaces");
     library.title = "Spaces";
+    library.ariaHasPopup = "menu";
     if (mode === "spaces" || mode === "space") library.ariaCurrent = "page";
     actions.append(library);
   }
@@ -1884,7 +1973,7 @@ function theme() {
   control.replaceChildren(icon(dark ? "sun" : "moon"));
   control.onclick = () => {
     root.dataset.theme = dark ? "light" : "dark";
-    localStorage.setItem("nostreka.theme", root.dataset.theme);
+    choices.setItem("nostreka.theme", root.dataset.theme);
     theme();
   };
 }
@@ -1898,6 +1987,7 @@ function rememberThread({ threadId, environmentId }) {
   sessionStorage.setItem(slot + ".route", JSON.stringify(view.route));
   view.draft = draftKey(view.route);
   view.runtimeMode = undefined;
+  view.repeats = false;
   edit(content);
 }
 
@@ -1975,12 +2065,20 @@ async function submit(active, method, params, call) {
   const operationId = crypto.randomUUID();
   // If the new message never leaves, the one before it still needs checking.
   const earlier = active.pending?.unconfirmed ? active.pending : null;
-  // An unconfirmed reply to an imported chat goes out again under its own IDs, so the host can only accept it once.
-  const previous = active.repeats && active.pending?.checkpoint && !active.pending.edited ? active.pending : null;
+  // An unconfirmed first message or imported reply goes out again under its own IDs, so the host can only accept it once.
+  const previous = active.repeats && active.pending?.method === method && active.pending.checkpoint && !active.pending.edited ? active.pending : null;
   saveSend(active, previous ?? { operationId, method, grant: active.route.grant });
   active.sending = true;
   let prepared = false;
   try {
+    // A first send may already have turned this view into a live thread before its reply was lost.
+    if (previous?.checkpoint.create && active.route.mode !== "space" && !active.route.originRef) {
+      const sent = await call("sendOutcome", previous.checkpoint).catch(() => undefined);
+      if (sent) {
+        saveSend(active, null);
+        return sent;
+      }
+    }
     const checkpoint = await call("prepareSend", { operationId, method, targetEnvironmentId: params.targetEnvironmentId,
       ...(active.repeats && { repeat: previous?.checkpoint }), ...(continuing(active) && { bytes: params.files.reduce((sum, { file }) => sum + file.size, 0) }) });
     if (checkpoint.operationId !== operationId || !opening.hidden) throw new DOMException("View changed", "AbortError");
@@ -1993,6 +2091,11 @@ async function submit(active, method, params, call) {
     return sent;
   } catch (error) {
     if (view !== active) throw error;
+    // A verified refusal settles even a repeated command. A preparation error only concerns this attempt.
+    if (prepared && error.status === 409 && error.message === "The computer refused the message.") {
+      saveSend(active, earlier === previous ? null : earlier);
+      throw new Error(notSent);
+    }
     if (!prepared || error.refused || (error.status >= 400 && error.status < 500 && error.status !== 410)) {
       saveSend(active, error.refused ? null : previous ?? earlier);
       throw !prepared && error.name !== "AbortError" && (!error.status || error.status === 500 || error.unanswered) ? new Error(notSent) : error;
@@ -2023,7 +2126,11 @@ function threadHelper(data, state) {
 }
 
 function threadSpaceMove(data, state) {
-  if (!portal || !data?.home || state.libraryAvailable || state.mode !== "thread" || !state.threadId || state.recordKind) return undefined;
+  if (!portal || state.libraryAvailable || state.mode !== "thread" || state.recordKind) return undefined;
+  if (!state.threadId && (data?.home || view.route.spaceId)) {
+    return { spaceId: view.route.spaceId || "personal", spaces: data?.home ? data.spaces : state.spaces };
+  }
+  if (!data?.home || !state.threadId) return undefined;
   const rootId = state.parentThreadId || state.threadId;
   const assigned = data.assignments?.find(({ ref }) => ref.environmentId === state.environmentId && ref.threadId === rootId)?.spaceId;
   const rawId = assigned ?? data.threads?.find(row => row.environmentId === state.environmentId && row.threadId === rootId)?.spaceId ?? "personal";
@@ -2094,7 +2201,7 @@ function guidanceChanged() {
 function manageGuidance(active, grant) {
   const state = current;
   const access = state.guidanceAccess;
-  if (!portal || !access || grant !== access.grant) throw new Error(t("Access changed.", "Dostęp się zmienił."));
+  if (!portal || !access || access.direct || grant !== access.grant) throw new Error(t("Access changed.", "Dostęp się zmienił."));
   const label = t("Encryption passphrase", "Fraza szyfrująca");
   const input = !grant && Object.assign(el("input"), { type: "password", autocomplete: "off", placeholder: label, ariaLabel: label });
   const title = grant ? t("End editing access?", "Cofnąć dostęp do edycji?") :
@@ -2144,8 +2251,11 @@ function update(data, opening) {
     rememberThread(current);
     current.draftScope = view.draft;
     if (current.mode === "thread") {
-      const chosen = current.threadId ? localStorage.getItem(view.draft + ".timelineDetails") : null;
-      current.timelineDetails = (chosen ?? localStorage.getItem(slot + ".timelineDetails")) === "true";
+      if (portal) current.timelineDetails = portal.threadView(current.threadId);
+      else {
+        const chosen = current.threadId ? localStorage.getItem(view.draft + ".timelineDetails") : null;
+        current.timelineDetails = (chosen ?? localStorage.getItem(slot + ".timelineDetails")) === "true";
+      }
     }
     current.fileDraftGrant = view.route.grant;
     current.answerDrafts = view.answers;
@@ -2164,7 +2274,7 @@ function update(data, opening) {
 function withArchive(archive, state) {
   if (portal && state.continuable) return { readOnly: false };
   return archive && { title: archive.title, messages: archive.messages.concat(state.messages), hasOlder: archive.hasOlder || state.hasOlder,
-    readOnly: state.readOnly || !!archive.spaces.find(space => space.id === archive.spaceId)?.archived };
+    readOnly: state.readOnly };
 }
 
 function chatModesKey(environmentId) {
@@ -2176,11 +2286,48 @@ function autoTiersKey(environmentId) {
 }
 
 function modes(environmentId) {
-  return { chatModes: JSON.parse(localStorage.getItem(chatModesKey(environmentId)) || "{}"),
-    autoTiers: JSON.parse(localStorage.getItem(autoTiersKey(environmentId)) || "{}") };
+  return { chatModes: JSON.parse(choices.getItem(chatModesKey(environmentId)) || "{}"),
+    autoTiers: JSON.parse(choices.getItem(autoTiersKey(environmentId)) || "{}") };
 }
 
-async function open({ follow, show, ...route }, { reconnect = false, background = reconnect, runtimeMode, showTab, invite } = {}) {
+async function switchDraft(route) {
+  const active = view;
+  if (current.mode !== "thread" || current.threadId || active.route.originRef || active.route.threadId ||
+      active.pending || active.sending || !opening.hidden) throw uncertain();
+  portal?.target(route);
+  const key = draftKey(route);
+  if (key === active.draft) return;
+  publish({ type: "flushDraft" });
+  const move = async options => {
+    if (active !== view) return;
+    const switched = await open(route, { ...options, invite: active.invite });
+    if (switched && route.environmentId !== active.route.environmentId) saveDefaultHost(route.environmentId);
+    return switched;
+  };
+  const occupied = filled(draft(key)) || sessionStorage.getItem(sendKey({ draft: key, route }));
+  if (occupied) {
+    if (!filled(draft())) return move();
+    const stay = button(t("Keep editing here", "Zostań przy bieżącym"), () => box.close());
+    const saved = button(t("Open saved draft", "Otwórz zapisany szkic"), async () => {
+      await move();
+      box.close();
+    }, "primary");
+    const box = dialog(t("There’s already a draft here", "Tu jest już szkic"),
+      el("p", "", t("Both drafts will stay where they are.", "Oba szkice zostaną na swoich miejscach.")),
+      el("div", "row end wrap", stay, saved));
+    stay.focus();
+    return;
+  }
+  if (await move({ runtimeMode: active.runtimeMode ?? null }) && view.draft === key) {
+    // open flushed the last edits just before unmounting the previous composer.
+    const content = draft(active.draft);
+    edit(content);
+    clearDraft(active.draft);
+    publish({ type: "draft", draft: content });
+  }
+}
+
+async function open({ follow, show, ...route }, { reconnect = false, background = reconnect, runtimeMode, showTab, invite, changeTetSpace = false } = {}) {
   const choice = ++generation;
   opening.hidden = true;
   if (portal && !route.mode && !route.environmentId && !route.threadId && !route.originRef) {
@@ -2193,7 +2340,7 @@ async function open({ follow, show, ...route }, { reconnect = false, background 
         t("A new thread will open when it connects.", "Nowy wątek otworzy się po połączeniu."),
         ...(ready.length ? [button(t("Choose another computer", "Wybierz inny komputer"), () => {
           choosingHost = true;
-          return open({});
+          return open(route);
         }, "secondary")] : []), button(portal.lockLabel(), leave));
     }
     if (!host?.ready) {
@@ -2204,7 +2351,7 @@ async function open({ follow, show, ...route }, { reconnect = false, background 
           // Save first. Another computer can connect and refresh this page while this one opens.
           choosingHost = false;
           saveDefaultHost(h.environmentId);
-          return open({ environmentId: h.environmentId });
+          return open({ ...route, environmentId: h.environmentId });
         }, "secondary")), button(portal.lockLabel(), leave));
     }
     route.environmentId = environmentId;
@@ -2234,8 +2381,9 @@ async function open({ follow, show, ...route }, { reconnect = false, background 
     const plain = draftKey({ ...route, archive: undefined });
     if (plain !== key && filled(drafts.get(plain)?.content)) moveDraft(plain, key, route);
   }
-  const saved = portal ? drafts.get(draftKey(route)) ?? {} :
-    JSON.parse(sessionStorage.getItem(draftKey(route) + ".context") || "{}");
+  if (route.mode === "tet" && view?.draft === key) publish({ type: "flushDraft" });
+  const saved = portal ? drafts.get(key) ?? {} : JSON.parse(sessionStorage.getItem(key + ".context") || "{}");
+  if (route.mode === "tet" && saved.tetSpaceId && !changeTetSpace) route.spaceId = saved.tetSpaceId;
   // A draft that moves to another computer or Space brings its own permissions, or none.
   if (runtimeMode === undefined) ({ runtimeMode } = saved);
   const { chatModes, autoTiers } = route.environmentId ? modes(route.environmentId) : {};
@@ -2257,7 +2405,7 @@ async function open({ follow, show, ...route }, { reconnect = false, background 
   }
   // A standalone session learns its default host from the first open.
   if (!route.environmentId && value.state.mode === "thread" &&
-      (localStorage.getItem(chatModesKey(value.state.environmentId)) || localStorage.getItem(autoTiersKey(value.state.environmentId)))) {
+      (choices.getItem(chatModesKey(value.state.environmentId)) || choices.getItem(autoTiersKey(value.state.environmentId)))) {
     post("close", { id: value.id }).catch(() => {});
     return open({ ...route, environmentId: value.state.environmentId }, { reconnect, background, runtimeMode });
   }
@@ -2282,7 +2430,8 @@ async function open({ follow, show, ...route }, { reconnect = false, background 
     last?.fromTet && current.environmentId === route.environmentId && (current.parentThreadId || current.threadId) === rootThreadId);
   view = { route, id: value.id, controller: new AbortController(), draft: draftKey(route), choice: saved.choice, runtimeMode,
     showTab: reconnect ? last?.showTab : showTab, invite: reconnect ? last?.invite : invite,
-    fromTet, sealed, repeats: imported || route.mode === "space",
+    fromTet, sealed, repeats: imported || route.mode === "space" ||
+      (value.state.mode === "thread" && !route.threadId && !route.originRef),
     binary: value.binary === true, checkpoint: value.checkpoint === true || route.mode === "space", archive };
   if (view.checkpoint) view.pending = JSON.parse(sessionStorage.getItem(sendKey(view)) || "null");
   if (kept) {
@@ -2295,8 +2444,8 @@ async function open({ follow, show, ...route }, { reconnect = false, background 
   if (portal) {
     view.answers = saved.answers ?? new Map();
     view.cursor = saved.cursor ?? {};
-    storeDraft(draft());
   }
+  if (portal || changeTetSpace) storeDraft(draft());
   if (view.pending && !view.pending.checkpoint) saveSend(view, null);
   sessionStorage.setItem(slot + ".route", JSON.stringify(route));
   if (route.mode === "space" || location.hash.startsWith("#space/")) {
@@ -2645,23 +2794,24 @@ bind(async (method, params) => {
     case "newOnComputer": return chooseComputer(environmentId => open({ environmentId }));
     case "draft": if (active) edit(params); return;
     case "timelineDetails":
+      if (portal) return portal.saveThreadView(current.threadId, params.details, params.threadOnly);
       if (!params.threadOnly) localStorage.setItem(slot + ".timelineDetails", params.details);
       if (current.threadId) localStorage.setItem(active.draft + ".timelineDetails", params.details);
       return;
     case "modelFavorites": {
       const name = slot + ".modelFavorites." + current.environmentId;
-      const ids = new Set(JSON.parse(localStorage.getItem(name) || "[]"));
+      const ids = new Set(JSON.parse(choices.getItem(name) || "[]"));
       if (params.id) {
         if (params.favorite) ids.add(params.id);
         else ids.delete(params.id);
-        localStorage.setItem(name, JSON.stringify([...ids]));
+        choices.setItem(name, JSON.stringify([...ids]));
       }
       return [...ids];
     }
     case "chooseModel": {
       if (params.autoTier) {
         const result = await call(method, params);
-        localStorage.setItem(autoTiersKey(current.environmentId), JSON.stringify(result.autoTiers || {}));
+        choices.setItem(autoTiersKey(current.environmentId), JSON.stringify(result.autoTiers || {}));
         active.choice = null;
         edit(draft());
         return;
@@ -2669,9 +2819,9 @@ bind(async (method, params) => {
       if (params.setMode) {
         const choice = await call(method, params);
         const name = chatModesKey(current.environmentId);
-        const modes = JSON.parse(localStorage.getItem(name) || "{}");
+        const modes = JSON.parse(choices.getItem(name) || "{}");
         modes[params.setMode] = choice[params.setMode];
-        localStorage.setItem(name, JSON.stringify(modes));
+        choices.setItem(name, JSON.stringify(modes));
         return;
       }
       active.choice = await call(method, params);
@@ -2755,7 +2905,7 @@ bind(async (method, params) => {
     case "openHandoff": {
       if (current.handoff?.state !== "departed") throw uncertain();
       const { environmentId, threadId } = current.handoff;
-      const route = { environmentId, threadId };
+      const route = { environmentId, threadId, archive: active.route.archive };
       portal?.target(route);
       const key = draftKey(route);
       const content = draft();
@@ -2769,47 +2919,22 @@ bind(async (method, params) => {
     }
     case "switchComputer": {
       const { environmentId } = params;
-      if (current.mode !== "thread" || current.threadId || active.route.originRef || active.route.threadId ||
-          active.pending || active.sending || !opening.hidden) throw uncertain();
       if (!nav.environments.some(h => h.environmentId === environmentId && h.ready))
         throw new Error(t("Computer offline.", "Komputer jest offline."));
       if (current.environmentId === environmentId) return;
-      const route = { environmentId, spaceId: nav.split ? active.route.spaceId : current.spaceId };
-      portal?.target(route);
-      const key = draftKey(route);
-      publish({ type: "flushDraft" });
-      const content = draft();
-      const move = async options => {
-        const switched = await open(route, { ...options, invite: active.invite });
-        // The last computer chosen for a new thread is the default next time.
-        if (switched) saveDefaultHost(environmentId);
-        return switched;
-      };
-      if (!filled(content) && (!active.runtimeMode || filled(draft(key)))) return move();
-      if (filled(draft(key)) || sessionStorage.getItem(sendKey({ draft: key, route })))
-        throw new Error(t("There’s already a draft on this computer.", "Na tym komputerze jest już szkic."));
-      if (await move({ runtimeMode: active.runtimeMode ?? null }) && view.draft === key) {
-        edit(content);
-        clearDraft(active.draft);
-        publish({ type: "draft", draft: content });
-      }
-      return;
+      return switchDraft({ environmentId, spaceId: active.route.spaceId });
     }
     case "openTet": return open({ mode: "tet", spaceId: params.spaceId });
     case "openSpaces": return open({ mode: "spaces", spaceId: params.spaceId, section: params.section });
     case "openSpace": return open({ mode: "space", spaceId: params.spaceId, section: params.document });
     case "switchSpace": {
       if (current.mode === "spaces") return open({ mode: "spaces", spaceId: params.spaceId, section: params.section });
-      if (current.mode !== "thread") return;
-      publish({ type: "flushDraft" });
-      const content = draft();
-      const switched = await open({ ...view.route, spaceId: params.spaceId, focusId: undefined },
-        { runtimeMode: view.runtimeMode ?? null, invite: view.invite });
-      if (switched && current.mode === "thread") {
-        edit(content);
-        publish({ type: "draft", draft: content });
+      if (current.mode === "tet") {
+        if (active.pending || active.sending) throw uncertain();
+        publish({ type: "flushDraft" });
+        return open({ ...active.route, spaceId: params.spaceId }, { changeTetSpace: true });
       }
-      return;
+      return switchDraft({ ...active.route, spaceId: params.spaceId, focusId: undefined });
     }
     case "forkThread":
       publish({ type: "flushDraft" });
@@ -2855,14 +2980,22 @@ function openScheduledTasks() {
     } });
 }
 
-function computerSettings(section) {
+function computerSettings(section, operator = view?.route?.operator) {
   browse(false);
   publish({ type: "computerSettings", section, computers: portal.computers,
-    operator: view?.route?.operator, openIntegrations: nav.home && (() => openIntegrations()),
+    operator, openIntegrations: nav.home && (() => openIntegrations()),
     closed: () => { if (current.mode === "tet") portal.findVoices(); } });
 }
 
+function fleetSettings(initialStep) {
+  browse(false);
+  publish({ type: "fleetSettings", fleet: portal.fleet, computers: portal.computers, initialStep,
+    openComputerSettings: id => computerSettings("providers", id),
+    closed: () => { if (current?.mode === "tet") portal.findVoices(); } });
+}
+
 const profile = button("", () => dialog(account,
+  portal && button(t("Fleet", "Flota"), () => fleetSettings(), "secondary", "fleet"),
   portal && button(t("Computer settings", "Ustawienia komputerów"), () => computerSettings("providers"), "secondary", "terminal"),
   (nav.home || portal?.signIns()?.browsers.length) && button(t("Integrations", "Integracje"), () => openIntegrations(), "secondary", "spaces"),
   nav.environments.length > 0 && button(t("Limits & usage", "Limity i zużycie"), () => {
@@ -2881,10 +3014,11 @@ const profile = button("", () => dialog(account,
   window.Notification && !/Android/.test(navigator.userAgent) &&
     button(t("Notifications", "Powiadomienia"), openNotifications, "secondary", "watch"),
   nav.home && button(t("Storage", "Dysk"), () => open({ mode: "spaces", section: "storage" }), "secondary", "folder"),
-  ...nav.environments.map(host => el("p", "", host.name + (host.ready ? " · Online" : " · Offline"))),
-  portal && Object.assign(el("a", "devices", t("Manage devices", "Zarządzaj urządzeniami")),
+  button(portal ? portal.lockLabel() : t("Sign out", "Wyloguj się"), leave, "secondary"),
+  portal && Object.assign(el("a", "devices", t("Sign out of your account…", "Wyloguj z konta…")),
     { href: "/login", target: "_blank", rel: "noopener noreferrer" }),
-  button(portal ? portal.lockLabel() : t("Sign out", "Wyloguj się"), leave, "secondary")), "grow", "account");
+  portal && el("small", "muted", t("Signing out also locks Nostreka in this browser.",
+    "Wylogowanie z konta blokuje też Nostrekę w tej przeglądarce."))), "grow", "account");
 profile.id = "account";
 profile.title = account;
 profile.append(el("span", "truncate", account, el("small", "truncate")));
@@ -2912,7 +3046,7 @@ get("side").addEventListener("dragover", event => {
     return;
   }
   const spaceId = target.dataset.spaceDrop;
-  if (spaceId === draggedRow.spaceId || !currentTopSpaces.some(s => s.id === spaceId && !s.archived)) {
+  if (spaceId === draggedRow.spaceId || !currentTopSpaces.some(s => s.id === spaceId)) {
     clearSpaceDrop();
     return;
   }
@@ -2922,18 +3056,21 @@ get("side").addEventListener("dragover", event => {
     clearSpaceDrop();
     spaceDropTarget = target;
     target.classList.add("drop");
+    void showDropReach(draggedRow, spaceId, currentTopSpaces.find(s => s.id === spaceId).name);
   }
 });
 get("side").addEventListener("drop", event => {
   if (!draggedRow) return;
   const target = event.target.closest?.("[data-space-drop]");
-  const row = draggedRow;
+  const row = draggedRow, drag = rowDrag;
+  const spaceId = target?.dataset.spaceDrop;
+  const moves = target && spaceId !== row.spaceId && currentTopSpaces.some(s => s.id === spaceId);
+  // The move goes on with what the drag has already read.
+  if (moves) rowDrag = null;
   endRowDrag();
-  if (!target) return;
-  const spaceId = target.dataset.spaceDrop;
-  if (spaceId === row.spaceId || !currentTopSpaces.some(s => s.id === spaceId && !s.archived)) return;
+  if (!moves) return;
   event.preventDefault();
-  void moveRowToSpace(row, spaceId);
+  void moveRowToSpace(row, spaceId, drag);
 });
 window.addEventListener("dragend", endRowDrag);
 narrow.addEventListener("change", () => { browse(false); if (nav && current) recent(); });
@@ -2971,7 +3108,7 @@ document.addEventListener("contextmenu", event => {
   event.preventDefault();
   linkMenu(link, url, event);
 });
-document.addEventListener("visibilitychange", () => { if (!document.hidden) void readTabs(); });
+document.addEventListener("visibilitychange", () => { if (!document.hidden) void readTabs(false); });
 window.addEventListener("hashchange", () => {
   if (tabLink() && portal?.remoteTabs()) return void showTabs();
   if (!view) return;

@@ -134,7 +134,7 @@ export const Message = memo(function Message({ message, flags, links, focus }) {
       onClick={e => run(e.currentTarget, () => request("readNotification", { id: message.notificationId }))}>
       <Bell />{t("Mark as read", "Oznacz jako przeczytane")}</button>}
     {message.queuedRunId && <div className="queue-actions row wrap">
-      <small>{t("Queued", "W kolejce")}</small>
+      <small>{message.held ? t("Not sent", "Nie wysłano") : t("Queued", "W kolejce")}</small>
       {writable && <>
         <button className="accent" onClick={e => run(e.currentTarget, () => links.restore(message))}>
           {t("Withdraw and edit", "Wycofaj i edytuj")}
@@ -182,6 +182,23 @@ export const Message = memo(function Message({ message, flags, links, focus }) {
       <button className="primary" disabled={flags.offline || flags.readOnly}
         onClick={e => run(e.currentTarget, () => request("openIntegrationSettings", { id }))}>
         {t("Open integrations", "Otwórz integracje")}</button>
+      {status}
+    </section>;
+  } else if (active && message.eventId?.startsWith("entrusted/")) {
+    const id = message.eventId.slice("entrusted/".length);
+    const split = text.indexOf("\n");
+    const title = split < 0 ? text : text.slice(0, split);
+    const scope = split < 0 ? "" : text.slice(split + 1);
+    const live = flags.entrusted?.find(item => item.id === id);
+    const ended = Array.isArray(flags.entrusted) && !live;
+    row = <section className="system-card stack">
+      <small>{t("Entrusted matter", "Powierzona sprawa")}</small>
+      <strong dir="auto">{title}</strong>
+      {scope && <p dir="auto">{scope}</p>}
+      {ended ? <small>{t("Ended", "Zakończono pilnowanie")}</small> :
+        <button className="danger" disabled={flags.offline || flags.readOnly}
+          onClick={e => run(e.currentTarget, () => request("changeReminder", { id, action: "cancel", revision: live?.revision, spaceId: live?.spaceId }))}>
+          {t("Stop watching", "Zakończ pilnowanie")}</button>}
       {status}
     </section>;
   } else if (active && /^sent-(ask|answer):/.test(message.eventId)) {

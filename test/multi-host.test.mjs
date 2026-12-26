@@ -81,25 +81,33 @@ test("search shows each conversation once before repeating any", async t => {
   assert.ok(searchTerms("wydania nostreka").every(term => title.includes(term)));
 });
 
-// Catches a search that still reaches a Space another device has hidden since the home was last heard from.
-test("search leaves its own Space only while the Tet home answers", async t => {
-  const ids = ["personal", "open"], asked = [];
+// Catches the owner's search narrowing to what the open conversation may read, reaching a thread nobody can place,
+// or handing its results to a model.
+test("the owner searches every Space while the Tet home answers, and an agent's Space only sees what its switches allow", async t => {
+  const ids = ["personal", "open", "hidden", "apart", "unverified"], asked = [], methods = [];
   const host = { environmentId: "work", generation: 1, catalogSynced: Promise.resolve(true), ready: true,
     threads: new Map(ids.map(id => [id, { id, title: id }])), config: { environment: { capabilities: { scopedThreadSearch: true } } },
     client: { threads: { async search({ threadIds }) { asked.push(threadIds); return { matches: [] }; } } } };
   const app = workspace({ hosts: new Map([["work", host]]), emit() {} });
   t.after(() => app.dispose());
-  app.setHome({ remote: true, homeEnvironmentId: "home", async request({ method }) {
+  app.setHome({ remote: true, homeEnvironmentId: "home", async request({ method, spaceId, params }) {
     if (method === "changes") return new Promise(() => {});
+    if (method !== "catalog") methods.push([method, spaceId, params.everywhere]);
     return { status: 200, data: { value: method === "catalog" ? { owner: "me", homeEnvironmentId: "home", tetOnly: true, available: true,
-      spaces: ids.map(id => ({ id, name: id, seesOthers: true, visibleToOthers: true })),
-      assignments: [{ ref: { source: "seszat", environmentId: "work", threadId: "open" }, spaceId: "open" }] } : { hits: [] } } };
+      spaces: ids.slice(0, -1).map(id => ({ id, name: id, seesOthers: id !== "apart", visibleToOthers: id !== "hidden" })),
+      assignments: ids.slice(1).map(id => ({ ref: { source: "seszat", environmentId: "work", threadId: id }, spaceId: id === "unverified" ? null : id })) } : { hits: [] } } };
   } });
   await app.refresh();
   await app.searchConversations({ query: "wydanie" });
+  await app.similarThreads({ query: "wydanie" });
+  assert.deepEqual(methods.splice(0), [["search", "personal", true], ["contactSearch", "personal", undefined], ["similarThreads", "personal", true]]);
+  // A picker that shows one Space keeps to it and to what it may read.
+  await app.searchConversations({ spaceId: "personal", query: "wydanie" });
+  await app.searchConversations({ spaceId: "apart", query: "wydanie" });
+  assert.ok(methods.every(([, , everywhere]) => everywhere === undefined));
   app.suspendHome();
   await app.searchConversations({ query: "wydanie" });
-  assert.deepEqual(asked, [ids, ["personal"]]);
+  assert.deepEqual(asked, [ids.slice(0, -1), ["personal", "open", "apart"], ["apart"], ["personal"]]);
 });
 
 // Repeated panels may skip a settled run's snapshot only within its original grant and access generation.
@@ -345,4 +353,91 @@ test("search excerpts render Markdown as plain text without dropping matches", a
   assert.equal(live[1].text, "Link plan grzejnik w łazience");
   const liveUrl = await searchThreads(host, ["t1"], "firma.pl");
   assert.equal(liveUrl[1].text, "Link [plan](https://firma.pl/docs) grzejnik w łazience");
+});
+
+test("question-card search opts in only on capable hosts and preserves unrecorded authors in Tet memory", async () => {
+  const { createMemory } = await import("../build/seszat/tet/memory.mjs");
+  const { createLibrary } = await import("../build/seszat/tet/library.mjs");
+  const { DatabaseSync } = await import("node:sqlite");
+  const searchCalls = [];
+  const contextCalls = [];
+  const createdAt = "2026-12-25T10:00:00.000Z";
+  const cardTargetId = "item:card-only";
+  const thread = { id: "t-qa", title: "Rollout choice", updatedAt: createdAt };
+  const makeHost = (questionAnswerSearch) => ({
+    environmentId: "work",
+    name: "Work",
+    ready: true,
+    auth: "tok",
+    config: { environment: { capabilities: { scopedThreadSearch: true, ...(questionAnswerSearch ? { questionAnswerSearch: true } : {}) } } },
+    client: {
+      threads: {
+        list: async () => [thread],
+        search: async (input) => {
+          searchCalls.push(input);
+          if (!input.includeQuestionAnswers) return { matches: [] };
+          return {
+            matches: [{
+              threadId: "t-qa",
+              messageId: cardTargetId,
+              source: "user",
+              snippet: "Which fallback?\nAmber Vault",
+              createdAt,
+              quality: 4,
+            }],
+          };
+        },
+        readMessageContext: async (input) => {
+          contextCalls.push(input);
+          if (!input.includeQuestionAnswers) throw new Error("Not found");
+          return {
+            thread,
+            target: {
+              messageId: cardTargetId,
+              turnItemId: cardTargetId,
+              runId: "run-1",
+              role: "user",
+              text: "Which fallback?\nAmber Vault",
+              attachments: [{ id: "att-1", name: "spec.pdf", mimeType: "application/pdf" }],
+              streaming: false,
+              createdAt,
+              updatedAt: createdAt,
+            },
+            before: [],
+            after: [],
+          };
+        },
+      },
+    },
+  });
+
+  // Older host without capability: searchThreads does not send includeQuestionAnswers.
+  const oldHost = makeHost(false);
+  assert.deepEqual(await searchThreads(oldHost, ["t-qa"], "Amber Vault"), []);
+  assert.equal(searchCalls.at(-1).includeQuestionAnswers, undefined);
+
+  // Capable host: searchThreads opts in and returns the stable card target.
+  const capableHost = makeHost(true);
+  const directHits = await searchThreads(capableHost, ["t-qa"], "Amber Vault");
+  assert.equal(searchCalls.at(-1).includeQuestionAnswers, true);
+  assert.equal(directHits.length, 1);
+  assert.equal(directHits[0].ref.messageId, cardTargetId);
+  assert.match(directHits[0].text, /Amber Vault/);
+
+  // Tet memory search also opts in, returns the card target and its attachment, and never guesses an author.
+  const db = new DatabaseSync(":memory:");
+  const lib = createLibrary(db);
+  const hosts = new Map([["work", capableHost]]);
+  const memory = createMemory({ db, lib, hosts, home: capableHost });
+  const result = await memory.search("personal", "Amber Vault", {
+    visibleThreads: [{ source: "seszat", environmentId: "work", threadId: "t-qa" }],
+  });
+  assert.equal(contextCalls.at(-1).includeQuestionAnswers, true);
+  assert.equal(result.hits.length, 1);
+  assert.equal(result.hits[0].ref.messageId, cardTargetId);
+  assert.equal(result.hits[0].author, "");
+  assert.deepEqual(result.hits[0].files.map((f) => ({ id: f.id, name: f.name })), [
+    { id: "att-1", name: "spec.pdf" },
+  ]);
+  db.close();
 });

@@ -9,13 +9,35 @@ function check(valid) {
   if (!valid) throw new Error("Invalid provider request.");
 }
 
-function providerRow({ instanceId, driver, displayName, enabled, installed, auth, status, availability, usageLimits, setup,
-    version, installedVersion, versionAdvisory, updateState, applicationOnly, mcpStartupFailures, usageAccounts }) {
+// Engine messages can name private paths, accounts and raw errors, so only a known reason leaves the host.
+const problems = [
+  ["checking", /has not been checked in this session yet|^Checking /],
+  ["keychain", /could not read its local credentials from the macOS Keychain/],
+  ["credentials", /could not read its local credentials/],
+  ["tokenSharing", /token sharing is disabled/],
+  ["path", /Make sure the configured executable exists/],
+  ["plan", /needs a paid plan/],
+  ["server", /reach the configured .* server|connect to the configured .* server/],
+  ["blocked", /^macOS (is blocking|killed)/],
+  ["timeout", /timed out|did not respond/i],
+  ["failed", /failed to (run|execute)|probe failed|failed while checking|could not complete its local health check/i],
+  ["unverified", /Could not (verify|confirm) .*(authentication|sign-in)|login state could not be determined|access is not checked yet|^Antigravity is installed\. Connect/],
+];
+
+function providerProblem({ enabled, availability, status, message, auth }) {
+  if (!enabled || availability === "unavailable" || !["error", "warning"].includes(status)) return undefined;
+  if (auth.action) return "unverified";
+  return problems.find(([, pattern]) => pattern.test(message))?.[0] ?? "unknown";
+}
+
+function providerRow(provider) {
+  const { instanceId, driver, displayName, enabled, installed, auth, status, availability, usageLimits, setup,
+    version, installedVersion, versionAdvisory, updateState, applicationOnly, mcpStartupFailures, usageAccounts } = provider;
   const url = URL.parse(auth.endpoint);
   const origin = url && ["http:", "https:"].includes(url.protocol) ? url.origin : undefined;
   return {
     instanceId, driver, enabled, installed, status, availability, origin, version, installedVersion,
-    applicationOnly, mcpStartupFailures, usageAccounts,
+    applicationOnly, mcpStartupFailures, usageAccounts, problem: providerProblem(provider),
     setup: setup && { canInstall: setup.canInstall, documentationUrl: setup.documentationUrl },
     versionAdvisory: versionAdvisory && { status: versionAdvisory.status, canUpdate: versionAdvisory.canUpdate,
       latestVersion: versionAdvisory.latestVersion, currentVersion: versionAdvisory.currentVersion },
@@ -187,8 +209,9 @@ export async function openProviders(host, notify, signal, options = {}) {
 // `{ id, error: true }`, plus `{ state }` sign-in notifications. Provider methods are
 // `listProviders`, `setProviderEnabled` and `provider.auth.*` above. A registered host
 // also serves `hostUpdate.status`, `hostUpdate.now` and `hostUpdate.rollback` through
-// `hostUpdate` (connect/updates.mjs), each with an empty input; see HOST.md.
-export async function serveProviders(channel, host, current, release, { hostUpdate, verify, answerLink }) {
+// `hostUpdate` (connect/updates.mjs), each with an empty input, and `addons.list` and
+// `addons.set` through `hostAddons` (connect/addons.mjs); see HOST.md.
+export async function serveProviders(channel, host, current, release, { hostUpdate, hostAddons, verify, answerLink }) {
   const stop = new AbortController();
   let manager;
   channel.onclose = () => {
@@ -205,11 +228,13 @@ export async function serveProviders(channel, host, current, release, { hostUpda
     if (!current() || !Number.isSafeInteger(message?.id)) return channel.close();
     const { id, method, input } = message;
     try {
-      const value = hostUpdate && typeof method === "string" && method.startsWith("hostUpdate.")
-        ? await hostUpdate(method, input) : await manager.request(method, input, message.proof);
+      const operation = typeof method !== "string" ? undefined
+        : method.startsWith("hostUpdate.") ? hostUpdate : method.startsWith("addons.") ? hostAddons : undefined;
+      const value = operation ? await operation(method, input) : await manager.request(method, input, message.proof);
       if (method === "capabilities" && hostUpdate) {
         value.methods.push("hostUpdate.status", "hostUpdate.now", "hostUpdate.rollback");
       }
+      if (method === "capabilities" && hostAddons) value.methods.push("addons.list", "addons.set");
       await send({ id, value });
     } catch (error) {
       await send({ id, error: true, ...(error?.code === "passphrase" && { code: "passphrase" }) });

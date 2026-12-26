@@ -333,6 +333,7 @@ async function session(bank, signal, deps, work) {
             deps.settings.report(bank, "listed", {
               tools: Object.fromEntries(rows),
               toolDescriptions: Object.fromEntries(rows.map(([name, , description]) => [name, plainText(description, 300)])),
+              writes: hide(tools.filter(tool => writes(bank, tool)).map(tool => tool.name)),
               observable: OBSERVER_TOOLS.every(name => readOnly(tools, name)),
             });
             return tools;
@@ -389,13 +390,20 @@ function offered(tools, name) {
 }
 
 // Sending set to confirm by name, not only by the tool's own declaration, always asks: no rule or request changes that.
-const alwaysAsks = bank => bank.classes.get(SEND) === "confirm";
+// A saved read counts as confirm, see classOf.
+const alwaysAsks = bank => ["confirm", "read"].includes(bank.classes.get(SEND));
 
-// The configuration decides first. Under the older readTools allowlist only a listed read-only tool is a read and
+// Nostreka's own built-ins and the servers in its catalog declare reliably what only reads. What a server the person
+// or an operator added does is theirs to judge.
+const vouched = bank => !!(bank.module || bank.catalogId);
+const writes = (bank, tool) => vouched(bank) && tool.annotations?.readOnlyHint !== true;
+
+// The configuration decides first, but a known write set to read asks instead, so nothing runs it unattended. Under the older readTools allowlist only a listed read-only tool is a read and
 // every other tool is off. Otherwise a read-only tool is a read, only a built-in may declare act, and every other
 // tool needs the person's confirmation.
 function classOf(bank, tool) {
-  return bank.classes.get(tool.name) ?? defaultClass(bank, tool);
+  const set = bank.classes.get(tool.name);
+  return set === "read" && writes(bank, tool) ? "confirm" : set ?? defaultClass(bank, tool);
 }
 
 function defaultClass(bank, tool) {
@@ -695,7 +703,10 @@ export function createIntegrations(config = [], { db, builtins = registry, now =
   // Refuses from the configuration alone before connecting.
   function preset(bank, tool, use) {
     if (typeof tool !== "string" || OBSERVER_TOOLS.includes(tool)) fail(403, "This tool is not offered for direct use.");
-    if (bank.classes.has(tool)) permit(bank.classes.get(tool), use);
+    const set = bank.classes.get(tool);
+    // Whether a tool set to read is a write that asks instead shows only in the server's listing.
+    if (set === "read" && vouched(bank)) return;
+    if (set) permit(set, use);
     else if (bank.readTools && !bank.readTools.includes(tool)) permit("off", use);
   }
 
@@ -765,7 +776,7 @@ export function createIntegrations(config = [], { db, builtins = registry, now =
   // Sends a saved draft without a card when every recipient has a rule or the person's own message asked for exactly
   // this. Otherwise returns nothing. The conditions are checked again right before sending, so a removed rule, a changed
   // class, a newer message or a refusal still wins. A card the draft already has becomes the receipt in the same step.
-  async function sendDraft(bank, spaceId, json, origin, draft, { standing, event, asked, check } = {}, signal) {
+  async function sendDraft(bank, spaceId, json, origin, draft, { standing, event, asked, written, check } = {}, signal) {
     const { recipients, card } = draft;
     if (!recipients || alwaysAsks(bank)) return;
     const digest = actionDigest(bank, SEND, json);
@@ -773,10 +784,16 @@ export function createIntegrations(config = [], { db, builtins = registry, now =
     const repeated = () => event && sql.get`SELECT 1 FROM tet_integration_actions, json_each(input,'$.to') recipient
       WHERE integration=${bank.id} AND messageId=${origin.messageId} AND tool=${SEND} AND status IN ('running','unknown','done')
         AND recipient.value IN (SELECT value FROM json_each(${JSON.stringify(recipients)}))`;
+    // A message that asks to write and send without a card covers at most one mail per recipient.
+    const writtenRepeated = () => sql.get`SELECT 1 FROM tet_integration_actions, json_each(input,'$.to') recipient
+      WHERE messageId=${origin.messageId} AND tool=${SEND}
+        AND status IN ('running','unknown','done','declined')
+        AND recipient.value IN (SELECT value FROM json_each(${JSON.stringify(recipients)}))`;
     const ruled = () => standing && !repeated() && recipients.every(recipient => store.rules.has(bank.id, SEND, recipient));
+    let isWritten = false;
     // requested is when the person asked for it in their own words, or 0 when only rules can allow it.
-    const allowed = requested => (requested || ruled()) && !spent(digest) && !sql.get`SELECT 1 FROM tet_integration_actions
-      WHERE digest=${digest} AND status='declined' AND resolvedAt>=${requested}`;
+    const allowed = requested => ((requested && !(isWritten && writtenRepeated())) || ruled()) && !spent(digest) &&
+      !sql.get`SELECT 1 FROM tet_integration_actions WHERE digest=${digest} AND status='declined' AND resolvedAt>=${requested}`;
     let requested = 0;
     if (!allowed(0)) {
       expire();
@@ -784,7 +801,10 @@ export function createIntegrations(config = [], { db, builtins = registry, now =
       const cards = sql.all`SELECT * FROM tet_integration_actions WHERE status='pending'
         AND environmentId=${origin?.environmentId ?? null} AND threadId=${origin?.threadId ?? null}`;
       const shown = cards.length === 1 && cards[0].digest === digest && cards[0].spaceId === spaceId;
-      requested = await asked?.(draft, shown && cards[0].createdAt, signal);
+      isWritten = !!written?.(draft);
+      if (!isWritten || !writtenRepeated()) {
+        requested = await asked?.(draft, shown && cards[0].createdAt, signal);
+      }
       if (!requested) return;
     }
     const sent = await execute({ integration: bank.id, spaceId, tool: SEND, args: json, digest }, signal, "act", (latest, found, hide) => {

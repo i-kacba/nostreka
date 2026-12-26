@@ -111,7 +111,7 @@ impl Peer {
             events_tx,
         );
         out.send(json!({ "op": "connected", "nonce": channel.nonce() })).unwrap();
-        channel.connected(1, first["nonce"].as_str().unwrap().into());
+        channel.connected(1, first["nonce"].as_str().unwrap().into(), false);
         let (peer_tx, peer) = mpsc::unbounded_channel::<Value>();
         let reader = channel.clone();
         tokio::spawn(async move {
@@ -338,8 +338,7 @@ async fn worker_registers_the_owner_library_again_after_losing_the_engine() {
 "#,
         ),
     ]);
-    // The first connection drops once registered. The second fails, which leaves the SDK's
-    // connect() pending without reconnection. The third stays.
+    // The first connection drops once registered. The second fails to connect and rejects. The third stays.
     let sdk = root.join("node_modules/@seszat/sdk");
     std::fs::create_dir_all(&sdk).unwrap();
     std::fs::write(sdk.join("package.json"), r#"{ "type": "module", "exports": "./index.mjs" }"#).unwrap();
@@ -351,7 +350,7 @@ export function createSeszatClient({ url }) {
   const id = ++count, log = event => appendFileSync(new URL(url), `${event} ${id}\n`);
   const closed = Promise.withResolvers(), dropped = Promise.withResolvers();
   return {
-    connect: () => id === 2 ? new Promise(() => {}) : Promise.resolve(),
+    connect: () => id === 2 ? Promise.reject(new Error("Connection refused.")) : Promise.resolve(),
     async register() {
       log("registered");
       if (id === 1) dropped.resolve();

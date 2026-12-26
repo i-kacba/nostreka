@@ -9,6 +9,7 @@ import { requirePerson, requirePersonal } from "../shared/seszat.mjs";
 import { answerLinkRequest } from "../shared/host-grant.mjs";
 import { serveProviders } from "../shared/providers.mjs";
 import { hostUpdate } from "./updates.mjs";
+import { hostAddons } from "./addons.mjs";
 import { peerStatus } from "./peer.mjs";
 import { serveDevice } from "../web/channel.mjs";
 import { attach } from "../web/host.mjs";
@@ -67,7 +68,7 @@ export async function serveHost({ home, saved, route, channel, current, host, te
       return until;
     });
     return serveProviders(channel, host, current, release, {
-      hostUpdate, verify,
+      hostUpdate, hostAddons: (method, input) => hostAddons(home, method, input), verify,
       answerLink: sessionManager ? undefined : (input, signal) => answerLinkRequest(saved.home ?? home, host, input, signal),
     });
   }
@@ -109,14 +110,15 @@ export async function serveHost({ home, saved, route, channel, current, host, te
     // and host and Tet notifiers stay separate so one route can never write the other's keys.
     const permanent = !route.web && route.expires === undefined;
     const service = route.service === "tet"
-      ? { tet, client: probe, current, guidance: permanent ? await guidanceEditor(tet, route.device, current) : undefined,
+      ? { tet, client: probe, current,
+        guidance: permanent || route.web ? await guidanceEditor(tet, route.device, current, { permanent }) : undefined,
         ...(tetNotifications && permanent && { notifications: key => tetNotifications(route.device, key) }) }
       : { host, client: probe, current, ...(notifications && permanent && { notifications: key => notifications(route.device, key) }) };
-    // Only a permanent host grant can bind a native session. Neither the
-    // hello frame nor the directory supplies the identity or lifetime.
+    // Only a manager-attested installed desktop host grant can bind a native
+    // session. Neither the hello frame nor the directory supplies it.
     const device = route.device;
     if (onHostHello === undefined) onHostHello = openBrowserChannel.bind(null, saved.home ?? home);
-    const confirmed = service.host && !route.web && route.expires === undefined && onHostHello
+    const confirmed = service.host && route.desktop === true && !route.web && route.expires === undefined && onHostHello
       ? () => { channel.browser = onHostHello(route, channel, current, host, { device, signal: access.signal }); }
       : undefined;
     serveDevice(channel, device, { ...service, web: route.web }, current, confirmed);
@@ -146,7 +148,7 @@ export async function observe(home, saved, existing, service, signal, hint) {
     await client.connect();
     if (host.person) await requirePerson({ client, ...host }, fetch, signal);
     else await requirePersonal(client);
-    for await (const _ of client.shell.subscribe({ signal })) hint();
+    for await (const _ of client.shell.subscribe({ signal, omitIdleSubagents: true, omitOlderSettled: true })) hint();
   } finally {
     contact?.close();
     await client?.close();

@@ -369,6 +369,18 @@ test("one chosen model runs everything Tet does", async t => {
   providers.pop();
   await assert.rejects(submit("Bez Claude"), { status: 409, message: /opus, is not available.*Settings/ });
   assert.equal((await createTetModel(db, h.home).settings()).available, false);
+
+  // Tet can talk on an agent that has no tool-free runs, but automatic prefers one that keeps it whole.
+  await h.home.model.settings({ choice: null });
+  const fx = { instanceId: "fx", model: "default" }, gemini = { instanceId: "antigravity", model: "neon" };
+  providers.splice(0, providers.length, provider("fx", "fx", "default"), provider("antigravity", "antigravity", "neon"));
+  settings.providerInstances = { fx: { driver: "fx", enabled: true }, antigravity: { driver: "antigravity", enabled: true } };
+  settings.defaultModelSelection = fx;
+  assert.deepEqual(await h.home.model.current(), gemini);
+  assert.deepEqual(await h.home.model.current({ toolFree: true }), gemini);
+  providers.pop();
+  assert.deepEqual(await h.home.model.current(), fx);
+  assert.equal(await h.home.model.current({ toolFree: true }), undefined);
 });
 
 // A run whose provider reports no usage must stay visible as uncounted, and work without a person must not count as conversation.
@@ -942,7 +954,7 @@ test("queued messages, events and choice answers rotate Spaces and only an unint
   await assert.rejects(use("say", { text }, { ...runs[0], id: "another" }), /Unknown Tet run/);
   for (const [name, args] of [["remind", { title: "Gaz" }], ["start_matter", { title: "Test", brief: "Test", environmentId: "home" }],
     ["edit_helper", { action: "propose_delete", name: "journal" }],
-    ["edit_guidance", { action: "save" }], ["edit_space", { space: null, name: "Ogród" }]]) await assert.rejects(use(name, args), /cannot authorize/);
+    ["edit_guidance", { action: "save" }], ["edit_space", { space: null, name: "Ogród" }], ["move_to_space", { to: "Ogród", thread: { environmentId: "home", threadId: "t" } }]]) await assert.rejects(use(name, args), /cannot authorize/);
   // The owner approved this helper, so Tet may use it on its own. A repeated check must not append the same note twice.
   const note = { name: "journal", args: { note: "Tarcie" } };
   await assert.rejects(use("call_helper", { ...note, name: "draft" }), /not approved/);

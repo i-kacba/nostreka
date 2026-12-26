@@ -6,6 +6,10 @@ CI uses no secrets; AI release signing runs only in the protected `release`
 environment on `main`. `./release.sh` builds, notarizes and signs the browser on
 its own Linux and Apple silicon machines.
 
+Where a release tool runs sections 2 and 3 on a schedule, they describe what it does. Follow them by hand only
+when that tool cannot, and never next to it. Publishing a new [Browser runtime](#browser-runtime-for-remote-tabs)
+is always a step of its own.
+
 ## GitHub configuration
 
 - Repository variable `vars.NOSTREKA_AI_UPDATE_KEY_B64` — base64 Ed25519 SPKI
@@ -98,7 +102,9 @@ changing the host archive.
    checksums pinned to `GITHUB_SHA`, reads back every asset against the locally
    computed `SHA256SUMS`, and publishes the verified `nostreka-ai.json` to
    `updates/ai/latest.json` on the `browser-updates` branch (verifying monotonic
-   `build` increase and readback).
+   `build` increase and readback). AI releases and browser promotions each try
+   up to three pushes. After a rejected push, each starts from the latest branch
+   head and rechecks its update before pushing again.
 
 ### Browser runtime for remote tabs
 
@@ -126,9 +132,11 @@ Each manifest needs a higher number than the public one, or hosts ignore it. Sig
 
 For managed images, stage the exact signed manifest with `node browser/runtime.mjs stage-pinned DEST AI_BUILD SIGNED_MANIFEST_FILE` from the signed AI package. Run `node browser/runtime.mjs qualify DEST AI_BUILD TEMP_PARENT` as an unprivileged user on the target platform. Set `NOSTREKA_BROWSER_RUNTIME` to the absolute runtime directory and `NOSTREKA_HOME` to a private per-person persistent volume. Use `nostreka-ai serve --browser-only` and pair the installation once with `nostreka-ai connect pair --browser --origin https://connect.example.org`, substituting the deployment's Connect origin.
 
-Before replacing an image, check `nostreka-ai maintenance status` and acquire `nostreka-ai maintenance drain`. If busy, defer replacement. Check `nostreka-ai status` for the expected versions and a healthy service while the hold is in place. Release the hold with `nostreka-ai maintenance release` after verification or cancellation. Confirm both `ready: true` and `draining: false` before sending new opens.
+Before replacing an image, check `nostreka-ai maintenance status` and acquire `nostreka-ai maintenance drain`. If busy, defer replacement, unless its owner has agreed to lose the open tabs. Check `nostreka-ai status` for the expected versions and a healthy service while the hold is in place. Release the hold with `nostreka-ai maintenance release` after verification or cancellation. Confirm both `ready: true` and `draining: false` before sending new opens.
 
 ## 3. Releasing the browser
+
+Public browser releases on the `nostreka` channel run on a daily nightly cadence when browser changes have landed on `main` since the previous `v0.*` tag, and can also be run on demand whenever an off-schedule public release is needed.
 
 From a clean checkout of the `main` commit to release, run:
 
@@ -160,8 +168,10 @@ systemd-run --user --collect --unit=nostreka-release --same-dir -E PATH \
 ```
 
 If it stops, fix the cause and run it again. It keeps the build ID and skips finished work. Logs are
-in `build/release/<tag>/logs/`. Before step 3 nothing is public. A commit that needs a fix after that
-gets a new version.
+in `build/release/<tag>/logs/`. Before step 3 nothing is public. After it, the script only finishes the
+public version, even from a newer commit or after the build trees changed: it makes the missing
+installers from the published updates and builds nothing. Run it once more to release the newer commit.
+To leave a public version without installers, raise `displayVersion` instead.
 
 A build that changes only JavaScript, styles or assets reuses compiled code through ccache. A new Zen
 or Firefox version compiles everything once.
@@ -169,6 +179,10 @@ or Firefox version compiles everything once.
 Run the whole Zen browser suite daily with `./release.sh --test` instead of during a release. It uses
 the Linux build machine and publishes nothing. Check a rejected signature by hand after changing the updater, its certificate or
 `updates/sign-release.py`: a MAR signed with an unrelated key must fail with error 19.
+
+### Fast update channels (`dev` / custom)
+
+For everyday testing without full release ceremony or Apple notarization, publish browser builds to a dedicated channel (for example `dev`) with `./updates/publish-channel.sh`. Each custom channel builds incrementally in its own `~/.cache/nostreka-<channel>-release` directory (never contending with `./release.sh`), reuses `nostreka-client` when client inputs have not changed, updates browsers purely by `MOZ_BUILD_DATE` without bumping versions or creating tags, and serves signed MAR archives from any HTTPS directory. See [updates/README.md](updates/README.md#custom-and-fast-update-channels) for setup, signing options, and one-time machine bootstrap.
 
 ### Set up the build machines
 

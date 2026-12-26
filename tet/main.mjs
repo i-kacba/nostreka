@@ -8,6 +8,7 @@ import { once } from "node:events";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { fail } from "../shared/seszat.mjs";
+import { addonRoutes, isAddonRoute } from "../shared/addons.mjs";
 import { createAgentFilesBackend, handleAgentFilesHttp } from "../shared/agent-files.mjs";
 import { grantDigest, openDevices, readConfig } from "./devices.mjs";
 import { serveDocuments } from "./documents.mjs";
@@ -75,7 +76,7 @@ async function main(path) {
   async function call(method, spaceId, params, signal, ownerRequest = false) {
     if ([
       "getGuidance", "editGuidance", "syncSnapshot", "agentEditGuidance", "tasksProxy", "spaceFilesResolve", "spaceFilesHomeOp",
-      "integrationsFind", "integrationsCall", "integrationsTransfer", "agentListSpaces", "agentEditSpace", "agentReadModelPolicy", "agentEditModelPolicy", "placeThread", "undoGuidance", "resolveGuidanceProposal",
+      "integrationsFind", "integrationsCall", "integrationsTransfer", "agentListSpaces", "agentSpaceStatus", "agentSpaceReport", "agentEditSpace", "agentMoveToSpace", "agentHandOverPull", "agentRecordReview", "agentReadModelPolicy", "agentEditModelPolicy", "placeThread", "addonState", "undoGuidance", "resolveGuidanceProposal",
       "importRepoSource", "removeRepoSource", "listGitSources", "attachGitSource", "updateGitSourceScope", "refreshGitSource", "detachGitSource",
     ].includes(method) && !ownerRequest) {
       fail(403, "Manage guidance on the local home.");
@@ -132,7 +133,7 @@ async function main(path) {
         operatorHome: socket && config.tetOnly ? resolve(tetDir, "../../..") : undefined,
         // The native contact also manages Fleet routing. Web contacts cannot forward these calls.
         request: (input, signal) => request(input, signal, ["catalog", "reserve", "finishHandoff", "sendTet", "respondTet", "searchSettings", "memoryPages", "contactMemory",
-          "backgroundSettings", "tetModel", "integrations", "resolveIntegrationAction", "panel", "helper",
+          "backgroundSettings", "tetModel", "integrations", "resolveIntegrationAction", "panel", "helper", "search", "similarThreads",
           "routingSettings", "updateModelRouting", "resetModelRouting", "resolveGuidanceProposal", "spaceStorageStatus", "setSpaceStorage", "recreateSpaceFolder"].includes(input.method)),
         guidance: (input, signal) => request(input, signal, true),
       };
@@ -308,12 +309,12 @@ async function main(path) {
     if (socket && config.tetOnly !== true) {
       localTasksToken = randomBytes(32).toString("base64url");
       const localTasksGrant = grantDigest(config, "Bearer " + localTasksToken);
+      const callHome = (method, params, signal = new AbortController().signal) =>
+        call(method, "personal", { ...params, environmentId: home.homeEnvironmentId }, signal, true);
+      const resolveSpace = ({ signal, ...params }) => callHome("spaceFilesResolve", params, signal);
       const localFilesBackend = createAgentFilesBackend({
-        resolveSpace: ({ space, threadId, parentThreadId }) => {
-          const res = home.resolveAgentSpaces(home.homeEnvironmentId, threadId, space, { parentThreadId });
-          return { callerSpaceId: res.callerSpaceId, space: res.space };
-        },
-        listSpaces: ({ threadId, parentThreadId }) => home.resolveAgentSpaces(home.homeEnvironmentId, threadId, null, { parentThreadId }),
+        resolveSpace,
+        listSpaces: resolveSpace,
         getRemoteStorage(hostId) {
           const storage = home.workHosts?.storage;
           if (!storage) return null;
@@ -327,15 +328,17 @@ async function main(path) {
         },
         localSpaceFiles: home.spaceFiles,
         onLocalMutate: changed,
-        callHome: (method, params, signal) =>
-          call(method, "personal", { ...params, environmentId: home.homeEnvironmentId }, signal, true),
+        callHome,
       });
+      // The supervisor keeps the list beside this folder, in userdata/secrets.
+      const addons = addonRoutes({ file: join(tetDir, "../addons.json"), read: (after, signal) => callHome("addonState", { after }, signal) });
       localTasksServer = createServer(
         { maxHeaderSize: 4096, requestTimeout: 0 },
         (req, res) => {
           const rawUrl = req.url ?? "";
+          if (isAddonRoute(rawUrl)) return void addons(req, res);
           if (rawUrl.startsWith("/files/") || rawUrl.startsWith("/integrations/") ||
-              rawUrl.startsWith("/spaces/") || rawUrl.startsWith("/models/") || rawUrl === "/mcp" ||
+              rawUrl.startsWith("/spaces/") || rawUrl.startsWith("/pulls/") || rawUrl.startsWith("/models/") || rawUrl === "/mcp" ||
               rawUrl.startsWith("/mcp?")) {
             const controller = new AbortController();
             res.on("close", () => controller.abort());

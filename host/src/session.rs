@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use crate::addon::{self, AddonSupervisor};
 use crate::error::{AppError, AppResult};
 use crate::http::HttpConnection;
 use crate::service::ready as service_ready;
@@ -221,6 +222,51 @@ fn apply_host_agent_env(cmd: &mut Command, config_path: Option<&Path>) -> AppRes
     Ok(())
 }
 
+// A migration can keep writing for much longer than a normal launch. Observe
+// the files without opening SQLite or competing for its locks.
+const STARTUP_IDLE: Duration = Duration::from_secs(90);
+
+struct StartupWatch {
+    files: [PathBuf; 5],
+    stamps: [Option<(std::time::SystemTime, u64)>; 5],
+    bytes_read: u64,
+    last_change: Instant,
+}
+
+impl StartupWatch {
+    fn new(home: &Path) -> Self {
+        let data = home.join("userdata");
+        Self {
+            files: [
+                "state.sqlite",
+                "state.sqlite-wal",
+                "state.sqlite-journal",
+                "environment-id",
+                "server-runtime.json",
+            ]
+            .map(|name| data.join(name)),
+            stamps: [None; 5],
+            bytes_read: 0,
+            last_change: Instant::now(),
+        }
+    }
+
+    fn stalled(&mut self, now: Instant, bytes_read: Option<u64>) -> bool {
+        let stamps = self.files.each_ref().map(|path| {
+            let meta = fs::metadata(path).ok()?;
+            Some((meta.modified().ok()?, meta.len()))
+        });
+        // Ignore small background reads, including our own readiness probes.
+        let bytes = bytes_read.unwrap_or(self.bytes_read);
+        if stamps != self.stamps || bytes.saturating_sub(self.bytes_read) >= 256 * 1024 {
+            self.bytes_read = bytes;
+            self.stamps = stamps;
+            self.last_change = now;
+        }
+        now.duration_since(self.last_change) >= STARTUP_IDLE
+    }
+}
+
 impl LocalHost {
     pub fn new(home: PathBuf, binary: PathBuf, project: PathBuf) -> Self {
         let state = home.join("service.json");
@@ -387,14 +433,8 @@ impl LocalHost {
         }
         self.process = Some(child);
 
-        // A registered service waits as long as its engine lives, so a long
-        // migration can finish. Other launches keep a startup limit, which leaves
-        // room for the engine to read PATH from a slow login shell.
-        let deadline = self
-            .managed
-            .is_none()
-            .then(|| Instant::now() + Duration::from_secs(45));
-        while !sys::is_stopping() && deadline.is_none_or(|d| Instant::now() < d) {
+        let mut watch = self.managed.is_none().then(|| StartupWatch::new(&self.home));
+        while !sys::is_stopping() {
             if let Some(proc) = self.process.as_mut()
                 && proc.try_wait()?.is_some()
             {
@@ -419,6 +459,12 @@ impl LocalHost {
                     Err(AppError::Message(m)) => return Err(AppError::Message(m)),
                     Err(_) => {}
                 }
+            }
+            if watch
+                .as_mut()
+                .is_some_and(|w| w.stalled(Instant::now(), sys::process_bytes_read(self.pid)))
+            {
+                return Err(AppError::msg("Local service startup stalled"));
             }
             std::thread::sleep(Duration::from_millis(200));
         }
@@ -1370,6 +1416,7 @@ fn serve_headless(
 ) -> AppResult<()> {
     let mut listener: Option<Child> = None;
     let mut standalone_library: Option<Child> = None;
+    let mut addons: Option<AddonSupervisor> = None;
     let result = (|| -> AppResult<()> {
         service.reap_clients()?;
         let has_tet = if host_only {
@@ -1418,12 +1465,37 @@ fn serve_headless(
             .parent()
             .ok_or_else(|| AppError::internal("Missing installation directory"))?
             .to_path_buf();
+        let operator_home = service
+            .managed
+            .as_ref()
+            .map(|cfg| PathBuf::from(&cfg.operator))
+            .unwrap_or_else(|| service.home.clone());
+        if service.tet_only {
+            AddonSupervisor::cleanup_orphans_in(&operator_home);
+            AddonSupervisor::clear_secrets(&operator_home);
+            if addon::has_enabled_addons(&operator_home) {
+                sys::log_error("Add-ons cannot run on a dedicated Tet home (--tet-only).");
+            }
+        } else {
+            let bridge_path = if has_tet {
+                service.tet_folder.join("tasks-local.json")
+            } else {
+                host_tasks_bridge(&service.home, service.managed.as_ref())
+            };
+            let mut sup = AddonSupervisor::new(operator_home, bridge_path);
+            sup.prepare_startup();
+            addons = Some(sup);
+        }
+
         let mut retry = Instant::now();
         // An attempt's window starts once its required children run and the host is
         // ready. A failed readiness check starts it again.
         let mut window: Option<(Instant, std::time::SystemTime)> = None;
 
         while !sys::is_stopping() {
+            if let Some(sup) = addons.as_mut() {
+                sup.tick();
+            }
             if let Some((operator, external, binding)) = managed_meta.as_ref()
                 && Instant::now() >= retry
             {
@@ -1506,16 +1578,17 @@ fn serve_headless(
                 }
                 retry = Instant::now() + Duration::from_secs(if started { 5 } else { 15 });
             }
-            let timeout_ms = if managed_meta.is_some() {
-                Some(
-                    retry
-                        .saturating_duration_since(Instant::now())
-                        .as_millis()
-                        .min(i32::MAX as u128) as i32,
-                )
-            } else {
-                None
-            };
+            let managed_timeout = managed_meta
+                .is_some()
+                .then(|| retry.saturating_duration_since(Instant::now()));
+            let addon_timeout = addons.as_ref().map(AddonSupervisor::next_poll_timeout);
+            let timeout_ms = match (managed_timeout, addon_timeout) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            }
+            .map(|d| d.as_millis().min(i32::MAX as u128) as i32);
             let ready = sys::poll_fds(&[pidfd, service.wakeup_fd], timeout_ms)?;
             if ready[0] {
                 let code = service
@@ -1532,6 +1605,8 @@ fn serve_headless(
 
     // Stop the children together. The engine may take up to a minute to save
     // continuations, and the whole stop stays under the service manager's 90 s.
+    // Signal add-ons alongside them so add-ons never extend the shutdown budget.
+    let addon_shutdown = addons.as_mut().map(AddonSupervisor::begin_shutdown);
     let started = service.process.is_some();
     sys::terminate_children(
         &mut [&mut standalone_library, &mut listener, &mut service.process],
@@ -1539,6 +1614,9 @@ fn serve_headless(
     );
     if started {
         let _ = service.shutdown();
+    }
+    if let (Some(sup), Some(when)) = (addons.as_mut(), addon_shutdown) {
+        sup.finish_shutdown(when);
     }
     result
 }
@@ -1732,7 +1810,10 @@ pub fn run_session(
             verify(&mut conn, &service.secret)?;
             service.identify(&mut conn)?
         };
-        return LocalTet::new(&service, &host, false)?.serve(tet_lock, pidfd.raw_fd());
+        let tet = LocalTet::new(&service, &host, false)?;
+        // Tet runs without its log when the file cannot be opened.
+        let _ = crate::service::keep_log(tet.folder.join("tet.log"));
+        return tet.serve(tet_lock, pidfd.raw_fd());
     }
 
     let lock_flags = if attach_only {
@@ -1941,6 +2022,32 @@ pub fn resolve_path(path: &Path) -> io::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_waits_for_migration_writes_but_expires_after_silence() {
+        let tmp = sys::create_temp_dir(&std::env::temp_dir(), "nostreka-start-").unwrap();
+        let data = tmp.path().join("userdata");
+        fs::create_dir(&data).unwrap();
+        let mut watch = StartupWatch::new(tmp.path());
+        let mut now = Instant::now();
+        assert!(!watch.stalled(now + Duration::from_secs(46), None));
+        for name in ["state.sqlite", "state.sqlite-wal", "state.sqlite-wal"] {
+            now += STARTUP_IDLE - Duration::from_secs(1);
+            fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(data.join(name))
+                .unwrap()
+                .write_all(b"page")
+                .unwrap();
+            assert!(!watch.stalled(now, None));
+        }
+        // An index scan reads pages without changing the database.
+        now += STARTUP_IDLE - Duration::from_secs(1);
+        assert!(!watch.stalled(now, Some(1_000_000)));
+        assert!(!watch.stalled(now + STARTUP_IDLE - Duration::from_secs(1), None));
+        assert!(watch.stalled(now + STARTUP_IDLE, Some(1_000_100)));
+    }
 
     /// Catches a paired host with an adopted Seszat home pointing its engine at a bridge descriptor
     /// the Connect listener never writes, which leaves owner turns without Tasks or integrations.

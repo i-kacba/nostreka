@@ -7,7 +7,10 @@ import { runInNewContext } from "node:vm";
 
 const settings = readFileSync(new URL("../overlay/src/zen/migration/settings.js", import.meta.url), "utf8");
 const source = readFileSync(new URL("../client/view/computer-settings.js", import.meta.url), "utf8");
-const desktop = settings.slice(settings.indexOf("  function managementRevocationHint()"), settings.indexOf("  const { managedPages, renderManagement"));
+const desktop = settings.slice(settings.indexOf("  let selectedComputer = \"\", requestedComputer;"), settings.indexOf("  const { managedPages, renderManagement"));
+
+const host = readFileSync(new URL("../overlay/src/zen/urlbar/NostrekaHost.sys.mjs", import.meta.url), "utf8");
+const slice = (text, from, to) => text.slice(text.indexOf(from), text.indexOf(to)).replaceAll("export ", "");
 
 function element(tag, textContent) {
   return {
@@ -59,7 +62,7 @@ async function providers(legacy = false, request, authorize, criticalUntil) {
     notify = state => listener({ instanceId: "test", ...state });
     return { ...panel };
   } };
-  const { renderManagement: render, managedPages: pages } = runInNewContext(desktop + source.replace("export ", "") + `
+  const { renderManagement: render, managedPages: pages } = runInNewContext(desktop + source.replaceAll("export ", "") + `
     selectedComputer = "a";
     computerSettings({ get, element, message, button, selection, t, openSignIn,
       select(id) { selectedComputer = id; }, openPanel: (...args) => Hosts.providerPanel(...args) })`, {
@@ -75,6 +78,62 @@ async function providers(legacy = false, request, authorize, criticalUntil) {
   const button = label => list.querySelectorAll("button").find(b => b.textContent === label);
   return { get, list, button, render, pages, refresh, pairFleet, sync, keys, notify, closes: () => closes };
 }
+
+// One lost read must not hide a computer's add-ons, and an error must not outlive the state that it describes.
+test("desktop Fleet keeps add-ons through a failed read and drops a stale error", async () => {
+  const rows = [{ name: "screen", access: null, enabled: true, state: "running" }];
+  let refuse = [], offers = true, route = "grant";
+  const releases = new Map(), toggles = [], details = { open: true, addEventListener() {} };
+  const context = {
+    releases, details, rollout: undefined, shown: "fleet", addonText: () => ({ state: "Running", access: "" }), t: en => en,
+    document: { hidden: false }, get: () => ({ hidden: false }), manageRoute: () => route, releaseText: () => "", canUpdateNow: () => true,
+    element(tag, text) {
+      const node = Object.assign(element(tag, text), { dataset: {}, isConnected: true });
+      return Object.defineProperty(node, "firstChild", { get() { return this.children[0]; } });
+    },
+    line(...items) { const row = context.element("div"); row.append(...items); return row; },
+    button: label => context.element("button", label),
+    roleSwitch(panel, checked) {
+      const toggle = Object.assign(context.element("input"), { checked, previousElementSibling: context.element("span") });
+      toggles.push(toggle);
+      return toggle;
+    },
+    sharedPanel: () => ({ close() {}, async request(method) {
+      if (refuse.includes(method)) throw new Error("Provider request failed.");
+      if (method === "hostUpdate.status") return { registered: true };
+      return method === "capabilities" ? { methods: offers ? ["addons.list"] : [] } : rows;
+    } }),
+  };
+  const release = runInNewContext(slice(host, "async function manageHost(", "function receive(frame)") +
+    "const Hosts = { hostUpdate, hostStatus, switchAddon };" + slice(settings, "  function releaseRow(", "  async function refreshReleases(") +
+    '() => releaseRow(element("div"), details, { id: "a" }, "Studio", "")', context);
+  release();
+  const state = releases.get("a");
+  await state.read();
+  assert.equal(state.addons, rows);
+  for (const lost of ["addons.list", "hostUpdate.status"]) {
+    refuse = [lost];
+    await state.read();
+    assert.equal(state.addons, rows, lost);
+  }
+  refuse = ["addons.set"];
+  await toggles.at(-1).change();
+  assert.equal(state.addonError, "screen");
+  await state.read();
+  assert.equal(state.addonError, null);
+  await toggles.at(-1).change();
+  assert.equal(state.addonError, "screen");
+  route = "next";
+  release();
+  assert.deepEqual([state.addons, state.addonError], [null, null]);
+  await state.read();
+  assert.equal(state.addons, rows);
+  // The host went back to a release without add-ons.
+  offers = false;
+  refuse = ["addons.list"];
+  await state.read();
+  assert.equal(state.addons.length, 0);
+});
 
 // An externally hosted engine must open on its Fleet grant instead of a second, unusable local chip.
 test("computer settings select the browser’s own Fleet computer without a personal host", () => {
@@ -294,11 +353,11 @@ test("per-computer sections share selection, handle old hosts and drop stale pan
     render();
     assert.match(get("managementStatus").textContent, /offline/);
     get("managementHosts").children.at(-1).click();
-    assert.equal(get("managementAccess").children[0].textContent, "Allow management");
+    assert.equal(get("managementAccess").children[0].textContent, "Refresh access");
     get("panel-storage").hidden = true;
     get("panel-providers").hidden = false;
     render();
-    assert.equal(get("managementAccess").children[0].textContent, "Allow management");
+    assert.equal(get("managementAccess").children[0].textContent, "Refresh access");
     assert.equal(get("providerDetails").hidden, true);
   }
 });
@@ -344,4 +403,53 @@ test("provider updates survive panel changes and only offer a retry after failur
   assert.ok(status("Disk full"));
   assert.ok(ui.button("Update 2"));
   assert.equal(starts, 1);
+});
+
+test("a broken provider shows why and offers another check", async () => {
+  const row = { driver: "codex", instanceId: "codex", displayName: "Codex", enabled: true, installed: true,
+    status: "error", problem: "failed", auth: { status: "unknown", canAuthenticate: true } };
+  const reads = [];
+  const ui = await providers(false, async (method, input) => {
+    if (method === "getHostSettings") return {};
+    assert.equal(method, "listProviders");
+    reads.push(input.refresh);
+    return [{ ...row }];
+  });
+  const shown = text => ui.list.querySelectorAll("small").some(node => node.textContent?.startsWith(text));
+  assert.ok(shown("The CLI is installed but doesn’t work."));
+  Object.assign(row, { status: "ready", problem: undefined });
+  await ui.button("Check again").click();
+  assert.equal(reads.at(-1), true);
+  assert.ok(!shown("The CLI is installed") && !ui.button("Check again"));
+});
+
+// The installer finishes before the engine has checked the new CLI. A CLI removed later must offer Install again.
+test("a new CLI stays in progress until the computer has checked it", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  for (const checked of [true, false]) {
+    const row = { driver: "codex", instanceId: "codex", displayName: "Codex", enabled: true, installed: false,
+      status: "warning", problem: "unknown", auth: { status: "unauthenticated" }, setup: { canInstall: true } };
+    let install = { phase: "succeeded" };
+    const ui = await providers(false, async method => {
+      if (method === "getHostSettings") return {};
+      if (method === "listProviders") return [{ ...row }];
+      if (method === "provider.install.start") install = { operationId: "new", phase: "downloading" };
+      return install;
+    });
+    const shown = text => ui.list.querySelectorAll("small").some(node => node.textContent === text);
+    assert.ok(shown("Not installed"));
+    await ui.button("Install").click();
+    assert.ok(shown("Installing…"));
+    install = { operationId: "new", phase: "succeeded" };
+    t.mock.timers.tick(2000);
+    await setImmediate();
+    assert.ok(shown("Checking…") && !shown("Not installed") && !ui.button("Install"));
+    if (checked) row.installed = true;
+    for (let i = 0; i < 31; i++) {
+      t.mock.timers.tick(2000);
+      await setImmediate();
+    }
+    assert.ok(!shown("Checking…"));
+    assert.equal(!!ui.button("Install"), !checked);
+  }
 });

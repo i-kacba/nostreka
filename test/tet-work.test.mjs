@@ -1504,3 +1504,203 @@ test("a resting matter's kept files and card go once its work host answers that 
   assert.deepEqual(matters.contactWork(() => true).matters, []);
   assert.deepEqual(forgotten, [id]);
 });
+
+// Moving a thread that already has a matter (adopted or started by Tet and added to Chats) must let Tet take it over
+// again from any Space that sees both the thread and the matter's Space, while never naming or opening a hidden matter.
+test("adopting a moved thread returns its existing matter only when the asking Space can see both", async () => {
+  using db = new DatabaseSync(":memory:");
+  const signal = AbortSignal.timeout(5000);
+  let now = 0, receipts = 0;
+  const spaces = new Map([
+    ["personal", { seesOthers: true, visibleToOthers: true }],
+    ["work", { seesOthers: true, visibleToOthers: true }],
+    ["secret", { seesOthers: true, visibleToOthers: false }],
+    ["isolated", { seesOthers: false, visibleToOthers: true }],
+  ]);
+  const canSee = (reader, source) => reader === source || !!(spaces.get(reader)?.seesOthers && spaces.get(source)?.visibleToOthers);
+  const threadSpaces = new Map();
+  let onJobResult = null, onUpdateWake = null;
+  let result = { runId: "run-1", status: "working" };
+  const matters = createMatters(db, {
+    home: { ready: true }, changed() {}, now: () => now,
+    updateWake: async () => {
+      if (onUpdateWake) await onUpdateWake();
+      return new Date(now + 60000).toISOString();
+    },
+    allowed: (target, origin) => canSee(origin.requestedIn ?? target, target),
+    jobInSpace: (space, ref) => canSee(space, threadSpaces.get(ref.threadId)),
+    spaceOpen: canSee,
+    recent: () => ({}),
+    jobResult: async () => {
+      if (onJobResult) await onJobResult();
+      return result;
+    },
+    control: () => ({}),
+  });
+  const adopt = (threadSpace, askingSpace, ref, tell = false) =>
+    matters.adopt(threadSpace, { messageId: crypto.randomUUID(), requestedIn: askingSpace }, ref, "Worker", tell, signal, () => {
+      receipts++;
+      return { title: "Thread " + ref.threadId, agent: "Codex", messageId: null };
+    });
+
+  // 1. Adopted thread moves from personal to work: re-adopting from work or personal returns the same matter.
+  const moved = { source: "seszat", environmentId: "worker", threadId: "moved" };
+  threadSpaces.set("moved", "personal");
+  const first = await adopt("personal", "personal", moved);
+  assert.equal(receipts, 1);
+  threadSpaces.set("moved", "work");
+  const fromWork = await adopt("work", "work", moved, true);
+  assert.equal(fromWork.id, first.id);
+  assert.equal(receipts, 1);
+  assert.equal(matters.tell("personal", first.id), true);
+  const fromPersonal = await adopt("work", "personal", moved);
+  assert.equal(fromPersonal.id, first.id);
+  assert.equal(receipts, 1);
+  // A Space that does not see personal cannot open the personal matter even if the thread moves into it.
+  threadSpaces.set("moved", "isolated");
+  await assert.rejects(adopt("isolated", "isolated", moved), { status: 403, message: /Agent thread unavailable/ });
+  assert.equal(receipts, 1);
+  // Moving the thread into a hidden Space makes the personal matter unreachable.
+  threadSpaces.set("moved", "secret");
+  await assert.rejects(adopt("secret", "secret", moved), { status: 403, message: /Agent thread unavailable/ });
+  assert.equal(receipts, 1);
+
+  // 2. A thread Tet started and that was added to Chats moves to another Space: taking it over returns that matter.
+  const addedRef = { source: "seszat", environmentId: "worker", threadId: "delegated" };
+  threadSpaces.set("delegated", "work");
+  const launched = await matters.launch("work", { messageId: crypto.randomUUID(), requestedIn: "work" },
+    { commandId: crypto.randomUUID(), title: "Delegated" }, signal, () => ({ ref: addedRef, messageId: "brief" }));
+  // Before Add to chats, another Space cannot take over a private helper.
+  threadSpaces.set("delegated", "personal");
+  await assert.rejects(adopt("personal", "personal", addedRef), { status: 403, message: /Agent thread unavailable/ });
+  assert.equal(receipts, 1);
+  await matters.onCard({ id: launched.id, spaceId: "work", commandId: crypto.randomUUID(), addToChats: true }, () => true, signal);
+  const reused = await adopt("personal", "personal", addedRef);
+  assert.equal(reused.id, launched.id);
+  assert.equal(receipts, 1);
+
+  // 3. A matter agreed in a hidden Space is never named or opened from a Space that cannot see it.
+  const secretRef = { source: "seszat", environmentId: "worker", threadId: "secret-thread" };
+  threadSpaces.set("secret-thread", "secret");
+  const secretMatter = await adopt("secret", "secret", secretRef);
+  assert.equal(receipts, 2);
+  threadSpaces.set("secret-thread", "personal");
+  await assert.rejects(adopt("personal", "personal", secretRef), err =>
+    err.status === 403 && !/moved to another Space|secret/i.test(err.message));
+  assert.equal(receipts, 2);
+  // The hidden Space itself can still see both the thread in personal and its own matter.
+  assert.equal((await adopt("personal", "secret", secretRef)).id, secretMatter.id);
+
+  // 4. If the matter's Space becomes hidden while adopt is checking the existing matter or confirming its wake, refuse.
+  threadSpaces.set("moved", "personal");
+  spaces.set("work", { seesOthers: true, visibleToOthers: true });
+  onJobResult = () => { spaces.get("work").visibleToOthers = false; };
+  await assert.rejects(adopt("personal", "personal", addedRef, true), { status: 403, message: /Agent thread unavailable/ });
+  onJobResult = null;
+  spaces.get("work").visibleToOthers = true;
+  onUpdateWake = () => { spaces.get("work").visibleToOthers = false; };
+  await assert.rejects(adopt("personal", "personal", addedRef, false), { status: 403, message: /Agent thread unavailable/ });
+  onUpdateWake = null;
+});
+
+// Catches helpers' threads that stay open for ever, one closed over a question or the person's words, and one that closes
+// again after the person opened it.
+test("a helper's thread closes an hour after its work, unless the person has a part in it", async () => {
+  using db = new DatabaseSync(":memory:");
+  const signal = AbortSignal.timeout(5000), space = "personal", minute = 60_000;
+  let now = 0;
+  const results = {}, asked = [], replies = {};
+  const matters = createMatters(db, {
+    home: { ready: true }, changed() {}, now: () => now, updateWake: () => new Date(now + minute).toISOString(),
+    allowed: () => true, jobInSpace: () => true, recent: () => ({}), startEvent() {},
+    jobResult: (_, { ref }) => results[ref.threadId],
+    control(_, action, { ref, known, settled, commandId }) {
+      if (action === "write") return { runId: commandId };
+      asked.push([ref.threadId, settled ?? known]);
+      return replies[ref.threadId] ?? { settled: true };
+    },
+  });
+  const launch = async (threadId, result) => {
+    results[threadId] = { runId: threadId + "-run", status: "completed", userMessageId: "brief", ...result };
+    return (await matters.launch(space, { threadId }, { commandId: crypto.randomUUID(), title: threadId }, signal,
+      () => ({ ref: { source: "seszat", threadId, environmentId: "worker" }, messageId: "brief" }))).id;
+  };
+  const report = { summary: "Gotowe.", verified: [], notVerified: [], files: [], revision: 1 };
+  const done = await launch("done", { report });
+  await launch("asks", { report: { ...report, question: "Kiedy?" } });
+  await launch("led", { report, inputs: [{ id: "brief" }, { id: "own" }] });
+  await launch("found", { report });
+  await launch("away", { report });
+  replies.found = { settled: false, person: true };
+  replies.away = { settled: false };
+  const pass = async time => { now += time; await matters.check(signal, true); await matters.check(signal, true); };
+  await pass(minute);
+  await pass(30 * minute);
+  assert.deepEqual(asked, []);
+  await pass(40 * minute);
+  assert.deepEqual(asked.splice(0).sort(), [["away", ["brief"]], ["done", ["brief"]], ["found", ["brief"]]]);
+  delete replies.away;
+  await pass(61 * minute);
+  assert.deepEqual(asked.splice(0), [["away", ["brief"]]]);
+  await pass(8 * 24 * 60 * minute);
+  assert.deepEqual(asked, []);
+  // Another turn opens the thread again, and it closes after that one as well.
+  const commandId = crypto.randomUUID();
+  await matters.write(space, { id: done, commandId, text: "Jeszcze podpis" }, undefined, signal);
+  results.done = { runId: commandId, status: "completed", userMessageId: commandId, report: { ...report, revision: 2 } };
+  await pass(minute);
+  await pass(61 * minute);
+  assert.deepEqual(asked.splice(0), [["done", ["brief", commandId]]]);
+  // In the person's chats a closed thread would be out of sight.
+  await matters.onCard({ id: done, spaceId: space, commandId: crypto.randomUUID(), addToChats: true }, () => true, signal);
+  assert.deepEqual(asked, [["done", false]]);
+});
+
+// Catches a thread closed over the person's words or pin, over a pull request it waits for, or by a home it never worked for.
+test("a work host closes only a thread nobody else has a part in", async t => {
+  const environmentId = "work", sent = [];
+  const server = { onclose() {}, async send(data) { peer.onmessage(data); } };
+  const peer = { async send(data) { server.onmessage(data); } };
+  let thread, messages, older;
+  const client = {
+    getState: async () => ({ phase: "connected", environmentId, generation: 1 }),
+    getDescriptor: async () => ({ environmentId }),
+    getSessionState: async () => ({ authenticated: true, scopes: ["orchestration:read"] }),
+    getConfig: async () => ({ environment: { capabilities: {} } }),
+    threads: {
+      getSnapshot: async () => ({ projection: { thread, messages, visibleTurnItems: [] }, historyCursor: older && "older", hasMoreHistory: !!older }),
+      getHistoryPage: async (id, { cursor }) => { assert.equal(cursor, "older"); return older; },
+      dispatch: async command => { sent.push([command.type, command.threadId, command.onlyIfIdle]); },
+      unsettle: async id => { sent.push(["thread.unsettle", id]); },
+    },
+  };
+  serveWork(server, ":memory:", "grant", { client, ready: true, environmentId, personal: true });
+  t.after(() => server.onclose());
+  const call = workClient(peer);
+  assert.equal((await call("hello")).settle, true);
+  const space = "personal";
+  const { ref: { threadId }, messageId } = await call("prepare", { space, commandId: crypto.randomUUID() });
+  const settle = (more, own = {}) => {
+    thread = { id: threadId, lineage: {}, ...more };
+    messages = [{ id: messageId, threadId, role: "user", createdBy: "user", text: "Brief" },
+      { id: "wake", threadId, role: "user", createdBy: "agent", text: "Merged." }, ...own.messages ?? []];
+    return call("settle", { space, threadId, known: [messageId], ...own.fields });
+  };
+  assert.deepEqual(await settle({}, { messages: [{ id: "own", threadId, role: "user", createdBy: "user", text: "Wait" }] }), { settled: false, person: true });
+  for (const more of [{ settledOverride: "active" }, { pinnedAt: "now" }, { snoozedUntil: "later" }, { autoSettleDisabledAt: "now" }, { limitRecovery: { autoResume: true } }, { pullRequests: [{ watch: {} }] }])
+    assert.deepEqual(await settle(more), { settled: false });
+  assert.deepEqual(await settle({ settledAt: "now" }), { settled: true });
+  // A long thread leaves its older messages out of the snapshot.
+  const early = { type: "user_message", threadId, messageId: "early", createdBy: "user", text: "Wait" };
+  older = { items: [{ sourceThreadId: threadId, item: early }], messages: [], nextCursor: null, hasMoreHistory: false };
+  assert.deepEqual(await settle({}), { settled: false, person: true });
+  older = { items: [], messages: [], nextCursor: "older", hasMoreHistory: true };
+  assert.deepEqual(await settle({}), { settled: false });
+  older = undefined;
+  assert.deepEqual(sent, []);
+  assert.deepEqual(await settle({}), { settled: true });
+  assert.deepEqual(await settle({ settledAt: "now" }, { fields: { known: undefined, settled: false } }), { settled: false });
+  assert.deepEqual(sent, [["thread.settle", threadId, true], ["thread.unsettle", threadId]]);
+  await assert.rejects(call("settle", { space: "other", threadId, known: [] }), { status: 403 });
+  await assert.rejects(call("settle", { space, threadId: "stranger", known: [] }), { status: 403 });
+});

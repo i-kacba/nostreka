@@ -123,7 +123,12 @@ const HOME_ROUTES = new Map([
   ["/integrations/call", ["integrationsCall", ["integration", "tool", "args"]]],
   ["/integrations/transfer", ["integrationsTransfer", ["integration", "tool", "args"]]],
   ["/spaces/list", ["agentListSpaces", ["includeArchived"]]],
-  ["/spaces/edit", ["agentEditSpace", ["space", "name", "description", "archived", "moveTo", "caretaker"]]],
+  ["/spaces/status", ["agentSpaceStatus", ["space", "offset"]]],
+  ["/spaces/report", ["agentSpaceReport", ["space", "since", "until"]]],
+  ["/spaces/edit", ["agentEditSpace", ["space", "name", "description", "archived", "moveTo", "caretaker", "caretakerThreads", "reviewPullRequests"]]],
+  ["/spaces/move", ["agentMoveToSpace", ["to", "thread", "item", "preview", "plan"]]],
+  ["/pulls/hand-over", ["agentHandOverPull", ["pull", "head", "task", "title"]]],
+  ["/pulls/review", ["agentRecordReview", ["pull", "head", "verdict", "text"]]],
   ["/models/read", ["agentReadModelPolicy", []]],
   ["/models/edit", ["agentEditModelPolicy", ["expectedRevision", "policy"]]],
 ]);
@@ -293,6 +298,8 @@ export function createAgentFilesBackend({
     };
   }
 
+  // The Space can be hidden while the bytes arrive, so its access is checked again by ID before the file
+  // appears. Its name can belong to another Space by then.
   async function uploadStream({ space, path, baseRevisionId = null, size = null, stream, ctx, signal }) {
     const { space: binding } = await resolveTarget(space, ctx, signal);
     const target = requireLocalOrRemote(binding);
@@ -308,6 +315,7 @@ export function createAgentFilesBackend({
           },
           signal,
         );
+        await resolveTarget(binding.id, ctx, signal);
         const committed = await localSpaceFiles.commitUpload(target.space, started.uploadId, { sha256, baseRevisionId });
         onLocalMutate?.();
         return committed;
@@ -329,6 +337,7 @@ export function createAgentFilesBackend({
             },
             signal,
           );
+          await resolveTarget(binding.id, ctx, signal);
           return await client.uploadCommit(target.space, started.uploadId, sha256, signal);
         } catch (err) {
           await client.uploadAbort(target.space, started.uploadId).catch(() => {});
@@ -537,7 +546,7 @@ export function createDocumentsMcpServer(backend, { getContext = () => ({}) } = 
           name: args.name,
           text: args.text,
           base64: args.base64,
-          baseRevisionId: args.baseRevisionId,
+          baseRevisionId: args.baseRevisionId === "null" ? null : args.baseRevisionId,
           ctx: getContext(),
         });
         return { content: [{ type: "text", text: JSON.stringify(res) }] };
