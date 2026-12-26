@@ -560,13 +560,15 @@ export function createCaretaker(db, { kata, spaces, projectsIn, readers, taskHos
 
   async function care(space, handed) {
     const jobs = atWork(space.id);
-    const projects = projectsIn(space.id), mine = handed.filter(task => projects.some(row => row.id === task.project));
+    const projects = projectsIn(space.id);
+    // An archived project gets no work, but what an agent hands over there is reviewed like everything else.
+    const every = projectsIn(space.id, true), mine = handed.filter(task => every.some(row => row.id === task.project));
     // A pull request named by several tasks is reviewed once, for the one that named it last.
     const latest = new Map();
     for (const task of mine) for (const pull of task.pulls) if (!(Date.parse(latest.get(pull.url)?.pull.at) >= Date.parse(pull.at))) latest.set(pull.url, { task, pull });
     const waiting = [...latest.values()];
     // A tool that merges learns from the task that nobody reviews here.
-    if (!reviews(space.id)) for (const { task, pull } of waiting) if (!settled(pull)) await note(projects.find(row => row.id === task.project), task, pull, "skipped");
+    if (!reviews(space.id)) for (const { task, pull } of waiting) if (!settled(pull)) await note(every.find(row => row.id === task.project), task, pull, "skipped");
     if (settings(space.id).mode === "off" && !jobs.length && !openThreads(space.id).length && !(reviews(space.id) && waiting.length)) return;
     const over = new Set(mine.map(task => task.uid)), isHanded = task => over.has(task.uid);
     // Read after the threads, the board has everything that the idle ones wrote.
@@ -575,12 +577,12 @@ export function createCaretaker(db, { kata, spaces, projectsIn, readers, taskHos
     let used = 0;
     // Before the rest of the round, which goes on from what the board says now.
     await close(space.id, board, threads);
-    for (const job of jobs) if (await (job.reason === "pull" ? followReview(job, waiting, projects, threads) : follow(job, board, projects, threads, isHanded))) used++;
+    for (const job of jobs) if (await (job.reason === "pull" ? followReview(job, waiting, every, threads) : follow(job, board, projects, threads, isHanded))) used++;
     const setting = settings(space.id);
-    if (reviews(space.id)) used = await returnFaults(space, waiting, projects, threads, used);
+    if (reviews(space.id)) used = await returnFaults(space, waiting, every, threads, used);
     if (setting.rest > now()) return;
     const running = atWork(space.id);
-    if (reviews(space.id)) used = await startReviews(space, waiting, projects, running, used);
+    if (reviews(space.id)) used = await startReviews(space, waiting, every, running, used);
     if (off(space.id)) return;
     // The board is older than what just happened to these tasks. The next round sees them as they are.
     const taken = new Set(jobs.flatMap(job => job.tasks.map(task => task.uid)));

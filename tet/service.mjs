@@ -397,7 +397,7 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
     return entries.filter(entry => entry.kind === "file" && !entry.conflict && documentType(entry.name));
   }
 
-  const projectsIn = s => heldProjects(lib.spaces(), s);
+  const projectsIn = (s, archived) => heldProjects(lib.spaces(), s, archived);
 
   // The latest documents of a Space and its projects. A folder that cannot be read makes the answer partial.
   async function spaceDocuments(space, signal) {
@@ -661,7 +661,8 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
       project = visible(id);
       if (!project) fail(404, "The project of this repository is unavailable here. Name a task as project#ref.");
     }
-    if (!caretaker.read({ id: project.parentId ?? "personal" }).reviews) return { review: false, next: "Nobody reviews pull requests here by itself. Where the change deserves it " +
+    const space = lib.spaces().find(row => row.id === (project.parentId ?? "personal"));
+    if (!space || space.archived || !caretaker.read(space).reviews) return { review: false, next: "Nobody reviews pull requests here by itself. Where the change deserves it " +
       "or the project asks for it, have a fresh subagent review it first. Then go on with this project's own way of delivery." };
     if (ref) await assistant.kata.changePulls(project, ref, handing(url, entry), signal);
     else ref = await assistant.kata.create(project, { title: title.trim().slice(0, 200), body: url, once: "pull:" + url,

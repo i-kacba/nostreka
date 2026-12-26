@@ -28,7 +28,7 @@ async function openSpace(t, titles) {
   const world = { away: false, lose: false };
   const kata = createKata(tasks);
   const open = () => createCaretaker(db, {
-    kata, spaces: () => world.archived ? [] : [space], projectsIn: () => [studio], changed() {}, now: () => clock.now, every: 1e9,
+    kata, spaces: () => world.archived ? [] : [space], projectsIn: (_, all) => world.folded && !all ? [] : [studio], changed() {}, now: () => clock.now, every: 1e9,
     readers: new Map([["host", { ready: true, environmentId: "host", client: { threads: { list: async () => { if (world.restarting) throw Object.assign(new Error("Restarting"), { status: 503 }); return [...threads.values()].map(row => ({ ...row.shell })); } } } }]]),
     taskHost: () => { if (world.away) throw Object.assign(new Error("Away"), { status: 503 }); return "host"; },
     async start(s, { title, text, commandId }) {
@@ -494,6 +494,17 @@ test("a pull request of two tasks is reviewed once", { timeout: 30000 }, async t
   await pass();
   await pass(minute);
   assert.equal(sent.length, 1);
+});
+
+// Catches a change in an archived project that waits for a reviewer who never comes.
+test("a pull request is reviewed in an archived project too", { timeout: 30000 }, async t => {
+  const { refs, world, sent, hand, verdict, reviews, pass } = await openSpace(t, ["Folded away"]);
+  world.folded = true;
+  await reviews(true);
+  await hand(refs[0], pull(1), sha("a"), { merges: "ship" });
+  await pass();
+  await pass(minute);
+  assert.deepEqual([sent.length, await verdict(refs[0], pull(1))], [1, "started"]);
 });
 
 // Catches a tool that waits forever: in a Space without reviews, and after reviewers that never give a verdict.
