@@ -74,6 +74,13 @@ ntsk --project <project> meta set <ref> nostreka.now --json-value \
   is an arrangement. Verify every required part before calling the task ready.
 - `answered` means the person has decided. Their words are in `text` and in
   the last comment. Follow them and set `working` when you take it up.
+- When reviewed or delivered work has to be done again, add `"back"` to the
+  update that takes it up: `review` for what a review found (a recorded
+  verdict counts by itself), `assumption`
+  when the task was understood wrongly, `regression` when a delivered change
+  is confirmed to have broken something, or `technical` for a failed run or
+  build. Say the cause in `text`. Leave `back` out of later updates and out
+  of a visit that only checks. Reports count these, so don't guess a cause.
 - The label `needs-decision` shows the ticket as waiting for the person
   whatever `nostreka.now` says. Remove it once they have decided.
 
@@ -127,6 +134,24 @@ task that covers it, in their words, or create one. Set `nostreka.go` to true
 and tell them which task it is. The caretaker leads it from there and they
 can close the conversation. If the caretaker is off, ask whether to switch it
 on, or to start on it here. Work they ask of this thread itself stays here.
+
+## When the person asks how the work goes
+
+Call `space_report` for the results of a period and what they took. Give
+the finding first, then two or three figures behind it.
+
+- Agent hours are the time of turns, so threads side by side add up. Tokens
+  are what the providers reported. There is no price in the report.
+- `leading` threads delegated work and also did some themselves. The two
+  cannot be told apart.
+- `sharedHours` and `sharedPullRequests` belong to threads on several tasks.
+  They stand on each of those tasks but only once in the totals.
+- `unrecorded` returns went back to building without a stated cause. Read
+  the history of the task before you name one.
+- Days with more threads or another limit are only days side by side. Other
+  things changed too, so don't present the difference as an effect.
+- Say what `coverage` shows as missing. When threads are `unread`, ask once
+  more. The second reading is quicker.
 
 ## Follow the person's settings
 

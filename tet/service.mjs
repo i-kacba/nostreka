@@ -8,6 +8,7 @@ import { chunkSize } from "../client/space-download.mjs";
 import { addonState } from "./addon-state.mjs";
 import { available, createCatalog } from "./catalog.mjs";
 import { awaitsPerson } from "./task-board.mjs";
+import { spaceReport } from "./space-report.mjs";
 import { handedNow, handing, headOf, judging, pullLink } from "./pull-reviews.mjs";
 import { spaceStatus } from "./space-status.mjs";
 import { createCaretaker, threadActivity } from "./caretaker.mjs";
@@ -638,6 +639,71 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
         reviewsPullRequests: setting.reviews, work: setting.work.map(({ reason, tasks }) => ({ reason, tasks: tasks.map(task => task.title) })) } }) };
   }
 
+  // How much the work in a period brought and took. It reads every event of the ledger and the turns of every thread of the Space.
+  async function agentSpaceReport(caller, { space: query, since, until }, signal) {
+    const now = (config.now ?? Date.now)(), day = 86400_000;
+    const to = until === undefined ? now : Date.parse(until), from = since === undefined ? to - 7 * day : Date.parse(since);
+    if (!(from < to) || from >= now || to - from > 31 * day) fail(400, "Give a period of up to 31 days that has begun, as ISO dates.");
+    const row = query === undefined ? caller : findAgentSpace(caller, query);
+    const holder = row.parentId ?? row.id;
+    // A subagent can be on a task of another project, so a report on one project still needs the tasks of its neighbours.
+    const projects = projectsIn(holder).filter(project => project.id === row.id || agentSees(caller)(project));
+    if (!projects.length || !assistant.kata) fail(400, "This Space has no projects with tasks.");
+    const hosts = [...readers.values()], away = [];
+    // A computer that does not answer must not hold the others up.
+    const within = (ms, read) => {
+      const late = Promise.withResolvers(), timer = setTimeout(late.reject, ms, new Error("Too slow."));
+      const stop = () => late.reject(signal.reason);
+      signal.addEventListener("abort", stop, { once: true });
+      return Promise.race([late.promise, read()]).finally(() => {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", stop);
+      });
+    };
+    const [ledger, rows] = await Promise.all([assistant.kata.events(projects, signal), Promise.all(hosts.map(async host => {
+      const found = host.ready && await within(8000, () => listThreads(host)).catch(() => null);
+      if (!found) away.push(host.name ?? host.environmentId);
+      return (found || []).map(thread => ({ host, ref: liveRef(host.environmentId, thread.id), thread }));
+    }))]);
+    signal.throwIfAborted();
+    // The SDK gives an object for a time.
+    const instant = at => Date.parse(at?.toJSON?.() ?? at);
+    const past = caretaker?.past(holder, from, to) ?? { limits: [], visits: new Set(), reviews: new Set(), resumed: [] };
+    const all = rows.flat().flatMap(({ host, ref, thread }) => {
+      const source = sourceThread(readers, ref);
+      if (!source || lib.spaceOf(source) !== holder) return [];
+      return [{ host, active: instant(thread.createdAt) < to && instant(thread.updatedAt) >= from, threadId: thread.id, visit: past.visits.has(thread.id), reviews: past.reviews.has(thread.id), pullRequests: thread.pullRequests,
+        parentId: source === ref ? undefined : thread.delegatedFrom?.threadId ?? thread.lineage?.parentThreadId ?? source.threadId }];
+    });
+    // A quiet parent still tells whose task its subagent works on.
+    const byId = new Map(all.map(thread => [thread.threadId, thread]));
+    for (const thread of all.filter(thread => thread.active)) {
+      for (let parent = byId.get(thread.parentId); parent && !parent.active; parent = byId.get(parent.parentId)) parent.active = true;
+    }
+    const threads = all.filter(thread => thread.active);
+    // A busy computer can take long over a month of threads. What it did not manage is counted as unread, and is quicker the next time.
+    const end = Date.now() + 20_000;
+    await Promise.all(hosts.map(async host => {
+      const mine = threads.filter(thread => thread.host === host);
+      for (let i = 0; i < mine.length && Date.now() < end && !signal.aborted; i += 100) {
+        const batch = mine.slice(i, i + 100);
+        const usage = await within(end - Date.now(), async () => host.client.threads.getTurnUsage({ threadIds: batch.map(thread => thread.threadId),
+          since: new Date(from).toISOString(), until: new Date(to).toISOString() })).catch(() => null);
+        // An older computer cannot tell.
+        if (!usage) return;
+        for (const thread of batch) thread.usage = usage[thread.threadId] ?? { turns: [] };
+      }
+    }));
+    signal.throwIfAborted();
+    const report = spaceReport({ projects, events: ledger.events, threads, limits: past.limits, resumed: past.resumed, caretakerSince: past.since,
+      only: row.kataProject ? row.id : undefined, since: from, until: to, now });
+    return { space: row.name, ...report, ...((ledger.partial || away.length) &&
+      { incomplete: { ...(ledger.partial && { projects: true }), ...(away.length && { computersAway: away }) } }) };
+  }
+
+  async function editAgentSpace(caller, { space: query, name, description, archived, moveTo, caretaker: mode, caretakerThreads: threads }, signal) {
+  }
+
   // An agent is done with a change and wants it reviewed. The answer says what happens next, so its instructions need not know the setting.
   async function handOverPull(caller, { pull, head, task, title, threadId, parentThreadId }, signal) {
     if (!assistant.kata || !caretaker) fail(404, "This home has no tasks.");
@@ -906,7 +972,7 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
     }
     if ([
       "getGuidance", "editGuidance", "syncSnapshot", "agentEditGuidance", "tasksProxy", "spaceFilesResolve", "spaceFilesHomeOp",
-      "integrationsFind", "integrationsCall", "integrationsTransfer", "agentListSpaces", "agentSpaceStatus", "agentEditSpace", "agentMoveToSpace", "agentHandOverPull", "agentRecordReview", "agentReadModelPolicy", "agentEditModelPolicy", "placeThread", "addonState", "undoGuidance", "resolveGuidanceProposal",
+      "integrationsFind", "integrationsCall", "integrationsTransfer", "agentListSpaces", "agentSpaceStatus", "agentSpaceReport", "agentEditSpace", "agentMoveToSpace", "agentHandOverPull", "agentRecordReview", "agentReadModelPolicy", "agentEditModelPolicy", "placeThread", "addonState", "undoGuidance", "resolveGuidanceProposal",
       "importRepoSource", "removeRepoSource", "listGitSources", "attachGitSource", "updateGitSourceScope", "refreshGitSource", "detachGitSource",
     ].includes(method)) {
       if (!ownerRequest) fail(403, "Guidance access unavailable.");
@@ -955,13 +1021,14 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
         return modified(await (method === "agentHandOverPull" ? handOverPull : recordReview)(caller, p, signal));
       }
       // Tet asks from its own Space. A host's request names the calling conversation, resolved as for its files.
-      if (["agentListSpaces", "agentSpaceStatus", "agentEditSpace", "agentMoveToSpace"].includes(method)) {
+      if (["agentListSpaces", "agentSpaceStatus", "agentSpaceReport", "agentEditSpace", "agentMoveToSpace"].includes(method)) {
         if (p.environmentId !== undefined) {
           if (s !== "personal") fail(403, "Spaces bridge requires the Personal sync scope.");
           if (typeof p.threadId !== "string" || !p.threadId) fail(400, "Spaces need the calling conversation.");
         }
         const caller = p.environmentId === undefined ? space : agentSpace(p.environmentId, p.threadId, p.parentThreadId);
         if (method === "agentSpaceStatus") return agentSpaceStatus(caller, p, signal);
+        if (method === "agentSpaceReport") return agentSpaceReport(caller, p, signal);
         if (method === "agentMoveToSpace") return agentMove(caller, p, signal);
         return method === "agentListSpaces" ? listAgentSpaces(caller, p, signal) : modified(await editAgentSpace(caller, p, signal));
       }
