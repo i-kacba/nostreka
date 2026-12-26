@@ -26,7 +26,8 @@ async function openSpace(t, titles) {
   const space = { id: "work", name: "Work" };
   const clock = { now: Date.now() }, threads = new Map(), sent = [];
   const world = { away: false, lose: false };
-  const kata = createKata(tasks);
+  const kata = createKata(tasks), { board } = kata;
+  kata.board = async (...args) => world.unread ? { projects: [], tasks: [], partial: true } : board(...args);
   const open = () => createCaretaker(db, {
     kata: { ...kata, async board(...args) {
       const board = await kata.board(...args);
@@ -264,6 +265,47 @@ test("an answer goes to the person's thread that asked", { timeout: 30000 }, asy
   await pass(minute);
   await pass(minute);
   assert.deepEqual([sent.length, sent[3].nudge], [4, undefined]);
+});
+
+// Catches the caretaker taking up, resuming, checking or closing what the person does only together with an agent, and an answer
+// of theirs that starts an agent of its own.
+test("what is done only with the person stays with them", { timeout: 30000 }, async t => {
+  const { refs, sent, world, say, set, join, stop, answer, mode, pass, work } =
+    await openSpace(t, ["First", "Stopped", "Finished", "Next", "Asked", "Asked and closed", "Waiting to start", "Two talks"]);
+  const [first, stopped, finished, , asked, closed, unsent, two] = refs;
+  for (const ref of refs) await set(ref, { involve: "together" });
+  await set(first, { priority: 0 });
+  await say(stopped, { state: "working" });
+  await say(finished, { state: "check" });
+  await join(asked, "mine");
+  await join(closed, "gone", { settledAt: new Date().toISOString() });
+  // One of them asked and was closed, the other only left a note.
+  await join(two, "asker", { settledAt: new Date().toISOString() });
+  await join(two, "passer-by");
+  for (const ref of [asked, closed, two]) {
+    await say(ref, { state: "decide", next: "Wipe the disks?" });
+    await answer(ref, "Not yet.");
+  }
+  await mode("act");
+  for (let i = 0; i < 40; i++) await pass(hour);
+  assert.deepEqual(sent.map(row => [row.id, row.text]), [["mine", `> studio#${asked}: Asked\n\nNot yet.`]]);
+  // This one was about to start when the person took it over.
+  world.lose = true;
+  await set(unsent, { involve: "report", priority: 0 });
+  await pass(minute);
+  await set(unsent, { involve: "together" });
+  world.lose = false;
+  const { length } = sent;
+  // Nor does it start while the ledger can't be read.
+  world.unread = true;
+  await pass(minute);
+  world.unread = false;
+  for (let i = 0; i < 3; i++) await pass(minute);
+  assert.deepEqual([length, sent.length, work()], [2, 2, []]);
+  // Handed back, it goes on like any other task.
+  await set(first, { involve: "report" });
+  await pass(minute);
+  assert.ok(sent.at(-1).text.includes("#" + first));
 });
 
 // Catches questions to the person about work that only ran into the limits of its models.

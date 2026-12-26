@@ -169,6 +169,15 @@ person. Change them only when they ask for it.
 - `nostreka.involve` is `decide`: bring the important choices to the person
   as `decide` before you build on them. Without this key make them yourself
   and report the result.
+- `nostreka.involve` is `together`, on the ticket or on any ticket above it:
+  work on it only in a conversation the person leads, and only on the step
+  they asked for there. Don't take it up, continue it or close it on your
+  own, and don't set `nostreka.go`. The caretaker leaves it alone, so
+  nobody checks or releases it unless you two do. Set it when they say
+  they want to do something together or under their eyes. On a plan it
+  covers every subtask, also later ones. When you write a plan that
+  replaces machines, moves or deletes data or changes access, propose it
+  before anything can start.
 - `nostreka.deep`: compare real alternatives and test the assumptions before
   you settle on a solution.
 - `nostreka.watch`: the person follows this ticket closely.
