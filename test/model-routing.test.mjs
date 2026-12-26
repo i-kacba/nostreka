@@ -232,6 +232,20 @@ test("Auto picker resolves per-Space tier winners, exposes family alternatives a
   assert.equal(overridden.selection.model, "opus-5.5");
 });
 
+// Catches a thread losing its model because one provider check timed out while Seszat still offered the known models.
+test("A thread keeps its model while Seszat retains the provider's models after a failed check", () => {
+  const thread = { modelSelection: { instanceId: "local-codex", model: "astra-6.3" } };
+  const currentModel = provider => picker({ pools: [], config: {
+    settings: { defaultRuntimeMode: "auto", providerInstances: { "local-codex": { driver: "codex", enabled: true } } },
+    providers: [provider],
+  } }, { spaceId: "dev", live: thread }, false).view.currentModel;
+  const timedOut = { ...codexProvider, status: "warning" };
+  const retained = { ...timedOut, modelsRetained: true };
+  assert.equal(currentModel(retained).available, true);
+  assert.equal(currentModel(timedOut).available, false);
+  assert.deepEqual(routingCatalog({ providers: [retained] }).map(m => m.slug), ["astra-6.3"]);
+});
+
 // Catches Tet accepting unknown model slugs/options or failing to detect newly released models after a review.
 test("Tet model_routing inspects live catalogs, rejects invalid slugs, saves validated policy and detects new models", async t => {
   const db = new DatabaseSync(":memory:");

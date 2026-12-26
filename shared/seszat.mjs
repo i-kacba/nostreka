@@ -330,7 +330,9 @@ export function models(config, projectId = null, pools, runtimeMode = config && 
   const rows = [];
   for (const provider of config.providers) {
     const { instanceId } = provider;
-    if (provider.applicationOnly || !provider.enabled || !provider.installed || provider.status !== "ready" ||
+    // Seszat keeps offering the known models after a check that only failed for a moment.
+    if (provider.applicationOnly || !provider.enabled || !provider.installed ||
+        (provider.status !== "ready" && !provider.modelsRetained) ||
         provider.auth.status === "unauthenticated" || !isProviderAvailable(provider) ||
         (projectId === null && provider.supportsRepositoryFree === false) ||
         !resolveProjectProviderInstanceEnabled(config.settings, projectId, instanceId)) continue;
