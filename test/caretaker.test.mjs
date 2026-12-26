@@ -53,9 +53,11 @@ async function openSpace(t, titles) {
     },
     async adopt(s, { ref }) { world.adopted = ref.threadId; },
     // The computer closes a thread unless the person wrote in it, pinned it or something still runs there.
-    async settle(s, { ref, known, discard }) {
+    async settle(s, { ref, known, discard, expected }) {
       const { shell, wrote = [], pinned } = threads.get(ref.threadId);
       world.asked = (world.asked ?? 0) + 1;
+      world.beforeSettle?.(shell);
+      if (expected !== !!shell.settledAt) return { settled: !!shell.settledAt, discarded: false };
       if (shell.activeRunId) throw Object.assign(new Error("Busy"), { status: 503 });
       if (wrote.some(id => !known.includes(id))) return { settled: false, person: true };
       if (pinned) return { settled: false };
@@ -907,6 +909,19 @@ test("a thread keeps its files while anything about its task is unknown", { time
   await pass(2 * hour);
   await pass(minute);
   assert.deepEqual(world.discarded.toSorted(), [plain, moved, helped].toSorted());
+});
+
+test("a thread the person closes just before the caretaker does keeps its files", { timeout: 30000 }, async t => {
+  const { sent, refs, world, clock, set, stop, end, closed, mode, pass } = await openSpace(t, ["Done"]);
+  await set(refs[0], { priority: 0 });
+  await mode("care");
+  await end(refs[0]);
+  stop(sent[0].id, "completed");
+  world.beforeSettle = shell => { shell.settledAt ??= new Date(clock.now).toISOString(); };
+  for (let round = 0; round < 3; round++) await pass(minute);
+  assert.deepEqual([closed(sent[0].id), world.asked], [true, 1]);
+  await pass(2 * hour);
+  assert.deepEqual([world.asked, world.discarded], [1, undefined]);
 });
 
 test("a computer that does not answer holds the files back, not the closing", { timeout: 30000 }, async t => {

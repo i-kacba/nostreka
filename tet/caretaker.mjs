@@ -422,7 +422,7 @@ export function createCaretaker(db, { kata, spaces, projectsIn, readers, taskHos
       // A computer that is away, or a thread that still has something to do, is asked again later.
       asked.set(threadId, now() + hour);
       const known = [...new Set(jobs.flatMap(job => [job.messageId, ...job.sent ?? [], job.message?.id]).filter(Boolean))];
-      const { settled, person, discarded } = await settle(spaceId, { ref, known, discard }, signal).catch(() => ({}));
+      const { settled, person, discarded } = await settle(spaceId, { ref, known, discard, expected: closed }, signal).catch(() => ({}));
       if (person) {
         sql.run`UPDATE tet_care_threads SET theirs=1 WHERE threadId=${threadId}`;
         changed();

@@ -296,7 +296,8 @@ async function personWrote(client, threadId, { projection, historyCursor, hasMor
 // A thread the person wrote in, opened again, pinned or set aside is theirs to close, and one that something will wake stays open.
 // `discard` also gives up the files of the thread, even of one closed before. When anything about it is unknown, the files
 // wait as usual. `discarded` tells how that went, and is missing from a computer that cannot do it.
-export async function settleWork(host, threadId, { known, settled, discard }, signal) {
+// `expected` is whether the caller saw the thread closed. If that has changed, somebody else did it and nothing happens here.
+export async function settleWork(host, threadId, { known, settled, discard, expected }, signal) {
   const { client } = host;
   const generation = await verifyAccess(host, undefined, signal);
   if (generation == null) fail(503, "Reconnect to the work host.");
@@ -313,10 +314,11 @@ export async function settleWork(host, threadId, { known, settled, discard }, si
     if (thread.settledAt) await client.threads.unsettle(threadId);
     return { settled: false };
   }
+  const closed = !!(thread.deletedAt || thread.archivedAt || thread.settledAt);
+  if (expected !== undefined && expected !== closed) return { settled: closed, discarded: false };
   const able = discard === true &&
     (await interruptible(client.getConfig(), signal)).environment.capabilities.threadSettleDiscardFiles === true;
   const answer = (settled, discarded = false) => ({ settled, ...(able && { discarded }) });
-  const closed = !!(thread.deletedAt || thread.archivedAt || thread.settledAt);
   if (closed && (!able || thread.deletedAt || thread.archivedAt)) return answer(true);
   const wrote = await personWrote(client, threadId, snapshot, new Set(known), signal);
   if (wrote) return { settled: closed, person: true };

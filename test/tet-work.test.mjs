@@ -1722,6 +1722,15 @@ test("a work host closes only a thread nobody else has a part in", async t => {
   assert.deepEqual(sent, []);
   for (const more of [{}, { settledAt: "now" }]) assert.deepEqual(await discard(more), { settled: true, discarded: true });
   assert.deepEqual(sent.splice(0), Array(2).fill(["thread.settle", threadId, true, "discard", 7]));
+  // The person closed or opened the thread after the caretaker had looked, whether or not files are at stake.
+  for (const fields of [{ discard: true }, { discard: false }]) {
+    assert.deepEqual(await settle({ settledAt: "now" }, { fields: { ...fields, expected: false } }), { settled: true, discarded: false });
+    assert.deepEqual(await settle({}, { fields: { ...fields, expected: true } }), { settled: false, discarded: false });
+  }
+  assert.deepEqual(sent, []);
+  for (const expected of [false, true])
+    assert.deepEqual(await settle(expected ? { settledAt: "now" } : {}, { fields: { discard: true, expected } }), { settled: true, discarded: true });
+  assert.equal(sent.splice(0).length, 2);
   // Somebody else's pin keeps the files, and only them.
   const guest = { personalStates: { guest: { pinnedAt: "now" } } };
   assert.deepEqual(await discard(guest), { settled: true, discarded: false });
