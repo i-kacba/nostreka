@@ -1066,6 +1066,38 @@ test("Tet starts a helper on the model the person named", async t => {
   assert.deepEqual(starts.map(args => args.model), [model]);
 });
 
+// The host started the helper but its answer got lost. By the time Tet tries again another model is on offer, and the
+// person must still hear the name of the one that works.
+test("a repeated start names the model the helper runs on", async t => {
+  using db = new DatabaseSync(":memory:");
+  const signal = AbortSignal.timeout(5000), starts = [];
+  const worker = { source: "seszat", environmentId: "work", threadId: "server" };
+  const choice = name => ({ family: "openai", available: true, name, pin: { instanceId: "codex", model: name.toLowerCase() } });
+  let choices = [choice("Astra")];
+  const h = makeHarness(db, {
+    work: { list: () => [{ environmentId: "work", ready: true, result: true }], async call(environmentId, action) {
+      if (action === "modelChoices") return choices;
+      if (action === "jobs") return [{ ref: worker, messageId: "brief" }];
+      return { status: "working", runId: "run" };
+    } },
+    call(method, space, args) {
+      starts.push(args.model.name);
+      h.lib.assign(worker, space);
+      throw Object.assign(Error("Lost answer."), { status: 503 });
+    },
+  });
+  const agent = h.makeAgent();
+  t.after(() => agent.close());
+  const { messageId, ref } = await h.conversation.submit("personal", "tet", { commandId: randomUUID(), text: "Na Codexie" }, signal, agent);
+  const use = (name, args) => h.invoke({ threadId: ref.threadId, runId: messageId, userMessageId: messageId, name, arguments: args, signal });
+  await use("seszat_turn_context", { sessionState: "fresh" });
+  const start = () => use("start_matter", { environmentId: "work", title: "Raport", brief: "Przygotuj raport", family: "openai" });
+  await assert.rejects(start());
+  choices = [choice("Borealis")];
+  assert.equal((await start()).model, "Astra");
+  assert.deepEqual(starts, ["Astra"]);
+});
+
 // "Tak" to Tet's question must reach the check together with that question, and a refusal must say why.
 test("a short yes to a rule is checked against the question before it", async t => {
   using db = new DatabaseSync(":memory:");
