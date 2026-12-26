@@ -190,10 +190,14 @@ test("an agent hands its pull request over and another one records the verdict",
 
   const handed = parsed(await author("hand_over_pull_request", change));
   assert.equal(handed.review, true);
+  // The answer got lost, so the agent asks again.
+  assert.equal(parsed(await author("hand_over_pull_request", change)).task, handed.task);
+  assert.equal((await tasks.request("GET", "/api/v1/issues")).data.issues.length, 1);
   assert.match(handed.task, /^app#/);
   const task = async () => (await tasks.request("GET", "/api/v1/issues")).data.issues[0];
   assert.equal((await task()).metadata["nostreka.now"].state, "review");
   assert.equal((await author("record_review", { pull, head, verdict: "ok" })).isError, true);
+  assert.equal((await reviewer("record_review", { pull, head: "c".repeat(40), verdict: "ok" })).isError, true);
   assert.equal((await reviewer("record_review", { pull, head, verdict: "faults" })).isError, true);
   assert.equal((await reviewer("record_review", { pull: "https://github.com/studio/app/pull/8", head, verdict: "ok" })).isError, true);
 

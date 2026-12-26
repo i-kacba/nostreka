@@ -30,14 +30,51 @@ export function pullsOf(metadata) {
   const reviews = record(metadata?.["nostreka.reviews"]);
   return Object.entries(record(metadata?.["nostreka.pulls"])).flatMap(([url, entry]) => {
     if (!link.test(url) || !commit.test(entry?.head)) return [];
-    const { head, thread, merges } = entry, at = instant(entry.at);
+    const { head, thread, by, merges } = entry, at = instant(entry.at);
     const said = record(reviews[url]);
     const found = commit.test(said.head) && verdicts.has(said.verdict) &&
       { head: said.head, verdict: said.verdict, text: words(said.text), at: instant(said.at) };
-    // A reviewer who met a newer commit has read that one.
-    const current = found && (found.head === head || (found.verdict !== "started" && Date.parse(found.at) >= Date.parse(at)));
-    return [{ url, head, at, thread: typeof thread === "string" ? thread : undefined, merges: words(merges),
-      ...(found && { [current ? "review" : "before"]: found }) }];
+    const id = value => typeof value === "string" && value ? value : undefined;
+    return [{ url, head, at, thread: id(thread), by: id(by), merges: words(merges), note: words(entry.note),
+      ...(found && { [found.head === head ? "review" : "before"]: found }) }];
   });
 }
+const polish = (...texts) => texts.some(text => /[ąćęłńśźż]/i.test(text ?? ""));
+
+// Hands a version over. The same one again changes nothing, so a repeat after a lost answer starts no second review.
+export const handing = (url, entry) => ({ issue, metadata, pulls }) => {
+  if (issue.status !== "open") fail(409, "This task is closed. Name an open one, or give a title for a new one.");
+  if (pulls.some(pull => pull.url === url && pull.head === entry.head)) return;
+  return { "nostreka.pulls": { ...record(metadata["nostreka.pulls"]), [url]: entry }, "nostreka.now": handedNow(url, entry, issue.title, metadata["nostreka.now"]?.text) };
+};
+export const handedNow = (url, { at }, ...texts) => ({ state: "review", at, ...(polish(...texts) ?
+  { text: "Zmiana jest gotowa. Świeży agent przegląda PR.", next: `Po dobrym wyniku PR będzie gotowy do scalenia: ${url}` } :
+  { text: "The change is ready. A fresh agent reviews the pull request.", next: `After a good review it is ready to merge: ${url}` }) });
+
+// Records a verdict for the version that was handed over, and what it means for the task. A reviewer's word stands: what the
+// home notes on its own, or a late start, never replaces it. A tool that merges keeps the state of the task itself.
+export const judging = (url, review) => ({ issue, metadata, pulls }) => {
+  const pull = pulls.find(pull => pull.url === url);
+  if (!pull) return;
+  const said = ["ok", "faults"].includes(review.verdict);
+  if (pull.head !== review.head) {
+    if (!said) return;
+    fail(409, `The pull request was handed over again at commit ${pull.head}. Read what has changed since and record your verdict for that one.`);
+  }
+  if (!said && pull.review && !(pull.review.verdict === "started" && review.verdict !== "started")) return;
+  const kept = Object.entries(record(metadata["nostreka.reviews"])).filter(([key]) => pulls.some(pull => pull.url === key));
+  const patch = { "nostreka.reviews": { ...Object.fromEntries(kept), [url]: review } };
+  if (pull.merges || review.verdict === "started") return patch;
+  const pl = polish(issue.title, metadata["nostreka.now"]?.text), { at } = review, links = pulls.map(pull => pull.url).join("\n");
+  if (review.verdict === "faults") return { ...patch, "nostreka.now": { state: "working", at,
+    text: pl ? "Przegląd znalazł błędy. Autor je poprawia." : "The review found faults. The author repairs them." } };
+  if (!said) return { ...patch, "nostreka.now": { state: "decide", at,
+    text: pl ? `Nikt nie przejrzał tego PR-a: ${review.verdict === "skipped" ? "przeglądy są tu wyłączone" : "trzy próby się nie udały"}.` :
+      `Nobody has reviewed this pull request: ${review.verdict === "skipped" ? "reviews are off here" : "three tries came to nothing"}.`,
+    next: pl ? `Scalić bez przeglądu czy zlecić przegląd osobno? Polecam zlecić.\n${url}` : `Merge it without a review, or have it reviewed separately? I recommend the review.\n${url}` } };
+  if (pulls.some(pull => pull.url !== url && pull.review?.verdict !== "ok")) return patch;
+  return { ...patch, "nostreka.now": { state: "accept", at, text: pl ? "Przejrzane i gotowe do scalenia." : "Reviewed and ready to merge.",
+    next: pl ? `Scal, a potem odbierz zadanie:\n${links}` : `Merge, then accept the task:\n${links}` } };
+};
+
 export const settled = pull => !!pull.review && pull.review.verdict !== "started";

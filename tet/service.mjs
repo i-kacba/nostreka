@@ -8,7 +8,7 @@ import { chunkSize } from "../client/space-download.mjs";
 import { addonState } from "./addon-state.mjs";
 import { available, createCatalog } from "./catalog.mjs";
 import { awaitsPerson } from "./task-board.mjs";
-import { headOf, pullLink } from "./pull-reviews.mjs";
+import { handedNow, handing, headOf, judging, pullLink } from "./pull-reviews.mjs";
 import { spaceStatus } from "./space-status.mjs";
 import { createCaretaker } from "./caretaker.mjs";
 import { createBackup } from "./backup.mjs";
@@ -634,14 +634,19 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
         reviewsPullRequests: setting.reviews, work: setting.work.map(({ reason, tasks }) => ({ reason, tasks: tasks.map(task => task.title) })) } }) };
   }
 
-  const writesPolish = (...texts) => texts.some(text => /[ąćęłńśźż]/i.test(text ?? ""));
   // An agent is done with a change and wants it reviewed. The answer says what happens next, so its instructions need not know the setting.
   async function handOverPull(caller, { pull, head, task, title, threadId, parentThreadId }, signal) {
     if (!assistant.kata || !caretaker) fail(404, "This home has no tasks.");
-    const { url, repository } = pullLink(pull), newest = headOf(head);
+    const { url, repository } = pullLink(pull), at = new Date((config.now ?? Date.now)()).toISOString();
     if (typeof threadId !== "string" || !threadId) fail(400, "Hand it over from the conversation that made the change.");
+    // A subagent hands over for its thread, which hears of faults. Neither of the two reviews it.
+    const entry = { head: headOf(head), thread: parentThreadId || threadId, by: threadId, at };
+    const visible = id => lib.spaces().find(row => row.id === id && agentSees(caller)(row));
     let project, ref;
-    if (task !== undefined) {
+    // The same pull request stays with its task, also when an earlier answer got lost.
+    const known = (await assistant.kata.handed(signal)).find(row => row.stage !== "done" && row.pulls.some(item => item.url === url) && visible(row.project));
+    if (known) [project, ref] = [visible(known.project), known.ref];
+    else if (task !== undefined) {
       const [, name, short] = typeof task === "string" && /^([^#\s]+)#([0-9a-z]{4,26})$/i.exec(task.trim()) || [];
       if (!name) fail(400, "Name the task as project#ref.");
       project = findAgentSpace(caller, name, row => row.kataProject);
@@ -653,16 +658,14 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
         id = await assistant.kata.createProject(repository, signal);
         await discoverProjects();
       }
-      project = lib.spaces().find(row => row.id === id);
-      if (!project || !agentSees(caller)(project)) fail(404, "The project of this repository is unavailable here. Name a task as project#ref.");
+      project = visible(id);
+      if (!project) fail(404, "The project of this repository is unavailable here. Name a task as project#ref.");
     }
-    if (!caretaker.read({ id: project.parentId ?? "personal" }).reviews) return { review: false, next: "Nobody reviews pull requests here by itself. Where the change deserves it, " +
-      "have a fresh subagent review it. Then go on with this project's own way of delivery." };
-    const at = new Date((config.now ?? Date.now)()).toISOString();
-    ref ??= await assistant.kata.create(project, { title: title.trim().slice(0, 200), body: url }, signal);
-    await assistant.kata.handOver(project, ref, url, { head: newest, thread: parentThreadId || threadId, at }, { state: "review", at,
-      ...(writesPolish(title, project.description, project.name) ? { text: "Zmiana jest gotowa. Świeży agent przegląda PR.", next: `Po dobrym wyniku PR będzie gotowy do scalenia: ${url}` } :
-        { text: "The change is ready. A fresh agent reviews the pull request.", next: `After a good review it is ready to merge: ${url}` }) }, signal);
+    if (!caretaker.read({ id: project.parentId ?? "personal" }).reviews) return { review: false, next: "Nobody reviews pull requests here by itself. Where the change deserves it " +
+      "or the project asks for it, have a fresh subagent review it first. Then go on with this project's own way of delivery." };
+    if (ref) await assistant.kata.changePulls(project, ref, handing(url, entry), signal);
+    else ref = await assistant.kata.create(project, { title: title.trim().slice(0, 200), body: url, once: "pull:" + url,
+      metadata: { "seszat.threads": [entry.thread], "nostreka.pulls": { [url]: entry }, "nostreka.now": handedNow(url, entry, title) } }, signal);
     void caretaker.check();
     return { review: true, task: `${project.kataProject}#${ref}`, next: "A fresh agent reviews it. You get a message only if it finds a real fault. " +
       "End your turn now. Don't wait for the review or for CI, and don't merge." };
@@ -673,20 +676,12 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
     const { url } = pullLink(pull), read = headOf(head);
     if (!["ok", "faults"].includes(verdict)) fail(400, "The verdict is ok or faults.");
     if (verdict === "faults" && !(typeof text === "string" && text.trim())) fail(400, "Tell the author what to repair.");
-    const rows = (await assistant.kata.handed(signal)).filter(row => row.pulls.some(item => item.url === url));
-    const task = rows.find(row => { const project = lib.spaces().find(space => space.id === row.project); return project && agentSees(caller)(project); });
-    if (!task) fail(404, "Nobody handed this pull request over, or it is already merged.");
-    if (task.pulls.some(item => item.url === url && item.thread === threadId)) fail(403, "The author can't review their own change.");
-    const project = lib.spaces().find(space => space.id === task.project), at = new Date((config.now ?? Date.now)()).toISOString();
-    const mine = task.pulls.find(item => item.url === url);
-    const good = verdict === "ok" && task.pulls.every(item => item.url === url || item.review?.verdict === "ok");
-    // A tool that merges keeps the task current itself. Without one the person merges.
-    const polish = writesPolish(task.title, task.text), links = task.pulls.map(item => item.url).join("\n");
-    const now = mine.merges || (verdict === "ok" && !good) ? undefined : good ?
-      { state: "accept", at, text: polish ? "Przejrzane i gotowe do scalenia." : "Reviewed and ready to merge.",
-        next: polish ? `Scal, a potem odbierz zadanie:\n${links}` : `Merge, then accept the task:\n${links}` } :
-      { state: "working", at, text: polish ? "Przegląd znalazł błędy. Autor je poprawia." : "The review found faults. The author repairs them." };
-    await assistant.kata.recordReview(project, task.ref, url, { head: read, verdict, ...(text && { text: String(text).slice(0, 8000) }), at }, now, signal);
+    const tasks = (await assistant.kata.handed(signal)).filter(row => row.pulls.some(item => item.url === url))
+      .map(row => ({ row, project: lib.spaces().find(space => space.id === row.project && agentSees(caller)(space)) })).filter(({ project }) => project);
+    if (!tasks.length) fail(404, "Nobody handed this pull request over, or it is already merged.");
+    if (tasks.some(({ row }) => row.pulls.some(item => item.url === url && [item.thread, item.by].includes(threadId)))) fail(403, "The author can't review their own change.");
+    const review = { head: read, verdict, ...(text && { text: String(text).slice(0, 8000) }), at: new Date((config.now ?? Date.now)()).toISOString() };
+    for (const { row, project } of tasks) await assistant.kata.changePulls(project, row.ref, judging(url, review), signal);
     void caretaker.check();
     return { recorded: verdict, next: "End your turn." };
   }

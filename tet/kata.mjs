@@ -70,8 +70,6 @@ async function recent(tasks, project, show, signal) {
 
 export function createKata(tasks) {
   let linked = new Map();
-  // Reviews of one task are written one after another, because each write replaces the whole key.
-  let writing = Promise.resolve();
 
   async function activeProjects(signal, query = "") {
     const { data } = await tasks.request("GET", "/api/v1/projects" + query, { signal });
@@ -401,30 +399,24 @@ export function createKata(tasks) {
         return owner ? [{ ...boardRow(issue, spaceId(owner.uid)), pulls }] : [];
       });
     },
-    async handOver(space, ref, url, entry, now, signal) {
+    // Writes what `change` makes of the pull requests and the state of a task. Somebody else may write at the same moment, so
+    // it builds on the revision it has read and starts again when there is a newer one. Nothing is written without a patch.
+    async changePulls(space, ref, change, signal) {
       const project = await resolveProject(space, signal);
-      const issue = await showIssue(project, ref, signal);
-      if (!issue) fail(404, "Task unavailable.");
-      if (issue.status !== "open") fail(409, "This task is closed. Name an open one, or give a title for a new one.");
-      await tasks.request("POST", `/api/v1/projects/${project.id}/issues/${ref}/metadata`, { signal, body: { actor: "agent",
-        patch: { "nostreka.pulls": { ...issue.metadata?.["nostreka.pulls"], [url]: entry }, "nostreka.now": now } } });
-    },
-    recordReview(space, ref, url, review, now, signal) {
-      const write = async () => {
-        const project = await resolveProject(space, signal);
+      const path = `/api/v1/projects/${project.id}/issues/${ref}`;
+      for (let tries = 0; ; tries++) {
         const issue = await showIssue(project, ref, signal);
         if (!issue) fail(404, "Task unavailable.");
-        const pulls = issue.metadata?.["nostreka.pulls"] ?? {};
-        // What is merged needs its review no longer.
-        const kept = Object.entries(issue.metadata?.["nostreka.reviews"] ?? {}).filter(([key]) => key in pulls);
-        await tasks.request("POST", `/api/v1/projects/${project.id}/issues/${ref}/metadata`, { signal, body: { actor: "reviewer",
-          patch: { "nostreka.reviews": { ...Object.fromEntries(kept), [url]: review }, ...(now && { "nostreka.now": now }) } } });
-      };
-      return writing = writing.catch(() => {}).then(write);
+        const patch = change({ issue, metadata: issue.metadata ?? {}, pulls: pullsOf(issue.metadata) });
+        if (!patch) return;
+        const { status } = await tasks.request("POST", path + "/metadata", { signal, ifMatch: `"rev-${issue.revision}"`, body: { actor: "nostreka", patch } });
+        if (status !== 412) return;
+        if (tries === 9) fail(409, "The task keeps changing. Try again.");
+      }
     },
-    async create(space, { title, body, metadata }, signal) {
+    async create(space, { title, body, metadata, once }, signal) {
       const project = await resolveProject(space, signal);
-      const { data } = await tasks.request("POST", `/api/v1/projects/${project.id}/issues`, { signal, body: { title, body, actor: "agent", metadata, force_new: true } });
+      const { data } = await tasks.request("POST", `/api/v1/projects/${project.id}/issues`, { signal, once, body: { title, body, actor: "agent", metadata, force_new: true } });
       if (!validRef(data?.issue?.short_id)) fail(502, "Invalid Tasks issue.");
       return data.issue.short_id;
     },
