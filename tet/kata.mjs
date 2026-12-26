@@ -169,14 +169,37 @@ export function createKata(tasks) {
     };
   }
 
+  // Everything under a plan that the person works on only together with an agent belongs to it, also what is added later.
+  async function underPlans(rows, project, signal) {
+    const { data } = await tasks.request("GET", "/api/v1/issues?status=open&meta=nostreka.involve", { signal });
+    if (!Array.isArray(data?.issues)) fail(502, "Invalid Tasks list.");
+    // A plan of another project keeps its title to itself, because not everybody here may see that project.
+    const plans = new Map(data.issues.filter(issue => taskState(issue).together).map(issue => [issue.uid, issue.project_id === project.id ? issue.title : ""]));
+    if (!plans.size) return rows;
+    const above = new Map(rows.map(row => [row.uid, row.parent]));
+    const parentOf = async uid => {
+      const { data } = await tasks.request("GET", `/api/v1/issues/${encodeURIComponent(uid)}`, { signal });
+      return data?.links?.find(link => link.type === "parent" && link.from?.uid === uid)?.to?.uid;
+    };
+    for (const row of rows) {
+      const seen = new Set();
+      for (let uid = row.parent; uid && row.together === undefined && !seen.has(uid); uid = above.get(uid)) {
+        seen.add(uid);
+        if (plans.has(uid)) row.together = plans.get(uid);
+        else if (!above.has(uid)) above.set(uid, await parentOf(uid));
+      }
+    }
+    return rows;
+  }
+
   // Every open task of a project and what was closed lately.
   async function board(space, project, signal) {
     const path = `/api/v1/projects/${project.id}/issues?status=`;
     const [open, closed] = await Promise.all([tasks.request("GET", path + "open", { signal }),
       tasks.request("GET", `${path}closed&limit=${CLOSED_LIMIT}`, { signal })]);
     if (!Array.isArray(open.data?.issues) || !Array.isArray(closed.data?.issues)) fail(502, "Invalid Tasks list.");
-    return [...open.data.issues, ...closed.data.issues.filter(issue => Date.parse(issue.closed_at) > Date.now() - week)]
-      .map(issue => boardRow(issue, space.id));
+    return underPlans([...open.data.issues, ...closed.data.issues.filter(issue => Date.parse(issue.closed_at) > Date.now() - week)]
+      .map(issue => boardRow(issue, space.id)), project, signal);
   }
 
   // Runs `read` for each project. One that cannot be read is left out and makes the answer partial.
@@ -368,7 +391,8 @@ export function createKata(tasks) {
         const result = await show(issue);
         const pending = proposal(result);
         if (!result) fail(404, "Task unavailable.");
-        return { ...boardRow(result, space.id), ...task(result), body: result.body, proposal: pending,
+        const [row] = await underPlans([boardRow(result, space.id)], project, signal);
+        return { ...row, ...task(result), body: result.body, proposal: pending,
           comments: result.comments.map(({ author, body, created_at }) => ({ author, body, createdAt: created_at })) };
       }
       return { open: project.stats?.open, ...await lists(space, project, signal) };

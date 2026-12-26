@@ -7,6 +7,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { createHome } from "../build/seszat/tet/service.mjs";
 import { spaceStatus } from "../build/seszat/tet/space-status.mjs";
+import { createKata } from "../build/seszat/tet/kata.mjs";
 import { createTasksClient, proxyTasksRpc, startTasksDaemon } from "../build/seszat/tet/tasks.mjs";
 import { homeGrant } from "../build/seszat/shared/remote.mjs";
 import { changesFor, common, visibleTasks } from "../client/view/task-list.js";
@@ -83,6 +84,34 @@ test("settings change together, name what failed and can be taken back", { timeo
   assert.deepEqual((await ask("taskBoard")).tasks.map(plain).sort(byRef), before.map(plain).sort(byRef));
   await assert.rejects(ask("changeTasks", { changes: [{ project: "personal", ref: refs[0], set: { watch: true } }] }), { status: 404 });
   await assert.rejects(ask("changeTasks", { changes: [{ project: id, ref: refs[0], set: { title: "Mine" } }] }), { status: 400 });
+});
+
+// Catches a plan the person leads whose subtasks look free to take: deeper down, added later, or below a part that is long closed.
+test("a plan worked on only with the person covers everything under it", { timeout: 30000 }, async t => {
+  const { id, issues, refs: [plan, other], ledger, ask, tasks } = await openHome(t, ["Move the servers", "Unrelated"]);
+  const under = async (parent, title) => (await ledger("POST", issues, { title, links: [{ type: "parent", to_ref: parent }] })).data.issue.short_id;
+  const part = await under(plan, "Install"), step = await under(part, "Format the disks");
+  const together = async () => Object.fromEntries((await ask("taskBoard")).tasks.map(task => [task.ref, task.together]));
+  const [row] = (await ask("taskBoard")).tasks.filter(task => task.ref === plan);
+  const { changes, undo } = changesFor([row], { involve: "together" });
+  assert.equal((await ask("changeTasks", { changes })).tasks[0].together, true);
+  const late = await under(part, "Added later");
+  const title = "Move the servers";
+  assert.deepEqual(await together(), { [plan]: true, [other]: undefined, [part]: title, [step]: title, [late]: title });
+  assert.equal((await ask("projectTasks", { issue: step }, id)).together, title);
+  // It is changed on the plan, not on a subtask.
+  const steps = (await ask("taskBoard")).tasks.filter(task => task.ref === step);
+  assert.deepEqual([common(steps, "involve"), changesFor(steps, { involve: "accept" }).changes], ["together", []]);
+  const now = Date.now(), board = await ask("taskBoard");
+  const { notStarted } = spaceStatus({ projects: [{ id, kataProject: "studio" }], board, threads: [], now });
+  assert.equal(notStarted, 5);
+  // A task elsewhere belongs to it too, but not everybody who sees that project may see this one.
+  const { project } = (await tasks.request("POST", "/api/v1/projects", { body: { name: "garden", actor: "agent" } })).data;
+  const far = (await ledger("POST", `/api/v1/projects/${project.id}/issues`, { title: "Elsewhere", links: [{ type: "parent", to_ref: "studio#" + step }] })).data.issue;
+  const garden = { id: "kata-" + project.uid.toLowerCase(), kataProject: "garden" };
+  assert.deepEqual((await createKata(tasks).board([garden], t.signal)).tasks.map(task => [task.ref, task.together]), [[far.short_id, ""]]);
+  await ask("changeTasks", { changes: undo });
+  assert.deepEqual(Object.values(await together()).filter(value => value !== undefined), []);
 });
 
 // Catches an agent closing what the person wanted to accept, a stale screen accepting it, a repeat, and words of the person that no agent will find.

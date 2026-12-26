@@ -266,6 +266,40 @@ test("an answer goes to the person's thread that asked", { timeout: 30000 }, asy
   assert.deepEqual([sent.length, sent[3].nudge], [4, undefined]);
 });
 
+// Catches the caretaker taking up, resuming, checking or closing what the person does only together with an agent, and an answer
+// of theirs that starts an agent of its own.
+test("what is done only with the person stays with them", { timeout: 30000 }, async t => {
+  const { refs, sent, world, say, set, join, stop, answer, mode, pass, work } =
+    await openSpace(t, ["First", "Stopped", "Finished", "Next", "Asked", "Asked and closed", "Waiting to start"]);
+  const [first, stopped, finished, , asked, closed, unsent] = refs;
+  for (const ref of refs) await set(ref, { involve: "together" });
+  await set(first, { priority: 0 });
+  await say(stopped, { state: "working" });
+  await say(finished, { state: "check" });
+  await join(asked, "mine");
+  await join(closed, "gone", { settledAt: new Date().toISOString() });
+  for (const ref of [asked, closed]) {
+    await say(ref, { state: "decide", next: "Wipe the disks?" });
+    await answer(ref, "Not yet.");
+  }
+  await mode("act");
+  for (let i = 0; i < 40; i++) await pass(hour);
+  assert.deepEqual(sent.map(row => [row.id, row.text]), [["mine", `> studio#${asked}: Asked\n\nNot yet.`]]);
+  // This one was about to start when the person took it over.
+  world.lose = true;
+  await set(unsent, { involve: "report", priority: 0 });
+  await pass(minute);
+  await set(unsent, { involve: "together" });
+  world.lose = false;
+  const { length } = sent;
+  for (let i = 0; i < 3; i++) await pass(minute);
+  assert.deepEqual([length, sent.length, work()], [2, 2, []]);
+  // Handed back, it goes on like any other task.
+  await set(first, { involve: "report" });
+  await pass(minute);
+  assert.ok(sent.at(-1).text.includes("#" + first));
+});
+
 // Catches questions to the person about work that only ran into the limits of its models.
 test("failed turns are tried again for hours before the person hears of them", { timeout: 30000 }, async t => {
   const { refs, sent, set, stop, mode, pass, stage } = await openSpace(t, ["First"]);

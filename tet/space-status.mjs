@@ -22,6 +22,7 @@ export function spaceStatus({ projects, board, threads, caretaker, away = [], no
   const short = (task, text) => lists.waitsForPerson.includes(task.stage) || !(text?.length > 300) ? text : text.slice(0, 300) + "…";
   const entry = task => ({ task: `${names.get(task.project)}#${task.ref}`, title: task.title, link: "nostreka://task/" + task.uid, stage: task.stage,
     text: short(task, task.text), next: short(task, task.next), since: since(task), ...(task.wakeAt && { wakeAt: task.wakeAt }), ...(task.priority === 0 && { first: true }),
+    ...(task.together !== undefined && { onlyWithPerson: true }),
     ...(quiet.some(thread => task.threadIds?.includes(thread.threadId)) && { noVisibleProgress: true }),
     ...(lists.working.includes(task.stage) && { threadAtWork: !!task.threadIds?.some(id => running.has(id)) }) });
   const closed = board.tasks.filter(task => task.stage === "done" && Date.parse(task.closedAt) > now - day);

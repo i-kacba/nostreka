@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 // All tasks of a Space or a project: what is going on, what waits for the person and how much they want to take part.
-import { changesFor, common, countTab, involvement, settings, stageOf, taskKey, visibleTasks } from "./task-list.js";
+import { changesFor, common, countTab, involvement, planOf, settings, stageOf, taskKey, visibleTasks } from "./task-list.js";
 import { button, dialog, el, icon, locale, notice, report, request, t, tool } from "./ui.js";
 
 const stages = {
@@ -16,6 +16,8 @@ const involvements = {
   report: [t("When it’s done", "Po zakończeniu"), t("You get a summary once everything works.", "Gdy wszystko zadziała, dostaniesz podsumowanie.")],
   accept: [t("To accept the result", "Przy odbiorze"), t("The task closes only after you accept it.", "Zadanie zamkniemy dopiero po Twojej akceptacji.")],
   decide: [t("For important decisions", "Przy ważnych decyzjach"), t("Agents bring options and wait for your choice.", "Agenci przedstawią opcje i poczekają na Twój wybór.")],
+  together: [t("Only with me", "Tylko ze mną"), t("Agents work on it only in a conversation with you. The caretaker leaves it and its subtasks alone.",
+    "Agenci pracują nad tym tylko w rozmowie z Tobą. Opiekun nie rusza ani tego, ani podzadań.")],
 };
 const priorities = [["0", t("First in line", "Pierwszeństwo")], ["1", "P1"], ["2", "P2"], ["3", "P3"], ["4", "P4"], ["none", t("No priority", "Bez priorytetu")]];
 const deepLabel = t("Deeper analysis", "Pogłębiona analiza");
@@ -77,10 +79,10 @@ async function changeTasks({ changes, undo }, use) {
 }
 
 // How the person wants to work on these tasks. An undefined value means that the tasks differ.
-function settingsForm(values, change) {
+function settingsForm(values, change, plan) {
   const group = "involve-" + Math.random().toString(36).slice(2);
   const choices = Object.entries(involvements).map(([key, [label, hint]]) => {
-    const input = Object.assign(el("input"), { type: "radio", name: group, checked: values.involve === key });
+    const input = Object.assign(el("input"), { type: "radio", name: group, checked: values.involve === key, disabled: plan !== undefined });
     input.onchange = () => change("involve", key);
     return el("label", "option", input, el("span", "grow", el("strong", "", label), el("small", "", hint)));
   });
@@ -92,7 +94,9 @@ function settingsForm(values, change) {
   const mixed = values.priority === undefined;
   const priority = picker(t("Priority", "Priorytet"), [...(mixed ? [["", t("Different", "Różne")]] : []), ...priorities],
     mixed ? "" : String(values.priority ?? "none"), value => { if (value) change("priority", value === "none" ? null : Number(value)); });
-  return el("div", "task-settings", el("fieldset", "", el("legend", "", t("When do you want to step in?", "Kiedy chcesz się włączyć?")), ...choices),
+  return el("div", "task-settings", el("fieldset", "", el("legend", "", t("When do you want to step in?", "Kiedy chcesz się włączyć?")),
+    plan !== undefined && el("small", "", plan ? t(`Set for the whole plan “${plan}”. You can change it there.`, `Ustawione dla całego planu „${plan}”. Tam możesz to zmienić.`) :
+      t("Set for a whole plan in another project. You can change it there.", "Ustawione dla całego planu w innym projekcie. Tam możesz to zmienić.")), ...choices),
     el("div", "task-options",
       el("label", "option", el("span", "grow", el("strong", "", t("Priority", "Priorytet")),
         el("small", "", t("Agents take the first in line before anything else.", "Agenci biorą zadania z pierwszeństwem przed resztą."))), priority),
@@ -107,7 +111,7 @@ export function taskWork(task, { changed, start, caretaker, close, reread }) {
   const node = el("div", "stack task-work");
   const adopt = next => {
     Object.assign(task, { text: undefined, next: undefined, at: undefined, asked: undefined, children: undefined, priority: undefined, watch: undefined, deep: undefined,
-      paused: undefined, involve: undefined }, next);
+      paused: undefined, involve: undefined, together: undefined }, next);
     draw();
     changed();
   };
@@ -159,9 +163,10 @@ export function taskWork(task, { changed, start, caretaker, close, reread }) {
   function asks() {
     if (task.stage === "decide") return reply(t("Save decision", "Zapisz decyzję"), t("What do you decide?", "Jak ma być?"),
       t("It stays on the task for agents.", "Zostanie przy zadaniu dla agentów."));
-    if (task.stage === "answered" && caretaker) return el("small", "", t("The caretaker takes this up in a moment.", "Opiekun zaraz się tym zajmie."));
+    if (task.stage === "answered" && caretaker && task.together === undefined) return el("small", "", t("The caretaker takes this up in a moment.", "Opiekun zaraz się tym zajmie."));
     // Nothing wakes the agent that worked on this, so the next step is right here.
-    if (task.stage === "answered" && start) return el("div", "row end", el("small", "grow", t("An agent takes this up when you hand it over.", "Agent zajmie się tym, gdy mu to przekażesz.")),
+    if (task.stage === "answered" && start) return el("div", "row end", el("small", "grow", caretaker ? t("The conversation that asked gets this if it is still open.", "Trafi do rozmowy, która o to pytała, jeśli jest jeszcze otwarta.") :
+      t("An agent takes this up when you hand it over.", "Agent zajmie się tym, gdy mu to przekażesz.")),
       button(t("Hand to an agent", "Przekaż agentowi"), () => start(task), "primary", "threads"));
     if (task.stage !== "accept") return;
     const sendBack = () => reply(t("Send back", "Oddaj do poprawy"), t("What still needs to change?", "Co trzeba jeszcze poprawić?"), "");
@@ -185,7 +190,7 @@ export function taskWork(task, { changed, start, caretaker, close, reread }) {
       task.stage === "accept" ? t("What to try", "Co wypróbować") : t("Next step", "Następny krok")), el("p", "passage", task.next));
     const form = el("details", "", el("summary", "", t("How we work on it", "Jak pracujemy"), el("small", "", [involvements[involvement(task)][0],
       task.deep && deepLabel, task.priority !== undefined && priorities[task.priority]?.[1]].filter(Boolean).join(" · "))),
-      settingsForm(valuesOf([task]), set));
+      settingsForm(valuesOf([task]), set, planOf(task)));
     form.open = !!node.querySelector("details")?.open;
     const kept = document.activeElement?.closest?.(".task-work") === node && [...node.querySelectorAll("input,select,button")].indexOf(document.activeElement);
     const alert = refused && el("p", "warning", refused);
@@ -286,7 +291,8 @@ export function taskBoard({ keyed, openTask, place }) {
     const meta = el("span", "task-meta", name && el("span", "", name), time(task.closedAt ?? task.updatedAt),
       task.children && el("span", "", t(`${task.children.total - task.children.open} of ${task.children.total} subtasks`, `podzadania ${task.children.total - task.children.open}/${task.children.total}`)),
       task.priority !== undefined && el("span", first ? "task-first" : "", first ? priorities[0][1] : "P" + task.priority),
-      task.stage !== "done" && task.involve && el("span", "accent", task.involve === "accept" ? t("You accept", "Odbiór") : t("You decide", "Decyduję")),
+      task.stage !== "done" && involvement(task) !== "report" && el("span", "accent", { accept: t("You accept", "Odbiór"), decide: t("You decide", "Decyduję"),
+        together: t("Only with you", "Tylko ze mną") }[involvement(task)]),
       task.deep && el("span", "accent", deepLabel));
     const say = view.stage === "accept" || view.stage === "decide" ? task.next : undefined;
     const open = button(el("span", "task-text", el("strong", "", task.title), stageMark(task), meta, say && el("span", "task-say", say)), () => openTask(task), "task-open");

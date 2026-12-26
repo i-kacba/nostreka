@@ -36,6 +36,8 @@ const modes = ["off", "care", "act"];
 const reasons = ["answered", "first", "release", "resume", "check", "review", "next"];
 // Visits to several tasks at once.
 const visits = ["release", "check", "review"];
+// The person works on it only together with an agent, by itself or as part of a plan.
+const alone = task => task.together !== undefined;
 // The agent's own note tells when the work last moved. A setting of the person changes only the task.
 const moved = task => task.at ?? task.updatedAt;
 // A queued message that left its thread before the turn began stopped no work. Archiving drops the queue too, and can hide a stop before it.
@@ -58,6 +60,8 @@ export function planWork(tasks, { mode, taken = new Set(), left, active, reviewe
   };
   for (const task of tasks) {
     if (taken.has(task.uid) || active(task)) continue;
+    // The person leads it. All that goes on from here is their answer, to the conversation that asked.
+    if (alone(task) && task.stage !== "answered") continue;
     const age = now - Date.parse(moved(task));
     if (task.stage === "answered") add("answered", task);
     else if (task.stage === "release") gather("release", task);
@@ -303,8 +307,9 @@ export function createCaretaker(db, { kata, spaces, projectsIn, readers, taskHos
   // Settles what a thread did. Returns whether it takes up one of the places.
   async function follow(job, board, projects, { states }, handed) {
     if (!job.ref || job.message) {
-      // Faults of a review reach their author whatever the mode.
-      if (off(job.spaceId) && !(job.id.startsWith("faults:") && reviews(job.spaceId))) end(job);
+      const faults = job.id.startsWith("faults:"), taken = !job.answer && board.tasks.some(task => alone(task) && job.tasks.some(({ uid }) => uid === task.uid));
+      // Faults of a review reach their author whatever the mode, and whoever leads the task.
+      if (faults ? off(job.spaceId) && !reviews(job.spaceId) : off(job.spaceId) || taken) end(job);
       else await dispatch(job);
       return !job.answer;
     }
@@ -324,7 +329,7 @@ export function createCaretaker(db, { kata, spaces, projectsIn, readers, taskHos
     const tasks = job.tasks.map(({ uid }) => board.tasks.find(task => task.uid === uid));
     if (board.partial && tasks.includes(undefined)) return true;
     // What this thread leaves unsettled. A task that another thread works on is that thread's.
-    const open = tasks.filter((task, i) => task && !(task.stage === "review" && handed(task)) && !task.threadIds?.some(id => id !== job.ref.threadId && states.get(id)?.active) &&
+    const open = tasks.filter((task, i) => task && !alone(task) && !(task.stage === "review" && handed(task)) && !task.threadIds?.some(id => id !== job.ref.threadId && states.get(id)?.active) &&
       (unfinished.has(task.stage) || task.stage === job.reason || (task.stage === "ready" && ["first", "next"].includes(job.reason)) ||
         (job.reason === "check" && ["waiting", "live"].includes(task.stage) && moved(task) === job.tasks[i].moved)));
     // A restart picks a stopped turn up again and a new turn takes a moment to start, so only a lasting silence counts.
@@ -655,6 +660,7 @@ export function createCaretaker(db, { kata, spaces, projectsIn, readers, taskHos
         if (told.delivered && !left(first, 6 * hour)) continue;
         lead = undefined;
       }
+      if (alone(first) && !lead) continue;
       // An answer to the person's own thread takes up no place.
       if (!lead && used >= slots(current)) continue;
       const counted = !visit;

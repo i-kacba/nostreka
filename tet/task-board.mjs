@@ -50,6 +50,9 @@ export function taskState(issue) {
     priority: Number.isInteger(issue.priority) ? issue.priority : undefined,
     ...Object.fromEntries(flags.filter(key => metadata["nostreka." + key] === true).map(key => [key, true])),
     involve: involvements.includes(involve) ? involve : undefined,
+    // The person works on it only together with an agent. Under a plan set like this it is the title of the plan, or
+    // empty when the plan belongs to another project. Its own field, because older clients know no other value of `involve`.
+    together: involve === "together" || undefined,
     // The person said to get it done. The caretaker starts it.
     go: metadata["nostreka.go"] === true || undefined,
     labels: labels.length ? labels : undefined,
@@ -63,7 +66,7 @@ export function taskChange(set) {
   let priority;
   for (const [key, value] of Object.entries(set)) {
     if (flags.includes(key) && typeof value === "boolean") patch["nostreka." + key] = value || null;
-    else if (key === "involve" && ["report", ...involvements].includes(value)) patch["nostreka.involve"] = value === "report" ? null : value;
+    else if (key === "involve" && ["report", "together", ...involvements].includes(value)) patch["nostreka.involve"] = value === "report" ? null : value;
     else if (key === "priority" && (value === null || (Number.isInteger(value) && value >= 0 && value <= 4))) priority = value;
     else fail(400, "Invalid task change.");
   }
