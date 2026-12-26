@@ -124,8 +124,10 @@ const HOME_ROUTES = new Map([
   ["/integrations/transfer", ["integrationsTransfer", ["integration", "tool", "args"]]],
   ["/spaces/list", ["agentListSpaces", ["includeArchived"]]],
   ["/spaces/status", ["agentSpaceStatus", ["space", "offset"]]],
-  ["/spaces/edit", ["agentEditSpace", ["space", "name", "description", "archived", "moveTo", "caretaker", "caretakerThreads"]]],
+  ["/spaces/edit", ["agentEditSpace", ["space", "name", "description", "archived", "moveTo", "caretaker", "caretakerThreads", "reviewPullRequests"]]],
   ["/spaces/move", ["agentMoveToSpace", ["to", "thread", "item", "preview", "plan"]]],
+  ["/pulls/hand-over", ["agentHandOverPull", ["pull", "head", "task", "title"]]],
+  ["/pulls/review", ["agentRecordReview", ["pull", "head", "verdict", "text"]]],
   ["/models/read", ["agentReadModelPolicy", []]],
   ["/models/edit", ["agentEditModelPolicy", ["expectedRevision", "policy"]]],
 ]);

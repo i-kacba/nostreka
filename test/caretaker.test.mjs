@@ -92,6 +92,13 @@ async function openSpace(t, titles) {
     },
     async mode(mode) { caretaker.set(space, { mode }); await caretaker.check(); },
     async most(threads) { caretaker.set(space, { threads }); await caretaker.check(); },
+    async reviews(on) { caretaker.set(space, { reviews: on }); await caretaker.check(); },
+    // An agent hands a version of its pull request over, and a reviewer says what it found.
+    hand: (ref, url, head, more) => kata.handOver(studio, ref, url, { head, at: new Date(clock.now).toISOString(), ...more }, { state: "review", at: new Date(clock.now).toISOString() }, t.signal),
+    judge: (ref, url, head, verdict, text) => kata.recordReview(studio, ref, url, { head, verdict, text, at: new Date(clock.now).toISOString() }, undefined, t.signal),
+    async verdict(ref, url) { return (await kata.handed(t.signal)).find(row => row.ref === ref).pulls.find(pull => pull.url === url).review?.verdict; },
+    bind: repository => tasks.request("POST", "/api/v1/projects", { body: { name: "studio", alias: { identity: repository, kind: "git" }, actor: "agent" } }),
+    async board() { return (await kata.board([studio], t.signal)).tasks; },
     setting: () => (({ mode, threads }) => [mode, threads])(caretaker.read(space)),
     async pass(time = 0) { clock.now += time; await caretaker.check(); },
     async restart() { caretaker.close(); caretaker = open(); },
@@ -406,6 +413,121 @@ test("a lot of finished work is checked side by side", { timeout: 30000 }, async
   await pass(31 * minute);
   assert.deepEqual(sent.map((_, i) => seen(i).length), [5, 5, 3]);
   assert.equal(new Set(sent.flatMap((_, i) => seen(i))).size, 13);
+});
+
+const pull = n => `https://github.com/studio/app/pull/${n}`, sha = c => c.repeat(40);
+
+// Catches a review that waits for the caretaker's mode or for long work, one that runs twice, and an author who is nagged.
+test("a handed-over pull request is reviewed once per version, whatever the mode", { timeout: 30000 }, async t => {
+  const { refs, sent, say, hand, judge, verdict, most, mode, reviews, pass, restart, stop, work } = await openSpace(t, ["Author", "Long work", "Review me"]);
+  await most(1);
+  await say(refs[0], { state: "working" });
+  await mode("act");
+  assert.equal(sent.length, 1);
+  await reviews(true);
+  await hand(refs[2], pull(1), sha("a"), { merges: "ship" });
+  await hand(refs[2], pull(2), sha("b"), { merges: "ship" });
+  await pass(minute);
+  // Above the limit of one, and both changes of the task together.
+  assert.equal(sent.length, 2);
+  assert.match(sent[1].title, /^Review of a pull request: Review me/);
+  assert.ok([pull(1), pull(2), sha("a"), "record_review"].every(part => sent[1].text.includes(part)));
+  assert.equal(await verdict(refs[2], pull(1)), "started");
+  await restart();
+  await pass(minute);
+  assert.equal(sent.length, 2);
+  await judge(refs[2], pull(1), sha("a"), "ok");
+  await judge(refs[2], pull(2), sha("b"), "faults", "It deletes the wrong row.");
+  stop(sent[1].id, "completed");
+  await pass(minute);
+  await pass(48 * hour);
+  assert.equal(sent.filter(row => /record_review/.test(row.text)).length, 1);
+  await hand(refs[2], pull(2), sha("c"), { merges: "ship" });
+  await pass(minute);
+  const again = sent.at(-1).text;
+  assert.ok(again.includes(sha("c")) && again.includes("It deletes the wrong row.") && !again.includes(pull(1)));
+  await mode("off");
+  assert.deepEqual(work().at(-1), [refs[2]]);
+});
+
+// Catches an author who keeps a place and is asked to go on after the change is out of their hands.
+test("handing over ends the author's work", { timeout: 30000 }, async t => {
+  const { refs, sent, hand, mode, reviews, judge, pass, stop, work } = await openSpace(t, ["Build it"]);
+  await reviews(true);
+  await mode("act");
+  await hand(refs[0], pull(1), sha("a"), { merges: "ship", thread: sent[0].id });
+  stop(sent[0].id, "completed");
+  await pass(minute);
+  assert.equal(sent.length, 2);
+  await judge(refs[0], pull(1), sha("a"), "ok");
+  stop(sent[1].id, "completed");
+  await pass(minute);
+  await pass(10 * hour);
+  assert.deepEqual([sent.length, work()], [2, []]);
+});
+
+// Catches a tool that waits forever: in a Space without reviews, and after reviewers that never give a verdict.
+test("a tool that merges always gets an answer", { timeout: 30000 }, async t => {
+  const { refs, sent, hand, verdict, reviews, pass, stop } = await openSpace(t, ["Off", "Silent"]);
+  await hand(refs[0], pull(1), sha("a"), { merges: "ship" });
+  await pass(minute);
+  assert.deepEqual([sent.length, await verdict(refs[0], pull(1))], [0, "skipped"]);
+  await reviews(true);
+  await hand(refs[1], pull(2), sha("b"), { merges: "ship" });
+  for (let i = 0; i < 24; i++) {
+    await pass(6 * minute);
+    if (sent.length) stop(sent.at(-1).id, "completed");
+  }
+  assert.equal(await verdict(refs[1], pull(2)), "unavailable");
+  assert.equal(sent.filter(row => !row.nudge).length, 3);
+  await pass(48 * hour);
+  assert.equal(sent.filter(row => !row.nudge).length, 3);
+});
+
+// Catches faults that reach nobody where no tool merges, or that reach the author twice.
+test("without a tool that merges the author hears about faults from the home", { timeout: 30000 }, async t => {
+  const { refs, sent, world, hand, judge, join, reviews, pass, stage } = await openSpace(t, ["Open thread", "Closed thread"]);
+  await reviews(true);
+  await join(refs[0], "author");
+  await join(refs[1], "gone", { settledAt: new Date().toISOString() });
+  for (const [i, thread] of ["author", "gone"].entries()) {
+    await hand(refs[i], pull(i), sha("a"), { thread });
+    await judge(refs[i], pull(i), sha("a"), "faults", "It loses the draft.");
+  }
+  await pass(minute);
+  await pass(minute);
+  const told = sent.filter(row => row.id === "author");
+  assert.deepEqual([told.length, world.adopted], [1, "author"]);
+  assert.match(told[0].text, /It loses the draft\.[^]*hand_over_pull_request/);
+  const task = await stage(refs[1]);
+  assert.equal(task.stage, "decide");
+  assert.match(task.text, /It loses the draft/);
+});
+
+// Catches forgotten pull requests, one task for each of them, and questions about threads that are still open or closed long ago.
+test("a closed thread leaves its open pull requests in one question", { timeout: 30000 }, async t => {
+  const { clock, refs, threads, hand, bind, board, reviews, pass, restart } = await openSpace(t, ["Handed over"]);
+  await bind("github.com/studio/app");
+  const link = (n, state = "open") => ({ url: pull(n), source: "agent", snapshot: { state } });
+  const thread = (id, more) => threads.set(id, { shell: { id, title: "Speed up " + id, updatedAt: new Date(clock.now).toISOString(), activeRunId: null, ...more }, result: { status: "completed" } });
+  thread("old", { settledAt: new Date(clock.now - hour).toISOString(), pullRequests: [link(9)] });
+  await reviews(true);
+  await hand(refs[0], pull(4), sha("a"), { merges: "ship" });
+  clock.now += minute;
+  thread("main", { pullRequests: [link(1), link(2, "merged"), link(4)] });
+  thread("helper", { pullRequests: [link(3)], lineage: { relationshipToParent: "subagent", parentThreadId: "main" }, settledAt: new Date(clock.now).toISOString() });
+  thread("elsewhere", { settledAt: new Date(clock.now).toISOString(), pullRequests: [{ ...link(1), url: "https://github.com/other/game/pull/1" }] });
+  await pass(minute);
+  const asked = async () => (await board()).filter(task => task.stage === "decide");
+  assert.equal((await asked()).length, 0);
+  threads.get("main").shell.settledAt = new Date(clock.now + minute).toISOString();
+  await pass(2 * minute);
+  await restart();
+  await pass(minute);
+  const [task, ...more] = await asked();
+  assert.equal(more.length, 0);
+  assert.ok(task.text.includes(pull(1)) && task.text.includes(pull(3)) && !/pull\/[249]$/m.test(task.text));
+  assert.deepEqual(task.threadIds, ["main"]);
 });
 
 // Catches one release per change, a visit per finished task, and taking work from an agent that is still on it.

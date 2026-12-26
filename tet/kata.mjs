@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 import { parallel } from "../shared/parallel.mjs";
 import { fail } from "../shared/seszat.mjs";
+import { pullsOf } from "./pull-reviews.mjs";
 import { awaitsPerson, labelsOf, taskChange, taskState } from "./task-board.mjs";
 
 const validRef = ref => typeof ref === "string" && /^[a-z0-9]+$/i.test(ref);
@@ -69,6 +70,8 @@ async function recent(tasks, project, show, signal) {
 
 export function createKata(tasks) {
   let linked = new Map();
+  // Reviews of one task are written one after another, because each write replaces the whole key.
+  let writing = Promise.resolve();
 
   async function activeProjects(signal, query = "") {
     const { data } = await tasks.request("GET", "/api/v1/projects" + query, { signal });
@@ -385,6 +388,54 @@ export function createKata(tasks) {
       const project = await resolveProject(space, signal);
       await tasks.request("POST", `/api/v1/projects/${project.id}/issues/${ref}/metadata`,
         { signal, body: { actor: "caretaker", patch: { "nostreka.now": now } } });
+    },
+
+    // Every task with a pull request that was handed over and is not merged yet.
+    async handed(signal) {
+      const { data } = await tasks.request("GET", "/api/v1/issues?meta=nostreka.pulls", { signal });
+      const found = (Array.isArray(data?.issues) ? data.issues : []).map(issue => ({ issue, pulls: pullsOf(issue.metadata) })).filter(row => row.pulls.length);
+      if (!found.length) return [];
+      const active = await activeProjects(signal);
+      return found.flatMap(({ issue, pulls }) => {
+        const owner = active.find(row => row.id === issue.project_id || row.name === issue.project_name);
+        return owner ? [{ ...boardRow(issue, spaceId(owner.uid)), pulls }] : [];
+      });
+    },
+    async handOver(space, ref, url, entry, now, signal) {
+      const project = await resolveProject(space, signal);
+      const issue = await showIssue(project, ref, signal);
+      if (!issue) fail(404, "Task unavailable.");
+      if (issue.status !== "open") fail(409, "This task is closed. Name an open one, or give a title for a new one.");
+      await tasks.request("POST", `/api/v1/projects/${project.id}/issues/${ref}/metadata`, { signal, body: { actor: "agent",
+        patch: { "nostreka.pulls": { ...issue.metadata?.["nostreka.pulls"], [url]: entry }, "nostreka.now": now } } });
+    },
+    recordReview(space, ref, url, review, now, signal) {
+      const write = async () => {
+        const project = await resolveProject(space, signal);
+        const issue = await showIssue(project, ref, signal);
+        if (!issue) fail(404, "Task unavailable.");
+        const pulls = issue.metadata?.["nostreka.pulls"] ?? {};
+        // What is merged needs its review no longer.
+        const kept = Object.entries(issue.metadata?.["nostreka.reviews"] ?? {}).filter(([key]) => key in pulls);
+        await tasks.request("POST", `/api/v1/projects/${project.id}/issues/${ref}/metadata`, { signal, body: { actor: "reviewer",
+          patch: { "nostreka.reviews": { ...Object.fromEntries(kept), [url]: review }, ...(now && { "nostreka.now": now }) } } });
+      };
+      return writing = writing.catch(() => {}).then(write);
+    },
+    async create(space, { title, body, metadata }, signal) {
+      const project = await resolveProject(space, signal);
+      const { data } = await tasks.request("POST", `/api/v1/projects/${project.id}/issues`, { signal, body: { title, body, actor: "agent", metadata, force_new: true } });
+      if (!validRef(data?.issue?.short_id)) fail(502, "Invalid Tasks issue.");
+      return data.issue.short_id;
+    },
+    // A repository's first task needs a project. A name that another repository uses gets the owner in front.
+    async createProject(repository, signal) {
+      const [owner, name] = repository.split("/").slice(-2);
+      const taken = new Set((await activeProjects(signal)).map(row => row.name));
+      const { data } = await tasks.request("POST", "/api/v1/projects", { signal,
+        body: { name: taken.has(name) ? `${owner}-${name}` : name, alias: { identity: repository, kind: "git" }, actor: "agent" } });
+      if (!data?.project?.uid) fail(502, "Invalid Tasks project.");
+      return spaceId(data.project.uid);
     },
 
     async candidates(space, select, signal) {
