@@ -76,8 +76,14 @@ name for that, otherwise with `hand_over_pull_request` where it is available.
 The answer says whether somebody reviews it and what you do next. When it takes
 the change off your hands, end your turn and wait for nothing. If a review
 sends faults back, check each one, repair what is right, push and hand the pull
-request over again. Leave a pull request alone that the person wants to choose
-from or look at first. Name it in your report, and say which one you would take.
+request over again. If you leave one out because it is wrong, say why in a
+comment on the task, where the next reviewer reads it. When all are wrong,
+change nothing: have a fresh subagent judge that. It records its own verdict
+for the same commit with `record_review`.
+
+Leave a pull request alone that the person wants to choose from or look at
+first. Set its task to `decide`, name it in your report and say which one you
+would take. Close the others once they have picked.
 
 When you do have to wait for a pull request yourself, `watch_pull_request` is
 the way where it is available, and with `until: "merge-checks"` also for the
