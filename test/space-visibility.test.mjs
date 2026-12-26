@@ -24,7 +24,12 @@ function engine() {
         return { async connect() {}, async reconnect() {}, async close() {}, async getState() { return state; },
           async *subscribeState(signal) { yield state; await new Promise(resolve => signal.addEventListener("abort", resolve)); },
           async rpc() { throw new Error("Not in this test."); },
-          threads: { async list() { return JSON.parse(readFileSync(process.env.TEST_THREADS, "utf8"))[environmentId]; },
+          threads: { async list() {
+              // As in the real SDK, a time is an object.
+              const time = at => at && { toJSON: () => at };
+              return JSON.parse(readFileSync(process.env.TEST_THREADS, "utf8"))[environmentId]
+                .map(row => ({ ...row, createdAt: time(row.createdAt), updatedAt: time(row.updatedAt) }));
+            },
             async getTurnUsage({ threadIds }) {
               if (environmentId === "laptop") throw new Error("Unknown request.");
               const rows = JSON.parse(readFileSync(process.env.TEST_THREADS, "utf8")).home.filter(row => row.usage && threadIds.includes(row.id));
@@ -222,13 +227,13 @@ test("the report of a Space counts its own threads and names what it could not r
   threads.home.push({ id: "child", title: "Look", createdAt: at(120), updatedAt: at(1), usage: usage(120, 60, "reviewer"),
     lineage: { relationshipToParent: "subagent", parentThreadId: mine } });
   const secret = await add("home", other, { usage: usage(240, 60) });
-  await add("laptop", "personal", {});
+  const far = await add("laptop", "personal", {});
   list();
   const agent = hosts.home(mine);
   const post = async (path, body) => JSON.parse((await agent("POST", "/tasks/api/v1/projects" + path, { type: "application/json", body: JSON.stringify({ actor: "agent", ...body }) })).text);
   const { project } = await post("", { name: "studio" });
   const { issue } = await post(`/${project.id}/issues`, { title: "Tiles" });
-  await post(`/${project.id}/issues/${issue.short_id}/metadata`, { patch: { "seszat.threads": [mine, secret], "nostreka.now": { state: "working" } } });
+  await post(`/${project.id}/issues/${issue.short_id}/metadata`, { patch: { "seszat.threads": [mine, secret, far], "nostreka.now": { state: "working" } } });
   const report = async (from, body) => JSON.parse((await from("POST", "/spaces/report", { body: JSON.stringify(body) })).text);
   let found;
   while (!(found = await report(agent, { space: "studio" })).work) await delay(50);

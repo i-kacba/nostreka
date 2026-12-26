@@ -500,13 +500,14 @@ export function createCaretaker(db, { kata, spaces, projectsIn, readers, taskHos
       void check();
     },
     // For the report of a Space: its settings over time, the threads that only checked, released or looked through tasks,
-    // and how often stopped work was started again.
+    // and the tasks whose stopped work was started again. Older work than `since` is forgotten.
     past(spaceId, since, until) {
       const jobs = sql.all`SELECT data FROM tet_care_work WHERE spaceId=${spaceId}`.map(row => JSON.parse(row.data));
       const built = new Set(jobs.filter(job => job.ref && !visits.includes(job.reason)).map(job => job.ref.threadId));
       return { limits: sql.all`SELECT at,mode,threads FROM tet_care_settings WHERE spaceId=${spaceId} ORDER BY rowid`,
         visits: new Set(jobs.filter(job => job.ref && !built.has(job.ref.threadId)).map(job => job.ref.threadId)),
-        resumed: jobs.filter(job => job.reason === "resume" && job.startedAt >= since && job.startedAt < until).length };
+        resumed: jobs.filter(job => job.ref && job.reason === "resume" && job.startedAt >= since && job.startedAt < until).map(job => job.tasks[0].uid),
+        since: now() - 30 * day };
     },
     // A round that waits for a slow computer ends by itself. Closing does not wait for it.
     close() {

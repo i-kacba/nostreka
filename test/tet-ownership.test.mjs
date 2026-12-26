@@ -488,7 +488,8 @@ function pairedWorkHost(t, readers, db, { sent = [], snapshots = [] } = {}) {
     ["child", "member", "Plan krok 1", "Plan krok 2"]]
     .map(([id, ownerSubject, ...texts]) => ({ id, title: id, ownerSubject, updatedAt: createdAt, itemCount: 3,
       ...(id === "child" && { delegatedFrom: { environmentId: "home", threadId: "plan" } }),
-      ...(id === "mine" && { status: "cancelled", latestRunStartedAt: null, latestRunStopRequested: false }),
+      ...(id === "mine" && { status: "cancelled", latestRunStartedAt: null, latestRunStopRequested: false,
+        pullRequests: [{ host: "github.com", repository: "o/r", number: 1, source: "agent", snapshot: { state: "open", title: "Private words" } }] }),
       messages: texts.map((text, i) => ({ messageId: id + (i + 1), text, role: "user", turnItemId: id + i, createdAt })) }));
   const messages = threads.flatMap(row => row.messages.map(message => ({ row, message })));
   const item = (threadId, { messageId, text, createdBy = "user", senderThreadId, scheduledTaskId }) => ({ sourceThreadId: threadId,
@@ -503,6 +504,7 @@ function pairedWorkHost(t, readers, db, { sent = [], snapshots = [] } = {}) {
     threads: {
       get: async id => ({ thread: thread(id) }),
       list: async () => { lists++; return threads; },
+      getTurnUsage: async ({ threadIds }) => Object.fromEntries(threadIds.map(id => [id, { turns: [] }])),
       // An engine without scoped search returns matches from every thread.
       search: async ({ query }) => ({ matches: messages.filter(({ message }) => message.text.toLowerCase().includes(query))
         .map(({ row, message }) => ({ threadId: row.id, messageId: message.messageId, createdAt })) }),
@@ -591,8 +593,12 @@ test("agent history and adoption share ownership and Space limits", async t => {
   const peer = pairedWorkHost(t, readers, db);
   await peer.connect();
   // The caretaker needs both to tell a message dropped from the queue from work that the person stopped.
-  const { latestRunStartedAt, latestRunStopRequested } = (await readers.get("work").client.threads.list()).find(row => row.id === "mine");
+  const { latestRunStartedAt, latestRunStopRequested, pullRequests } = (await readers.get("work").client.threads.list()).find(row => row.id === "mine");
   assert.deepEqual([latestRunStartedAt, latestRunStopRequested], [null, false]);
+  // The report of a Space needs the state of pull requests and the turns, and only of the person's own threads.
+  assert.deepEqual(pullRequests.map(row => [row.number, row.snapshot.state, row.snapshot.title]), [[1, "open", undefined]]);
+  const usage = await readers.get("work").client.threads.getTurnUsage({ threadIds: ["mine", "theirs"], since: "2026-12-01", until: "2026-12-02" });
+  assert.deepEqual(Object.keys(usage), ["mine"]);
   const known = new Map();
   const threads = agentThreads({ readers, work: peer.work, lib, conversation: { isContact: () => false },
     matters: { threadMatters: () => known } });

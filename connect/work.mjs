@@ -85,7 +85,7 @@ function normalizeResult(value, threadId) {
 // a message with its neighbours, and a bounded snapshot with older pages for the index.
 // Only the person's own messages, agent replies and pending requests cross the channel.
 // Other items and messages keep only their kind and streaming state.
-const HISTORY_ACTIONS = new Set(["historyThreads", "historySearch", "historyContext", "historySnapshot", "historyPage"]);
+const HISTORY_ACTIONS = new Set(["historyThreads", "historySearch", "historyContext", "historySnapshot", "historyPage", "historyUsage"]);
 const MESSAGE_ITEMS = new Set(["user_message", "assistant_message"]);
 const MESSAGE_ROLES = new Set(["user", "assistant"]);
 function historyWindow(rows, messages, threadId) {
@@ -107,7 +107,7 @@ const contextRow = ({ messageId, runId, turnItemId, role, text, author, createdA
     attachments: (attachments ?? []).map(({ id, name, mimeType }) => ({ id, name, mimeType })) });
 const historyThread = ({ id, title, deletedAt }) => ({ id, title, deletedAt: deletedAt ?? null });
 
-async function readHistory(host, action, { threadId, messageId, query, threadIds, before, after, cursor, includeQuestionAnswers }, signal) {
+async function readHistory(host, action, { threadId, messageId, query, threadIds, before, after, cursor, since, until, includeQuestionAnswers }, signal) {
   const generation = await verifyAccess(host, undefined, signal);
   if (generation == null) fail(503, "Reconnect to the work host.");
   const { client } = host;
@@ -126,7 +126,7 @@ async function readHistory(host, action, { threadId, messageId, query, threadIds
   if (action === "historyThreads") {
     result = (await listThreads(host)).map(({ id, title, createdAt, updatedAt, archivedAt, itemCount, lineage, delegatedFrom,
       applicationAgent, activeRunId, status, pendingRuntimeRequest, pendingBackgroundTasks, handoff, linkOrigin, settledAt, latestUserAuthoredMessageAt,
-      latestRunStartedAt, latestRunStopRequested }) => ({
+      latestRunStartedAt, latestRunStopRequested, pullRequests }) => ({
       // Tet can settle a reserved move from its regular owner history read. Never send the continuation prompt.
       handoff: handoff ? { state: handoff.state, environmentId: handoff.environmentId, handoffId: handoff.handoffId, threadId: handoff.threadId } : null,
       ...(linkOrigin && id.startsWith("thread:import:") && { arrived: true }),
@@ -136,7 +136,13 @@ async function readHistory(host, action, { threadId, messageId, query, threadIds
       lineage: lineage && { relationshipToParent: lineage.relationshipToParent, parentThreadId: lineage.parentThreadId,
         sideChat: !!lineage.sideChat, workflowStep: !!lineage.workflowStep },
       delegatedFrom: delegatedFrom && { environmentId: delegatedFrom.environmentId, threadId: delegatedFrom.threadId },
+      ...(pullRequests?.length && { pullRequests: pullRequests.map(({ host, repository, number, source, snapshot }) => ({ host, repository, number, source,
+        snapshot: snapshot && { state: snapshot.state, mergedAt: snapshot.mergedAt, closedAt: snapshot.closedAt, syncedAt: snapshot.syncedAt } })) }),
     }));
+  } else if (action === "historyUsage") {
+    // Times and token counts of turns, no words.
+    if (!Array.isArray(threadIds) || threadIds.length > 100 || Number.isNaN(Date.parse(since)) || Number.isNaN(Date.parse(until))) fail(400, "Invalid period.");
+    result = await client.threads.getTurnUsage({ threadIds: await owned(threadIds), since, until });
   } else if (action === "historySearch") {
     if (typeof query !== "string" || query.length < 2 || query.length > 200 || query.includes("\0") ||
         !Array.isArray(threadIds) || threadIds.length > 10_000 ||

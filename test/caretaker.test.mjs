@@ -124,7 +124,7 @@ test("the caretaker remembers its settings and which threads only checked", { ti
   const { limits, visits, resumed } = past();
   assert.deepEqual(limits.map(row => [row.at - began, row.mode, row.threads]), [[0, "care", 3], [hour, "care", 5]]);
   assert.deepEqual([...visits], sent.filter(row => row.title.startsWith("Check: ")).map(row => row.id));
-  assert.deepEqual([sent.length, visits.size, resumed], [2, 1, 0]);
+  assert.deepEqual([sent.length, visits.size, resumed], [2, 1, []]);
 });
 
 // Catches the caretaker spending the person's limits on tasks they did not ask for, and one that ignores a pause.

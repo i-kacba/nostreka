@@ -644,39 +644,42 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
     const projects = row.kataProject ? [row] : projectsIn(row.id).filter(agentSees(caller));
     if (!projects.length || !assistant.kata) fail(400, "This Space has no projects with tasks.");
     const hosts = [...readers.values()], away = [];
+    // A computer that does not answer must not hold the others up.
+    const within = (ms, read) => {
+      const late = Promise.withResolvers(), timer = setTimeout(late.reject, ms, new Error("Too slow."));
+      return Promise.race([late.promise, read()]).finally(() => clearTimeout(timer));
+    };
     const [ledger, rows] = await Promise.all([assistant.kata.events(projects, signal), Promise.all(hosts.map(async host => {
-      const found = host.ready && await listThreads(host).catch(() => null);
+      const found = host.ready && await within(8000, () => listThreads(host)).catch(() => null);
       if (!found) away.push(host.name ?? host.environmentId);
       return (found || []).map(thread => ({ host, ref: liveRef(host.environmentId, thread.id), thread }));
     }))]);
-    const all = rows.flat();
-    const here = all.map(item => ({ ...item, source: sourceThread(readers, item.ref) })).filter(({ source }) => source && lib.spaceOf(source) === holder);
-    // Tet's helpers are its own business, together with their subagents.
-    const roots = here.filter(({ ref, source }) => ref === source);
-    assistant.background.labelHelpers(roots, id => id === holder);
-    caretaker?.hide(roots);
-    const own = new Set(roots.filter(item => item.hiddenHelper && item.hiddenHelper !== "caretaker").map(item => item.ref));
-    const past = caretaker?.past(holder, from, to) ?? { limits: [], visits: new Set(), resumed: 0 };
-    const threads = here.filter(({ source, thread }) => !own.has(source) && Date.parse(thread.createdAt) < to && Date.parse(thread.updatedAt) >= from)
-      .map(({ host, ref, source, thread }) => ({ host, threadId: thread.id, visit: past.visits.has(thread.id), pullRequests: thread.pullRequests,
-        parentId: ref === source ? undefined : thread.delegatedFrom?.threadId ?? thread.lineage?.parentThreadId ?? source.threadId }));
+    signal.throwIfAborted();
+    // The SDK gives an object for a time.
+    const instant = at => Date.parse(at?.toJSON?.() ?? at);
+    const past = caretaker?.past(holder, from, to) ?? { limits: [], visits: new Set(), resumed: [] };
+    const threads = rows.flat().flatMap(({ host, ref, thread }) => {
+      const source = sourceThread(readers, ref);
+      if (!source || lib.spaceOf(source) !== holder || !(instant(thread.createdAt) < to && instant(thread.updatedAt) >= from)) return [];
+      return [{ host, threadId: thread.id, visit: past.visits.has(thread.id), pullRequests: thread.pullRequests,
+        parentId: source === ref ? undefined : thread.delegatedFrom?.threadId ?? thread.lineage?.parentThreadId ?? source.threadId }];
+    });
     // A busy computer can take long over a month of threads. What it did not manage is counted as unread, and is quicker the next time.
-    const limit = AbortSignal.any([signal, AbortSignal.timeout(20_000)]);
-    const stopped = new Promise((_, reject) => limit.addEventListener("abort", () => reject(limit.reason), { once: true }));
-    stopped.catch(() => {});
+    const end = Date.now() + 20_000;
     await Promise.all(hosts.map(async host => {
       const mine = threads.filter(thread => thread.host === host);
-      for (let i = 0; i < mine.length && !limit.aborted; i += 100) {
+      for (let i = 0; i < mine.length && Date.now() < end; i += 100) {
         const batch = mine.slice(i, i + 100);
-        const usage = await Promise.race([stopped, host.client.threads.getTurnUsage?.({ threadIds: batch.map(thread => thread.threadId),
-          since: new Date(from).toISOString(), until: new Date(to).toISOString() })]).catch(() => null);
+        const usage = await within(end - Date.now(), async () => host.client.threads.getTurnUsage({ threadIds: batch.map(thread => thread.threadId),
+          since: new Date(from).toISOString(), until: new Date(to).toISOString() })).catch(() => null);
         // An older computer cannot tell.
         if (!usage) return;
         for (const thread of batch) thread.usage = usage[thread.threadId] ?? { turns: [] };
       }
     }));
     signal.throwIfAborted();
-    const report = spaceReport({ projects, events: ledger.events, threads, limits: past.limits, resumed: past.resumed, since: from, until: to, now });
+    const report = spaceReport({ projects, events: ledger.events, threads, limits: past.limits, resumed: past.resumed, caretakerSince: past.since,
+      linkedOnly: !!row.kataProject, since: from, until: to, now });
     return { space: row.name, ...report, ...((ledger.partial || away.length) &&
       { incomplete: { ...(ledger.partial && { projects: true }), ...(away.length && { computersAway: away }) } }) };
   }

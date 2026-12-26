@@ -25,7 +25,7 @@ export function taskHistories(events) {
   for (const { type, issue_uid: uid, issue_short_id: ref, actor, payload = {}, created_at } of events) {
     if (!uid) continue;
     const at = time(created_at);
-    if (!tasks.has(uid)) tasks.set(uid, { uid, ref, threadIds: new Set(), steps: [], returns: [], unclear: 0 });
+    if (!tasks.has(uid)) tasks.set(uid, { uid, ref, threadIds: new Set(), steps: [], returns: [], unclear: [] });
     const task = tasks.get(uid);
     const step = (stage, more) => task.steps.push({ at, stage, ...more });
     const say = (to, from) => {
@@ -71,7 +71,7 @@ function findReturns(task) {
     else if (delivered.has(last) && stage === "working") checking = last;
     else if (checking && built.has(stage)) add(checking, "unrecorded");
     else if (checking && stage !== "working") {
-      if (stage !== "done") task.unclear++;
+      if (stage !== "done") task.unclear.push(at);
       checking = undefined;
     }
     if (!["open", "answered", "working"].includes(stage)) unnamed = undefined;
@@ -98,8 +98,9 @@ function addTokens(sum, { inputTokens = 0, cachedInputTokens = 0, outputTokens =
 }
 
 // `events` are lists by project ID. A thread has its `parentId`, `visit` when the caretaker only checked or released with it, its `pullRequests`
-// and `usage` with the turns in the period, or no `usage` when they could not be read. `limits` tells the caretaker's settings, oldest first.
-export function spaceReport({ projects, events, threads, limits = [], resumed = 0, since, until, now }) {
+// and `usage` with the turns in the period, or no `usage` when they could not be read. `limits` tells the caretaker's settings, oldest first,
+// and `resumed` the task of each piece of work it started again. A report on one project takes `linkedOnly`, the threads on its tasks.
+export function spaceReport({ projects, events, threads, limits = [], resumed = [], caretakerSince, linkedOnly, since, until, now }) {
   until = Math.min(until, now);
   const within = at => at >= since && at < until;
   const tasks = projects.flatMap(project => taskHistories(events.get(project.id) ?? []).map(task => ({ ...task, name: `${project.kataProject}#${task.ref}` })));
@@ -113,9 +114,12 @@ export function spaceReport({ projects, events, threads, limits = [], resumed = 
     for (let row = thread; row && !line.includes(row); row = known.get(row.parentId)) line.push(row);
     return line;
   };
+  const tasksOf = thread => above(thread).map(row => byThread.get(row.threadId)).find(Boolean) ?? [];
+  if (linkedOnly) threads = threads.filter(thread => tasksOf(thread).length);
+  const remoteReviews = new Set(threads.flatMap(thread => thread.usage?.remoteReviewThreadIds ?? []));
   const kindOf = thread => {
     const line = above(thread);
-    if (line.some(row => row.usage?.role === "reviewer")) return "review";
+    if (line.some(row => row.usage?.role === "reviewer" || remoteReviews.has(row.threadId))) return "review";
     if (line.at(-1).visit) return "coordination";
     return leads.has(thread.threadId) ? "leading" : "execution";
   };
@@ -127,11 +131,12 @@ export function spaceReport({ projects, events, threads, limits = [], resumed = 
   const pulls = new Map(), reads = [];
   let turns = 0, measured = 0, total = 0;
   for (const thread of threads) {
-    const linked = above(thread).map(row => byThread.get(row.threadId)).find(Boolean) ?? [];
-    for (const { host, repository, number, snapshot } of thread.pullRequests ?? []) {
+    const linked = tasksOf(thread);
+    for (const { host, repository, number, source, snapshot } of thread.pullRequests ?? []) {
+      if (source === "stack-dismissed") continue;
       const key = `${host}/${repository}#${number}`;
       // The same pull request can be on several threads, and each remembers the state it saw last.
-      if (!pulls.get(key) || time(snapshot?.syncedAt) > time(pulls.get(key).syncedAt)) pulls.set(key, snapshot ?? {});
+      if (!pulls.get(key) || (time(snapshot?.syncedAt) || 0) > (time(pulls.get(key).syncedAt) || 0)) pulls.set(key, snapshot ?? {});
       for (const task of linked) cost.get(task)[linked.length > 1 ? "sharedPullRequests" : "pullRequests"].add(key);
     }
     if (!thread.usage) continue;
@@ -180,7 +185,9 @@ export function spaceReport({ projects, events, threads, limits = [], resumed = 
       if (group) where[group] = (where[group] ?? 0) + (before[i + 1]?.at ?? at) - step.at;
     });
   }
-  const checked = done.filter(row => !row.byPerson && row.before.some(step => delivered.has(step.stage)));
+  // A check of an earlier version says nothing about the one that was built after it.
+  const checked = done.filter(row => !row.byPerson && row.before.findLastIndex(step => delivered.has(step.stage)) >
+    row.before.findLastIndex(step => step.reopened || step.cause || built.has(step.stage)));
   const byPerson = done.filter(row => row.byPerson);
   const came = done.filter(row => row.task.returns.some(back => back.at > row.at));
 
@@ -189,7 +196,7 @@ export function spaceReport({ projects, events, threads, limits = [], resumed = 
   const returned = Map.groupBy(returns, row => row.task);
   const states = [...pulls.values()];
 
-  const limitAt = at => limits.findLast(row => row.at <= at);
+  const limitAt = at => limits.findLast(row => row.at < at);
   const days = [];
   for (let from = Math.floor(since / day) * day; from < until; from += day) {
     const start = Math.max(from, since), end = Math.min(from + day, until);
@@ -218,8 +225,8 @@ export function spaceReport({ projects, events, threads, limits = [], resumed = 
       repeated: [...returned].filter(([, rows]) => rows.length > 1).sort((a, b) => b[1].length - a[1].length).slice(0, LONGEST)
         .map(([task, rows]) => ({ ...brief(task), times: rows.length, causes: rows.map(row => row.cause) })),
       regressions: returns.filter(row => row.cause === "regression").map(row => ({ ...brief(row.task), at: new Date(row.at).toISOString() })),
-      checksWithUnclearEnd: tasks.filter(task => task.unclear && task.steps.some(step => within(step.at))).length,
-      technical: { failedTurns: turnsBy.failed, interruptedTurns: turnsBy.interrupted, stoppedTurns: turnsBy.cancelled, startedAgain: resumed },
+      checksWithUnclearEnd: tasks.reduce((sum, task) => sum + task.unclear.filter(within).length, 0),
+      technical: { failedTurns: turnsBy.failed, interruptedTurns: turnsBy.interrupted, stoppedTurns: turnsBy.cancelled, startedAgain: resumed.filter(uid => tasks.some(task => task.uid === uid)).length },
     },
     work: { agentHours: hours(total), byKind: kinds, byTask: attributed,
       byModel: [...models].map(([model, tokens]) => ({ model, ...tokens })).sort((a, b) => b.output - a.output) },
@@ -234,6 +241,7 @@ export function spaceReport({ projects, events, threads, limits = [], resumed = 
       done: { withStart: done.filter(row => row.took !== undefined).length, withThread: done.filter(row => row.task.threadIds.size).length },
       returnsWithCause: returns.length - byCause.unrecorded,
       pullRequestsWithoutState: states.filter(row => !row.state).length,
+      ...(caretakerSince > since && { caretakerWorkSince: new Date(caretakerSince).toISOString() }),
       caretakerSettingsSince: limits.length ? new Date(limits[0].at).toISOString() : null,
     },
   };
