@@ -194,7 +194,7 @@ test("an agent hands its pull request over and another one records the verdict",
   assert.equal(parsed(await author("hand_over_pull_request", change)).task, handed.task);
   assert.equal((await tasks.request("GET", "/api/v1/issues")).data.issues.length, 1);
   assert.match(handed.task, /^app#/);
-  const task = async () => (await tasks.request("GET", "/api/v1/issues")).data.issues[0];
+  const task = async () => (await tasks.request("GET", "/api/v1/issues")).data.issues.find(issue => handed.task.endsWith("#" + issue.short_id));
   assert.equal((await task()).metadata["nostreka.now"].state, "review");
   assert.equal((await author("record_review", { pull, head, verdict: "ok" })).isError, true);
   assert.equal((await reviewer("record_review", { pull, head: "c".repeat(40), verdict: "ok" })).isError, true);
@@ -205,6 +205,9 @@ test("an agent hands its pull request over and another one records the verdict",
   assert.equal((await task()).metadata["nostreka.now"].state, "working");
   // The same task again, without naming it twice.
   assert.equal(parsed(await author("hand_over_pull_request", { pull, head: "b".repeat(40), task: handed.task })).task, handed.task);
+  // A tool named an older version of it on another task. The verdict belongs to the task with this one.
+  await tasks.request("POST", `/api/v1/projects/${(await task()).project_id}/issues`, { body: { title: "Druga sprawa", body: "", actor: "agent", force_new: true,
+    metadata: { "nostreka.pulls": { [pull]: { head: "d".repeat(40), at: "2026-01-01T00:00:00Z", merges: "ship" } } } } });
   parsed(await reviewer("record_review", { pull, head: "b".repeat(40), verdict: "ok", text: "Read the start-up path." }));
   const { state, next } = (await task()).metadata["nostreka.now"];
   assert.equal(state, "accept");

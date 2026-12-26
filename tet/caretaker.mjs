@@ -161,7 +161,7 @@ const stuck = tasks => polish(tasks.map(task => task.text))
 
 // What the author's thread hears about its change.
 const faulty = pull => `The review of ${pull.url} at commit ${pull.review.head} found faults:\n\n${pull.review.text}\n\n` +
-  "Check each one. Repair what is right, push it and hand the pull request over again with `hand_over_pull_request`. If one is wrong, say why on the task before you do.";
+  "Check each one. Repair what is right, push it and hand the pull request over again with `hand_over_pull_request`. If you are sure that all are wrong, have a fresh subagent judge that. It records its own verdict for the same commit with `record_review`.";
 
 export function createCaretaker(db, { kata, spaces, projectsIn, readers, taskHost, start, adopt, result, write, settle, changed, now = Date.now, every = minute }) {
   db.exec(`CREATE TABLE IF NOT EXISTS tet_care (spaceId TEXT PRIMARY KEY, mode TEXT NOT NULL, rest INTEGER NOT NULL DEFAULT 0);

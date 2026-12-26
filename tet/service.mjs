@@ -681,7 +681,10 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
     if (!tasks.length) fail(404, "Nobody handed this pull request over, or it is already merged.");
     if (tasks.some(({ row }) => row.pulls.some(item => item.url === url && [item.thread, item.by].includes(threadId)))) fail(403, "The author can't review their own change.");
     const review = { head: read, verdict, ...(text && { text: String(text).slice(0, 8000) }), at: new Date((config.now ?? Date.now)()).toISOString() };
-    for (const { row, project } of tasks) await assistant.kata.changePulls(project, row.ref, judging(url, review), signal);
+    // Another task can still name an older version. The verdict belongs where this one was handed over.
+    const handed = ({ row }) => row.pulls.find(item => item.url === url), current = tasks.filter(task => handed(task).head === read);
+    const latest = tasks.reduce((a, b) => Date.parse(handed(b).at) > Date.parse(handed(a).at) ? b : a);
+    for (const { row, project } of current.includes(latest) ? current : [latest]) await assistant.kata.changePulls(project, row.ref, judging(url, review), signal);
     void caretaker.check();
     return { recorded: verdict, next: "End your turn." };
   }
