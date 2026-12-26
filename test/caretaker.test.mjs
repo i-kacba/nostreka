@@ -5,7 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { createCaretaker, planWork, threadActivity } from "../build/seszat/tet/caretaker.mjs";
+import { brief, createCaretaker, planWork, threadActivity } from "../build/seszat/tet/caretaker.mjs";
 import { createKata } from "../build/seszat/tet/kata.mjs";
 import { handing, judging } from "../build/seszat/tet/pull-reviews.mjs";
 import { createTasksClient, startTasksDaemon } from "../build/seszat/tet/tasks.mjs";
@@ -713,6 +713,14 @@ test("finished work goes in one go and busy threads keep theirs", () => {
   assert.deepEqual(plan({ mode: "act" }).at(-1), ["next", "k"]);
   assert.deepEqual(plan({ left: () => false }), [["answered", "j"], ["release", "ab"]]);
   assert.deepEqual(plan({ taken: new Set(["a", "b", "j"]) })[0], ["resume", "f"]);
+});
+
+// Catches a new agent that brings back what the person has already turned down in an earlier thread.
+test("whoever takes on a task reads first what was agreed", () => {
+  for (const reason of ["answered", "first", "next"]) {
+    const text = brief({ reason, tasks: [{ name: "studio", ref: "ab12", title: "Start faster" }], earlier: ["t3-thread://v1/earlier"] }, { space: "Work" });
+    assert.match(text, /Read first what the task and its earlier threads agreed[^]*Do not propose again[^]*t3-thread:\/\/v1\/earlier/, reason);
+  }
 });
 
 // Catches finished work that is never checked because a queued message left its thread before the turn began.

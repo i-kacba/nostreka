@@ -88,11 +88,12 @@ export function planWork(tasks, { mode, taken = new Set(), left, active, reviewe
   return jobs.filter(due).sort((a, b) => rank(a)[0] - rank(b)[0] || rank(a)[1] - rank(b)[1]);
 }
 
+// A link to an earlier thread is easily left unread, and then a rejected idea comes back.
+const agreed = "Read first what the task and its earlier threads agreed with the person. Do not propose again what they turned down.";
 const purposes = {
-  answered: "The person has decided. Their words are in `nostreka.now` and in the last comment. Carry them out. " +
-    "Read first what the earlier threads agreed with the person. Do not propose again what they turned down.",
-  first: "The person wants this done now.",
-  next: "The person asked for progress in this Space and left the choice of tasks open. This one is next.",
+  answered: "The person has decided. Their words are in `nostreka.now` and in the last comment. Carry them out. " + agreed,
+  first: "The person wants this done now. " + agreed,
+  next: "The person asked for progress in this Space and left the choice of tasks open. This one is next. " + agreed,
   resume: "Somebody started this and stopped. Read how it stands and the last messages of its earlier threads before you touch anything. " +
     "Continue from what exists. If the person asked there to pause it, set `nostreka.paused` to true and leave it.",
   check: "These look finished or have waited long for something. Find out how each one stands now. Try things in the real product where you can, " +
