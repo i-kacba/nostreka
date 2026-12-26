@@ -105,9 +105,27 @@ async function openSpace(t, titles) {
     // The person writes in a thread.
     write: id => { threads.get(id).shell.latestUserAuthoredMessageAt = new Date(clock.now).toISOString(); },
     host: () => caretaker.read(space).host,
+    past: () => caretaker.past(space.id, 0, clock.now + 1),
     work: () => caretaker.read(space).work.map(row => row.tasks.map(task => task.ref)),
   };
 }
+
+// Catches a report that puts today's limit beside old results, or takes a visit that only checks for building.
+test("the caretaker remembers its settings and which threads only checked", { timeout: 30000 }, async t => {
+  const { refs, sent, say, set, mode, most, pass, restart, past, clock } = await openSpace(t, ["Check", "First"]);
+  const began = clock.now;
+  await say(refs[0], { state: "check" });
+  await set(refs[1], { priority: 0 });
+  await mode("care");
+  await pass(hour);
+  await most(5);
+  await most(5);
+  await restart();
+  const { limits, visits, resumed } = past();
+  assert.deepEqual(limits.map(row => [row.at - began, row.mode, row.threads]), [[0, "care", 3], [hour, "care", 5]]);
+  assert.deepEqual([...visits], sent.filter(row => row.title.startsWith("Check: ")).map(row => row.id));
+  assert.deepEqual([sent.length, visits.size, resumed], [2, 1, 0]);
+});
 
 // Catches the caretaker spending the person's limits on tasks they did not ask for, and one that ignores a pause.
 test("a watching caretaker starts only what the person put first", { timeout: 30000 }, async t => {

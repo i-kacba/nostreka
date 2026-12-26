@@ -381,6 +381,21 @@ async function runStdioMcp(env = process.env) {
     },
   );
   server.registerTool(
+    "space_report",
+    {
+      description: "What the work of agents in a Space or project brought in a period and what it took: finished tasks and how they were confirmed, work that came back and why, regressions, agent hours and model tokens by execution, review and coordination, the costliest tasks, results by day beside the load, and what was not recorded. " +
+        "Use it when the person asks how well the work goes or where the time goes. It takes up to half a minute. Say what `coverage` leaves out, and never turn figures side by side into a cause.",
+      inputSchema: z.strictObject({ space: z.string().min(1).optional().describe("ID or name of a Space or project. Leave it out for the Space of this conversation."),
+        since: z.string().min(1).optional().describe("Start as an ISO date or time. Seven days before the end by default."),
+        until: z.string().min(1).optional().describe("End as an ISO date or time, at most 31 days after the start. Now by default.") }),
+      annotations: { readOnlyHint: true },
+    },
+    async args => {
+      const { value, error } = await callHome("/spaces/report", args);
+      return error ? failed(error) : { content: [{ type: "text", text: JSON.stringify(value) }] };
+    },
+  );
+  server.registerTool(
     "edit_space",
     {
       description: "Create, rename, describe, archive or restore a Space or a project in it when the person asks, or move a project to " +

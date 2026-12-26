@@ -8,6 +8,7 @@ import { chunkSize } from "../client/space-download.mjs";
 import { addonState } from "./addon-state.mjs";
 import { available, createCatalog } from "./catalog.mjs";
 import { awaitsPerson } from "./task-board.mjs";
+import { spaceReport } from "./space-report.mjs";
 import { spaceStatus } from "./space-status.mjs";
 import { createCaretaker } from "./caretaker.mjs";
 import { createBackup } from "./backup.mjs";
@@ -633,6 +634,53 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
         work: setting.work.map(({ reason, tasks }) => ({ reason, tasks: tasks.map(task => task.title) })) } }) };
   }
 
+  // How much the work in a period brought and took. It reads every event of the ledger and the turns of every thread of the Space.
+  async function agentSpaceReport(caller, { space: query, since, until }, signal) {
+    const now = (config.now ?? Date.now)(), day = 86400_000;
+    const to = until === undefined ? now : Date.parse(until), from = since === undefined ? to - 7 * day : Date.parse(since);
+    if (!(from < to) || from >= now || to - from > 31 * day) fail(400, "Give a period of up to 31 days that has begun, as ISO dates.");
+    const row = query === undefined ? caller : findAgentSpace(caller, query);
+    const holder = row.parentId ?? row.id;
+    const projects = row.kataProject ? [row] : projectsIn(row.id).filter(agentSees(caller));
+    if (!projects.length || !assistant.kata) fail(400, "This Space has no projects with tasks.");
+    const hosts = [...readers.values()], away = [];
+    const [ledger, rows] = await Promise.all([assistant.kata.events(projects, signal), Promise.all(hosts.map(async host => {
+      const found = host.ready && await listThreads(host).catch(() => null);
+      if (!found) away.push(host.name ?? host.environmentId);
+      return (found || []).map(thread => ({ host, ref: liveRef(host.environmentId, thread.id), thread }));
+    }))]);
+    const all = rows.flat();
+    const here = all.map(item => ({ ...item, source: sourceThread(readers, item.ref) })).filter(({ source }) => source && lib.spaceOf(source) === holder);
+    // Tet's helpers are its own business, together with their subagents.
+    const roots = here.filter(({ ref, source }) => ref === source);
+    assistant.background.labelHelpers(roots, id => id === holder);
+    caretaker?.hide(roots);
+    const own = new Set(roots.filter(item => item.hiddenHelper && item.hiddenHelper !== "caretaker").map(item => item.ref));
+    const past = caretaker?.past(holder, from, to) ?? { limits: [], visits: new Set(), resumed: 0 };
+    const threads = here.filter(({ source, thread }) => !own.has(source) && Date.parse(thread.createdAt) < to && Date.parse(thread.updatedAt) >= from)
+      .map(({ host, ref, source, thread }) => ({ host, threadId: thread.id, visit: past.visits.has(thread.id), pullRequests: thread.pullRequests,
+        parentId: ref === source ? undefined : thread.delegatedFrom?.threadId ?? thread.lineage?.parentThreadId ?? source.threadId }));
+    // A busy computer can take long over a month of threads. What it did not manage is counted as unread, and is quicker the next time.
+    const limit = AbortSignal.any([signal, AbortSignal.timeout(20_000)]);
+    const stopped = new Promise((_, reject) => limit.addEventListener("abort", () => reject(limit.reason), { once: true }));
+    stopped.catch(() => {});
+    await Promise.all(hosts.map(async host => {
+      const mine = threads.filter(thread => thread.host === host);
+      for (let i = 0; i < mine.length && !limit.aborted; i += 100) {
+        const batch = mine.slice(i, i + 100);
+        const usage = await Promise.race([stopped, host.client.threads.getTurnUsage?.({ threadIds: batch.map(thread => thread.threadId),
+          since: new Date(from).toISOString(), until: new Date(to).toISOString() })]).catch(() => null);
+        // An older computer cannot tell.
+        if (!usage) return;
+        for (const thread of batch) thread.usage = usage[thread.threadId] ?? { turns: [] };
+      }
+    }));
+    signal.throwIfAborted();
+    const report = spaceReport({ projects, events: ledger.events, threads, limits: past.limits, resumed: past.resumed, since: from, until: to, now });
+    return { space: row.name, ...report, ...((ledger.partial || away.length) &&
+      { incomplete: { ...(ledger.partial && { projects: true }), ...(away.length && { computersAway: away }) } }) };
+  }
+
   async function editAgentSpace(caller, { space: query, name, description, archived, moveTo, caretaker: mode, caretakerThreads: threads }, signal) {
     if (name !== undefined && (typeof name !== "string" || !name.trim())) fail(400, "Enter a Space name.");
     if (description !== undefined && (typeof description !== "string" || description.trim().length > MAX_DESCRIPTION)) {
@@ -845,7 +893,7 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
     }
     if ([
       "getGuidance", "editGuidance", "syncSnapshot", "agentEditGuidance", "tasksProxy", "spaceFilesResolve", "spaceFilesHomeOp",
-      "integrationsFind", "integrationsCall", "integrationsTransfer", "agentListSpaces", "agentSpaceStatus", "agentEditSpace", "agentMoveToSpace", "agentReadModelPolicy", "agentEditModelPolicy", "placeThread", "addonState", "undoGuidance", "resolveGuidanceProposal",
+      "integrationsFind", "integrationsCall", "integrationsTransfer", "agentListSpaces", "agentSpaceStatus", "agentSpaceReport", "agentEditSpace", "agentMoveToSpace", "agentReadModelPolicy", "agentEditModelPolicy", "placeThread", "addonState", "undoGuidance", "resolveGuidanceProposal",
       "importRepoSource", "removeRepoSource", "listGitSources", "attachGitSource", "updateGitSourceScope", "refreshGitSource", "detachGitSource",
     ].includes(method)) {
       if (!ownerRequest) fail(403, "Guidance access unavailable.");
@@ -889,13 +937,14 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
         return method === "agentReadModelPolicy" ? assistant.modelPolicy(signal) : assistant.updateModelRouting(p, signal);
       }
       // Tet asks from its own Space. A host's request names the calling conversation, resolved as for its files.
-      if (["agentListSpaces", "agentSpaceStatus", "agentEditSpace", "agentMoveToSpace"].includes(method)) {
+      if (["agentListSpaces", "agentSpaceStatus", "agentSpaceReport", "agentEditSpace", "agentMoveToSpace"].includes(method)) {
         if (p.environmentId !== undefined) {
           if (s !== "personal") fail(403, "Spaces bridge requires the Personal sync scope.");
           if (typeof p.threadId !== "string" || !p.threadId) fail(400, "Spaces need the calling conversation.");
         }
         const caller = p.environmentId === undefined ? space : agentSpace(p.environmentId, p.threadId, p.parentThreadId);
         if (method === "agentSpaceStatus") return agentSpaceStatus(caller, p, signal);
+        if (method === "agentSpaceReport") return agentSpaceReport(caller, p, signal);
         if (method === "agentMoveToSpace") return agentMove(caller, p, signal);
         return method === "agentListSpaces" ? listAgentSpaces(caller, p, signal) : modified(await editAgentSpace(caller, p, signal));
       }

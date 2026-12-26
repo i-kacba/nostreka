@@ -135,6 +135,7 @@ export function createCaretaker(db, { kata, spaces, projectsIn, readers, taskHos
     CREATE TABLE IF NOT EXISTS tet_care_reviews (uid TEXT PRIMARY KEY, at INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS tet_care_threads (environmentId TEXT, threadId TEXT, wrote INTEGER NOT NULL, theirs INTEGER NOT NULL DEFAULT 0,
       PRIMARY KEY (environmentId,threadId));
+    CREATE TABLE IF NOT EXISTS tet_care_settings (spaceId TEXT NOT NULL, at INTEGER NOT NULL, mode TEXT NOT NULL, threads INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS tet_care_work (id TEXT PRIMARY KEY, spaceId TEXT NOT NULL, ended INTEGER, data TEXT NOT NULL)`);
   const sql = db.createTagStore();
   if (!sql.get`SELECT 1 FROM pragma_table_info('tet_care') WHERE name='threads'`) db.exec("ALTER TABLE tet_care ADD COLUMN threads INTEGER");
@@ -142,9 +143,16 @@ export function createCaretaker(db, { kata, spaces, projectsIn, readers, taskHos
   const controller = new AbortController();
   const { signal } = controller;
   const settings = id => sql.get`SELECT * FROM tet_care WHERE spaceId=${id}` ?? { mode: "off", rest: 0 };
+  // What was set and since when, so that a report can put the results of a day beside it.
+  function remember(id) {
+    const setting = settings(id), threads = slots(setting);
+    const last = sql.get`SELECT mode,threads FROM tet_care_settings WHERE spaceId=${id} ORDER BY rowid DESC`;
+    if (last?.mode !== setting.mode || last.threads !== threads) sql.run`INSERT INTO tet_care_settings VALUES (${id},${now()},${setting.mode},${threads})`;
+  }
   // The person can switch the caretaker off or archive the Space while a round is on.
   const off = id => settings(id).mode === "off" || !spaces().some(space => space.id === id);
   const slots = setting => setting.threads ?? SLOTS;
+  for (const { spaceId } of sql.all`SELECT spaceId FROM tet_care`) remember(spaceId);
   const atWork = id => sql.all`SELECT id,data FROM tet_care_work WHERE spaceId=${id} AND ended IS NULL ORDER BY rowid`
     .map(row => ({ id: row.id, spaceId: id, ...JSON.parse(row.data) }));
   function save({ id, spaceId, ...data }) {
@@ -487,8 +495,18 @@ export function createCaretaker(db, { kata, spaces, projectsIn, readers, taskHos
         fail(400, "Invalid caretaker setting.");
       sql.run`INSERT INTO tet_care (spaceId,mode,threads) VALUES (${space.id},${mode ?? "off"},${threads ?? null}) ON CONFLICT(spaceId) DO UPDATE SET
         mode=COALESCE(${mode ?? null},mode),threads=COALESCE(excluded.threads,threads),rest=IIF(${mode ?? null} IS NULL,rest,0)`;
+      remember(space.id);
       changed();
       void check();
+    },
+    // For the report of a Space: its settings over time, the threads that only checked, released or looked through tasks,
+    // and how often stopped work was started again.
+    past(spaceId, since, until) {
+      const jobs = sql.all`SELECT data FROM tet_care_work WHERE spaceId=${spaceId}`.map(row => JSON.parse(row.data));
+      const built = new Set(jobs.filter(job => job.ref && !visits.includes(job.reason)).map(job => job.ref.threadId));
+      return { limits: sql.all`SELECT at,mode,threads FROM tet_care_settings WHERE spaceId=${spaceId} ORDER BY rowid`,
+        visits: new Set(jobs.filter(job => job.ref && !built.has(job.ref.threadId)).map(job => job.ref.threadId)),
+        resumed: jobs.filter(job => job.reason === "resume" && job.startedAt >= since && job.startedAt < until).length };
     },
     // A round that waits for a slow computer ends by itself. Closing does not wait for it.
     close() {

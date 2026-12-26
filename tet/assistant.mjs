@@ -1507,7 +1507,7 @@ export function createAssistant(db, { home, hosts, readers = hosts, lib, helpers
       fail(403, "Only the owner’s current request can use custom helpers.");
     if (name === "entrust_matter" && !ownerTurn) fail(403, "Only the owner’s current request can entrust a matter.");
     if (name === "standing_rules" && !ownerTurn) fail(403, "Only the owner’s current request can use their rules.");
-    if (["list_spaces", "space_status", "edit_space", "move_to_space"].includes(name) && !ownerTurn) fail(403, "Only the owner’s current request can list or change Spaces.");
+    if (["list_spaces", "space_status", "space_report", "edit_space", "move_to_space"].includes(name) && !ownerTurn) fail(403, "Only the owner’s current request can list or change Spaces.");
     if (name === "connect_integration" && (target.context?.guest || !thisTurn || !turn.ownerRequest)) {
       fail(403, "Only the owner can start connecting an integration.");
     }
@@ -1559,6 +1559,7 @@ export function createAssistant(db, { home, hosts, readers = hosts, lib, helpers
         return { ...data, helpers: panel.helpers, helperSpaces, watches: watchesVisible, jobs };
       }
       case "space_status": return call("agentSpaceStatus", s, args, signal, ownerTurn);
+      case "space_report": return call("agentSpaceReport", s, args, signal, ownerTurn);
       case "list_spaces": return call("agentListSpaces", s, args, signal, ownerTurn);
       case "move_to_space": return call("agentMoveToSpace", s, args, signal, ownerTurn);
       case "threads": {

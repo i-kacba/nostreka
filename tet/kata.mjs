@@ -314,6 +314,25 @@ export function createKata(tasks) {
       return { projects: rows.map(({ id, name }) => ({ id, name })), partial, tasks: rows.flatMap(row => row.tasks).sort(byAttention) };
     },
 
+    // Everything that happened to the tasks of each project, by its Space ID.
+    async events(spaces, signal) {
+      const found = new Map();
+      const { partial } = await eachProject(spaces, signal, async (space, project) => {
+        const events = [];
+        for (let after = 0; ;) {
+          const { data } = await tasks.request("GET", `/api/v1/projects/${project.id}/events?after_id=${after}&limit=1000`, { signal });
+          if (!Array.isArray(data?.events)) fail(502, "Invalid Tasks events.");
+          events.push(...data.events);
+          // After a purge the ledger says from where it can go on.
+          if (!(data.next_after_id > after) || (!data.reset_required && data.events.length < 1000)) break;
+          after = data.next_after_id;
+        }
+        found.set(space.id, events);
+        return space;
+      });
+      return { events: found, partial };
+    },
+
     // Applies what the person set. A task that could not be changed is named, the others keep their change.
     async change(spaces, changes, signal) {
       if (!Array.isArray(changes) || !changes.length || changes.length > 500) fail(400, "Invalid task changes.");

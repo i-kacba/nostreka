@@ -25,6 +25,11 @@ function engine() {
           async *subscribeState(signal) { yield state; await new Promise(resolve => signal.addEventListener("abort", resolve)); },
           async rpc() { throw new Error("Not in this test."); },
           threads: { async list() { return JSON.parse(readFileSync(process.env.TEST_THREADS, "utf8"))[environmentId]; },
+            async getTurnUsage({ threadIds }) {
+              if (environmentId === "laptop") throw new Error("Unknown request.");
+              const rows = JSON.parse(readFileSync(process.env.TEST_THREADS, "utf8")).home.filter(row => row.usage && threadIds.includes(row.id));
+              return Object.fromEntries(rows.map(row => [row.id, row.usage]));
+            },
             async *subscribeList() {}, async *subscribe() {} } };
       }`)};
     registerHooks({ resolve: (name, context, next) => name === "@seszat/sdk" && context.parentURL.endsWith("/shared/seszat.mjs")
@@ -82,9 +87,9 @@ async function startHome(t) {
   const agents = path => {
     const { url, token } = JSON.parse(readFileSync(path, "utf8"));
     const origin = url.slice(0, -"/tasks".length);
-    return threadId => async (method, route, { body, ...query } = {}) => {
+    return threadId => async (method, route, { body, type, ...query } = {}) => {
       const res = await fetch(origin + route + "?" + new URLSearchParams(query), { method, body,
-        headers: { authorization: "Bearer " + token, "x-seszat-thread-id": threadId } });
+        headers: { authorization: "Bearer " + token, "x-seszat-thread-id": threadId, ...(type && { "content-type": type }) } });
       return { status: res.status, revision: res.headers.get("x-nostreka-revision"), text: await res.text() };
     };
   };
@@ -198,4 +203,38 @@ test("a Space hidden during an upload does not get the file", { timeout: 30_000 
   assert.equal((await response.promise).statusCode, 403);
   assert.ok(!existsSync(join(dir, "spaces", "Alpha", "late.md")));
   assert.equal((await hosts.home(threadId)("GET", "/files/list", { space: hidden.id })).status, 403);
+});
+
+// Catches a report that tells about threads of another Space, loses the subagents or passes an unreadable computer for idle.
+test("the report of a Space counts its own threads and names what it could not read", { timeout: 60_000 }, async t => {
+  const { call, threads, list, hosts } = await startHome(t);
+  const { id: other } = await call("createSpace", { name: "Hidden" });
+  await call("editSpace", { id: other, visibleToOthers: false });
+  const at = minutes => new Date(Date.now() - minutes * 60_000).toISOString();
+  const usage = (from, to, role) => ({ ...(role && { role }), turns: [{ status: "completed", startedAt: at(from), completedAt: at(to), model: "m",
+    usage: { usageStatus: "complete", inputTokens: 100, outputTokens: 10 } }] });
+  const add = async (environmentId, spaceId, more) => {
+    const { threadId } = await call("reserve", { environmentId }, spaceId);
+    threads[environmentId].push({ id: threadId, title: "Work", createdAt: at(300), updatedAt: at(1), ...more });
+    return threadId;
+  };
+  const mine = await add("home", "personal", { usage: usage(240, 120) });
+  threads.home.push({ id: "child", title: "Look", createdAt: at(120), updatedAt: at(1), usage: usage(120, 60, "reviewer"),
+    lineage: { relationshipToParent: "subagent", parentThreadId: mine } });
+  const secret = await add("home", other, { usage: usage(240, 60) });
+  await add("laptop", "personal", {});
+  list();
+  const agent = hosts.home(mine);
+  const post = async (path, body) => JSON.parse((await agent("POST", "/tasks/api/v1/projects" + path, { type: "application/json", body: JSON.stringify({ actor: "agent", ...body }) })).text);
+  const { project } = await post("", { name: "studio" });
+  const { issue } = await post(`/${project.id}/issues`, { title: "Tiles" });
+  await post(`/${project.id}/issues/${issue.short_id}/metadata`, { patch: { "seszat.threads": [mine, secret], "nostreka.now": { state: "working" } } });
+  const report = async (from, body) => JSON.parse((await from("POST", "/spaces/report", { body: JSON.stringify(body) })).text);
+  let found;
+  while (!(found = await report(agent, { space: "studio" })).work) await delay(50);
+  assert.deepEqual([found.work.agentHours, found.work.byKind.leading.hours, found.work.byKind.review.hours], [3, 2, 1]);
+  assert.deepEqual(found.mostWork.map(row => [row.task, row.hours, row.threads]), [[`studio#${issue.short_id}`, 3, 2]]);
+  assert.deepEqual(found.coverage.threads, { read: 2, unread: 1, linkedButNotHere: 1 });
+  assert.match((await report(agent, { space: other })).error, /not visible/);
+  assert.match((await report(agent, { since: "2026-01-01", until: "2026-03-01" })).error, /31 days/);
 });
