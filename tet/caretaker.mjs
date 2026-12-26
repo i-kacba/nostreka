@@ -252,7 +252,7 @@ export function createCaretaker(db, { kata, spaces, projectsIn, readers, taskHos
     try {
       if (job.message) {
         // The person leads this thread. It gets the answer and nothing more from here.
-        if (job.answer) await adopt(job.spaceId, { ref: job.ref, commandId: job.id }, signal);
+        if (job.answer) await adopt(job.spaceId, { ref: job.ref, commandId: job.adoptId ?? job.id }, signal);
         // Noted before it leaves too, or a lost answer would make this message pass for the person's.
         if (!job.answer) own(job.ref);
         await write(job.spaceId, { ref: job.ref, text: job.message.text, commandId: job.message.id }, signal);
@@ -530,7 +530,8 @@ export function createCaretaker(db, { kata, spaces, projectsIn, readers, taskHos
           const { messageId, sent } = JSON.parse(mine.data);
           Object.assign(job, { messageId, sent });
           used++;
-        } else job.answer = pull.review.at;
+        // The ID of this job names the version and is no UUID, which a work host asks for.
+        } else Object.assign(job, { answer: pull.review.at, adoptId: randomUUID() });
         save(job);
         await dispatch(job);
         changed();
