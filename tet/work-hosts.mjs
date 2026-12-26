@@ -114,6 +114,7 @@ export function workHosts(file, home, changed, tet, people, onImportGrants, onSt
         readMessageContext: ({ threadId, messageId, before, after, includeQuestionAnswers }) => call("historyContext", {
           threadId, messageId, before, after, ...(includeQuestionAnswers === true && { includeQuestionAnswers: true }),
         }),
+        getTurnUsage: ({ threadIds, since, until }) => call("historyUsage", { threadIds, since, until }),
         getSnapshot: threadId => call("historySnapshot", { threadId }),
         getHistoryPage: (threadId, { cursor }) => call("historyPage", { threadId, cursor }),
       } },

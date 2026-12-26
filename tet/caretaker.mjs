@@ -181,6 +181,7 @@ export function createCaretaker(db, { kata, spaces, projectsIn, readers, taskHos
     CREATE TABLE IF NOT EXISTS tet_care_reviews (uid TEXT PRIMARY KEY, at INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS tet_care_threads (environmentId TEXT, threadId TEXT, wrote INTEGER NOT NULL, theirs INTEGER NOT NULL DEFAULT 0,
       PRIMARY KEY (environmentId,threadId));
+    CREATE TABLE IF NOT EXISTS tet_care_settings (spaceId TEXT NOT NULL, at INTEGER NOT NULL, mode TEXT NOT NULL, threads INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS tet_care_lost (url TEXT PRIMARY KEY, at INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS tet_care_work (id TEXT PRIMARY KEY, spaceId TEXT NOT NULL, ended INTEGER, data TEXT NOT NULL)`);
   const sql = db.createTagStore();
@@ -191,10 +192,17 @@ export function createCaretaker(db, { kata, spaces, projectsIn, readers, taskHos
   const controller = new AbortController();
   const { signal } = controller;
   const settings = id => sql.get`SELECT * FROM tet_care WHERE spaceId=${id}` ?? { mode: "off", rest: 0, reviews: 0 };
+  // What was set and since when, so that a report can put the results of a day beside it.
+  function remember(id) {
+    const setting = settings(id), threads = slots(setting);
+    const last = sql.get`SELECT mode,threads FROM tet_care_settings WHERE spaceId=${id} ORDER BY rowid DESC`;
+    if (last?.mode !== setting.mode || last.threads !== threads) sql.run`INSERT INTO tet_care_settings VALUES (${id},${now()},${setting.mode},${threads})`;
+  }
   // The person can switch the caretaker off or archive the Space while a round is on.
   const off = id => settings(id).mode === "off" || !spaces().some(space => space.id === id);
   const reviews = id => spaces().some(space => space.id === id) ? settings(id).reviews : 0;
   const slots = setting => setting.threads ?? SLOTS;
+  for (const { spaceId } of sql.all`SELECT spaceId FROM tet_care`) remember(spaceId);
   const atWork = id => sql.all`SELECT id,data FROM tet_care_work WHERE spaceId=${id} AND ended IS NULL ORDER BY rowid`
     .map(row => ({ id: row.id, spaceId: id, ...JSON.parse(row.data) }));
   function save({ id, spaceId, ...data }) {
@@ -741,8 +749,20 @@ export function createCaretaker(db, { kata, spaces, projectsIn, readers, taskHos
       const since = wanted === undefined ? settings(space.id).reviews : wanted ? settings(space.id).reviews || now() : 0;
       sql.run`INSERT INTO tet_care (spaceId,mode,threads,reviews) VALUES (${space.id},${mode ?? "off"},${threads ?? null},${since}) ON CONFLICT(spaceId) DO UPDATE SET
         mode=COALESCE(${mode ?? null},mode),threads=COALESCE(excluded.threads,threads),reviews=excluded.reviews,rest=IIF(${mode ?? null} IS NULL,rest,0)`;
+      remember(space.id);
       changed();
       void check();
+    },
+    // For the report of a Space: its settings over time, the threads that only checked, released or looked through tasks, those that
+    // reviewed pull requests, and the tasks whose stopped work was started again. Older work than `since` is forgotten.
+    past(spaceId, since, until) {
+      const jobs = sql.all`SELECT id,data FROM tet_care_work WHERE spaceId=${spaceId} AND data->'$.ref' IS NOT NULL`.map(row => ({ ...JSON.parse(row.data), id: row.id }));
+      const threads = wanted => new Set(jobs.filter(wanted).map(job => job.ref.threadId));
+      return { limits: sql.all`SELECT at,mode,threads FROM tet_care_settings WHERE spaceId=${spaceId} ORDER BY rowid`,
+        visits: threads(job => visits.includes(job.reason)).difference(threads(job => !visits.includes(job.reason))), reviews: threads(job => job.reason === "pull"),
+        // Faults of a review go back to the author under the same reason, but nothing had stopped there.
+        resumed: jobs.filter(job => job.reason === "resume" && !job.id.startsWith("faults:") && job.startedAt >= since && job.startedAt < until).map(job => job.tasks[0].uid),
+        since: now() - 30 * day };
     },
     // A round that waits for a slow computer ends by itself. Closing does not wait for it.
     close() {
