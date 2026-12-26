@@ -51,7 +51,11 @@ async function openSpace(t, titles) {
       world.looked?.();
       return threads.get(ref.threadId).result;
     },
-    async adopt(s, { ref }) { world.adopted = ref.threadId; },
+    // A work host takes nothing but a UUID as the ID of a command.
+    async adopt(s, { ref, commandId }) {
+      if (!/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(commandId)) throw Object.assign(new Error("Invalid work."), { status: 400 });
+      world.adopted = ref.threadId;
+    },
     // The computer closes a thread unless the person wrote in it, pinned it or something still runs there.
     async settle(s, { ref, known, discard, expected }) {
       const { shell, wrote = [], pinned } = threads.get(ref.threadId);
