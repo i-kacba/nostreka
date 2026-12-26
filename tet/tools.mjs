@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 import { z } from "zod";
-import { fail } from "../shared/seszat.mjs";
+import { fail, routingTiers } from "../shared/seszat.mjs";
 import { instant, key, schema, text } from "./skills.mjs";
 import { helperDraft } from "./dynamic-helpers.mjs";
 
@@ -144,6 +144,8 @@ const actions = {
       threadOnly: z.boolean().optional().describe("True when the person asks you to open a separate thread for them, for example 'odpal mi wątek'."),
       consultation: z.boolean().optional().describe("True for research you need to form your own answer. Only you receive the result to answer in this conversation. Otherwise the helper answers the person directly."),
       language: z.enum(["pl", "en"]).optional(), files, tell,
+      complexity: z.enum(routingTiers).optional().describe("Only when the person asks for a level of model, for example 'complex'. Otherwise the computer chooses."),
+      family: key.optional().describe("Only when the person asks for a model family or its app: openai for Codex or GPT, anthropic for Claude, google for Gemini. Without complexity it means standard."),
       idea: key.optional().describe("The eventId of your suggestion when the person asked for this work because of it. Its result is then recorded on the suggestion."),
       entrusted: key.optional().describe("ID of an active entrusted matter when starting private consultation work on it during an event turn.") }, true),
   write_to_matter: tool("Write to the same helper by matter ID. Set answer only to forward the person's answer or supply a known fact requested in a consultation report. Never answer an approval. Name attachments of this conversation in files.",
@@ -168,7 +170,7 @@ export function parseCall(name, input) {
   if (!result.success || JSON.stringify(result.data).length > 256_000) fail(400, "Invalid Tet tool arguments.");
   const args = result.data;
   if (name === "start_matter" && (args.threadId ? args.title || args.brief || args.files || args.idea || args.entrusted || args.language ||
-      args.threadOnly !== undefined || args.consultation !== undefined : !args.title || !args.brief)) {
+      args.threadOnly !== undefined || args.consultation !== undefined || args.complexity || args.family : !args.title || !args.brief)) {
     fail(400, "Provide either a threadId or a new title and brief.");
   }
   if (name === "move_to_space" && args.thread && args.item) fail(400, "Move either a thread or a saved item.");

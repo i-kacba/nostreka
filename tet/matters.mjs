@@ -981,6 +981,12 @@ export function createMatters(db, {
     };
   }
 
+  // What an earlier try of the same command has recorded about its helper.
+  function launched(commandId) {
+    const row = sql.get`SELECT data FROM tet_matters WHERE kind='job' AND json_extract(data,'$.commandId')=${commandId}`;
+    return row && JSON.parse(row.data);
+  }
+
   // Save the return route and confirm a wake before dispatch. Recovery only
   // looks up this command. A timer must never start work on the owner's behalf.
   async function launch(s, origin, data, signal, start) {
@@ -2029,7 +2035,7 @@ export function createMatters(db, {
     if (added(data) && data.work) return { space: row.spaceId, ref: data.work.ref };
   }
 
-  return { list, reminders, monitors, entrusted, allEntrusted, endedEntrusted, entrustedActive, add, launch, adopt, agentMatter, threadMatters, adopts, holds, spaceOfThread, write, stop, read, fileRun, tell, manage, postpone, check, afterMessage, unavailable, initiative, setInitiative, setIdeas, ideasOn, ideas,
+  return { list, reminders, monitors, entrusted, allEntrusted, endedEntrusted, entrustedActive, add, launch, launched, adopt, agentMatter, threadMatters, adopts, holds, spaceOfThread, write, stop, read, fileRun, tell, manage, postpone, check, afterMessage, unavailable, initiative, setInitiative, setIdeas, ideasOn, ideas,
     onCard, contactWork, labelHelpers,
     cardStates(since = 0) {
       const result = [];
