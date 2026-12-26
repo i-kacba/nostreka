@@ -446,12 +446,12 @@ export function serveWork(channel, path, grant, host) {
       return;
     }
     if (action === "settle") {
-      const { known = [], settled } = rest;
+      const { known = [], settled, discard } = rest;
       if (!validId(threadId) || !Array.isArray(known) || known.length > 10_000 || !known.every(id => validId(id, 1024))) fail(400, "Invalid work.");
       if (!db.prepare("SELECT 1 FROM jobs WHERE grantId=? AND space=? AND threadId=?").get(grant, space, threadId)) {
         fail(403, "Work unavailable.");
       }
-      return settleWork(host, threadId, { known, settled }, signal);
+      return settleWork(host, threadId, { known, settled, discard }, signal);
     }
     // An older home still steers. Writes replaced it, and the home is updated first.
     if (action === "steer") fail(426, "Update Tet's home to write to this work.");

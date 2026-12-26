@@ -310,11 +310,12 @@ export function createCaretaker(db, { kata, spaces, projectsIn, readers, taskHos
     return { states, complete };
   }
 
-  // The caretaker's threads that are still open, with everything it did in each and the tasks each one worked on last.
-  function openThreads(spaceId) {
+  // The caretaker's threads that are still open, then the closed ones that may still hold files, with everything it did in each
+  // and the tasks each one worked on last. `closed` is 1 for a closed thread and 2 once its files are dealt with as well.
+  function threadsLeft(spaceId) {
     const found = new Map(), last = new Map();
-    for (const { threadId, environmentId } of sql.all`SELECT threadId,environmentId FROM tet_care_threads WHERE theirs=0 AND closed=0`)
-      found.set(threadId, { ref: { source: "seszat", environmentId, threadId }, jobs: [] });
+    for (const { threadId, environmentId, closed } of sql.all`SELECT threadId,environmentId,closed FROM tet_care_threads WHERE theirs=0 AND closed<2 ORDER BY closed,rowid`)
+      found.set(threadId, { ref: { source: "seszat", environmentId, threadId }, closed: !!closed, jobs: [] });
     if (!found.size) return [];
     for (const { data, ended } of sql.all`SELECT data,ended FROM tet_care_work WHERE spaceId=${spaceId} AND data->'$.ref' IS NOT NULL ORDER BY rowid`) {
       const job = JSON.parse(data), { threadId } = job.ref;
@@ -322,42 +323,54 @@ export function createCaretaker(db, { kata, spaces, projectsIn, readers, taskHos
       if (job.reason !== "review") for (const { uid } of job.tasks) last.set(uid, threadId);
       found.get(threadId)?.jobs.push({ ...job, ended });
     }
-    return [...found.values()].filter(({ jobs }) => jobs.length).map(({ ref, jobs }) => ({ ref, jobs,
+    return [...found.values()].filter(({ jobs }) => jobs.length).map(({ ref, closed, jobs }) => ({ ref, closed, jobs,
       tasks: new Set([...last].filter(([, threadId]) => threadId === ref.threadId).map(([uid]) => uid)) }));
   }
 
   // Closes the threads whose work is over. One that waits with its task for an answer, a release or anything else stays
   // open until the task ends or another thread takes it up. A thread the person wrote in is theirs to close.
+  // Its files go with it when all its tasks are over. Another thread may still need them for a task that goes on.
   const asked = new Map();
   async function close(spaceId, board, { states, complete }) {
     if (board.partial) return;
     const waits = new Set(board.tasks.filter(task => !["ready", "blocked", "done"].includes(task.stage)).map(task => task.uid));
+    const goesOn = new Set(board.tasks.filter(task => task.stage !== "done" || task.threadIds?.some(id => states.get(id)?.active)).map(task => task.uid));
+    const mark = (threadId, closed) => sql.run`UPDATE tet_care_threads SET closed=${closed} WHERE threadId=${threadId}`;
     let left = CLOSES;
-    for (const { ref, jobs, tasks } of openThreads(spaceId)) {
+    for (const { ref, closed, jobs, tasks } of threadsLeft(spaceId)) {
       const { threadId } = ref, state = states.get(threadId);
       if (signal.aborted) return;
       if (jobs.some(job => !job.ended) || [...tasks].some(uid => waits.has(uid)) || state?.active) continue;
-      if (state?.closed || (!state && complete)) {
-        sql.run`UPDATE tet_care_threads SET closed=1 WHERE threadId=${threadId}`;
+      // Gone, or opened again after it was closed.
+      if (state ? closed && !state.closed : complete) {
+        mark(threadId, 2);
         continue;
       }
-      if (!state || asked.get(threadId) > now()) continue;
+      const discard = !jobs.some(job => job.reason !== "review" && job.tasks.some(({ uid }) => goesOn.has(uid)));
+      if (!discard && (closed || state?.closed)) {
+        if (!closed) mark(threadId, 1);
+        continue;
+      }
+      if (!state || asked.get(threadId) > now() || (closed && asked.get(ref.environmentId) > now())) continue;
       if (!left--) return;
       // A computer that is away, or a thread that still has something to do, is asked again later.
       asked.set(threadId, now() + hour);
       const known = [...new Set(jobs.flatMap(job => [job.messageId, ...job.sent ?? [], job.message?.id]).filter(Boolean))];
-      const { settled, person } = await settle(spaceId, { ref, known }, signal).catch(() => ({}));
-      if (settled) sql.run`UPDATE tet_care_threads SET closed=1 WHERE threadId=${threadId}`;
-      else if (person) {
+      const { settled, person, discarded } = await settle(spaceId, { ref, known, discard }, signal).catch(() => ({}));
+      if (person) {
         sql.run`UPDATE tet_care_threads SET theirs=1 WHERE threadId=${threadId}`;
         changed();
+      } else if (settled) {
+        mark(threadId, discarded === undefined ? 1 : 2);
+        // An older computer only closes threads, so the files of its closed ones are not asked about one by one.
+        if (discard && discarded === undefined) asked.set(ref.environmentId, now() + hour);
       }
     }
   }
 
   async function care(space) {
     const jobs = atWork(space.id);
-    if (settings(space.id).mode === "off" && !jobs.length && !openThreads(space.id).length) return;
+    if (settings(space.id).mode === "off" && !jobs.length && !threadsLeft(space.id).length) return;
     const projects = projectsIn(space.id);
     // Read after the threads, the board has everything that the idle ones wrote.
     const threads = await threadStates(), { states } = threads;

@@ -294,7 +294,9 @@ async function personWrote(client, threadId, { projection, historyCursor, hasMor
 
 // Closes a thread whose work is over. The next message, or `settled: false`, opens it again. `known` names what Tet or the caretaker wrote.
 // A thread the person wrote in, opened again, pinned or set aside is theirs to close, and one that something will wake stays open.
-export async function settleWork(host, threadId, { known, settled }, signal) {
+// `discard` also gives up the files of the thread, even of one closed before. `discarded` tells how that went, and is missing
+// from a computer that cannot do it.
+export async function settleWork(host, threadId, { known, settled, discard }, signal) {
   const { client } = host;
   const generation = await verifyAccess(host, undefined, signal);
   if (generation == null) fail(503, "Reconnect to the work host.");
@@ -303,7 +305,7 @@ export async function settleWork(host, threadId, { known, settled }, signal) {
     snapshot = await interruptible(client.threads.getSnapshot(threadId, { bounded: true }), signal);
   } catch (error) {
     if (error?.apiError?.reason !== "thread_not_found") throw error;
-    return { settled: true };
+    return { settled: true, ...(discard && { discarded: false }) };
   }
   const { thread } = snapshot.projection;
   if (thread.id !== threadId || !ownsThread(host, thread) || thread.applicationAgent) fail(403, "Work unavailable.");
@@ -311,15 +313,19 @@ export async function settleWork(host, threadId, { known, settled }, signal) {
     if (thread.settledAt) await client.threads.unsettle(threadId);
     return { settled: false };
   }
-  if (thread.deletedAt || thread.archivedAt || thread.settledAt) return { settled: true };
+  const discards = discard === true &&
+    (await interruptible(client.getConfig(), signal)).environment.capabilities.threadSettleDiscardFiles === true;
+  const closed = !!(thread.deletedAt || thread.archivedAt || thread.settledAt);
+  if (closed && (!discards || thread.deletedAt || thread.archivedAt)) return { settled: true, ...(discards && { discarded: false }) };
   const wrote = await personWrote(client, threadId, snapshot, new Set(known), signal);
-  if (wrote) return { settled: false, person: true };
-  if (wrote === undefined || thread.settledOverride === "active" || thread.pinnedAt || thread.snoozedUntil || thread.autoSettleDisabledAt || thread.limitRecovery?.autoResume ||
-      thread.pullRequests?.some(link => link.watch)) return { settled: false };
+  if (wrote) return { settled: closed, person: true };
+  const held = !closed && (thread.settledOverride === "active" || thread.pinnedAt || thread.snoozedUntil || thread.autoSettleDisabledAt ||
+    thread.limitRecovery?.autoResume || thread.pullRequests?.some(link => link.watch));
+  if (wrote === undefined || held) return { settled: closed, ...(discards && { discarded: false }) };
   if (await verifyAccess(host, generation, signal) == null) fail(503, "Work access changed.");
   // The computer itself refuses while anything still runs or waits in the thread.
-  await client.threads.dispatch({ type: "thread.settle", commandId: randomUUID(), threadId, onlyIfIdle: true });
-  return { settled: true };
+  await client.threads.dispatch({ type: "thread.settle", commandId: randomUUID(), threadId, onlyIfIdle: true, ...(discards && { discardFiles: true }) });
+  return { settled: true, ...(discards && { discarded: true }) };
 }
 
 export async function workFile(host, target, signal) {

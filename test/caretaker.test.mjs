@@ -47,14 +47,16 @@ async function openSpace(t, titles) {
     },
     async adopt(s, { ref }) { world.adopted = ref.threadId; },
     // The computer closes a thread unless the person wrote in it, pinned it or something still runs there.
-    async settle(s, { ref, known }) {
+    async settle(s, { ref, known, discard }) {
       const { shell, wrote = [], pinned } = threads.get(ref.threadId);
       world.asked = (world.asked ?? 0) + 1;
       if (shell.activeRunId) throw Object.assign(new Error("Busy"), { status: 503 });
       if (wrote.some(id => !known.includes(id))) return { settled: false, person: true };
       if (pinned) return { settled: false };
-      shell.settledAt = new Date(clock.now).toISOString();
-      return { settled: true };
+      shell.settledAt ??= new Date(clock.now).toISOString();
+      if (!discard || world.older) return { settled: true };
+      (world.discarded ??= []).push(ref.threadId);
+      return { settled: true, discarded: true };
     },
     async write(s, { ref, text, commandId }) {
       if (world.closed) throw Object.assign(new Error("Closed"), { status: 403 });
@@ -367,7 +369,7 @@ test("its threads stay off the list until the person writes in one", { timeout: 
 
 // Catches old tasks nobody looks at, the same ones looked at over and over, and a look that turns into work or a question.
 test("old tasks are looked through a few at a time, once in a while", { timeout: 30000 }, async t => {
-  const { refs, sent, set, stop, mode, pass, stage } = await openSpace(t, ["A", "B", "C", "D", "E", "F", "Paused"]);
+  const { refs, sent, world, set, stop, mode, pass, stage } = await openSpace(t, ["A", "B", "C", "D", "E", "F", "Paused"]);
   await set(refs[6], { paused: true });
   await mode("care");
   assert.equal(sent.length, 0);
@@ -380,6 +382,8 @@ test("old tasks are looked through a few at a time, once in a while", { timeout:
   await pass(minute);
   await pass(minute);
   assert.deepEqual([sent.length, [...seen(sent[0].text), ...seen(sent[1].text)].sort()], [2, refs.slice(0, 6).sort()]);
+  // A look takes no task up, so its files go although the tasks are still open.
+  assert.deepEqual(world.discarded, [sent[0].id]);
   stop(sent[1].id, "cancelled");
   await pass(minute);
   await pass(6 * minute);
@@ -525,7 +529,7 @@ test("a thread closes once its work is over and stays open while its task waits"
 
 // Catches a thread that waits for a release for ever although another one has released the change.
 test("a thread closes when another one takes its task up", { timeout: 30000 }, async t => {
-  const { refs, sent, set, say, stop, closed, mode, pass } = await openSpace(t, ["Merged"]);
+  const { refs, sent, world, set, say, join, stop, end, closed, mode, pass } = await openSpace(t, ["Merged"]);
   await set(refs[0], { priority: 0 });
   await mode("care");
   await say(refs[0], { state: "release", text: "Merged." });
@@ -537,6 +541,61 @@ test("a thread closes when another one takes its task up", { timeout: 30000 }, a
   assert.equal(sent.length, 2);
   await pass(minute);
   assert.deepEqual(sent.map(row => closed(row.id)), [true, false]);
+  // The second thread may still need the files of the first, until the task is over.
+  assert.equal(world.discarded, undefined);
+  await pass(2 * hour);
+  assert.equal(world.discarded, undefined);
+  await join(refs[0], "helper", { activeRunId: "run" });
+  await end(refs[0]);
+  stop(sent[1].id, "completed");
+  for (let round = 0; round < 3; round++) await pass(minute);
+  assert.equal(world.discarded, undefined);
+  stop("helper", "completed");
+  await pass(hour);
+  await pass(minute);
+  assert.deepEqual(world.discarded.toSorted(), sent.map(row => row.id).toSorted());
+  await pass(2 * hour);
+  assert.equal(world.discarded.length, 2);
+});
+
+// Catches files that stay for days after the work, a backlog that floods or keeps asking the computer, and one that reaches a
+// thread the person has a part in.
+test("the files of threads closed before are given up once, a few at a time", { timeout: 30000 }, async t => {
+  const { refs, sent, threads, world, set, stop, end, write, hidden, most, mode, pass } =
+    await openSpace(t, Array.from({ length: 24 }, (_, i) => "Old " + i));
+  world.older = true;
+  for (const ref of refs) await set(ref, { priority: 0 });
+  await most(10);
+  await mode("care");
+  const finish = async () => {
+    for (const { id, text } of sent) if (threads.get(id).shell.activeRunId) {
+      stop(id, "completed");
+      await end(refs.find(ref => text.includes("#" + ref)));
+    }
+    await pass(minute);
+  };
+  while (sent.length < refs.length) await finish();
+  await finish();
+  for (let round = 0; round < 4; round++) await pass(minute);
+  assert.ok(sent.every(({ id }) => threads.get(id).shell.settledAt));
+  // An older computer is asked about one of its closed threads in an hour.
+  await pass(hour);
+  const { asked } = world;
+  for (let round = 0; round < 5; round++) await pass(minute);
+  assert.equal(world.asked, asked);
+  world.older = false;
+  const [reopened, theirs, ...rest] = sent.map(row => row.id);
+  threads.get(reopened).shell.settledAt = null;
+  write(theirs);
+  const before = new Map(rest.map(id => [id, threads.get(id).shell.settledAt]));
+  await pass(hour);
+  assert.equal(world.discarded.length, 20);
+  await pass(minute);
+  await pass(2 * hour);
+  assert.deepEqual(world.discarded.toSorted(), rest.toSorted());
+  assert.ok(rest.every(id => threads.get(id).shell.settledAt === before.get(id)));
+  assert.equal(threads.get(reopened).shell.settledAt, null);
+  assert.equal(hidden(theirs), undefined);
 });
 
 // Catches the caretaker's own message, whose receipt was lost, passing for the person's and keeping the thread open for ever.
