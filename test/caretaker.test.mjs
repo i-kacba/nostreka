@@ -5,7 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { createCaretaker, planWork } from "../build/seszat/tet/caretaker.mjs";
+import { createCaretaker, planWork, threadActivity } from "../build/seszat/tet/caretaker.mjs";
 import { createKata } from "../build/seszat/tet/kata.mjs";
 import { createTasksClient, startTasksDaemon } from "../build/seszat/tet/tasks.mjs";
 
@@ -309,6 +309,56 @@ test("the person sets how many threads work at once", { timeout: 30000 }, async 
   for (const threads of [0, 11, 2.5, "4"]) await assert.rejects(most(threads), { status: 400 });
 });
 
+test("silence is a reason to check the run, never to interrupt it or start a second worker", { timeout: 30000 }, async t => {
+  const { refs, sent, threads, world, set, say, most, mode, pass, restart, work } = await openSpace(t, ["A", "B"]);
+  for (const ref of refs) await set(ref, { priority: 0 });
+  await most(1);
+  await mode("care");
+  const row = threads.get(sent[0].id);
+  let reads = 0;
+  world.looked = () => reads++;
+  await pass(hour - minute);
+  assert.equal(reads, 0);
+  await pass(minute);
+  assert.equal(reads, 1);
+  await restart();
+  for (const result of [{ status: "waiting" }, { status: "unknown" }, { status: "completed", runId: "older" }]) {
+    row.result = result;
+    await pass(hour);
+    await pass(hour);
+    assert.equal(sent.length, 1);
+  }
+  // The list still says running. The snapshot confirms the end of precisely that turn.
+  await say(work()[0][0], { state: "waiting", text: "Build" });
+  row.result = { status: "completed", runId: "run" };
+  await pass(minute);
+  assert.equal(sent.length, 2);
+  assert.notEqual(sent[0].title, sent[1].title);
+});
+
+test("a known wait or a fresh turn is not unexplained silence", () => {
+  const now = Date.now(), old = { activeRunId: "run", updatedAt: new Date(now - hour) };
+  assert.equal(threadActivity(old, now).quiet, true);
+  for (const extra of [{ pendingRuntimeRequest: {} }, { blockedOnThreadWait: true }, { runningSubagentCount: 1 },
+    { pendingBackgroundTasks: [{}] }, { activityRunStatus: "waiting" }, { activityRunStartedAt: new Date(now) }]) {
+    const { active, quiet } = threadActivity({ ...old, ...extra }, now);
+    assert.deepEqual([active, quiet], [true, false]);
+  }
+});
+
+test("the caretaker never takes over a quiet personal thread while its host is missing", { timeout: 30000 }, async t => {
+  const { refs, sent, world, join, set, mode, pass } = await openSpace(t, ["Personal"]);
+  await set(refs[0], { priority: 0 });
+  await join(refs[0], "mine", { activeRunId: "run" });
+  await mode("care");
+  await pass(2 * hour);
+  world.restarting = true;
+  await pass(8 * 24 * hour);
+  world.restarting = false;
+  await pass(minute);
+  assert.deepEqual(sent, []);
+});
+
 // Catches a restart of the computer that frees the places of its threads, which then go on beside new ones.
 test("threads keep their places while their computer restarts", { timeout: 30000 }, async t => {
   const { refs, sent, world, set, most, mode, pass } = await openSpace(t, ["A", "B", "C", "D"]);
@@ -326,6 +376,9 @@ test("threads keep their places while their computer restarts", { timeout: 30000
   world.restarting = true;
   await pass(minute);
   await pass(61 * minute);
+  assert.equal(sent.length, 4);
+  await pass(25 * hour);
+  await pass(2 * hour);
   assert.equal(sent.length, 4);
 });
 
