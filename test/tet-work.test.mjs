@@ -1661,7 +1661,7 @@ test("a work host closes only a thread nobody else has a part in", async t => {
   const environmentId = "work", sent = [];
   const server = { onclose() {}, async send(data) { peer.onmessage(data); } };
   const peer = { async send(data) { server.onmessage(data); } };
-  let thread, messages, older;
+  let thread, messages, older, refuses;
   const capabilities = {};
   const client = {
     getState: async () => ({ phase: "connected", environmentId, generation: 1 }),
@@ -1669,9 +1669,9 @@ test("a work host closes only a thread nobody else has a part in", async t => {
     getSessionState: async () => ({ authenticated: true, scopes: ["orchestration:read"] }),
     getConfig: async () => ({ environment: { capabilities } }),
     threads: {
-      getSnapshot: async () => ({ projection: { thread, messages, visibleTurnItems: [] }, historyCursor: older && "older", hasMoreHistory: !!older }),
+      getSnapshot: async () => ({ snapshotSequence: 7, projection: { thread, messages, visibleTurnItems: [] }, historyCursor: older && "older", hasMoreHistory: !!older }),
       getHistoryPage: async (id, { cursor }) => { assert.equal(cursor, "older"); return older; },
-      dispatch: async command => { sent.push([command.type, command.threadId, command.onlyIfIdle, ...(command.discardFiles ? ["discard"] : [])]); },
+      dispatch: async command => { sent.push([command.type, command.threadId, command.onlyIfIdle, ...(command.discardFiles ? ["discard", command.discardFiles.snapshotSequence] : [])]); if (refuses && command.discardFiles) throw new Error("Changed"); },
       unsettle: async id => { sent.push(["thread.unsettle", id]); },
     },
   };
@@ -1721,7 +1721,17 @@ test("a work host closes only a thread nobody else has a part in", async t => {
   older = undefined;
   assert.deepEqual(sent, []);
   for (const more of [{}, { settledAt: "now" }]) assert.deepEqual(await discard(more), { settled: true, discarded: true });
-  assert.deepEqual(sent, Array(2).fill(["thread.settle", threadId, true, "discard"]));
+  assert.deepEqual(sent.splice(0), Array(2).fill(["thread.settle", threadId, true, "discard", 7]));
+  // Somebody else's pin keeps the files, and only them.
+  const guest = { personalStates: { guest: { pinnedAt: "now" } } };
+  assert.deepEqual(await discard(guest), { settled: true, discarded: false });
+  assert.deepEqual(await discard({ ...guest, settledAt: "now" }), { settled: true, discarded: false });
+  assert.deepEqual(sent.splice(0), [["thread.settle", threadId, true]]);
+  // The computer saw a change since this read. An open thread is asked about again, a closed one keeps its files.
+  refuses = true;
+  await assert.rejects(discard({}));
+  assert.deepEqual(await discard({ settledAt: "now" }), { settled: true, discarded: false });
+  sent.length = 0;
   await assert.rejects(call("settle", { space: "other", threadId, known: [] }), { status: 403 });
   await assert.rejects(call("settle", { space, threadId: "stranger", known: [] }), { status: 403 });
 });

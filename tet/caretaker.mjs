@@ -397,28 +397,26 @@ export function createCaretaker(db, { kata, spaces, projectsIn, readers, taskHos
 
   // Closes the threads whose work is over. One that waits with its task for an answer, a release or anything else stays
   // open until the task ends or another thread takes it up. A thread the person wrote in is theirs to close.
-  // Its files go with it when all its tasks are over. Another thread may still need them for a task that goes on.
+  // Its files go with it once all its tasks are known to be done and nobody works on them. Otherwise they wait as usual.
   const asked = new Map();
   async function close(spaceId, board, { states, complete }) {
     if (board.partial) return;
     const waits = new Set(board.tasks.filter(task => !["ready", "blocked", "done"].includes(task.stage)).map(task => task.uid));
-    const goesOn = new Set(board.tasks.filter(task => task.stage !== "done" || task.threadIds?.some(id => states.get(id)?.active)).map(task => task.uid));
+    // A task that is not on the board may go on elsewhere, and so may a thread that no computer told about.
+    const over = new Set(board.tasks.filter(task => task.stage === "done" && (task.threadIds ?? []).every(id => states.get(id)?.active === false)).map(task => task.uid));
     const mark = (threadId, closed) => sql.run`UPDATE tet_care_threads SET closed=${closed} WHERE threadId=${threadId}`;
     let left = CLOSES;
     for (const { ref, closed, jobs, tasks } of threadsLeft(spaceId)) {
       const { threadId } = ref, state = states.get(threadId);
       if (signal.aborted) return;
       if (jobs.some(job => !job.ended) || [...tasks].some(uid => waits.has(uid)) || state?.active) continue;
-      // Gone, or opened again after it was closed.
-      if (state ? closed && !state.closed : complete) {
+      // Gone, or somebody else opened or closed it. Then its files wait as usual.
+      if (state ? closed !== state.closed : complete) {
         mark(threadId, 2);
         continue;
       }
-      const discard = !jobs.some(job => !["review", "pull"].includes(job.reason) && job.tasks.some(({ uid }) => goesOn.has(uid)));
-      if (!discard && (closed || state?.closed)) {
-        if (!closed) mark(threadId, 1);
-        continue;
-      }
+      const discard = complete && jobs.every(job => ["review", "pull"].includes(job.reason) || job.tasks.every(({ uid }) => over.has(uid)));
+      if (closed && !discard) continue;
       if (!state || asked.get(threadId) > now() || (closed && asked.get(ref.environmentId) > now())) continue;
       if (!left--) return;
       // A computer that is away, or a thread that still has something to do, is asked again later.

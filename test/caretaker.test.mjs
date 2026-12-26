@@ -28,8 +28,12 @@ async function openSpace(t, titles) {
   const world = { away: false, lose: false };
   const kata = createKata(tasks);
   const open = () => createCaretaker(db, {
-    kata, spaces: () => world.archived ? [] : [space], projectsIn: (_, all) => world.folded && !all ? [] : [studio], changed() {}, now: () => clock.now, every: 1e9,
-    readers: new Map([["host", { ready: true, environmentId: "host", client: { threads: { list: async () => { if (world.restarting) throw Object.assign(new Error("Restarting"), { status: 503 }); return [...threads.values()].map(row => ({ ...row.shell })); } } } }]]),
+    kata: { ...kata, async board(...args) {
+      const board = await kata.board(...args);
+      return { ...board, tasks: board.tasks.filter(task => !world.elsewhere?.includes(task.ref)) };
+    } }, spaces: () => world.archived ? [] : [space], projectsIn: (_, all) => world.folded && !all ? [] : [studio], changed() {}, now: () => clock.now, every: 1e9,
+    readers: new Map([["host", { ready: true, environmentId: "host", client: { threads: { list: async () => { if (world.restarting) throw Object.assign(new Error("Restarting"), { status: 503 }); return [...threads.values()].map(row => ({ ...row.shell })); } } } }],
+      ...(world.unreachable ? [["laptop", { ready: false }]] : [])]),
     taskHost: () => { if (world.away) throw Object.assign(new Error("Away"), { status: 503 }); return "host"; },
     async start(s, { title, text, commandId }) {
       if (world.refused) throw Object.assign(new Error("Limits"), { status: 429 });
@@ -875,6 +879,49 @@ test("the files of threads closed before are given up once, a few at a time", { 
   assert.ok(rest.every(id => threads.get(id).shell.settledAt === before.get(id)));
   assert.equal(threads.get(reopened).shell.settledAt, null);
   assert.equal(hidden(theirs), undefined);
+});
+
+// Catches files that go at once although the task may go on somewhere the caretaker can't see, or that the person kept.
+test("a thread keeps its files while anything about its task is unknown", { timeout: 30000 }, async t => {
+  const { refs, sent, threads, world, clock, set, join, stop, end, closed, most, mode, pass } =
+    await openSpace(t, ["Moved", "Helped", "Closed by hand", "Plain"]);
+  for (const ref of refs) await set(ref, { priority: 0 });
+  await most(4);
+  await mode("care");
+  const [moved, helped, byHand, plain] = refs.map(ref => sent.find(row => row.text.includes("#" + ref)).id);
+  await join(refs[1], "unknown", {});
+  threads.delete("unknown");
+  for (const ref of refs) await end(ref);
+  for (const id of [moved, helped, byHand, plain]) stop(id, "completed");
+  world.elsewhere = [refs[0]];
+  threads.get(byHand).shell.settledAt = new Date(clock.now).toISOString();
+  for (let round = 0; round < 3; round++) await pass(minute);
+  assert.ok([moved, helped, byHand, plain].every(closed));
+  assert.deepEqual(world.discarded, [plain]);
+  // What becomes known later still counts, only not for the thread the person closed.
+  world.elsewhere = [];
+  threads.set("unknown", { shell: { id: "unknown", updatedAt: new Date(clock.now).toISOString(), activeRunId: null } });
+  await pass(2 * hour);
+  await pass(minute);
+  assert.deepEqual(world.discarded.toSorted(), [plain, moved, helped].toSorted());
+});
+
+test("a computer that does not answer holds the files back, not the closing", { timeout: 30000 }, async t => {
+  const { sent, refs, world, set, stop, end, closed, mode, pass, restart } = await openSpace(t, ["Done"]);
+  await set(refs[0], { priority: 0 });
+  world.unreachable = true;
+  await restart();
+  await mode("care");
+  await end(refs[0]);
+  stop(sent[0].id, "completed");
+  for (let round = 0; round < 3; round++) await pass(minute);
+  assert.deepEqual([closed(sent[0].id), world.discarded], [true, undefined]);
+  await pass(2 * hour);
+  assert.equal(world.discarded, undefined);
+  world.unreachable = false;
+  await restart();
+  await pass(minute);
+  assert.deepEqual(world.discarded, [sent[0].id]);
 });
 
 // Catches the caretaker's own message, whose receipt was lost, passing for the person's and keeping the thread open for ever.
