@@ -488,6 +488,7 @@ function pairedWorkHost(t, readers, db, { sent = [], snapshots = [] } = {}) {
     ["child", "member", "Plan krok 1", "Plan krok 2"]]
     .map(([id, ownerSubject, ...texts]) => ({ id, title: id, ownerSubject, updatedAt: createdAt, itemCount: 3,
       ...(id === "child" && { delegatedFrom: { environmentId: "home", threadId: "plan" } }),
+      ...(id === "mine" && { status: "cancelled", latestRunStartedAt: null, latestRunStopRequested: false }),
       messages: texts.map((text, i) => ({ messageId: id + (i + 1), text, role: "user", turnItemId: id + i, createdAt })) }));
   const messages = threads.flatMap(row => row.messages.map(message => ({ row, message })));
   const item = (threadId, { messageId, text, createdBy = "user", senderThreadId, scheduledTaskId }) => ({ sourceThreadId: threadId,
@@ -589,6 +590,9 @@ test("agent history and adoption share ownership and Space limits", async t => {
   lib.assign({ source: "seszat", environmentId: "work", threadId: "hidden" }, id);
   const peer = pairedWorkHost(t, readers, db);
   await peer.connect();
+  // The caretaker needs both to tell a message dropped from the queue from work that the person stopped.
+  const { latestRunStartedAt, latestRunStopRequested } = (await readers.get("work").client.threads.list()).find(row => row.id === "mine");
+  assert.deepEqual([latestRunStartedAt, latestRunStopRequested], [null, false]);
   const known = new Map();
   const threads = agentThreads({ readers, work: peer.work, lib, conversation: { isContact: () => false },
     matters: { threadMatters: () => known } });
