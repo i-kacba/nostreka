@@ -5,8 +5,8 @@ export const sees = (reader, source) => (reader.parentId ?? reader.id) === (sour
   !!(reader.seesOthers && source.visibleToOthers);
 
 // The projects a Space shows. One the person archived stays folded away, unless the whole Space is archived.
-export const heldProjects = (spaces, id) => {
-  const all = !!spaces.find(space => space.id === id)?.archived;
+export const heldProjects = (spaces, id, archived = false) => {
+  const all = archived || !!spaces.find(space => space.id === id)?.archived;
   return spaces.filter(space => space.kataProject && space.parentId === id && (all || !space.archived));
 };
 

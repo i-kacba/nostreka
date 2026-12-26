@@ -63,6 +63,10 @@
 .space-page details > summary { padding: 9px 0; border-top: 1px solid var(--line); color: var(--muted); font-size: 13px; cursor: pointer; }
 .space-caretaker > .space-pick { margin: 0; }
 .space-caretaker h2 { margin: 0; }
+.space-caretaker > .role-switch { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-top: 10px; font-size: 14.5px; }
+.space-caretaker > .role-switch strong { font-weight: 520; }
+.space-caretaker > .role-switch small { display: block; margin-top: 2px; }
+.space-caretaker > .role-switch input { flex: none; }
 .space-most { display: flex; align-items: center; gap: 8px; width: fit-content; margin-top: 4px; color: var(--muted); font-size: 14px; }
 .space-most select { width: auto; padding: 5px 8px; font-size: 14px; color: var(--ink); }
 .space-pair { display: grid; column-gap: 34px; align-items: start; }

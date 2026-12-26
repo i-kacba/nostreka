@@ -217,7 +217,7 @@ export function createTasksBridge({ home, author = "seszat", environmentId = nul
         return sendJson(response, 401, { error: "Tasks access denied." });
       }
       const rawUrl = request.url ?? "";
-      if (rawUrl.startsWith("/files/") || rawUrl.startsWith("/integrations/") || rawUrl.startsWith("/spaces/") || rawUrl.startsWith("/models/") ||
+      if (rawUrl.startsWith("/files/") || rawUrl.startsWith("/integrations/") || rawUrl.startsWith("/spaces/") || rawUrl.startsWith("/pulls/") || rawUrl.startsWith("/models/") ||
           rawUrl === "/mcp" || rawUrl.startsWith("/mcp?")) {
         return await handleAgentFilesHttp(request, response, filesBackend, { signal });
       }
