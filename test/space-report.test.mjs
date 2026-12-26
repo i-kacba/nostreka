@@ -61,12 +61,13 @@ test("only work that went back counts as a return, with its cause when somebody 
     history("unclear", [[at(20, "01:00"), "check"], [at(20, "02:00"), "working"], [at(20, "03:00"), "waiting"]]),
     history("broken", [[at(20, "01:00"), "working"], [at(20, "03:00"), "done", "owner"], [at(23), "reopened"], [at(23), { state: "working", back: "regression" }]]),
     history("rechecked", [[at(20, "01:00"), "check"], [at(20, "02:00"), "done"], [at(20, "03:00"), "reopened"], [at(20, "04:00"), "working"], [at(20, "05:00"), "done"]]),
+    history("sent back", [[at(20, "01:00"), "check"], [at(20, "02:00"), "accept"], [at(20, "03:00"), "answered", "owner"], [at(20, "04:00"), "working"], [at(20, "05:00"), "done"]]),
     history("refused", [[at(20, "01:00"), "accept"], [at(20, "02:00"), "answered", "owner"], [at(20, "03:00"), "working"]]),
   ];
   const { results, returns, coverage } = report(events, []);
-  assert.deepEqual([returns.total, returns.byCause.review, returns.byCause.unrecorded, returns.checksWithUnclearEnd], [4, 1, 3, 1]);
+  assert.deepEqual([returns.total, returns.byCause.review, returns.byCause.unrecorded, returns.checksWithUnclearEnd], [5, 1, 4, 1]);
   assert.deepEqual(returns.repeated, [{ task: "plan#rebuilt", title: undefined, times: 2, causes: ["unrecorded", "review"] }]);
-  assert.deepEqual([results.done, results.confirmed], [3, { byPerson: 1, afterDelivery: 1, notRecorded: 1 }]);
+  assert.deepEqual([results.done, results.confirmed], [4, { byPerson: 1, afterDelivery: 1, notRecorded: 2 }]);
   assert.deepEqual(results.cameBackLater.map(row => row.task), ["plan#broken"]);
   assert.deepEqual(results.hoursToDone, { median: 3, slowestTenthFrom: 4 });
   assert.equal(coverage.returnsWithCause, 1);
@@ -78,9 +79,14 @@ test("only work that went back counts as a return, with its cause when somebody 
 test("a project gets only the threads on its tasks", () => {
   const threads = [{ threadId: "one", usage: { remoteReviewThreadIds: ["far"], turns: [turn(at(20), at(20, "01:00"))] } },
     { threadId: "far", parentId: "one", usage: { turns: [turn(at(20), at(20, "02:00"))] } },
-    { threadId: "neighbour", usage: { turns: [turn(at(20), at(20, "05:00"))] } }];
-  const { work, returns } = report([history("a", [[at(19), "created"], [at(19), ["one"]]])], threads, { linkedOnly: true, resumed: ["a", "other"] });
-  assert.deepEqual([work.agentHours, work.byKind.review.hours, returns.technical.startedAgain], [3, 2, 1]);
+    { threadId: "loose", usage: { turns: [turn(at(20), at(20, "05:00"))] } }];
+  const events = new Map([["p", history("a", [[at(19), "created"], [at(19), ["one"]]])], ["q", history("b", [[at(19), "created"], [at(19), ["far"]]])]]);
+  const projects = [{ id: "p", kataProject: "plan" }, { id: "q", kataProject: "other" }];
+  const on = only => {
+    const { work, returns, mostWork } = report([], threads, { projects, events, only, resumed: ["a"] });
+    return [work.agentHours, work.byKind.review.hours, returns.technical.startedAgain, mostWork.map(row => row.task)];
+  };
+  assert.deepEqual([on("p"), on("q"), on()], [[1, 0, 1, ["plan#a"]], [2, 2, 0, ["other#b"]], [8, 2, 1, ["other#b", "plan#a"]]]);
 });
 
 // Catches a day that shows today's limit for the past.

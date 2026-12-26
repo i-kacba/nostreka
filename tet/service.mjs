@@ -641,13 +641,19 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
     if (!(from < to) || from >= now || to - from > 31 * day) fail(400, "Give a period of up to 31 days that has begun, as ISO dates.");
     const row = query === undefined ? caller : findAgentSpace(caller, query);
     const holder = row.parentId ?? row.id;
-    const projects = row.kataProject ? [row] : projectsIn(row.id).filter(agentSees(caller));
+    // A subagent can be on a task of another project, so a report on one project still needs the tasks of its neighbours.
+    const projects = projectsIn(holder).filter(project => project.id === row.id || agentSees(caller)(project));
     if (!projects.length || !assistant.kata) fail(400, "This Space has no projects with tasks.");
     const hosts = [...readers.values()], away = [];
     // A computer that does not answer must not hold the others up.
     const within = (ms, read) => {
       const late = Promise.withResolvers(), timer = setTimeout(late.reject, ms, new Error("Too slow."));
-      return Promise.race([late.promise, read()]).finally(() => clearTimeout(timer));
+      const stop = () => late.reject(signal.reason);
+      signal.addEventListener("abort", stop, { once: true });
+      return Promise.race([late.promise, read()]).finally(() => {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", stop);
+      });
     };
     const [ledger, rows] = await Promise.all([assistant.kata.events(projects, signal), Promise.all(hosts.map(async host => {
       const found = host.ready && await within(8000, () => listThreads(host)).catch(() => null);
@@ -658,17 +664,23 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
     // The SDK gives an object for a time.
     const instant = at => Date.parse(at?.toJSON?.() ?? at);
     const past = caretaker?.past(holder, from, to) ?? { limits: [], visits: new Set(), resumed: [] };
-    const threads = rows.flat().flatMap(({ host, ref, thread }) => {
+    const all = rows.flat().flatMap(({ host, ref, thread }) => {
       const source = sourceThread(readers, ref);
-      if (!source || lib.spaceOf(source) !== holder || !(instant(thread.createdAt) < to && instant(thread.updatedAt) >= from)) return [];
-      return [{ host, threadId: thread.id, visit: past.visits.has(thread.id), pullRequests: thread.pullRequests,
+      if (!source || lib.spaceOf(source) !== holder) return [];
+      return [{ host, active: instant(thread.createdAt) < to && instant(thread.updatedAt) >= from, threadId: thread.id, visit: past.visits.has(thread.id), pullRequests: thread.pullRequests,
         parentId: source === ref ? undefined : thread.delegatedFrom?.threadId ?? thread.lineage?.parentThreadId ?? source.threadId }];
     });
+    // A quiet parent still tells whose task its subagent works on.
+    const byId = new Map(all.map(thread => [thread.threadId, thread]));
+    for (const thread of all.filter(thread => thread.active)) {
+      for (let parent = byId.get(thread.parentId); parent && !parent.active; parent = byId.get(parent.parentId)) parent.active = true;
+    }
+    const threads = all.filter(thread => thread.active);
     // A busy computer can take long over a month of threads. What it did not manage is counted as unread, and is quicker the next time.
     const end = Date.now() + 20_000;
     await Promise.all(hosts.map(async host => {
       const mine = threads.filter(thread => thread.host === host);
-      for (let i = 0; i < mine.length && Date.now() < end; i += 100) {
+      for (let i = 0; i < mine.length && Date.now() < end && !signal.aborted; i += 100) {
         const batch = mine.slice(i, i + 100);
         const usage = await within(end - Date.now(), async () => host.client.threads.getTurnUsage({ threadIds: batch.map(thread => thread.threadId),
           since: new Date(from).toISOString(), until: new Date(to).toISOString() })).catch(() => null);
@@ -679,7 +691,7 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
     }));
     signal.throwIfAborted();
     const report = spaceReport({ projects, events: ledger.events, threads, limits: past.limits, resumed: past.resumed, caretakerSince: past.since,
-      linkedOnly: !!row.kataProject, since: from, until: to, now });
+      only: row.kataProject ? row.id : undefined, since: from, until: to, now });
     return { space: row.name, ...report, ...((ledger.partial || away.length) &&
       { incomplete: { ...(ledger.partial && { projects: true }), ...(away.length && { computersAway: away }) } }) };
   }

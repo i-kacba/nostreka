@@ -99,11 +99,11 @@ function addTokens(sum, { inputTokens = 0, cachedInputTokens = 0, outputTokens =
 
 // `events` are lists by project ID. A thread has its `parentId`, `visit` when the caretaker only checked or released with it, its `pullRequests`
 // and `usage` with the turns in the period, or no `usage` when they could not be read. `limits` tells the caretaker's settings, oldest first,
-// and `resumed` the task of each piece of work it started again. A report on one project takes `linkedOnly`, the threads on its tasks.
-export function spaceReport({ projects, events, threads, limits = [], resumed = [], caretakerSince, linkedOnly, since, until, now }) {
+// and `resumed` the task of each piece of work it started again. `only` is the ID of the one project to report on.
+export function spaceReport({ projects, events, threads, limits = [], resumed = [], caretakerSince, only, since, until, now }) {
   until = Math.min(until, now);
   const within = at => at >= since && at < until;
-  const tasks = projects.flatMap(project => taskHistories(events.get(project.id) ?? []).map(task => ({ ...task, name: `${project.kataProject}#${task.ref}` })));
+  let tasks = projects.flatMap(project => taskHistories(events.get(project.id) ?? []).map(task => ({ ...task, project: project.id, name: `${project.kataProject}#${task.ref}` })));
   const byThread = new Map();
   for (const task of tasks) for (const id of task.threadIds) byThread.set(id, [...byThread.get(id) ?? [], task]);
   const known = new Map(threads.map(thread => [thread.threadId, thread]));
@@ -115,8 +115,12 @@ export function spaceReport({ projects, events, threads, limits = [], resumed = 
     return line;
   };
   const tasksOf = thread => above(thread).map(row => byThread.get(row.threadId)).find(Boolean) ?? [];
-  if (linkedOnly) threads = threads.filter(thread => tasksOf(thread).length);
   const remoteReviews = new Set(threads.flatMap(thread => thread.usage?.remoteReviewThreadIds ?? []));
+  // Who works on what is settled above with every project in sight.
+  if (only) {
+    threads = threads.filter(thread => tasksOf(thread).some(task => task.project === only));
+    tasks = tasks.filter(task => task.project === only);
+  }
   const kindOf = thread => {
     const line = above(thread);
     if (line.some(row => row.usage?.role === "reviewer" || remoteReviews.has(row.threadId))) return "review";
@@ -137,7 +141,7 @@ export function spaceReport({ projects, events, threads, limits = [], resumed = 
       const key = `${host}/${repository}#${number}`;
       // The same pull request can be on several threads, and each remembers the state it saw last.
       if (!pulls.get(key) || (time(snapshot?.syncedAt) || 0) > (time(pulls.get(key).syncedAt) || 0)) pulls.set(key, snapshot ?? {});
-      for (const task of linked) cost.get(task)[linked.length > 1 ? "sharedPullRequests" : "pullRequests"].add(key);
+      for (const task of linked) cost.get(task)?.[linked.length > 1 ? "sharedPullRequests" : "pullRequests"].add(key);
     }
     if (!thread.usage) continue;
     reads.push(...thread.usage.turns);
@@ -149,6 +153,7 @@ export function spaceReport({ projects, events, threads, limits = [], resumed = 
     attributed[linked.length > 1 ? "severalTasks" : linked.length ? "oneTask" : "noTask"] += spent;
     for (const task of linked) {
       const row = cost.get(task);
+      if (!row) continue;
       row[linked.length > 1 ? "shared" : "own"] += spent;
       row.threads++;
       if (kind === "review") row.reviews += started.length;
@@ -187,7 +192,8 @@ export function spaceReport({ projects, events, threads, limits = [], resumed = 
   }
   // A check of an earlier version says nothing about the one that was built after it.
   const checked = done.filter(row => !row.byPerson && row.before.findLastIndex(step => delivered.has(step.stage)) >
-    row.before.findLastIndex(step => step.reopened || step.cause || built.has(step.stage)));
+    row.before.findLastIndex(step => step.reopened || step.cause || built.has(step.stage)) &&
+    !row.task.returns.some(back => back.at < row.at && back.at >= row.before.findLast(step => delivered.has(step.stage)).at));
   const byPerson = done.filter(row => row.byPerson);
   const came = done.filter(row => row.task.returns.some(back => back.at > row.at));
 
