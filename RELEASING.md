@@ -136,7 +136,7 @@ Before replacing an image, check `nostreka-ai maintenance status` and acquire `n
 
 ## 3. Releasing the browser
 
-Public browser releases on the `nostreka` channel run on a daily nightly cadence when browser changes have landed on `main` since the previous `v0.*` tag, and can also be run on demand whenever an off-schedule public release is needed.
+Public browser releases on the `nostreka` channel run every night when browser changes have landed on `main` since the previous `v0.*` tag, and can also be run on demand whenever an off-schedule public release is needed.
 
 From a clean checkout of the `main` commit to release, run:
 
