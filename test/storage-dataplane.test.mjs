@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test, { after } from "node:test";
-import { setTimeout as delay } from "node:timers/promises";
+import { setImmediate, setTimeout as delay } from "node:timers/promises";
 import { runInNewContext } from "node:vm";
 import { connectedServices } from "../build/seszat/client/routes.mjs";
 import { encryptedChannel } from "../build/seszat/shared/channel.mjs";
@@ -468,7 +468,7 @@ test("storage protocol isolates stalled downloads, avoids unhandled uploadChunk 
     ch.client.uploadChunk(sp, started.uploadId, 4096, Buffer.alloc(64 * 1024, 7)),
     err => err.status === 409 && err.offset === 0,
   );
-  await delay(20);
+  await setImmediate();
   assert.equal(unhandled.length, 0);
 
   // Upload a 1 MiB file so the download exceeds the 4-frame TransformStream highWaterMark.
@@ -480,12 +480,8 @@ test("storage protocol isolates stalled downloads, avoids unhandled uploadChunk 
 
   // 2) Paused consumer fails only that download stream at writeTimeoutMs without stalling hello() on the same channel.
   const stalled = await ch.client.readStream(sp, "big.bin");
-  await delay(220);
-  const helloAfterStall = await ch.client.hello();
-  assert.equal(helloAfterStall.hostId, "demeter");
-  await assert.rejects(async () => {
-    for await (const _ of stalled.stream) { /* never read in time */ }
-  }, err => err.status === 503);
+  await assert.rejects(stalled.stream.getReader().closed, { status: 503, message: "Storage reader stalled." });
+  assert.equal((await ch.client.hello()).hostId, "demeter");
 
   // 3) Lazy ("control") route in connectedServices stays open for the entire readStream lifetime past idleMs.
   let activePair = null;
@@ -567,8 +563,7 @@ test("storage protocol isolates stalled downloads, avoids unhandled uploadChunk 
   assert.equal(openedCount, 3);
   const stallReader = dlStalled.stream.getReader();
   await stallReader.read(); // read first chunk, then abandon without cancel()
-  await delay(300);
-  assert.equal(parkedCount, 3);
+  await t.waitFor(() => assert.equal(parkedCount, 3));
 
   // 5) Rebinding a remote Space (even with zero text rows / binary-only files) must fail with 409,
   //    while an empty local Space (even containing .DS_Store) rebinds to a remote host and an unindexed local binary fails with 409.
