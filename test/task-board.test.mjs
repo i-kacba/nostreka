@@ -111,6 +111,120 @@ test("a task to accept closes only with the person", { timeout: 30000 }, async t
   assert.equal((await close()).status, 200);
 });
 
+// Catches words meant for an old question landing on a new one, from a stale screen, a second device, a change just before the
+// write or a repeat after a lost reply.
+test("an answer reaches only the question the person saw", { timeout: 30000 }, async t => {
+  const { id, issues, refs, ledger, ask, tasks } = await openHome(t, ["Pick a color"]);
+  const [ref] = refs, path = `${issues}/${ref}`;
+  const say = now => ledger("POST", path + "/metadata", { patch: { "nostreka.now": now } });
+  const read = () => ask("projectTasks", { issue: ref }, id);
+  const send = (asked, text) => ask("answerTask", { project: id, ref, action: "answer", text, asked });
+  const said = async () => (await read()).comments.map(row => row.body);
+  await say({ state: "decide", next: "Blue?", at: "2026-12-24T10:00:00Z" });
+  const { asked } = await read();
+  assert.equal((await ask("taskBoard")).tasks[0].asked, asked);
+  // Nothing the question is about.
+  await ledger("POST", path + "/actions/priority", { priority: 1 });
+  await ledger("POST", path + "/labels", { label: "needs-decision" });
+  await say({ state: "decide", next: "Blue?", at: "2026-12-24T11:00:00Z" });
+  assert.equal((await read()).asked, asked);
+  await say({ state: "decide", next: "Delete the old ones?" });
+  await assert.rejects(send(asked, "Yes"), { status: 409 });
+  assert.deepEqual([(await read()).stage, await said()], ["decide", []]);
+
+  // An agent asks something else between the check and the write.
+  const { request } = tasks;
+  const before = (matches, act) => {
+    tasks.request = async (method, pathname, options) => {
+      if (matches(method, pathname)) {
+        tasks.request = request;
+        await act();
+      }
+      return request(method, pathname, options);
+    };
+  };
+  const writes = (method, pathname) => method === "POST" && pathname.endsWith("/metadata");
+  const second = (await read()).asked;
+  before(writes, () => say({ state: "decide", next: "Blue?" }));
+  await assert.rejects(send(second, "Yes"), { status: 409 });
+  assert.deepEqual([(await read()).next, await said()], ["Blue?", []]);
+  // A change that has nothing to do with the question does not cost the person their answer.
+  before(writes, () => ledger("POST", path + "/metadata", { patch: { "seszat.threads": ["one"] } }));
+  const answers = await Promise.allSettled([send(asked, "Yes"), send(asked, "No")]);
+  assert.deepEqual(answers.map(row => row.status).sort(), ["fulfilled", "rejected"]);
+  const won = answers[0].status === "fulfilled" ? "Yes" : "No";
+  assert.deepEqual([(await read()).text, await said(), (await read()).stage], [won, [won], "answered"]);
+
+  // The same question again is a new one. A repeat of the first answer changes nothing.
+  await say({ state: "decide", next: "Blue?" });
+  const again = await read();
+  assert.notEqual(again.asked, asked);
+  assert.equal((await send(asked, won)).asked, again.asked);
+  await assert.rejects(send(asked, "Maybe"), { status: 409 });
+  assert.deepEqual([(await read()).stage, await said()], ["decide", [won]]);
+
+  // The home stops halfway. The repeat finishes what is missing.
+  before((method, pathname) => pathname.endsWith("/comments"), () => { throw new Error("Lost"); });
+  await assert.rejects(send(again.asked, "Green"));
+  assert.equal((await send(again.asked, "Green")).stage, "answered");
+  await send(again.asked, "Green");
+  assert.deepEqual(await said(), [won, "Green"]);
+
+  // An older client says only which task it means, and cannot start work that nobody asked about.
+  await say({ state: "working" });
+  await assert.rejects(send(undefined, "Yes"), { status: 409 });
+  await say({ state: "decide", next: "Blue?" });
+  assert.equal((await send(undefined, "Yes")).stage, "answered");
+});
+
+// Catches accepting a result the person has not seen, and an acceptance that fails only because its reply got lost.
+test("only the result the person saw is accepted", { timeout: 30000 }, async t => {
+  const { id, issues, refs, ledger, ask, tasks } = await openHome(t, ["Drag with the mouse"]);
+  const [ref] = refs, path = `${issues}/${ref}`;
+  const say = text => ledger("POST", path + "/metadata", { patch: { "nostreka.now": { state: "accept", text } } });
+  const read = () => ask("projectTasks", { issue: ref }, id);
+  const accept = asked => ask("answerTask", { project: id, ref, action: "accept", asked });
+  await say("Works on the phone.");
+  const { asked } = await read();
+  await say("Works everywhere, without undo.");
+  await assert.rejects(accept(asked), { status: 409 });
+  const { request } = tasks;
+  tasks.request = async (method, pathname, options) => {
+    if (pathname.endsWith("/actions/close")) {
+      tasks.request = request;
+      await say("Works on the phone.");
+    }
+    return request(method, pathname, options);
+  };
+  await assert.rejects(accept((await read()).asked), { status: 409 });
+  assert.deepEqual([(await read()).stage, (await read()).text], ["accept", "Works on the phone."]);
+  assert.equal((await accept(asked)).stage, "done");
+  assert.equal((await accept(asked)).stage, "done");
+  await assert.rejects(accept("another"), { status: 409 });
+
+  // Two devices disagree. Whichever comes first counts, and a refusal keeps its words.
+  await ledger("POST", path + "/actions/reopen", {});
+  await Promise.allSettled([ask("answerTask", { project: id, ref, action: "answer", text: "Not yet.", asked }), accept(asked)])
+    .then(rows => assert.deepEqual(rows.map(row => row.status), ["fulfilled", "rejected"]));
+  assert.deepEqual([(await read()).stage, (await read()).comments.at(-1).body], ["answered", "Not yet."]);
+
+  // Somebody else closes the task with another result just before. It stays closed.
+  await say("Works on the phone.");
+  const last = (await read()).asked;
+  tasks.request = async (method, pathname, options) => {
+    if (pathname.endsWith("/actions/close")) {
+      tasks.request = request;
+      await say("Not needed any more.");
+      const closed = await ledger("POST", path + "/actions/close", { reason: "wontfix",
+        message: "The person no longer needs this, as they said in today's conversation about the board." });
+      assert.equal(closed.status, 200);
+    }
+    return request(method, pathname, options);
+  };
+  await assert.rejects(accept(last), { status: 409 });
+  assert.equal((await read()).stage, "done");
+});
+
 // Catches a decided task that stays in Your turn until every project was read again, and a slow read that brings it back.
 test("a decided task leaves Your turn at once", { timeout: 30000 }, async t => {
   const { id, issues, refs, ledger, ask, home, tasks } = await openHome(t, ["Drag with the mouse", "Pick a color"]);
@@ -168,6 +282,16 @@ test("the status of a Space says what waits, goes on and is missing", { timeout:
   const { working, threads } = spaceStatus({ projects: [{ id: "p", kataProject: "plan" }], board: { tasks: [task("a", ["one"]), task("b", ["two"])] },
     threads: [{ threadId: "one", title: "One", status: "running" }, { threadId: "two", title: "Two", status: "ended its turn" }], now: Date.now() });
   assert.deepEqual([working.tasks.map(row => row.threadAtWork), threads.total], [[true, false], 2]);
+});
+
+test("quiet threads stay visible beyond the latest thirty, even without a task", () => {
+  const quietSince = "2026-12-24T10:00:00Z";
+  const threads = Array.from({ length: 30 }, (_, i) => ({ threadId: String(i), status: "ended its turn" }));
+  for (const threadId of ["worker", "conversation"]) threads.push({ threadId, title: threadId, status: "running", quietSince });
+  const result = spaceStatus({ projects: [], threads, now: Date.now(),
+    board: { tasks: [{ stage: "working", threadIds: ["worker"] }] } });
+  assert.equal(result.working.tasks[0].noVisibleProgress, true);
+  assert.deepEqual(result.threads.noVisibleProgress.map(row => row.link), ["t3-thread://v1/worker", "t3-thread://v1/conversation"]);
 });
 
 // Catches a link in a message that shows an old state, or a pause from there that does not reach the ledger.

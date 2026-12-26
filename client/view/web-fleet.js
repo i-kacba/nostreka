@@ -11,8 +11,9 @@ function relDay(ts) {
   const diff = Date.now() - ts;
   if (diff < 60_000) return t("just now", "przed chwilą");
   if (diff < 3_600_000) return t(`${Math.floor(diff / 60_000)}m ago`, `${Math.floor(diff / 60_000)} min temu`);
-  if (diff < 86_400_000) return t("today", "dzisiaj");
-  if (diff < 2 * 86_400_000) return t("yesterday", "wczoraj");
+  const midnight = new Date().setHours(0, 0, 0, 0);
+  if (ts >= midnight) return t("today", "dzisiaj");
+  if (ts >= new Date(midnight - 1).setHours(0, 0, 0, 0)) return t("yesterday", "wczoraj");
   return date(new Date(ts));
 }
 
@@ -115,6 +116,8 @@ function groupComputers(devices, hosts, devicesMeta, knownNames) {
   const groups = new Map();
   const sessions = [];
   for (const d of devices) {
+    // The owner's key in the vault is not a computer.
+    if (d.vaulted) continue;
     if (d.session) {
       sessions.push(d);
       continue;
@@ -144,7 +147,9 @@ function groupComputers(devices, hosts, devicesMeta, knownNames) {
     const someBlocked = g.devices.some(d => d.blocked);
     const browserOnly = g.hosts.length === 0;
     const household = g.devices.some(d => devicesMeta?.[d.id]?.household);
-    return { ...g, primary, name, isUnknown, services, pins, online, blocked, someBlocked, browserOnly, household };
+    const system = g.browsers.map(d => devicesMeta?.[d.id]?.system).find(Boolean);
+    const lastActive = Math.max(0, ...g.browsers.map(d => d.lastUsed ?? 0));
+    return { ...g, system, lastActive, primary, name, isUnknown, services, pins, online, blocked, someBlocked, browserOnly, household };
   });
   const counts = new Map();
   for (const c of list) counts.set(c.name, (counts.get(c.name) ?? 0) + 1);
@@ -157,6 +162,7 @@ function roleSummary(c, hosts) {
   const items = [];
   const hostMap = new Map((hosts ?? []).map(h => [h.id, h]));
   if (c.browsers.length) items.push(t("Nostreka browser", "Przeglądarka Nostreka"));
+  if (c.system) items.push(c.system);
   if (c.services.has("host")) items.push(t("Runs agents", "Uruchamia agentów"));
   const isHome = c.hosts.some(d => hostMap.get(d.id)?.roles?.home === true);
   if (isHome) items.push(t("Tet home", "Dom Teta"));
@@ -165,6 +171,7 @@ function roleSummary(c, hosts) {
   if (c.services.has("storage")) items.push(t("Stores Space files", "Przechowuje pliki Spaces"));
   if (c.household) items.push(t("Shared with household", "Udostępniony domownikom"));
   if (c.duplicateName && !c.isUnknown) items.push(c.primary.id.slice(0, 12));
+  if (c.lastActive && !c.online) items.push(t(`Last active ${relDay(c.lastActive)}`, `Ostatnio aktywna ${relDay(c.lastActive)}`));
   return items.join(" · ");
 }
 
@@ -319,6 +326,8 @@ export function webFleet({ fleet, computers: managed, openComputerSettings, init
       if (fleet.canManage()) {
         try {
           fleetView = await fleet.refresh();
+          if (fleetView.roster) dirStatus = { ...dirStatus, devices: fleetView.roster };
+          else needsUnlock = true;
           rolloutStatus = await fleet.fleetStatus().catch(() => null);
         } catch (e) {
           if (signal.aborted) return;
@@ -706,6 +715,8 @@ export function webFleet({ fleet, computers: managed, openComputerSettings, init
 
     if (loading && !dirStatus) {
       content.append(el("p", "muted", t("Loading Fleet…", "Wczytuję Flotę…")));
+    } else if (!computers.length && !unlocked) {
+      // The banner above says how to see them.
     } else if (!computers.length) {
       content.append(el("p", "muted", t("No computers in Fleet.", "Brak komputerów we Flocie.")));
     } else {

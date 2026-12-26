@@ -6,7 +6,7 @@ import { ArrowDown, ArrowLeft, ChevronDown, Ellipsis, Eye, Folder, Layers, Messa
 import { makeWorkspaceFileDropHandlers } from "../t3/workspaceFileDrop";
 import { useTimelineFollow } from "../t3/useTimelineFollow";
 import { flash, hostError, report, request, run, sendLater, t } from "./ui.js";
-import { chooseSpace, currentSpace, notifications, onlySpaces } from "./spaces.js";
+import { currentSpace, notifications, onlySpaces } from "./spaces.js";
 import { spaceLabel } from "./integration.js";
 import { withGuidance } from "./guidance-data.js";
 import { BackgroundCommands } from "./background-commands.jsx";
@@ -68,7 +68,7 @@ function Header({ state, details, select, canDetail, preview, toggle, focus, pan
     state.running ? t("Working…", "Pracuję…") : t("Available", "Dostępny") : [source || host,
     details && state.readOnly && state.model,
     state.archived && t("Archived", "Archiwum")].filter(Boolean).join(" · ");
-  const space = !tet && (state.libraryAvailable || !!state.spaceMove) &&
+  const space = !tet && state.threadId && (state.libraryAvailable || !!state.spaceMove) &&
     (currentSpace(state)?.archived || onlySpaces(state.spaceMove?.spaces ?? state.spaces).filter(s => !s.archived).length > 1) && currentSpace(state);
   const busy = state.running || state.requests.length > 0;
   const attention = state.threadTabs?.some(tab => tab.attention) &&
@@ -109,9 +109,9 @@ function Header({ state, details, select, canDetail, preview, toggle, focus, pan
           </select>
         </label> : null}
         {(!chooseHost || lost) && <span className="truncate" title={subtitle} role={lost ? "status" : undefined}>{subtitle}</span>}
-        {!lost && space && <button title={state.threadId ? t("Open ", "Otwórz ") + spaceLabel(space, t) : spaceLabel(space, t) + t(" · Choose Space", " · Wybierz Space")}
-          disabled={offline || (!state.threadId && state.readOnly)}
-          onClick={e => run(e.currentTarget, () => state.threadId ? request("openSpace", { spaceId: space.id }) : chooseSpace(state))}>
+        {!lost && space && <button title={t("Open ", "Otwórz ") + spaceLabel(space, t)}
+          disabled={offline}
+          onClick={e => run(e.currentTarget, () => request("openSpace", { spaceId: space.id }))}>
           <Layers /><span className="truncate">{spaceLabel(space, t)}</span>
         </button>}
         {!lost && !tet && details && !recordKind && (!web || state.threadId || state.projectId) && (!state.readOnly || state.projectId) &&
@@ -405,7 +405,7 @@ function Conversation({ ref, state }) {
   const updates = libraryAvailable && !!(remaining.length || (!tet && jobs));
   const empty = !rows.length && !requests.length && !state.running && !updates && (!offline || state.loading) && !state.error;
   const flags = { offline, readOnly, libraryAvailable, spaceId, feeds, isDocument,
-    tet, threadId: state.threadId, canFork: state.canFork, canRetry: state.canFork && !state.running && !state.limit };
+    tet, entrusted: tet ? state.entrusted : undefined, threadId: state.threadId, canFork: state.canFork, canRetry: state.canFork && !state.running && !state.limit };
   const signature = JSON.stringify(flags);
   const artifacts = useMemo(() => messages.flatMap(m => m.historical ? [] : m.files || [])
     .concat(state.matters?.flatMap(m => [

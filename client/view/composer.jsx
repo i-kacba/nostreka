@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 import { useCallback, useImperativeHandle, useLayoutEffect, useRef, useState } from "react";
-import { AppWindow, ChevronLeft, ChevronRight, FileText, MapPin, NotebookText, Trash2, X } from "lucide-react";
+import { AppWindow, ChevronLeft, ChevronRight, FileText, Layers, MapPin, NotebookText, Trash2, X } from "lucide-react";
 import { ComposerFrame } from "../t3/ComposerFrame.jsx";
 import { ComposerPrimaryActions } from "../t3/ComposerPrimaryActions.jsx";
 import { fileLabel } from "./content.js";
 import { flash, hostError, noConfirmation, report, request, run, sendLater, t } from "./ui.js";
+import { chooseSpace, currentSpace, onlySpaces } from "./spaces.js";
+import { spaceLabel } from "./integration.js";
 import { guidanceAction } from "./guidance.js";
 import { useDictation } from "./dictation.jsx";
 import { useFiles } from "./files.js";
@@ -98,6 +100,7 @@ export function Queue({ messages, state, composer }) {
   }, [messages.length, edit, disabled]);
   if (!messages.length && !edit && !state.waiting) return null;
   const queued = messages.some(m => m.queuedRunId === edit?.targetRunId);
+  const held = messages.filter(m => m.held);
   return <section ref={list} className="outbox" aria-label={t("Queued messages", "Kolejka wiadomości")}>
     {edit ? <>
       <div className="row">
@@ -117,9 +120,14 @@ export function Queue({ messages, state, composer }) {
     </> : messages.map(m => {
       const title = m.text || m.files[0]?.name || m.quote || m.reply?.text;
       const start = () => change({ messageId: m.id, targetRunId: m.queuedRunId, original: m.text, text: m.text, model: m.queuedModel });
-      return <div key={m.id} className="row">
-        <small className="truncate">{[t("Queued", "W kolejce"), m.queuedModel].filter(Boolean).join(" · ")}</small>
+      return <div key={m.id} className="row wrap">
+        <small className="truncate">{[m.held ? t("Not sent", "Nie wysłano") : t("Queued", "W kolejce"), m.queuedModel].filter(Boolean).join(" · ")}</small>
         <button className="grow truncate" title={title} onClick={start} disabled={disabled}>{title}</button>
+        {m.promoteToRunId && <button className="accent" disabled={disabled} onClick={e => run(e.currentTarget, () =>
+          request("promoteQueued", { targetRunId: m.queuedRunId, messageId: m.id, activeRunId: m.promoteToRunId }))}>
+          {t("Send now", "Wyślij teraz")}</button>}
+        {m === held[0] && <button className="accent" disabled={disabled} onClick={e => run(e.currentTarget, () => request("resumeQueue"))}>
+          {m.promoteToRunId ? t("Resume queue", "Wznów kolejkę") : held.length > 1 ? t("Send all", "Wyślij wszystkie") : t("Send", "Wyślij")}</button>}
         <button className="accent" data-edit-queued="" onClick={start} disabled={disabled}>{t("Edit", "Edytuj")}</button>
         <Tool icon={X} label={t("Withdraw", "Wycofaj")} disabled={disabled} action={() => composer.current?.restore(m, { withdrawOnly: true })} />
       </div>;
@@ -182,7 +190,14 @@ export function Composer({ ref, state, pro, history, sent, preview, onPoint, jum
   const disabled = blocked || (state.lost && !canWait) || choosing || !!adding || state.loading || (!steer && ((busy && !canQueue) || unavailable));
   const hasContext = !!(draft.reply || draft.quote || files.length || (draft.source && include));
   const empty = !draft.text.trim() && !hasContext;
-  const problem = fileError(files, web) || (draft.text.length > 120000 && t("Shorten your message to 120,000 characters.", "Skróć wiadomość do 120 000 znaków."));
+  const destination = state.spaceMove ?? state;
+  const composing = tet || (!state.threadId && !state.recordKind);
+  const space = composing && currentSpace(state);
+  const missingSpace = composing && destination.spaceId && destination.spaceId !== "personal" && !space;
+  const showSpace = composing && (missingSpace || space && (space.archived || space.id !== "personal" ||
+    onlySpaces(destination.spaces).filter(s => !s.archived).length > 1));
+  const problem = (missingSpace && t("Space unavailable. Choose another Space.", "Space niedostępny. Wybierz inny Space.")) ||
+    fileError(files, web) || (draft.text.length > 120000 && t("Shorten your message to 120,000 characters.", "Skróć wiadomość do 120 000 znaków."));
   const focus = useCallback(() => prompt.current?.focus(), []);
   const pending = useRef(null);
   // Only errors marked `offline` are out of date once the connection returns. An unknown outcome still needs checking.
@@ -293,7 +308,16 @@ export function Composer({ ref, state, pro, history, sent, preview, onPoint, jum
       // Save the complete draft before irreversibly discarding any history.
       if (rewind !== undefined) {
         const { runId, latestRunId, checkpointId } = message.rewind;
-        const result = await request("rewindMessage", { messageId: id, runId, latestRunId, checkpointId, restoreFiles: rewind });
+        let result;
+        try {
+          result = await request("rewindMessage", { messageId: id, runId, latestRunId, checkpointId, restoreFiles: rewind });
+        } catch (reason) {
+          if (reason.name === "AbortError") throw reason;
+          return setError(hostError(reason.message) || t("Couldn’t rewind the thread. The message is in your draft.",
+            "Nie udało się cofnąć wątku. Wiadomość jest w szkicu."));
+        }
+        if (result.changed) return setError(t("The thread changed meanwhile, so it didn’t go back. The message is in your draft.",
+          "Wątek zmienił się w międzyczasie, więc nie został cofnięty. Wiadomość jest w szkicu."));
         if (result.failed) return setError(t("Couldn’t rewind the thread. The message is in your draft.",
           "Nie udało się cofnąć wątku. Wiadomość jest w szkicu."));
         if (result.unconfirmed) return setError(t("Rewind not confirmed. Check the thread before sending.",
@@ -507,6 +531,11 @@ export function Composer({ ref, state, pro, history, sent, preview, onPoint, jum
     }}
     onChooseModel={showModels ? () => models.current?.open(state.autoRouting ? "modes" : "model") : undefined}
     controls={<>
+      {showSpace && <button type="button" className="draft-space" disabled={sending || choosing || !!adding || state.readOnly || state.unconfirmed}
+        title={space ? spaceLabel(space, t) + t(" · Choose Space", " · Wybierz Space") : t("Choose Space", "Wybierz Space")}
+        onClick={() => { flushDraft(); chooseSpace(state); }}>
+        <Layers size={14} /><span className="truncate">{space ? spaceLabel(space, t) : t("Choose Space", "Wybierz Space")}</span>
+      </button>}
       <ContextUsage context={state.context} pro={pro} />
       {(showModels || state.modelLocked) && <Models ref={models} state={state} disabled={blocked || offline} choosing={setChoosing} focus={focus} />}
     </>}

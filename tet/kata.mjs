@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 import { parallel } from "../shared/parallel.mjs";
 import { fail } from "../shared/seszat.mjs";
-import { awaitsPerson, labelsOf, taskChange, taskState } from "./task-board.mjs";
+import { pullsOf } from "./pull-reviews.mjs";
+import { askedOf, awaitsPerson, digest, labelsOf, taskChange, taskState } from "./task-board.mjs";
 
 const validRef = ref => typeof ref === "string" && /^[a-z0-9]+$/i.test(ref);
 const spaceId = uid => "kata-" + uid.toLowerCase();
@@ -23,7 +24,9 @@ function task(issue) {
 function boardRow(issue, project) {
   const { ref, title, threadIds } = task(issue);
   const { open, total } = issue.child_counts ?? {};
-  return { project, ref, uid: issue.uid, title, ...taskState(issue), parent: issue.parent?.uid, children: total ? { open, total } : undefined,
+  const state = taskState(issue);
+  return { project, ref, uid: issue.uid, title, ...state, asked: awaitsPerson(state.stage) ? askedOf(issue) : undefined,
+    parent: issue.parent?.uid, children: total ? { open, total } : undefined,
     threadIds, createdAt: issue.created_at, updatedAt: issue.updated_at, closedAt: issue.closed_at ?? undefined };
 }
 
@@ -69,6 +72,7 @@ async function recent(tasks, project, show, signal) {
 
 export function createKata(tasks) {
   let linked = new Map();
+  let answering = Promise.resolve();
 
   async function activeProjects(signal, query = "") {
     const { data } = await tasks.request("GET", "/api/v1/projects" + query, { signal });
@@ -231,6 +235,74 @@ export function createKata(tasks) {
     return next;
   }
 
+  // The person accepts the result, or says what they decided. The words stay on the task for whoever takes it up.
+  // `asked` names the question or the result they saw. Clients from before it send none.
+  async function takeAnswer(space, { ref, action, text, asked }, signal) {
+    signal.throwIfAborted();
+    if (!validRef(ref) || !["accept", "answer"].includes(action) || [text, asked].some(value => value !== undefined && typeof value !== "string"))
+      fail(400, "Invalid task answer.");
+    const said = text?.trim() ?? "";
+    if ((action === "answer" && !said) || said.length > 10_000) fail(400, "Invalid task answer.");
+    const project = await resolveProject(space, signal);
+    const path = `/api/v1/projects/${project.id}/issues/${ref}`;
+    const actor = "owner", changed = "The task has changed. Open it again.";
+    const read = async () => await showIssue(project, ref, signal) ?? fail(404, "Task unavailable.");
+    // A question that is no longer on the task takes no answer.
+    const check = issue => {
+      const { stage } = taskState(issue);
+      if (issue.status !== "open") fail(409, "The task is already closed.");
+      if (!awaitsPerson(stage) || (action === "accept" && stage !== "accept") || (asked !== undefined && asked !== askedOf(issue))) fail(409, changed);
+    };
+    let issue = await read();
+    if (action === "accept") {
+      // A repeat after a lost reply finds the task closed with the same result.
+      if (issue.status === "open" || asked === undefined || asked !== askedOf(issue)) {
+        check(issue);
+        if (issue.child_counts.open) fail(409, "The task has open subtasks.");
+        // The ledger refuses a closing message under 40 characters, whatever the person or the agent wrote.
+        const message = "The person accepted the result in Nostreka. " + (said || taskState(issue).text || issue.title);
+        const { data } = await tasks.request("POST", path + "/actions/close", { signal, body: { actor, reason: "done", message,
+          evidence: [{ type: "external", account: message }] } });
+        // The ledger closes a task whatever its revision. A result that changed just before that was never accepted.
+        if (askedOf(await read()) !== askedOf(issue)) {
+          // Unless somebody else had closed it.
+          if (data?.changed) await tasks.request("POST", path + "/actions/reopen", { signal, body: { actor } });
+          fail(409, changed);
+        }
+      }
+    } else {
+      const words = digest(said);
+      let to = asked;
+      // Already on the task: written just now, or before a reply that got lost.
+      const repeated = () => {
+        const last = issue.metadata?.["nostreka.answered"];
+        return last?.words === words && (to === undefined ? taskState(issue).stage === "answered" : last.to === to);
+      };
+      for (let tries = 0; !repeated(); tries++) {
+        check(issue);
+        if (tries === 5) fail(409, changed);
+        to ??= askedOf(issue);
+        const at = new Date().toISOString();
+        await tasks.request("POST", path + "/metadata", { signal, ifMatch: `"rev-${issue.revision}"`, body: { actor, patch: {
+          "nostreka.now": { state: "answered", text: said.slice(0, 2000), at },
+          "nostreka.answered": { to, words, at },
+        } } });
+        // Shows this answer, or what somebody else wrote first.
+        issue = await read();
+      }
+      // The comment comes last, so a repeat knows whether the rest was done. An agent that went on needs neither.
+      const { at } = issue.metadata["nostreka.answered"];
+      if (issue.status === "open" && issue.metadata["nostreka.now"]?.state === "answered" &&
+          !issue.comments.some(row => row.author === actor && row.body === said && Date.parse(row.created_at) >= Date.parse(at))) {
+        if (labelsOf(issue).includes("needs-decision")) await tasks.request("DELETE", `${path}/labels/needs-decision?actor=${actor}`, { signal });
+        await tasks.request("POST", path + "/comments", { signal, body: { actor, body: said } });
+      }
+    }
+    const row = (await board(space, project, signal)).find(row => row.uid === issue.uid);
+    if (!row || (action === "accept" && row.stage !== "done")) fail(502, "Unconfirmed task answer.");
+    return row;
+  }
+
   return {
     // What helps recognize an idle or legacy project, by Space ID.
     async overview(spaceIds, signal) {
@@ -314,6 +386,25 @@ export function createKata(tasks) {
       return { projects: rows.map(({ id, name }) => ({ id, name })), partial, tasks: rows.flatMap(row => row.tasks).sort(byAttention) };
     },
 
+    // Everything that happened to the tasks of each project, by its Space ID.
+    async events(spaces, signal) {
+      const found = new Map();
+      const { partial } = await eachProject(spaces, signal, async (space, project) => {
+        const events = [];
+        for (let after = 0; ;) {
+          const { data } = await tasks.request("GET", `/api/v1/projects/${project.id}/events?after_id=${after}&limit=1000`, { signal });
+          if (!Array.isArray(data?.events)) fail(502, "Invalid Tasks events.");
+          events.push(...data.events);
+          // After a purge the ledger says from where it can go on.
+          if (!(data.next_after_id > after) || (!data.reset_required && data.events.length < 1000)) break;
+          after = data.next_after_id;
+        }
+        found.set(space.id, events);
+        return space;
+      });
+      return { events: found, partial };
+    },
+
     // Applies what the person set. A task that could not be changed is named, the others keep their change.
     async change(spaces, changes, signal) {
       if (!Array.isArray(changes) || !changes.length || changes.length > 500) fail(400, "Invalid task changes.");
@@ -347,37 +438,11 @@ export function createKata(tasks) {
       return { tasks: rows.flat().filter(row => wanted.has(row.project + "#" + row.ref)), failed };
     },
 
-    // The person accepts the result, or says what they decided. The words stay on the task for whoever takes it up.
-    async answer(space, { ref, action, text }, signal) {
-      if (!validRef(ref) || !["accept", "answer"].includes(action) || (text !== undefined && typeof text !== "string"))
-        fail(400, "Invalid task answer.");
-      const said = text?.trim() ?? "";
-      if ((action === "answer" && !said) || said.length > 10_000) fail(400, "Invalid task answer.");
-      const project = await resolveProject(space, signal);
-      const issue = await showIssue(project, ref, signal);
-      if (!issue) fail(404, "Task unavailable.");
-      if (issue.status !== "open") fail(409, "The task is already closed.");
-      const path = `/api/v1/projects/${project.id}/issues/${ref}`;
-      const actor = "owner";
-      const state = taskState(issue);
-      if (action === "accept") {
-        // Another device may have sent the result back while this one still offered to accept it.
-        if (state.stage !== "accept") fail(409, "The task has changed. Open it again.");
-        if (issue.child_counts.open) fail(409, "The task has open subtasks.");
-        // The ledger refuses a closing message under 40 characters, whatever the person or the agent wrote.
-        const message = "The person accepted the result in Nostreka. " + (said || state.text || issue.title);
-        await tasks.request("POST", path + "/actions/close", { signal, body: { actor, reason: "done", message,
-          evidence: [{ type: "external", account: message }] } });
-      // A repeat after a lost reply. The words are already on the task.
-      } else if (state.stage !== "answered" || state.text !== said.slice(0, 2000).trim()) {
-        await tasks.request("POST", path + "/comments", { signal, body: { actor, body: said } });
-        if (labelsOf(issue).includes("needs-decision")) await tasks.request("DELETE", `${path}/labels/needs-decision?actor=${actor}`, { signal });
-        await tasks.request("POST", path + "/metadata", { signal, body: { actor,
-          patch: { "nostreka.now": { state: "answered", text: said.slice(0, 2000), at: new Date().toISOString() } } } });
-      }
-      const row = (await board(space, project, signal)).find(row => row.uid === issue.uid);
-      if (!row || (action === "accept" && row.stage !== "done")) fail(502, "Unconfirmed task answer.");
-      return row;
+    // One at a time, so an acceptance and a refusal from two devices never mix.
+    answer(...args) {
+      const result = answering.then(() => takeAnswer(...args));
+      answering = result.catch(() => {});
+      return result;
     },
 
     // The caretaker's own note on how a task stands.
@@ -385,6 +450,48 @@ export function createKata(tasks) {
       const project = await resolveProject(space, signal);
       await tasks.request("POST", `/api/v1/projects/${project.id}/issues/${ref}/metadata`,
         { signal, body: { actor: "caretaker", patch: { "nostreka.now": now } } });
+    },
+
+    // Every task with a pull request that was handed over and is not merged yet.
+    async handed(signal) {
+      const { data } = await tasks.request("GET", "/api/v1/issues?meta=nostreka.pulls", { signal });
+      const found = (Array.isArray(data?.issues) ? data.issues : []).map(issue => ({ issue, pulls: pullsOf(issue.metadata) })).filter(row => row.pulls.length);
+      if (!found.length) return [];
+      const active = await activeProjects(signal);
+      return found.flatMap(({ issue, pulls }) => {
+        const owner = active.find(row => row.id === issue.project_id || row.name === issue.project_name);
+        return owner ? [{ ...boardRow(issue, spaceId(owner.uid)), pulls }] : [];
+      });
+    },
+    // Writes what `change` makes of the pull requests and the state of a task. Somebody else may write at the same moment, so
+    // it builds on the revision it has read and starts again when there is a newer one. Nothing is written without a patch.
+    async changePulls(space, ref, change, signal) {
+      const project = await resolveProject(space, signal);
+      const path = `/api/v1/projects/${project.id}/issues/${ref}`;
+      for (let tries = 0; ; tries++) {
+        const issue = await showIssue(project, ref, signal);
+        if (!issue) fail(404, "Task unavailable.");
+        const patch = change({ issue, metadata: issue.metadata ?? {}, pulls: pullsOf(issue.metadata) });
+        if (!patch) return;
+        const { status } = await tasks.request("POST", path + "/metadata", { signal, ifMatch: `"rev-${issue.revision}"`, body: { actor: "nostreka", patch } });
+        if (status !== 412) return;
+        if (tries === 9) fail(409, "The task keeps changing. Try again.");
+      }
+    },
+    async create(space, { title, body, metadata, once }, signal) {
+      const project = await resolveProject(space, signal);
+      const { data } = await tasks.request("POST", `/api/v1/projects/${project.id}/issues`, { signal, once, body: { title, body, actor: "agent", metadata, force_new: true } });
+      if (!validRef(data?.issue?.short_id)) fail(502, "Invalid Tasks issue.");
+      return data.issue.short_id;
+    },
+    // A repository's first task needs a project. A name that another repository uses gets the owner in front.
+    async createProject(repository, signal) {
+      const [owner, name] = repository.split("/").slice(-2);
+      const taken = new Set((await activeProjects(signal)).map(row => row.name));
+      const { data } = await tasks.request("POST", "/api/v1/projects", { signal,
+        body: { name: taken.has(name) ? `${owner}-${name}` : name, alias: { identity: repository, kind: "git" }, actor: "agent" } });
+      if (!data?.project?.uid) fail(502, "Invalid Tasks project.");
+      return spaceId(data.project.uid);
     },
 
     async candidates(space, select, signal) {

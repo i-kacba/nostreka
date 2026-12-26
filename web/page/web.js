@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 import { applyViewDelta, bind, forgetGuidance, publish } from "./bridge.js";
-import { fileDraft, fileDraftKey, forgetSessionDrafts } from "./profile.js";
+import { fileDraft, fileDraftKey, forgetSessionDrafts, savedTheme } from "./profile.js";
 import { freshNotices, groupOpenThreads, isWorkingMoveError, jobKey, jobRequest, moveByPlan, moveChangesAccess, movedNote, moveReviewLines, noticeDefault, noticeKinds, noticeText, pageNeed, pageRequestOf, sees, spaceActivity, spaceChoices, spaceFoldSummary, spaceLabel, tetOfflineMoveNote, waitingAction, waitingCount, workingMoveNote } from "./integration.js";
 import { jobPages, normalize, remoteAddress, searchTerms, waitingRows, waitingTabs } from "./exchange.js";
 import { button, confirm, dialog, el, field, flash, icon, locale, noBrowserAccess, noConfirmation, notice, notSent, openSpaceButton, report, reset, t, tool } from "./ui.js";
@@ -55,7 +55,7 @@ const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 const isPortal = !!document.querySelector('meta[name="portal"]');
 get("documents").firstElementChild.textContent = t("Licenses and source", "Licencje i kod źródłowy");
 // Connect and the sign-in page share an origin. Keep routes, pending
-// sends, per-host preferences and drafts private to the unlocked document.
+// sends and drafts private to the unlocked document.
 const memory = Object.create(null);
 const temporary = {
   getItem: name => memory[name] ?? null,
@@ -64,6 +64,15 @@ const temporary = {
 };
 const localStorage = isPortal ? temporary : window.localStorage;
 const sessionStorage = isPortal ? temporary : window.sessionStorage;
+// The theme and model choices last as long as access on this browser or tab.
+// When they can't be saved, they last as long as the page.
+const choices = isPortal ? {
+  getItem: name => temporary.getItem(name) ?? portal.choice(name),
+  setItem(name, value) {
+    if (portal.saveChoice(name, value)) temporary.removeItem(name);
+    else temporary.setItem(name, value);
+  },
+} : localStorage;
 const sessionKeys = () => Object.keys(isPortal ? memory : sessionStorage);
 const drafts = new Map();
 const opening = el("p", "empty muted", t("Loading…", "Wczytywanie…"));
@@ -116,7 +125,7 @@ const spaceFilter = tool(filterLabel, "filter", chooseSpaces);
 let threadSignature, shortcutSignature, listSignature;
 const systemDark = matchMedia("(prefers-color-scheme: dark)");
 const root = document.documentElement;
-root.dataset.theme = localStorage.getItem("nostreka.theme") || "";
+root.dataset.theme = (isPortal ? savedTheme() : localStorage.getItem("nostreka.theme")) || "";
 
 function gate(title, detail, ...controls) {
   get("desk").hidden = true;
@@ -303,6 +312,7 @@ function draft(key = view.draft) {
 }
 
 function moveDraft(from, to, route) {
+  if (from === to || filled(drafts.get(to)?.content) || sessionStorage.getItem(sendKey({ draft: to, route }))) return;
   drafts.set(to, drafts.get(from));
   drafts.delete(from);
   const pending = sessionStorage.getItem(sendKey({ draft: from, route }));
@@ -323,7 +333,9 @@ function edit(next) {
 }
 
 function storeDraft(next) {
-  drafts.set(view.draft, { content: next, choice: view.choice, runtimeMode: view.runtimeMode, grant: view.route.grant,
+  // Tet has one composer. Keep its original storage key and bind the destination to the unfinished message.
+  const tetSpaceId = view.route.mode === "tet" && filled(next) ? view.route.spaceId || "personal" : undefined;
+  drafts.set(view.draft, { tetSpaceId, content: next, choice: view.choice, runtimeMode: view.runtimeMode, grant: view.route.grant,
     answers: view.answers, cursor: view.cursor });
   if (portal) {
     sealReply(view);
@@ -331,11 +343,11 @@ function storeDraft(next) {
   }
   if (next.text) sessionStorage.setItem(view.draft, next.text);
   else sessionStorage.removeItem(view.draft);
-  if (next.point || next.reply || next.quote || next.source || next.files?.length || view.choice || view.runtimeMode) {
+  if (tetSpaceId || next.point || next.reply || next.quote || next.source || next.files?.length || view.choice || view.runtimeMode) {
     // Keep File objects in this page only. A reload must not silently send without them.
     const files = next.files?.map(({ id, name, mime }) => ({ id, name, mime, missing: true }));
     sessionStorage.setItem(view.draft + ".context", JSON.stringify({
-      point: next.point, reply: next.reply, quote: next.quote, source: next.source, files, choice: view.choice, runtimeMode: view.runtimeMode,
+      tetSpaceId, point: next.point, reply: next.reply, quote: next.quote, source: next.source, files, choice: view.choice, runtimeMode: view.runtimeMode,
     }));
   } else sessionStorage.removeItem(view.draft + ".context");
 }
@@ -1961,7 +1973,7 @@ function theme() {
   control.replaceChildren(icon(dark ? "sun" : "moon"));
   control.onclick = () => {
     root.dataset.theme = dark ? "light" : "dark";
-    localStorage.setItem("nostreka.theme", root.dataset.theme);
+    choices.setItem("nostreka.theme", root.dataset.theme);
     theme();
   };
 }
@@ -1975,6 +1987,7 @@ function rememberThread({ threadId, environmentId }) {
   sessionStorage.setItem(slot + ".route", JSON.stringify(view.route));
   view.draft = draftKey(view.route);
   view.runtimeMode = undefined;
+  view.repeats = false;
   edit(content);
 }
 
@@ -2052,12 +2065,20 @@ async function submit(active, method, params, call) {
   const operationId = crypto.randomUUID();
   // If the new message never leaves, the one before it still needs checking.
   const earlier = active.pending?.unconfirmed ? active.pending : null;
-  // An unconfirmed reply to an imported chat goes out again under its own IDs, so the host can only accept it once.
-  const previous = active.repeats && active.pending?.checkpoint && !active.pending.edited ? active.pending : null;
+  // An unconfirmed first message or imported reply goes out again under its own IDs, so the host can only accept it once.
+  const previous = active.repeats && active.pending?.method === method && active.pending.checkpoint && !active.pending.edited ? active.pending : null;
   saveSend(active, previous ?? { operationId, method, grant: active.route.grant });
   active.sending = true;
   let prepared = false;
   try {
+    // A first send may already have turned this view into a live thread before its reply was lost.
+    if (previous?.checkpoint.create && active.route.mode !== "space" && !active.route.originRef) {
+      const sent = await call("sendOutcome", previous.checkpoint).catch(() => undefined);
+      if (sent) {
+        saveSend(active, null);
+        return sent;
+      }
+    }
     const checkpoint = await call("prepareSend", { operationId, method, targetEnvironmentId: params.targetEnvironmentId,
       ...(active.repeats && { repeat: previous?.checkpoint }), ...(continuing(active) && { bytes: params.files.reduce((sum, { file }) => sum + file.size, 0) }) });
     if (checkpoint.operationId !== operationId || !opening.hidden) throw new DOMException("View changed", "AbortError");
@@ -2070,6 +2091,11 @@ async function submit(active, method, params, call) {
     return sent;
   } catch (error) {
     if (view !== active) throw error;
+    // A verified refusal settles even a repeated command. A preparation error only concerns this attempt.
+    if (prepared && error.status === 409 && error.message === "The computer refused the message.") {
+      saveSend(active, earlier === previous ? null : earlier);
+      throw new Error(notSent);
+    }
     if (!prepared || error.refused || (error.status >= 400 && error.status < 500 && error.status !== 410)) {
       saveSend(active, error.refused ? null : previous ?? earlier);
       throw !prepared && error.name !== "AbortError" && (!error.status || error.status === 500 || error.unanswered) ? new Error(notSent) : error;
@@ -2100,7 +2126,11 @@ function threadHelper(data, state) {
 }
 
 function threadSpaceMove(data, state) {
-  if (!portal || !data?.home || state.libraryAvailable || state.mode !== "thread" || !state.threadId || state.recordKind) return undefined;
+  if (!portal || state.libraryAvailable || state.mode !== "thread" || state.recordKind) return undefined;
+  if (!state.threadId && (data?.home || view.route.spaceId)) {
+    return { spaceId: view.route.spaceId || "personal", spaces: data?.home ? data.spaces : state.spaces };
+  }
+  if (!data?.home || !state.threadId) return undefined;
   const rootId = state.parentThreadId || state.threadId;
   const assigned = data.assignments?.find(({ ref }) => ref.environmentId === state.environmentId && ref.threadId === rootId)?.spaceId;
   const rawId = assigned ?? data.threads?.find(row => row.environmentId === state.environmentId && row.threadId === rootId)?.spaceId ?? "personal";
@@ -2256,11 +2286,48 @@ function autoTiersKey(environmentId) {
 }
 
 function modes(environmentId) {
-  return { chatModes: JSON.parse(localStorage.getItem(chatModesKey(environmentId)) || "{}"),
-    autoTiers: JSON.parse(localStorage.getItem(autoTiersKey(environmentId)) || "{}") };
+  return { chatModes: JSON.parse(choices.getItem(chatModesKey(environmentId)) || "{}"),
+    autoTiers: JSON.parse(choices.getItem(autoTiersKey(environmentId)) || "{}") };
 }
 
-async function open({ follow, show, ...route }, { reconnect = false, background = reconnect, runtimeMode, showTab, invite } = {}) {
+async function switchDraft(route) {
+  const active = view;
+  if (current.mode !== "thread" || current.threadId || active.route.originRef || active.route.threadId ||
+      active.pending || active.sending || !opening.hidden) throw uncertain();
+  portal?.target(route);
+  const key = draftKey(route);
+  if (key === active.draft) return;
+  publish({ type: "flushDraft" });
+  const move = async options => {
+    if (active !== view) return;
+    const switched = await open(route, { ...options, invite: active.invite });
+    if (switched && route.environmentId !== active.route.environmentId) saveDefaultHost(route.environmentId);
+    return switched;
+  };
+  const occupied = filled(draft(key)) || sessionStorage.getItem(sendKey({ draft: key, route }));
+  if (occupied) {
+    if (!filled(draft())) return move();
+    const stay = button(t("Keep editing here", "Zostań przy bieżącym"), () => box.close());
+    const saved = button(t("Open saved draft", "Otwórz zapisany szkic"), async () => {
+      await move();
+      box.close();
+    }, "primary");
+    const box = dialog(t("There’s already a draft here", "Tu jest już szkic"),
+      el("p", "", t("Both drafts will stay where they are.", "Oba szkice zostaną na swoich miejscach.")),
+      el("div", "row end wrap", stay, saved));
+    stay.focus();
+    return;
+  }
+  if (await move({ runtimeMode: active.runtimeMode ?? null }) && view.draft === key) {
+    // open flushed the last edits just before unmounting the previous composer.
+    const content = draft(active.draft);
+    edit(content);
+    clearDraft(active.draft);
+    publish({ type: "draft", draft: content });
+  }
+}
+
+async function open({ follow, show, ...route }, { reconnect = false, background = reconnect, runtimeMode, showTab, invite, changeTetSpace = false } = {}) {
   const choice = ++generation;
   opening.hidden = true;
   if (portal && !route.mode && !route.environmentId && !route.threadId && !route.originRef) {
@@ -2273,7 +2340,7 @@ async function open({ follow, show, ...route }, { reconnect = false, background 
         t("A new thread will open when it connects.", "Nowy wątek otworzy się po połączeniu."),
         ...(ready.length ? [button(t("Choose another computer", "Wybierz inny komputer"), () => {
           choosingHost = true;
-          return open({});
+          return open(route);
         }, "secondary")] : []), button(portal.lockLabel(), leave));
     }
     if (!host?.ready) {
@@ -2284,7 +2351,7 @@ async function open({ follow, show, ...route }, { reconnect = false, background 
           // Save first. Another computer can connect and refresh this page while this one opens.
           choosingHost = false;
           saveDefaultHost(h.environmentId);
-          return open({ environmentId: h.environmentId });
+          return open({ ...route, environmentId: h.environmentId });
         }, "secondary")), button(portal.lockLabel(), leave));
     }
     route.environmentId = environmentId;
@@ -2314,8 +2381,9 @@ async function open({ follow, show, ...route }, { reconnect = false, background 
     const plain = draftKey({ ...route, archive: undefined });
     if (plain !== key && filled(drafts.get(plain)?.content)) moveDraft(plain, key, route);
   }
-  const saved = portal ? drafts.get(draftKey(route)) ?? {} :
-    JSON.parse(sessionStorage.getItem(draftKey(route) + ".context") || "{}");
+  if (route.mode === "tet" && view?.draft === key) publish({ type: "flushDraft" });
+  const saved = portal ? drafts.get(key) ?? {} : JSON.parse(sessionStorage.getItem(key + ".context") || "{}");
+  if (route.mode === "tet" && saved.tetSpaceId && !changeTetSpace) route.spaceId = saved.tetSpaceId;
   // A draft that moves to another computer or Space brings its own permissions, or none.
   if (runtimeMode === undefined) ({ runtimeMode } = saved);
   const { chatModes, autoTiers } = route.environmentId ? modes(route.environmentId) : {};
@@ -2337,7 +2405,7 @@ async function open({ follow, show, ...route }, { reconnect = false, background 
   }
   // A standalone session learns its default host from the first open.
   if (!route.environmentId && value.state.mode === "thread" &&
-      (localStorage.getItem(chatModesKey(value.state.environmentId)) || localStorage.getItem(autoTiersKey(value.state.environmentId)))) {
+      (choices.getItem(chatModesKey(value.state.environmentId)) || choices.getItem(autoTiersKey(value.state.environmentId)))) {
     post("close", { id: value.id }).catch(() => {});
     return open({ ...route, environmentId: value.state.environmentId }, { reconnect, background, runtimeMode });
   }
@@ -2362,7 +2430,8 @@ async function open({ follow, show, ...route }, { reconnect = false, background 
     last?.fromTet && current.environmentId === route.environmentId && (current.parentThreadId || current.threadId) === rootThreadId);
   view = { route, id: value.id, controller: new AbortController(), draft: draftKey(route), choice: saved.choice, runtimeMode,
     showTab: reconnect ? last?.showTab : showTab, invite: reconnect ? last?.invite : invite,
-    fromTet, sealed, repeats: imported || route.mode === "space",
+    fromTet, sealed, repeats: imported || route.mode === "space" ||
+      (value.state.mode === "thread" && !route.threadId && !route.originRef),
     binary: value.binary === true, checkpoint: value.checkpoint === true || route.mode === "space", archive };
   if (view.checkpoint) view.pending = JSON.parse(sessionStorage.getItem(sendKey(view)) || "null");
   if (kept) {
@@ -2375,8 +2444,8 @@ async function open({ follow, show, ...route }, { reconnect = false, background 
   if (portal) {
     view.answers = saved.answers ?? new Map();
     view.cursor = saved.cursor ?? {};
-    storeDraft(draft());
   }
+  if (portal || changeTetSpace) storeDraft(draft());
   if (view.pending && !view.pending.checkpoint) saveSend(view, null);
   sessionStorage.setItem(slot + ".route", JSON.stringify(route));
   if (route.mode === "space" || location.hash.startsWith("#space/")) {
@@ -2731,18 +2800,18 @@ bind(async (method, params) => {
       return;
     case "modelFavorites": {
       const name = slot + ".modelFavorites." + current.environmentId;
-      const ids = new Set(JSON.parse(localStorage.getItem(name) || "[]"));
+      const ids = new Set(JSON.parse(choices.getItem(name) || "[]"));
       if (params.id) {
         if (params.favorite) ids.add(params.id);
         else ids.delete(params.id);
-        localStorage.setItem(name, JSON.stringify([...ids]));
+        choices.setItem(name, JSON.stringify([...ids]));
       }
       return [...ids];
     }
     case "chooseModel": {
       if (params.autoTier) {
         const result = await call(method, params);
-        localStorage.setItem(autoTiersKey(current.environmentId), JSON.stringify(result.autoTiers || {}));
+        choices.setItem(autoTiersKey(current.environmentId), JSON.stringify(result.autoTiers || {}));
         active.choice = null;
         edit(draft());
         return;
@@ -2750,9 +2819,9 @@ bind(async (method, params) => {
       if (params.setMode) {
         const choice = await call(method, params);
         const name = chatModesKey(current.environmentId);
-        const modes = JSON.parse(localStorage.getItem(name) || "{}");
+        const modes = JSON.parse(choices.getItem(name) || "{}");
         modes[params.setMode] = choice[params.setMode];
-        localStorage.setItem(name, JSON.stringify(modes));
+        choices.setItem(name, JSON.stringify(modes));
         return;
       }
       active.choice = await call(method, params);
@@ -2836,7 +2905,7 @@ bind(async (method, params) => {
     case "openHandoff": {
       if (current.handoff?.state !== "departed") throw uncertain();
       const { environmentId, threadId } = current.handoff;
-      const route = { environmentId, threadId };
+      const route = { environmentId, threadId, archive: active.route.archive };
       portal?.target(route);
       const key = draftKey(route);
       const content = draft();
@@ -2850,47 +2919,22 @@ bind(async (method, params) => {
     }
     case "switchComputer": {
       const { environmentId } = params;
-      if (current.mode !== "thread" || current.threadId || active.route.originRef || active.route.threadId ||
-          active.pending || active.sending || !opening.hidden) throw uncertain();
       if (!nav.environments.some(h => h.environmentId === environmentId && h.ready))
         throw new Error(t("Computer offline.", "Komputer jest offline."));
       if (current.environmentId === environmentId) return;
-      const route = { environmentId, spaceId: nav.split ? active.route.spaceId : current.spaceId };
-      portal?.target(route);
-      const key = draftKey(route);
-      publish({ type: "flushDraft" });
-      const content = draft();
-      const move = async options => {
-        const switched = await open(route, { ...options, invite: active.invite });
-        // The last computer chosen for a new thread is the default next time.
-        if (switched) saveDefaultHost(environmentId);
-        return switched;
-      };
-      if (!filled(content) && (!active.runtimeMode || filled(draft(key)))) return move();
-      if (filled(draft(key)) || sessionStorage.getItem(sendKey({ draft: key, route })))
-        throw new Error(t("There’s already a draft on this computer.", "Na tym komputerze jest już szkic."));
-      if (await move({ runtimeMode: active.runtimeMode ?? null }) && view.draft === key) {
-        edit(content);
-        clearDraft(active.draft);
-        publish({ type: "draft", draft: content });
-      }
-      return;
+      return switchDraft({ environmentId, spaceId: active.route.spaceId });
     }
     case "openTet": return open({ mode: "tet", spaceId: params.spaceId });
     case "openSpaces": return open({ mode: "spaces", spaceId: params.spaceId, section: params.section });
     case "openSpace": return open({ mode: "space", spaceId: params.spaceId, section: params.document });
     case "switchSpace": {
       if (current.mode === "spaces") return open({ mode: "spaces", spaceId: params.spaceId, section: params.section });
-      if (current.mode !== "thread") return;
-      publish({ type: "flushDraft" });
-      const content = draft();
-      const switched = await open({ ...view.route, spaceId: params.spaceId, focusId: undefined },
-        { runtimeMode: view.runtimeMode ?? null, invite: view.invite });
-      if (switched && current.mode === "thread") {
-        edit(content);
-        publish({ type: "draft", draft: content });
+      if (current.mode === "tet") {
+        if (active.pending || active.sending) throw uncertain();
+        publish({ type: "flushDraft" });
+        return open({ ...active.route, spaceId: params.spaceId }, { changeTetSpace: true });
       }
-      return;
+      return switchDraft({ ...active.route, spaceId: params.spaceId, focusId: undefined });
     }
     case "forkThread":
       publish({ type: "flushDraft" });

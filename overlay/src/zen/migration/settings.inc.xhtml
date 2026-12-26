@@ -34,12 +34,14 @@
             <code id="ownId" dir="ltr"></code>
           </details>
           <button id="manageDevices" data-pl="Urządzenia na koncie Connect">Devices on the Connect account</button>
+          <button id="changeServer" data-pl="Zmień serwer Connect">Change Connect server</button>
           <button class="danger" id="disconnect" data-pl="Odłącz ten komputer">Disconnect this computer</button>
         </div>
       </details>
       <button id="lock" data-pl="Zablokuj Flotę">Lock Fleet</button>
     </div>
   </header>
+  <section id="leftServers" class="note" hidden="hidden"></section>
   <section id="setup">
     <h2 data-pl="Połącz urządzenia przez Connect">Connect your devices</h2>
     <p data-pl="Lokalne AI, lokalni dostawcy oraz zasady i umiejętności działają bez konta.">Local AI, local providers and Rules &amp; Skills work without an account.</p>
@@ -121,6 +123,10 @@
       <div id="autoUnlockChoice">
         <label class="choice role-switch"><span data-pl="Odblokowuj Flotę automatycznie na tym komputerze">Unlock Fleet automatically on this computer</span><input type="checkbox" id="autoUnlock" role="switch" aria-describedby="autoUnlockHint"/></label>
         <p id="autoUnlockHint" data-pl="Każdy, kto używa tego profilu, otworzy Teta, wątki i pliki. O frazę zapytamy ponownie przy zmianie dostępu. „Zablokuj Flotę” czyści zapisane odblokowanie, a Synchronizacja wstrzymuje się osobno.">Anyone using this profile can open Tet, threads and files. We’ll ask for the passphrase again when access changes. Lock Fleet clears the saved unlock; Browser Sync pauses separately.</p>
+      </div>
+      <div id="agentTabsChoice" hidden="hidden">
+        <label class="choice role-switch"><span data-pl="Otwieraj karty agentów w tej Nostrece">Open agent tabs in this Nostreka</span><input type="checkbox" id="agentTabs" role="switch" aria-describedby="agentTabsHint"/></label>
+        <p id="agentTabsHint" data-pl="Agenci ze wszystkich Twoich komputerów mogą bez pytania otwierać i obsługiwać tylko własne, izolowane karty. Wyjątki ustawisz w szczegółach komputera. Po wyłączeniu agenci od razu tracą podgląd i kontrolę, a karty zostają otwarte. Osobne zgody na dostęp do Twoich kart pozostają ważne.">Agents on all your computers can open and control only their own isolated tabs without asking. You can exclude a computer in its details. Turning this off immediately stops agents from viewing or controlling those tabs and leaves them open. Separate permissions for your personal tabs stay in effect.</p>
       </div>
     </section>
     <section id="hardware" hidden="hidden">

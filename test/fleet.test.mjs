@@ -11,6 +11,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { runInNewContext } from "node:vm";
 import { Connect } from "../overlay/src/zen/urlbar/NostrekaConnect.sys.mjs";
 import { openBrowserChannel } from "../client/browser-channel.mjs";
+import { routes } from "../shared/routes.mjs";
 
 // A restart or a late OS lock must not let a data request escape while host discovery continues.
 test("a protected profile keeps directory access but stops sidebar transfers", async t => {
@@ -567,6 +568,13 @@ test("personal Fleet tabs work in either startup order and stop on local revocat
     await refresh();
     const tabs = shell.tabs;
     assert.equal(tabs.prepare(input).routeId, profile.id);
+    // An older server would silently treat the automatic choice as an explicit grant.
+    const standing = { claimedAt: 123 };
+    assert.throws(() => tabs.prepare({ ...input, standing }));
+    shell.config.environment.capabilities.standingBrowserTabs = true;
+    assert.throws(() => tabs.prepare({ ...input, standing, personalTab: true }));
+    assert.throws(() => tabs.prepare({ ...input, standing: { claimedAt: -1 } }));
+    assert.equal(tabs.prepare({ ...input, standing }).routeId, profile.id);
     db.exec("UPDATE routes SET retired=1");
     await refresh();
     assert.equal(events.at(-1).stale, true);
@@ -1070,7 +1078,7 @@ test("web and phone sessions get their own sealed Browser route and one switch e
   // A new session does not wait for a computer.
   const web = await pair("web"), phone = await pair("mobile");
   const [tab] = await tabs(web), [app] = await tabs(phone);
-  assert.deepEqual([tab.browser.scope, tab.browser.placement, tab.session], ["owner", "existing-only", true]);
+  assert.deepEqual([tab.browser.scope, tab.browser.placement, tab.session], ["owner", "open", true]);
   assert.deepEqual([app.web, app.browser.session], [undefined, "mobile"]);
   const served = await tabs(browser);
   assert.deepEqual(served.map(r => [r.device, r.web, r.browser.session]), [
@@ -1137,6 +1145,46 @@ test("web and phone sessions get their own sealed Browser route and one switch e
   await lockedWeb.confirmWeb(phrase, new AbortController().signal);
   await lockedWeb.saveBrowserAccess({ peer: web.id, enabled: false });
   assert.deepEqual(await tabs(lockedWeb), []);
+});
+
+// Catches a session that keeps opening tabs in the previous default Browser, or needs to sign in again to learn the new one.
+test("a web session learns the default Browser from its own grants, also after a change on a computer", async t => {
+  const { owner, origin, phrase, info } = await fleet(t);
+  info.browserSessions = 1;
+  await owner.unlockFleet(phrase, undefined, { installed: true });
+  await owner.allowFleet({ recipient: owner.id });
+  const add = async name => {
+    const browser = await Connect.begin(origin, name, undefined, { operator: true, services: ["browser"] });
+    await owner.addFleetHost({ id: browser.id, services: ["browser"], name });
+    return browser.id;
+  };
+  const first = await add("A"), second = await add("B");
+  const paired = await Connect.begin(origin, "web");
+  await paired.unlockFleet(phrase);
+  await paired.allowFleet({ recipient: paired.id, web: true });
+  const { credentials, hosts } = paired.webProfile();
+  const web = await Connect.restore(credentials);
+  await web.resumeWeb(hosts);
+  const grants = async () => (await web.routes(await web.status())).filter(r => r.service === "browser");
+  const open = list => list.filter(r => r.browser.placement === "open").map(r => r.host);
+  const before = await grants();
+  assert.deepEqual([before.length, open(before)], [2, [first]]);
+  await owner.unlockFleet(phrase, undefined, { installed: true });
+  await owner.saveBrowserAccess({ primary: second });
+  const after = await grants();
+  assert.deepEqual(open(after), [second]);
+  const keys = list => list.map(r => [r.id, r.token, r.secret]).sort();
+  assert.deepEqual(keys(after), keys(before));
+});
+
+// Catches a change of the default Browser that disconnects the tabs a person is watching.
+test("a new default Browser reconnects computers but not the person's own channels", () => {
+  const down = [], update = routes(() => {}, route => down.push(route.id));
+  const list = generation => ["owner", "executor"].map(scope =>
+    ({ id: scope, host: "browser", device: "device", service: "browser", side: "host", mode: "control", browser: { scope, generation } }));
+  update(list(1), null);
+  update(list(2), null);
+  assert.deepEqual(down, ["executor"]);
 });
 
 // Connect says which device is a session. Only the passphrase entered in one, or the owner's switch, may give it Browser.
@@ -1366,6 +1414,7 @@ test("automatic unlock cannot reach the owner and a typed passphrase lasts half 
   assert.equal((await restored.routes(await restored.status()))[0].host, host.id);
   const rename = () => restored.setFleetDevice(host.id, { name: "Renamed", kind: "host" });
   await assert.rejects(rename(), { status: 403, code: "passphrase" });
+  assert.equal((await restored.refreshFleet()).roster, undefined);
 
   const key = await crypto.subtle.importKey("raw", Buffer.from(remembered.key, "base64url"), "AES-GCM", false, ["decrypt"]);
   const open = async (bytes, context) => JSON.parse(Buffer.from(await crypto.subtle.decrypt({ name: "AES-GCM",
@@ -1380,10 +1429,43 @@ test("automatic unlock cannot reach the owner and a typed passphrase lasts half 
   assert.equal(setup.box, box);
   await restored.confirmFleet(phrase);
   await rename();
+  const { roster } = await restored.refreshFleet();
+  assert.deepEqual(roster.map(d => d.id).sort(), setup.devices.map(d => d.id).sort());
+  assert.equal(roster.find(d => d.id === host.id).name, "Renamed");
   const time = Date.now();
   t.mock.method(Date, "now", () => time + 30 * 60_000);
   await assert.rejects(rename(), { code: "passphrase" });
+  assert.equal((await restored.refreshFleet()).roster, undefined);
   assert.equal(restored.fleetDevices[host.id].name, "Renamed");
+});
+
+// Connect must not learn the system, and recording it must not look like somebody's change to another open Fleet.
+test("an installed browser records its system in the vault with a typed passphrase", async t => {
+  const setup = await fleet(t);
+  const { origin, host, phrase } = setup;
+  const enter = async (name, system) => {
+    const client = await Connect.begin(origin, name);
+    let remembered;
+    await client.unlockFleet(phrase, undefined, { installed: true, system, remember: key => { remembered = key; } });
+    await client.allowFleet({ recipient: client.id });
+    return { client, remembered };
+  };
+  const { client: desk } = await enter("Desk", "Linux");
+  assert.equal(desk.fleetDevices[desk.id].system, "Linux");
+  // Set up by a version that did not record the system, then updated.
+  const { client: old, remembered } = await enter("Laptop");
+  await desk.confirmFleet(phrase);
+  const laptop = await Connect.restore(old.credentials());
+  await laptop.unlockFleet(undefined, undefined, { installed: true, system: "macOS", remembered });
+  assert.equal(laptop.fleetDevices[laptop.id].system, undefined);
+  assert.equal((await laptop.confirmFleet(phrase)).devices[laptop.id].system, "macOS");
+  const { changed, devices } = await desk.confirmFleet(phrase);
+  assert.equal(changed, false);
+  assert.equal(devices[laptop.id].system, "macOS");
+  await desk.setFleetDevice(laptop.id, { name: "Renamed", kind: "browser" });
+  assert.equal(desk.fleetDevices[laptop.id].system, "macOS");
+  assert.equal(desk.fleetDevices[host.id].system, undefined);
+  assert.ok(!JSON.stringify(setup.devices).includes("macOS"));
 });
 
 // The first computer's profile held the owner's own key, so losing it lost the whole Fleet.
@@ -1742,6 +1824,13 @@ test("only manager-attested installed desktop host routes open the agent browser
     if (r.device === mobile.id || r.device === web.id) r.desktop = true;
   }
 
+  for (const device of [desktop, mobile, web]) {
+    const opened = await device.routes(await device.status());
+    const route = opened.find(r => r.side === "device" && r.service === "host" && r.device === device.id);
+    assert.ok(route);
+    assert.equal(route.desktop === true, device === desktop);
+  }
+
   const operatorRoutes = await host.routes(await host.status(), owner.id);
   const desktopHost = operatorRoutes.find(r => r.device === desktop.id && r.service === "host");
   const desktopTet = operatorRoutes.find(r => r.device === desktop.id && r.service === "tet");
@@ -1789,4 +1878,31 @@ test("only manager-attested installed desktop host routes open the agent browser
   assert.notEqual(afterUpgrade[0].id, beforeUpgrade.id);
   assert.equal(afterUpgrade[0].desktop, true);
   assert.ok(probe(afterUpgrade[0])?.id);
+});
+
+test("a standing choice travels only on the scoped subscription and never retries a dropped stream", async () => {
+  const { serveTabs } = await import("../build/seszat/client/browser.mjs");
+  const scope = { threadId: "work", runId: "run", access: "control" };
+  const host = { environmentId: "computer", ready: true };
+  for (const standing of [undefined, { claimedAt: 123 }]) {
+    const calls = [], frames = [];
+    const client = {
+      async *stream(method, input) {
+        calls.push(input);
+        yield { type: "connected", connectionId: "socket" };
+      },
+    };
+    const grant = { standing, client, current: () => true, expires: Date.now() + 60000,
+      browserId: "browser", personalTab: false, onReady() {}, ready: Promise.withResolvers() };
+    await serveTabs(host, { proof: "fixture", scope }, async (name, args) => {
+      frames.push({ name, args });
+      return true;
+    }, () => {}, new AbortController().signal, grant);
+    assert.equal(calls.length, 1);
+    assert.equal("standing" in calls[0], !!standing);
+    assert.deepEqual(calls[0].standing, standing);
+    assert.deepEqual(calls[0].scope, scope);
+    assert.deepEqual(frames, [{ name: "browserStarted", args: { environmentId: host.environmentId,
+      scope, browserId: grant.browserId, personalTab: false } }]);
+  }
 });

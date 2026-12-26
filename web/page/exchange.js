@@ -339,8 +339,10 @@ export function portalNavigation(executors, homes, names) {
       const archive = imported.get(id);
       if (archive) continued.add(archive);
       const move = moves?.get(id);
-      add({ ...row, ...(archive && { originRef: archive.ref, title: archive.title }),
-        hiddenHelper: home.nav.hiddenHelpers?.[id], spaceId: placement.has(id) ? placement.get(id) : "personal",
+      add({ ...row, ...(archive && { originRef: archive.ref, title: row.title || archive.title }),
+        hiddenHelper: home.nav.hiddenHelpers?.[id],
+        // The work host can list a new thread before the home publishes its reservation.
+        spaceId: placement.has(id) ? placement.get(id) : home.placed?.get(id) ?? "personal",
         ...(move?.elsewhere && { unplaced: true }) }, lost(move));
     }
   }

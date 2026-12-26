@@ -197,8 +197,12 @@ async function savedCopy({ folder, name, value }) {
 // Locking Fleet or losing access removes this file. Without it a restarted browser has no right to the other computers.
 const fleetUnlock = PathUtils.join(PathUtils.profileDir, "nostreka-fleet-unlock.json");
 async function restoreSaved() {
-  await broker("restoreSaved", { connect: await IOUtils.exists(fleetUnlock), signedOut: callbacks.signedOut() }).catch(() => {});
+  const signedOut = callbacks.signedOut();
+  if (signedOut && !managed) callbacks.endAccess([]);
+  await broker("restoreSaved", { connect: await IOUtils.exists(fleetUnlock), signedOut, kept: callbacks.keptOperators() }).catch(() => {});
 }
+
+export const draftOperators = () => callbacks?.draftOperators() ?? [];
 
 async function saveRemotes(list) {
   if (managed) throw new Error();
@@ -459,7 +463,7 @@ export async function connectRoutes(args) {
       // A restarted broker cannot report removal of its predecessor’s hosts.
       for (const owner of remotes.values()) {
         if (owner.routeId && !args.routes.some(route => route.id === owner.routeId)) {
-          disconnected(owner, true);
+          disconnected(owner, true, false);
           remotes.delete(owner.environmentId);
         }
       }
@@ -468,7 +472,9 @@ export async function connectRoutes(args) {
   }
   const languages = Services.locale.acceptLanguages.split(",").map(s => s.trim()).filter(Boolean);
   // Locking Fleet empties the list too. Only a directory or a sign-out says that access is gone.
-  const payload = { ...args, languages, signedOut: callbacks.signedOut() };
+  const signedOut = callbacks.signedOut();
+  if (signedOut || args.directory) callbacks.endAccess(args.routes);
+  const payload = { ...args, languages, signedOut, kept: callbacks.keptOperators() };
   return broker("routes", args.local && localAvailable ? { ...payload, root, personalHome: host.enabled ? home : undefined } : payload);
 }
 
@@ -506,7 +512,8 @@ function cancelOffline(target) {
   delete target.offlineTimer;
 }
 
-function disconnected(owner, denied = false) {
+// Without access nothing stays on the screen. Only `lost` access also ends the drafts, unlike a locked Fleet.
+function disconnected(owner, denied = false, lost = denied) {
   if (!owner) return;
   if (denied) cancelOffline(owner);
   else if (owner.ready && owner.routeId) deferOffline(owner);
@@ -521,7 +528,7 @@ function disconnected(owner, denied = false) {
     owner.projects.clear();
     Object.assign(owner, documents());
   }
-  callbacks.disconnected(owner);
+  callbacks.disconnected(owner, lost);
   notify();
 }
 
@@ -631,6 +638,7 @@ function receive(frame) {
           ...documents(), ready: false, projects: new Map(), threads: new Map() };
         remotes.set(environmentId, owner);
       }
+      if (owner) callbacks.registered("host", { ...frame, direct: !managed && !routeId });
       if (owner) {
         owner.loopback = !!frame.loopback;
         owner.name = frame.name;
@@ -676,6 +684,7 @@ function receive(frame) {
       owner.threads = new Map(frame.threads.map(row => [row.id, row]));
       cancelOffline(owner);
       owner.ready = true;
+      owner.standingBrowserTabs = frame.standingBrowserTabs === true;
       owner.denied = false;
       callbacks.connected(owner);
       notify();
@@ -732,11 +741,11 @@ function receive(frame) {
         // Keep the binding so a pairing cannot replace a rejected person.
         saveRemotes([...remotes.values()]).catch(() => console.warn("Nostreka: could not clear host access"));
       }
-      disconnected(owner, frame.denied);
+      disconnected(owner, frame.denied, frame.lost);
       break;
     case "removed":
       hostRoutes?.delete(routeId);
-      disconnected(owner, true);
+      disconnected(owner, true, managed || !routeId);
       if (managed || routeId) remotes.delete(environmentId);
       notify();
       break;
@@ -750,7 +759,8 @@ function receive(frame) {
       const previous = catalog;
       cancelOffline(previous);
       catalog = frame.catalog;
-      if (!catalog) callbacks.homeRemoved(previous);
+      if (catalog) callbacks.registered("tet", { ...catalog, environmentId: catalog.homeEnvironmentId });
+      else callbacks.homeRemoved(previous, frame.lost);
       catalogChanged(previous);
       break;
     }
@@ -937,7 +947,8 @@ async function start(ready) {
       throw new Error("Unexpected conversation client");
     }
     viewOrigin = hello.origin;
-    loaded = managed ? restoreSaved().then(() => broker("configure", { path: config })) : loadRemotes();
+    // The servers this profile left decide which waiting messages stay.
+    loaded = managed ? callbacks.initialRoutes().then(restoreSaved).then(() => broker("configure", { path: config })) : loadRemotes();
     loaded.then(() => {
       if (client !== processHandle) return;
       // Bind saved drafts to the encrypted registry even when the SDK is offline.
@@ -1070,7 +1081,7 @@ async function takenPort() {
 }
 
 // The helper explains only some failures, so look for the usual reasons on this computer first.
-async function findProblem(reason, startedAt) {
+async function findProblem(reason) {
   if (!(await refreshLocalHost())) return { kind: "missing" };
   const port = await takenPort();
   if (port) return { kind: "port", detail: String(port) };
@@ -1080,7 +1091,7 @@ async function findProblem(reason, startedAt) {
   if (folder && folder.diskSpaceAvailable < 100 * 1024 * 1024) return { kind: "disk" };
   if (reason.includes("No running local service")) return { kind: "service" };
   if (reason.includes("Local service failed to start")) return { kind: "stopped" };
-  if (Date.now() - startedAt > 44_000) return { kind: "slow" };
+  if (reason.includes("Local service startup stalled")) return { kind: "slow" };
   return { kind: "unknown", detail: reason.includes("Nostreka local service unavailable") ? "" : reason.trim() };
 }
 
@@ -1107,7 +1118,6 @@ export async function connect(owner) {
       url: owner.origin, auth: { type: "bearer", token }, person: owner.person, personal: !owner.person } });
   }
   if (startingLocal || retryLocal || installingLocal || !host.enabled) return;
-  const startedAt = Date.now();
   let connectedAt, reason = "";
   startingLocal = true;
   const process = processHandle;
@@ -1147,7 +1157,7 @@ export async function connect(owner) {
   } catch {
     if (!stopped && host.enabled) {
       console.warn("Nostreka: local service unavailable", reason.trim());
-      host.problem = await findProblem(reason, startedAt).catch(() => ({ kind: "unknown" }));
+      host.problem = await findProblem(reason).catch(() => ({ kind: "unknown" }));
     }
   } finally {
     monitor?.stdin.close().catch(() => {});

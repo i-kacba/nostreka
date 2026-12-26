@@ -15,7 +15,7 @@ import { z } from "../build/seszat/node_modules/zod/index.js";
 import { createTasksBridge } from "../build/seszat/connect/tasks-bridge.mjs";
 import { guidanceGrant } from "../build/seszat/shared/guidance.mjs";
 import { createHome } from "../build/seszat/tet/service.mjs";
-import { createTasksClient } from "../build/seszat/tet/tasks.mjs";
+import { createTasksClient, startTasksDaemon } from "../build/seszat/tet/tasks.mjs";
 
 const CLI_SCRIPT = new URL("../build/seszat/storage/files-cli.mjs", import.meta.url).pathname;
 const TOKEN_ENV = "NOSTREKA_TEST_INTEGRATION_TOKEN";
@@ -93,8 +93,8 @@ async function setup(t, tasks) {
       env: { NOSTREKA_HOME: pairedHome, SESZAT_THREAD_ID: "thread-owner", ...env } }));
     t.after(() => client.close());
     const names = (await client.listTools()).tools.map(tool => tool.name).sort();
-    assert.deepEqual(names, ["call_integration", "edit_model_policy", "edit_space", "find_integration_tools", "list_documents",
-      "list_spaces", "move_to_space", "read_document", "read_model_policy", "space_status", "write_document"]);
+    assert.deepEqual(names, ["call_integration", "edit_model_policy", "edit_space", "find_integration_tools", "hand_over_pull_request", "list_documents",
+      "list_spaces", "move_to_space", "read_document", "read_model_policy", "record_review", "space_report", "space_status", "write_document"]);
     return async (name, args) => {
       const result = await client.callTool({ name, arguments: args });
       responses.push(JSON.stringify(result));
@@ -105,6 +105,35 @@ async function setup(t, tasks) {
 }
 
 const parsed = result => JSON.parse(result.content[0].text);
+
+// Exercise the stdio tool, paired host and home together. Losing offset at any hop repeats page one.
+test("the Space report counts and reaches approvals and checks beyond the first page", { timeout: 20000 }, async t => {
+  const project = { id: 1, uid: "01H00000000000000000000001", name: "studio" };
+  const wakeAt = "2026-12-27T03:00:00.000Z";
+  const issues = Array.from({ length: 62 }, (_, i) => {
+    const state = i < 30 ? "waiting" : i === 30 ? "check" : i < 61 ? "decide" : "accept";
+    return { uid: String(i).padStart(26, "0"), short_id: String(i).padStart(4, "0"), title: "Task " + i,
+      status: "open", updated_at: "2026-12-26T00:00:00Z", metadata: { "nostreka.now": { state, wakeAt } } };
+  });
+  const { home, descriptor, connect } = await setup(t, { async request(method, path) {
+    if (path.startsWith("/api/v1/projects/1/issues?status=open")) return { status: 200, data: { issues } };
+    return { status: 200, data: { projects: [project], issues: [] } };
+  } });
+  home.start();
+  while (!home.getSpace("kata-" + project.uid.toLowerCase())) await new Promise(resolve => setTimeout(resolve, 10));
+  const call = await connect({ NTSK_SERVER: descriptor.url, NTSK_AUTH_TOKEN: descriptor.token });
+  const page = async args => parsed(await call("space_status", { space: "studio", ...args }));
+  const first = await page();
+  assert.deepEqual(first.waiting.byStage, { waiting: 30, check: 1 });
+  assert.deepEqual(first.waitsForPerson.byStage, { decide: 30, accept: 1 });
+  assert.equal(first.waiting.tasks[0].wakeAt, wakeAt);
+  assert.equal(first.waiting.nextOffset, 30);
+  const last = await page({ offset: first.waiting.nextOffset });
+  assert.deepEqual(last.waiting.tasks.map(task => task.stage), ["check"]);
+  assert.deepEqual(last.waitsForPerson.tasks.map(task => task.stage), ["accept"]);
+  assert.equal(last.waiting.nextOffset, undefined);
+  assert.equal((await call("space_status", { offset: -1 })).isError, true);
+});
 
 // Catches an owner conversation that cannot reach its Space's integrations, sees another Space's integration, runs a
 // confirm tool without approval, loses the calling thread from the pending action or receives the credential.
@@ -141,6 +170,50 @@ test("an owner turn on a paired host finds and calls its Space's integrations th
   assert.ok(responses.length && responses.every(text => !text.includes(secret)));
 });
 
+// Exercises both ends of a review through the agent's tools: the home creates what is missing, says whether anybody reviews
+// here, refuses the author's own verdict and tells the person when a change is ready to merge.
+test("an agent hands its pull request over and another one records the verdict", { timeout: 30000 }, async t => {
+  const dir = fs.mkdtempSync(join(tmpdir(), "nostreka-reviews-"));
+  const daemon = await startTasksDaemon({ dir });
+  t.after(async () => { await daemon.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const tasks = createTasksClient(daemon.endpoint);
+  const { home, descriptor, connect } = await setup(t, tasks);
+  home.start();
+  const env = { NTSK_SERVER: descriptor.url, NTSK_AUTH_TOKEN: descriptor.token };
+  const author = await connect(env), reviewer = await connect({ ...env, SESZAT_THREAD_ID: "thread-reviewer" });
+  const pull = "https://github.com/studio/app/pull/7", head = "a".repeat(40);
+  const change = { pull: pull + "?tab=files", head, title: "Aplikacja uruchamia się szybciej" };
+
+  assert.equal(parsed(await author("hand_over_pull_request", change)).review, false);
+  assert.equal((await tasks.request("GET", "/api/v1/issues")).data.issues?.length ?? 0, 0);
+  assert.equal(parsed(await author("edit_space", { space: "personal", reviewPullRequests: true })).reviewPullRequests, true);
+
+  const handed = parsed(await author("hand_over_pull_request", change));
+  assert.equal(handed.review, true);
+  // The answer got lost, so the agent asks again.
+  assert.equal(parsed(await author("hand_over_pull_request", change)).task, handed.task);
+  assert.equal((await tasks.request("GET", "/api/v1/issues")).data.issues.length, 1);
+  assert.match(handed.task, /^app#/);
+  const task = async () => (await tasks.request("GET", "/api/v1/issues")).data.issues.find(issue => handed.task.endsWith("#" + issue.short_id));
+  assert.equal((await task()).metadata["nostreka.now"].state, "review");
+  assert.equal((await author("record_review", { pull, head, verdict: "ok" })).isError, true);
+  assert.equal((await reviewer("record_review", { pull, head: "c".repeat(40), verdict: "ok" })).isError, true);
+  assert.equal((await reviewer("record_review", { pull, head, verdict: "faults" })).isError, true);
+  assert.equal((await reviewer("record_review", { pull: "https://github.com/studio/app/pull/8", head, verdict: "ok" })).isError, true);
+
+  parsed(await reviewer("record_review", { pull, head, verdict: "faults", text: "It starts twice." }));
+  assert.equal((await task()).metadata["nostreka.now"].state, "working");
+  // The same task again, without naming it twice.
+  assert.equal(parsed(await author("hand_over_pull_request", { pull, head: "b".repeat(40), task: handed.task })).task, handed.task);
+  // A tool named an older version of it on another task. The verdict belongs to the task with this one.
+  await tasks.request("POST", `/api/v1/projects/${(await task()).project_id}/issues`, { body: { title: "Druga sprawa", body: "", actor: "agent", force_new: true,
+    metadata: { "nostreka.pulls": { [pull]: { head: "d".repeat(40), at: "2026-01-01T00:00:00Z", merges: "ship" } } } } });
+  parsed(await reviewer("record_review", { pull, head: "b".repeat(40), verdict: "ok", text: "Read the start-up path." }));
+  const { state, next } = (await task()).metadata["nostreka.now"];
+  assert.equal(state, "accept");
+  assert.match(next, /^Scal, [^]*pull\/7$/);
+});
+
 // Catches a guest, shared or linked-sender turn that reaches integrations through the bridge descriptor any local
 // process can read, the server Seszat starts for owner turns falling back to it for documents, or a server whose tool
 // list changes with eligibility.
@@ -149,7 +222,8 @@ test("a turn without the owner bridge environment is refused integrations and ke
   const call = await connect({});
 
   for (const [name, args] of [["find_integration_tools", {}], ["call_integration", { integration: "house", tool: "forecast", args: { city: "Jasionna" } }],
-    ["list_spaces", {}], ["space_status", {}], ["edit_space", { space: null, name: "Intruder" }], ["move_to_space", { to: "personal" }],
+    ["list_spaces", {}], ["space_status", {}], ["space_report", {}], ["edit_space", { space: null, name: "Intruder" }], ["move_to_space", { to: "personal" }],
+    ["hand_over_pull_request", { pull: "https://github.com/studio/app/pull/1", head: "a".repeat(40), title: "Faster start" }],
     ["read_model_policy", {}], ["edit_model_policy", { expectedRevision: null, policy: {} }]]) {
     const refused = await call(name, args);
     assert.equal(refused.isError, true);

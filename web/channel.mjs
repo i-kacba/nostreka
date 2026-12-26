@@ -83,7 +83,9 @@ function servePage(channel, device, host, tet, current, hostClient, guidance) {
     // Reopening a parked host creates a new workspace. Even a connected SDK
     // has no threads or projects until its first shell snapshot arrives.
     if (host && ["navigation", "open", "search", "resolve", "hostLoad", "usageLimits", "stopListedThread", "peekThreads", "scheduledTasks"].includes(action)) {
-      const ready = await Promise.race([app.firstShell, delay(12_000, false, { signal })]);
+      // Opening a thread the first list left out waits for it. Older pages read the list only once, so they get it whole.
+      const first = action === "open" || (action === "navigation" && data?.partial);
+      const ready = await Promise.race([first ? app.firstList : app.firstShell, delay(12_000, false, { signal })]);
       signal.throwIfAborted();
       if (!ready) fail(503, "This computer is offline.");
     }
@@ -116,7 +118,7 @@ function servePage(channel, device, host, tet, current, hostClient, guidance) {
         return reply.value;
       };
       const { archive } = data;
-      const ref = await ask("reserve", { environmentId: data.environmentId, archive, handoffFrom: data.handoffFrom });
+      const ref = await ask("reserve", { environmentId: data.environmentId, archive, replaces: data.replaces, handoffFrom: data.handoffFrom });
       if (!archive) return ref;
       const { context, contextFiles } = await ask("history", { ref: archive });
       return { ...ref, context, contextFiles };

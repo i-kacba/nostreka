@@ -126,12 +126,23 @@ export function threadNavigation(hosts, primary, catalog, hasHome) {
     if (hasHome && !home) continue;
     const linked = new Set(history.filter(row => row.live?.environmentId === environmentId).map(row => row.live.threadId));
     if (catalog?.contact?.environmentId === environmentId) linked.add(catalog.contact.threadId);
+    const omittedByParent = new Map();
+    for (const child of host.omittedThreads?.values() ?? []) {
+      if (!child.parentId) continue;
+      if (!omittedByParent.has(child.parentId)) omittedByParent.set(child.parentId, []);
+      omittedByParent.get(child.parentId).push({ threadId: child.id, title: child.title || "Subagent" });
+    }
     for (const row of host.threads.values()) {
       if (row.nested || linked.has(row.id)) continue;
       const key = JSON.stringify([environmentId, row.id]);
       const spaceId = catalog?.threadSpaces[key];
+      const liveAgents = row.tabs?.filter(tab => tab.kind === "agent").map(tab => ({ threadId: tab.childId, title: tab.title })) ?? [];
+      const extraAgents = omittedByParent.get(row.id);
+      const agents = extraAgents?.length
+        ? [...liveAgents, ...extraAgents.filter(extra => !liveAgents.some(live => live.threadId === extra.threadId))]
+        : liveAgents.length ? liveAgents : undefined;
       add({ environmentId, threadId: row.id, spaceId, hiddenHelper: catalog?.hiddenHelpers?.[key], title: row.title, date: row.lastMessageAt,
-        agents: row.tabs?.filter(tab => tab.kind === "agent").map(tab => ({ threadId: tab.childId, title: tab.title })),
+        agents,
         ...activity(row, byId.get(spaceId)),
         ...(row.handoff && { handoff: { ...row.handoff, lastError: undefined } }), ...(row.arrived && { arrived: true }),
         unread: row.unread, notices: row.notices, archived: !!row.archivedAt,
@@ -158,7 +169,10 @@ export function connect({ hosts, tet, storageHosts, standaloneLibrary, remote = 
     throw new Error("Assign unique hosts and include Tet's home.");
   }
   const views = new Map();
+  // The first list can leave out threads closed long ago. The shell has them all.
+  const firstList = Promise.withResolvers();
   const firstShell = Promise.withResolvers();
+  let whole = false;
   const primary = tet?.homeEnvironmentId ?? hosts[0].environmentId;
   let catalog;
   let revision = randomUUID();
@@ -206,18 +220,43 @@ export function connect({ hosts, tet, storageHosts, standaloneLibrary, remote = 
       case "disconnected":
         if (disconnected) return disconnected();
         break;
-      case "snapshot": firstShell.resolve(true); break;
+      case "snapshot":
+        firstList.resolve(true);
+        if (!data.partial) {
+          whole = true;
+          firstShell.resolve(true);
+        }
+        void resolveTaskSubagents(); break;
       case "delta": break;
-      case "catalog": catalog = data.catalog; break;
+      case "catalog": catalog = data.catalog; void resolveTaskSubagents(); break;
       case "homeOffline": catalog = null; break;
       default: return;
     }
+    publishNavigation();
+  }
+  function publishNavigation() {
     if (!cachedNavigation) return;
     const next = buildNavigation();
     if (isDeepStrictEqual(cachedNavigation, next)) return;
     cachedNavigation = next;
     revision = randomUUID();
     for (const v of views.values()) v.wake?.();
+  }
+  async function resolveTaskSubagents() {
+    const ids = [...new Set((catalog?.taskLinks ?? []).flatMap(task => task.threadIds ?? []))];
+    if (!ids.length) return;
+    const missing = ids.filter(id => ![...pool.hosts.values()].some(h => h.readThread?.(id) ?? h.threads.has(id)));
+    if (!missing.length) return;
+    const trimmed = [...pool.hosts.values()].filter(h => h.ready && !h.denied && h.omitIdleSubagents && typeof h.loadThread === "function");
+    if (!trimmed.length) return;
+    let found = false;
+    await Promise.all(trimmed.map(async host => {
+      for (const id of missing) {
+        if (host.readThread?.(id) || host.missingThreads?.has(id)) continue;
+        if (await host.loadThread(id).catch(() => null)) found = true;
+      }
+    }));
+    if (found) publishNavigation();
   }
   function navigation() {
     return cachedNavigation ??= buildNavigation();
@@ -232,7 +271,7 @@ export function connect({ hosts, tet, storageHosts, standaloneLibrary, remote = 
       taskLinks: catalog?.taskLinks, decisions: catalog?.decisions, decisionsPartial: catalog?.decisionsPartial,
       contactWaiting: waiting ?? catalog?.contactWaiting, contactPresence: catalog?.contactPresence };
     if (homeOnly) return { environments: [], threads: [], home: !!catalog, homeId: catalog?.homeEnvironmentId, ...inbox,
-      spaces: catalog?.spaces, handoffs: catalog?.handoffs, assignments: catalog?.assignments, hiddenHelpers: catalog?.hiddenHelpers,
+      spaces: catalog?.spaces, handoffs: catalog?.handoffs, continuationsFollow: catalog?.continuationsFollow, assignments: catalog?.assignments, hiddenHelpers: catalog?.hiddenHelpers,
       history: catalog?.history, files: catalog?.files, feeds: catalog?.feeds };
     return { ...threadNavigation(pool.hosts, primary, catalog, !!tet), ...inbox };
   }
@@ -279,8 +318,11 @@ export function connect({ hosts, tet, storageHosts, standaloneLibrary, remote = 
     const host = pool.hosts.get(environmentId);
     if (!homeOnly && (!host || host.denied)) fail(403, "Access to this computer ended.");
     if (!host?.ready && (threadId || projectId)) fail(503, "This computer is offline.");
+    if (mode === "thread" && threadId && host?.ready && !(host.readThread?.(threadId) ?? host.threads.has(threadId))) {
+      await host.loadThread?.(threadId).catch(() => {});
+    }
     if (!["thread", "tet", "spaces", "space"].includes(mode) ||
-        (threadId && !host.threads.has(threadId)) ||
+        (threadId && !(host.readThread?.(threadId) ?? host.threads.has(threadId))) ||
         (projectId && !host.projects.some(p => p.id === projectId && !p.archivedAt)) ||
         (originRef && !["tet", "chatgpt", "backup"].includes(originRef.source))) fail(404, "Thread unavailable.");
     if (mode === "thread" && threadId) {
@@ -489,7 +531,7 @@ export function connect({ hosts, tet, storageHosts, standaloneLibrary, remote = 
         return call(method, params);
       case "handoffOptions": case "respond": case "reference": case "stop": case "cancelQueued": case "retryTet": case "focusMessage": case "forkThread":
       case "backgroundCommand": case "threadCommand": case "retryMessage": case "rewindMessage": case "limitRecovery": case "skills":
-      case "visit": case "older": case "inspectThread": case "changePermissions": case "prepareLocation": case "retryLocation": case "editQueued": case "refreshPullRequests": case "workDetail": case "previewFile": case "waitingRequests":
+      case "visit": case "older": case "inspectThread": case "changePermissions": case "prepareLocation": case "retryLocation": case "editQueued": case "promoteQueued": case "resumeQueue": case "refreshPullRequests": case "workDetail": case "previewFile": case "waitingRequests":
       case "checkProviders": case "chooseModel": case "choosePermissions": case "curateModels": case "react": case "search": case "library": case "startWork":
       case "resolveGuidanceProposal": case "resolveTask":
       case "spaceStorageBindings": case "spaceStorageStatus": case "setSpaceStorage": case "recreateSpaceFolder":
@@ -519,6 +561,7 @@ export function connect({ hosts, tet, storageHosts, standaloneLibrary, remote = 
     }
   }, 1500);
   function closeAll(keepCache = false) {
+    firstList.resolve();
     firstShell.resolve();
     for (const v of views.values()) close(v);
     app.dispose();
@@ -543,6 +586,7 @@ export function connect({ hosts, tet, storageHosts, standaloneLibrary, remote = 
       }
       return app.call(id, "spaceFilesUploadChunk", params, signal);
     },
+    firstList: firstList.promise,
     firstShell: firstShell.promise,
     async ensureHome() {
       if (!catalog) {
@@ -551,7 +595,7 @@ export function connect({ hosts, tet, storageHosts, standaloneLibrary, remote = 
       }
     },
     refreshHome: () => app.refresh(),
-    navigation: () => ({ ...navigation(), revision }),
+    navigation: () => ({ ...navigation(), revision, ...(!homeOnly && !whole && { partial: true }) }),
     revoke(id) { for (const v of views.values()) if (v.client.id === id) close(v); },
     dispose({ revoked = false } = {}) {
       clearInterval(clean);

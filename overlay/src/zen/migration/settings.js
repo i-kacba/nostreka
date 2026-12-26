@@ -6,6 +6,7 @@ import { showNotifications } from "./notifications.js";
 const { phrase } = ChromeUtils.importESModule("resource:///modules/NostrekaConnect.sys.mjs");
 const { guidanceAccess, manageGuidance } = ChromeUtils.importESModule("resource:///modules/NostrekaGuidance.sys.mjs");
 const Nostreka = ChromeUtils.importESModule("resource:///modules/Nostreka.sys.mjs");
+const { agentTabsAllowed, setAgentTabsAllowed } = ChromeUtils.importESModule("resource:///modules/NostrekaBrowser.sys.mjs");
 const win = () => window.browsingContext.topChromeWindow;
 const contextForTab = () => Nostreka.settingsContext(window.browsingContext.embedderElement);
 
@@ -317,9 +318,11 @@ export function start(mark) {
     get("setup").hidden = !!joining || sync.connected;
     get("joining").hidden = !joining;
     get("pending").hidden = step !== "pending" || !!sync.fleet;
-    get("linked").hidden = !sync.fleet && !sync.localUnlocked && !sync.canSetupFleet && !(sync.connected && sync.canDisconnect);
+    get("linked").hidden = !sync.fleet && !sync.connected;
     get("lock").hidden = !sync.fleet && !sync.localUnlocked;
     get("disconnect").hidden = !sync.connected;
+    get("changeServer").hidden = !sync.canLeave;
+    renderLeftServers();
     if (get("linked").hidden) get("account").open = false;
     get("next").disabled = sync.status === "locked";
     if (!joining) step = "sign-in";
@@ -338,6 +341,29 @@ export function start(mark) {
     message("revocations", pending ? t(`Pending revocations (${pending}). Keep the computers that issued it online until cleanup finishes.`,
       `Trwa cofanie dostępu (${pending}). Pozostaw komputery, które go przyznały, online do zakończenia operacji.`) : "");
   }
+
+  let shownServers = "";
+  function renderLeftServers() {
+    const servers = sync.connected ? [] : sync.leftServers;
+    if (shownServers === String(servers)) return;
+    shownServers = String(servers);
+    const box = get("leftServers");
+    box.hidden = !servers.length;
+    box.replaceChildren(...servers.map(server => {
+      const { host } = new URL(server);
+      return line(element("p", t(`Your access on ${host} is saved on this computer.`, `Twój dostęp na ${host} jest zapisany na tym komputerze.`)),
+        button(t(`Return to ${host}`, `Wróć do ${host}`), () => {
+          checkController?.abort();
+          run(() => sync.returnTo(server));
+        }));
+    }));
+  }
+
+  // Leaving can be undone with one click, so it needs no confirmation.
+  get("changeServer").addEventListener("click", () => run(async () => {
+    await sync.leave();
+    get("custom").open = true;
+  }));
 
   get("disconnect").addEventListener("click", () => {
     if (window.confirm(t("Disconnect this computer and remove the operators it approved? Downloaded data stays here.", "Odłączyć ten komputer i usunąć zatwierdzonych przez niego operatorów? Pobrane dane pozostaną tutaj."))) {
@@ -543,6 +569,8 @@ export function start(mark) {
         get("fleetHosts").append(element("p", storageAccess));
       }
     }
+    get("agentTabsChoice").hidden = !fleet || pending;
+    get("agentTabs").checked = !!fleet && !pending && agentTabsAllowed(fleet);
     if (fleet) get("autoUnlock").checked = sync.autoUnlock;
     get("unlock").disabled = !id || (!!pollError && !sync.canUnlockLocal) || (setup && !pins.length);
   }
@@ -1103,6 +1131,31 @@ export function start(mark) {
     return t("Link status unavailable.", "Stan połączeń niedostępny.");
   }
 
+  function changeAgentTabs(fleet, toggle, hostId) {
+    if (!fleet || sync.fleet !== fleet || !signedIn()) {
+      toggle.checked = !toggle.checked;
+      return;
+    }
+    try {
+      setAgentTabsAllowed(fleet, hostId ? !toggle.checked : toggle.checked, hostId);
+    } catch {
+      toggle.checked = !toggle.checked;
+      error = t("Couldn’t save agent tab permissions.", "Nie udało się zapisać uprawnień do kart agentów.");
+      update();
+    }
+  }
+  get("agentTabs").addEventListener("change", event => changeAgentTabs(pairFleet, event.target));
+
+  function agentTabExclusions(body, fleet, hosts, group) {
+    const agents = hosts.filter(h => h.services.includes("host") && !group.some(d => d.id === h.id && d.blocked));
+    for (const host of agents) {
+      const label = t("Exclude this computer from opening agent tabs automatically here", "Wyklucz ten komputer z automatycznego otwierania tutaj kart agentów");
+      const toggle = roleSwitch(body, !agentTabsAllowed(fleet, host.id), agents.length > 1 ? label + " · " + host.name : label);
+      toggle.dataset.focus = "agent-tabs:" + host.id;
+      toggle.addEventListener("change", () => changeAgentTabs(fleet, toggle, host.id));
+    }
+  }
+
   const viewTabs = t("View and control remote tabs", "Podgląd i sterowanie zdalnymi kartami");
   function browserSwitch(body, fleet, id, checked, label) {
     const toggle = roleSwitch(body, checked, label);
@@ -1133,6 +1186,7 @@ export function start(mark) {
         }
       }
     }
+    agentTabExclusions(body, fleet, hosts, group);
     const workers = hosts.filter(h => h.services.includes("tools") && h.roles && !fleet.roles?.proposal);
     for (const worker of workers) {
       if (group.some(d => d.id === worker.id && d.blocked)) continue;
@@ -1798,6 +1852,7 @@ export function start(mark) {
     const roles = [
       unnamed ? here ? system : t("No name yet", "Jeszcze bez nazwy") :
         browser && (browser.kind === "mobile" ? deviceKinds.mobile : browserLabel),
+      browser && !(unnamed && here) && fleet.devices[browser.id]?.system,
       services.has("host") && t("Runs agents", "Uruchamia agentów"),
       hosts.some(h => h.roles?.home) && tetHome,
       services.has("tools") && !services.has("host") && serviceNames.tools,
@@ -1805,6 +1860,9 @@ export function start(mark) {
       services.has("storage") && t("Stores Space files", "Przechowuje pliki Spaces"),
       meta?.household && sharedLabel,
       alike.has(name) && id.slice(0, 12) + "…",
+      // A browser left open counts as active, so this isn't the last use by a person.
+      browser?.lastUsed && !here && !group.some(d => d.online && !d.blocked) &&
+        lastUse(browser.lastUsed, false, t("Last active ", "Ostatnio aktywna ")),
     ].filter(Boolean);
     const title = info(name, roles.join(" · "));
     if (here) {
@@ -1899,13 +1957,13 @@ export function start(mark) {
     }
   }
 
-  function lastUse(time, showTime = false) {
+  function lastUse(time, showTime = false, label = t("Last used ", "Ostatnio używano ")) {
     const date = new Date(time);
     if (!Number.isFinite(time) || !Number.isFinite(date.getTime())) return t("Last use unknown", "Brak daty użycia");
     const clock = showTime ? date.toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit" }) : "";
     const days = Math.max(0, Math.round((new Date().setHours(0, 0, 0, 0) - date.setHours(0, 0, 0, 0)) / 86400000));
     const when = new Intl.RelativeTimeFormat(locale, { numeric: "auto" }).format(-days, "day");
-    return t("Last used ", "Ostatnio używano ") + when + (clock ? " · " + clock : "");
+    return label + when + (clock ? " · " + clock : "");
   }
 
   function renderSessions(sessions, routes, editors) {
@@ -2033,6 +2091,7 @@ export function start(mark) {
     const channels = Hosts.allHosts().filter(h => h.routeId).map(({ routeId, ready, denied }) => ({ routeId, ready, denied }));
     const key = JSON.stringify([devices, fleet, offline(), sync.routeError, sync.tetRouteId, channels, Hosts.catalog?.available,
       fleet && [sync.services, sync.canApprove, sync.protectedSidebar, sync.sharing,
+        fleet.hosts.filter(h => h.services.includes("host")).map(h => agentTabsAllowed(fleet, h.id)),
         devices.map(d => Object.keys(collections).map(name => sync.access(name, d.id)))]]);
     if (renderedFleet === fleet && key === devicesKey) return;
     renderedFleet = fleet;
@@ -2155,6 +2214,7 @@ export function start(mark) {
     }
     const control = get("assignment");
     control.dataset.step = action;
+    control.hidden = action === "undo" && Hosts.usingConnect && !sync.hasVerifiedHosts;
     control.disabled = (action === "check" || action === "switch") && offline();
     message("assignment", {
       check: t("Check Connect access", "Sprawdź dostęp przez Connect"),
@@ -2444,8 +2504,8 @@ export function start(mark) {
         "Usługa Nostreka AI na tym komputerze nie działa. Uruchom ją albo uruchom komputer ponownie."),
       stopped: t("Local AI stopped right after it started. If trying again doesn’t help, install it again. Your threads stay.",
         "Lokalne AI zatrzymało się zaraz po uruchomieniu. Jeśli ponowna próba nie pomoże, zainstaluj je ponownie. Wątki zostaną."),
-      slow: t("Local AI didn’t start within 45 seconds. This computer may be busy.",
-        "Lokalne AI nie uruchomiło się w ciągu 45 sekund. Komputer może być mocno obciążony."),
+      slow: t("Local AI stopped making progress during startup. This computer may be busy.",
+        "Uruchamianie lokalnego AI utknęło. Komputer może być mocno obciążony."),
       client: t("The part of the browser that connects to local AI didn’t start. Restart the browser.",
         "Nie uruchomiła się część przeglądarki, która łączy się z lokalnym AI. Uruchom przeglądarkę ponownie."),
     }[kind] ?? t("Local AI didn’t start.", "Lokalne AI się nie uruchomiło.") + (detail ? " " + detail : "");

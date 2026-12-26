@@ -2,14 +2,16 @@
 import { randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { busy, connectHost, fail, granted, liveRef, online } from "../shared/seszat.mjs";
+import { connectHost, fail, granted, liveRef, online } from "../shared/seszat.mjs";
 import { reconcileHandoffs, storageRoute } from "../shared/transport.mjs";
 import { chunkSize } from "../client/space-download.mjs";
 import { addonState } from "./addon-state.mjs";
 import { available, createCatalog } from "./catalog.mjs";
 import { awaitsPerson } from "./task-board.mjs";
+import { spaceReport } from "./space-report.mjs";
+import { handedNow, handing, headOf, judging, pullLink } from "./pull-reviews.mjs";
 import { spaceStatus } from "./space-status.mjs";
-import { createCaretaker } from "./caretaker.mjs";
+import { createCaretaker, threadActivity } from "./caretaker.mjs";
 import { createBackup } from "./backup.mjs";
 import { createAssistant } from "./assistant.mjs";
 import { createDynamicHelpers } from "./dynamic-helpers.mjs";
@@ -127,6 +129,13 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
       if (!row || (host.connect && row.handoff === undefined)) return;
       return { handoff: row.handoff, arrived: row.arrived || (!!row.linkOrigin && row.id.startsWith("thread:import:")) };
     }, async params => { if (lib.finishHandoff(params)) changed(); }, pendingMoves);
+    // A move in Personal needs no reservation, so an imported chat follows the thread itself.
+    let moved = false;
+    for (const { id, handoff } of threads) {
+      if (handoff?.state !== "departed" || !handoff.environmentId || !handoff.threadId) continue;
+      if (lib.moveContinuation({ environmentId: host.environmentId, threadId: id }, handoff)) moved = true;
+    }
+    if (moved) changed();
   }
   for (const host of hosts.values()) host.observeHandoffs = observeHandoffs;
   let lib, embeddings, backup;
@@ -389,7 +398,7 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
     return entries.filter(entry => entry.kind === "file" && !entry.conflict && documentType(entry.name));
   }
 
-  const projectsIn = s => heldProjects(lib.spaces(), s);
+  const projectsIn = (s, archived) => heldProjects(lib.spaces(), s, archived);
 
   // The latest documents of a Space and its projects. A folder that cannot be read makes the answer partial.
   async function spaceDocuments(space, signal) {
@@ -490,9 +499,9 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
       return conversation.control(s, action, p, signal);
     }
     if (p.ref?.source !== "seszat" || !lib.canRead(s, p.ref)) fail(403, "Work unavailable in this Space.");
-    const { text, files, runId, commandId, lookup, report } = p;
+    const { text, files, runId, commandId, lookup, report, known, settled } = p;
     return modified(await work.call(p.ref.environmentId, action,
-      { space: s, threadId: p.ref.threadId, text, files, runId, commandId, lookup, report }, signal));
+      { space: s, threadId: p.ref.threadId, text, files, runId, commandId, lookup, report, known, settled }, signal));
   }
 
   caretaker = assistant.kata && createCaretaker(db, {
@@ -501,6 +510,7 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
     start: (s, { environmentId, title, text, commandId, onReserved }, signal) =>
       call("startWork", s, { targetEnvironmentId: environmentId, title, text, files: [], commandId, onReserved }, signal),
     write: (s, p, signal) => control(s, "write", p, signal),
+    settle: (s, p, signal) => control(s, "settle", p, signal),
     async adopt(s, { ref, commandId }, signal) {
       if (lib.spaceOf(ref) !== s) fail(403, "Work unavailable in this Space.");
       await (ref.environmentId === homeEnvironmentId ? conversation.adopt(s, ref, commandId, signal) :
@@ -585,7 +595,7 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
   // A project names the Space that holds it.
   const describeSpace = ({ id, name, description, kataProject, archived, parentId }) =>
     ({ id, name, description, archived, ...(kataProject && { project: kataProject }), ...(parentId && { space: lib.space(parentId).name }),
-      ...(caretaker && !kataProject && !parentId && !archived && (({ mode, threads }) => ({ caretaker: mode, caretakerThreads: threads }))(caretaker.read({ id }))) });
+      ...(caretaker && !kataProject && !parentId && !archived && (({ mode, threads, reviews }) => ({ caretaker: mode, caretakerThreads: threads, reviewPullRequests: reviews }))(caretaker.read({ id }))) });
 
   async function listAgentSpaces(caller, { includeArchived = false }, signal) {
     const rows = lib.spaces().filter(row => (includeArchived || !row.archived || row.id === caller.id) && agentSees(caller)(row));
@@ -597,7 +607,8 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
   }
 
   // Without a name it is the Space of the conversation that asks. A project answers for itself.
-  async function agentSpaceStatus(caller, { space: query }, signal) {
+  async function agentSpaceStatus(caller, { space: query, offset = 0 }, signal) {
+    if (!Number.isSafeInteger(offset) || offset < 0) fail(400, "Invalid task offset.");
     const row = query === undefined ? caller : findAgentSpace(caller, query);
     const holder = row.parentId ?? row.id;
     const projects = row.kataProject ? [row] : projectsIn(row.id).filter(agentSees(caller));
@@ -615,16 +626,141 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
     assistant.background.labelHelpers(assignments, id => id === holder);
     caretaker?.hide(assignments);
     // Tet's helpers are its own business, and what the caretaker's threads achieved is on the tasks.
-    const threads = assignments.filter(row => !row.hiddenHelper || (row.hiddenHelper === "caretaker" && busy(row.thread)))
-      .sort((a, b) => Date.parse(b.thread.updatedAt) - Date.parse(a.thread.updatedAt)).map(({ thread, hiddenHelper }) => ({ threadId: thread.id, title: thread.title,
-      status: thread.pendingRuntimeRequest ? "asks the person" : busy(thread) ? "running" : "ended its turn", ...(hiddenHelper && { caretaker: true }) }));
+    const now = (config.now ?? Date.now)();
+    const threads = assignments.flatMap(({ thread, hiddenHelper }) => {
+      const { active, quiet, at } = threadActivity(thread, now);
+      if (hiddenHelper && !(hiddenHelper === "caretaker" && active)) return [];
+      return [{ threadId: thread.id, title: thread.title, at, ...(quiet && { quietSince: new Date(at).toISOString() }),
+        status: thread.pendingRuntimeRequest ? "asks the person" : active ? "running" : "ended its turn", ...(hiddenHelper && { caretaker: true }) }];
+    }).sort((a, b) => b.at - a.at);
     const setting = caretaker && !row.kataProject && !row.archived && projects.length ? caretaker.read(row) : undefined;
-    return { space: row.name, ...spaceStatus({ projects, board, threads, away, now: (config.now ?? Date.now)(),
+    return { space: row.name, ...spaceStatus({ projects, board, threads, away, offset, now,
       caretaker: setting && { mode: setting.mode, threads: setting.threads, rest: setting.rest, ...(setting.host === false && { cannotStart: true }),
-        work: setting.work.map(({ reason, tasks }) => ({ reason, tasks: tasks.map(task => task.title) })) } }) };
+        reviewsPullRequests: setting.reviews, work: setting.work.map(({ reason, tasks }) => ({ reason, tasks: tasks.map(task => task.title) })) } }) };
+  }
+
+  // How much the work in a period brought and took. It reads every event of the ledger and the turns of every thread of the Space.
+  async function agentSpaceReport(caller, { space: query, since, until }, signal) {
+    const now = (config.now ?? Date.now)(), day = 86400_000;
+    const to = until === undefined ? now : Date.parse(until), from = since === undefined ? to - 7 * day : Date.parse(since);
+    if (!(from < to) || from >= now || to - from > 31 * day) fail(400, "Give a period of up to 31 days that has begun, as ISO dates.");
+    const row = query === undefined ? caller : findAgentSpace(caller, query);
+    const holder = row.parentId ?? row.id;
+    // A subagent can be on a task of another project, so a report on one project still needs the tasks of its neighbours.
+    const projects = projectsIn(holder).filter(project => project.id === row.id || agentSees(caller)(project));
+    if (!projects.length || !assistant.kata) fail(400, "This Space has no projects with tasks.");
+    const hosts = [...readers.values()], away = [];
+    // A computer that does not answer must not hold the others up.
+    const within = (ms, read) => {
+      const late = Promise.withResolvers(), timer = setTimeout(late.reject, ms, new Error("Too slow."));
+      const stop = () => late.reject(signal.reason);
+      signal.addEventListener("abort", stop, { once: true });
+      return Promise.race([late.promise, read()]).finally(() => {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", stop);
+      });
+    };
+    const [ledger, rows] = await Promise.all([assistant.kata.events(projects, signal), Promise.all(hosts.map(async host => {
+      const found = host.ready && await within(8000, () => listThreads(host)).catch(() => null);
+      if (!found) away.push(host.name ?? host.environmentId);
+      return (found || []).map(thread => ({ host, ref: liveRef(host.environmentId, thread.id), thread }));
+    }))]);
+    signal.throwIfAborted();
+    // The SDK gives an object for a time.
+    const instant = at => Date.parse(at?.toJSON?.() ?? at);
+    const past = caretaker?.past(holder, from, to) ?? { limits: [], visits: new Set(), reviews: new Set(), resumed: [] };
+    const all = rows.flat().flatMap(({ host, ref, thread }) => {
+      const source = sourceThread(readers, ref);
+      if (!source || lib.spaceOf(source) !== holder) return [];
+      return [{ host, active: instant(thread.createdAt) < to && instant(thread.updatedAt) >= from, threadId: thread.id, visit: past.visits.has(thread.id), reviews: past.reviews.has(thread.id), pullRequests: thread.pullRequests,
+        parentId: source === ref ? undefined : thread.delegatedFrom?.threadId ?? thread.lineage?.parentThreadId ?? source.threadId }];
+    });
+    // A quiet parent still tells whose task its subagent works on.
+    const byId = new Map(all.map(thread => [thread.threadId, thread]));
+    for (const thread of all.filter(thread => thread.active)) {
+      for (let parent = byId.get(thread.parentId); parent && !parent.active; parent = byId.get(parent.parentId)) parent.active = true;
+    }
+    const threads = all.filter(thread => thread.active);
+    // A busy computer can take long over a month of threads. What it did not manage is counted as unread, and is quicker the next time.
+    const end = Date.now() + 20_000;
+    await Promise.all(hosts.map(async host => {
+      const mine = threads.filter(thread => thread.host === host);
+      for (let i = 0; i < mine.length && Date.now() < end && !signal.aborted; i += 100) {
+        const batch = mine.slice(i, i + 100);
+        const usage = await within(end - Date.now(), async () => host.client.threads.getTurnUsage({ threadIds: batch.map(thread => thread.threadId),
+          since: new Date(from).toISOString(), until: new Date(to).toISOString() })).catch(() => null);
+        // An older computer cannot tell.
+        if (!usage) return;
+        for (const thread of batch) thread.usage = usage[thread.threadId] ?? { turns: [] };
+      }
+    }));
+    signal.throwIfAborted();
+    const report = spaceReport({ projects, events: ledger.events, threads, limits: past.limits, resumed: past.resumed, caretakerSince: past.since,
+      only: row.kataProject ? row.id : undefined, since: from, until: to, now });
+    return { space: row.name, ...report, ...((ledger.partial || away.length) &&
+      { incomplete: { ...(ledger.partial && { projects: true }), ...(away.length && { computersAway: away }) } }) };
   }
 
   async function editAgentSpace(caller, { space: query, name, description, archived, moveTo, caretaker: mode, caretakerThreads: threads }, signal) {
+  }
+
+  // An agent is done with a change and wants it reviewed. The answer says what happens next, so its instructions need not know the setting.
+  async function handOverPull(caller, { pull, head, task, title, threadId, parentThreadId }, signal) {
+    if (!assistant.kata || !caretaker) fail(404, "This home has no tasks.");
+    const { url, repository } = pullLink(pull), at = new Date((config.now ?? Date.now)()).toISOString();
+    if (typeof threadId !== "string" || !threadId) fail(400, "Hand it over from the conversation that made the change.");
+    // A subagent hands over for its thread, which hears of faults. Neither of the two reviews it.
+    const entry = { head: headOf(head), thread: parentThreadId || threadId, by: threadId, at };
+    const visible = id => lib.spaces().find(row => row.id === id && agentSees(caller)(row));
+    let project, ref;
+    // The same pull request stays with its task, also when an earlier answer got lost.
+    const known = (await assistant.kata.handed(signal)).find(row => row.stage !== "done" && row.pulls.some(item => item.url === url) && visible(row.project));
+    if (known) [project, ref] = [visible(known.project), known.ref];
+    else if (task !== undefined) {
+      const [, name, short] = typeof task === "string" && /^([^#\s]+)#([0-9a-z]{4,26})$/i.exec(task.trim()) || [];
+      if (!name) fail(400, "Name the task as project#ref.");
+      project = findAgentSpace(caller, name, row => row.kataProject);
+      ref = short.toLowerCase();
+    } else {
+      if (typeof title !== "string" || !title.trim()) fail(400, "Name the task, or give a title that says in one sentence what changes for people.");
+      let id = await assistant.kata.projectOf(repository, signal);
+      if (!id) {
+        id = await assistant.kata.createProject(repository, signal);
+        await discoverProjects();
+      }
+      project = visible(id);
+      if (!project) fail(404, "The project of this repository is unavailable here. Name a task as project#ref.");
+    }
+    const space = lib.spaces().find(row => row.id === (project.parentId ?? "personal"));
+    if (!space || space.archived || !caretaker.read(space).reviews) return { review: false, next: "Nobody reviews pull requests here by itself. Where the change deserves it " +
+      "or the project asks for it, have a fresh subagent review it first. Then go on with this project's own way of delivery." };
+    if (ref) await assistant.kata.changePulls(project, ref, handing(url, entry), signal);
+    else ref = await assistant.kata.create(project, { title: title.trim().slice(0, 200), body: url, once: "pull:" + url,
+      metadata: { "seszat.threads": [entry.thread], "nostreka.pulls": { [url]: entry }, "nostreka.now": handedNow(url, entry, title) } }, signal);
+    void caretaker.check();
+    return { review: true, task: `${project.kataProject}#${ref}`, next: "A fresh agent reviews it. You get a message only if it finds a real fault. " +
+      "End your turn now. Don't wait for the review or for CI, and don't merge." };
+  }
+
+  async function recordReview(caller, { pull, head, verdict, text, threadId }, signal) {
+    if (!assistant.kata || !caretaker) fail(404, "This home has no tasks.");
+    const { url } = pullLink(pull), read = headOf(head);
+    if (!["ok", "faults"].includes(verdict)) fail(400, "The verdict is ok or faults.");
+    if (verdict === "faults" && !(typeof text === "string" && text.trim())) fail(400, "Tell the author what to repair.");
+    const tasks = (await assistant.kata.handed(signal)).filter(row => row.pulls.some(item => item.url === url))
+      .map(row => ({ row, project: lib.spaces().find(space => space.id === row.project && agentSees(caller)(space)) })).filter(({ project }) => project);
+    if (!tasks.length) fail(404, "Nobody handed this pull request over, or it is already merged.");
+    if (tasks.some(({ row }) => row.pulls.some(item => item.url === url && [item.thread, item.by].includes(threadId)))) fail(403, "The author can't review their own change.");
+    const review = { head: read, verdict, ...(text && { text: String(text).slice(0, 8000) }), at: new Date((config.now ?? Date.now)()).toISOString() };
+    // Another task can still name an older version. The verdict belongs where this one was handed over.
+    const handed = ({ row }) => row.pulls.find(item => item.url === url), current = tasks.filter(task => handed(task).head === read);
+    const latest = tasks.reduce((a, b) => Date.parse(handed(b).at) > Date.parse(handed(a).at) ? b : a);
+    for (const { row, project } of current.includes(latest) ? current : [latest]) await assistant.kata.changePulls(project, row.ref, judging(url, review), signal);
+    void caretaker.check();
+    return { recorded: verdict, next: "End your turn." };
+  }
+
+  async function editAgentSpace(caller, { space: query, name, description, archived, moveTo, caretaker: mode, caretakerThreads: threads, reviewPullRequests: reviews }, signal) {
     if (name !== undefined && (typeof name !== "string" || !name.trim())) fail(400, "Enter a Space name.");
     if (description !== undefined && (typeof description !== "string" || description.trim().length > MAX_DESCRIPTION)) {
       fail(400, `Keep the description under ${MAX_DESCRIPTION} characters.`);
@@ -641,13 +777,13 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
       fail(409, "A Space with this name already exists. It may be archived.");
     }
     if (!row) {
-      if (!name || archived || mode || threads) fail(400, "A new Space needs a name and starts active, without a caretaker.");
+      if (!name || archived || mode || threads || reviews) fail(400, "A new Space needs a name and starts active, without a caretaker.");
       return describeSpace(await createSpace({ name, description }));
     }
-    if ([name, description, archived, moveTo, mode, threads].every(value => value === undefined)) fail(400, "Nothing to change.");
-    if (mode !== undefined || threads !== undefined) {
+    if ([name, description, archived, moveTo, mode, threads, reviews].every(value => value === undefined)) fail(400, "Nothing to change.");
+    if (mode !== undefined || threads !== undefined || reviews !== undefined) {
       if (!caretaker || isProject || archived || (row.archived && archived !== false)) fail(400, "Only an active Space with projects has a caretaker.");
-      caretaker.set(row, { mode, threads });
+      caretaker.set(row, { mode, threads, reviews });
     }
     if (row.id === "personal" && archived) fail(400, "Personal always stays available.");
     const renamed = name !== undefined && name !== row.name;
@@ -836,11 +972,11 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
     }
     if ([
       "getGuidance", "editGuidance", "syncSnapshot", "agentEditGuidance", "tasksProxy", "spaceFilesResolve", "spaceFilesHomeOp",
-      "integrationsFind", "integrationsCall", "integrationsTransfer", "agentListSpaces", "agentSpaceStatus", "agentEditSpace", "agentMoveToSpace", "agentReadModelPolicy", "agentEditModelPolicy", "placeThread", "addonState", "undoGuidance", "resolveGuidanceProposal",
+      "integrationsFind", "integrationsCall", "integrationsTransfer", "agentListSpaces", "agentSpaceStatus", "agentSpaceReport", "agentEditSpace", "agentMoveToSpace", "agentHandOverPull", "agentRecordReview", "agentReadModelPolicy", "agentEditModelPolicy", "placeThread", "addonState", "undoGuidance", "resolveGuidanceProposal",
       "importRepoSource", "removeRepoSource", "listGitSources", "attachGitSource", "updateGitSourceScope", "refreshGitSource", "detachGitSource",
     ].includes(method)) {
       if (!ownerRequest) fail(403, "Guidance access unavailable.");
-      if (/^(integrations|spaceFiles|agent\w+Space)/.test(method)) {
+      if (/^(integrations|spaceFiles|agent\w+Space|agent\w+(Pull|Review)$)/.test(method)) {
         await meetThread(p);
         signal.throwIfAborted();
       }
@@ -879,14 +1015,20 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
         if (!home.ready) fail(503, "Tet is offline.");
         return method === "agentReadModelPolicy" ? assistant.modelPolicy(signal) : assistant.updateModelRouting(p, signal);
       }
+      if (method === "agentHandOverPull" || method === "agentRecordReview") {
+        if (s !== "personal") fail(403, "Reviews require the Personal sync scope.");
+        const caller = agentSpace(p.environmentId, p.threadId, p.parentThreadId);
+        return modified(await (method === "agentHandOverPull" ? handOverPull : recordReview)(caller, p, signal));
+      }
       // Tet asks from its own Space. A host's request names the calling conversation, resolved as for its files.
-      if (["agentListSpaces", "agentSpaceStatus", "agentEditSpace", "agentMoveToSpace"].includes(method)) {
+      if (["agentListSpaces", "agentSpaceStatus", "agentSpaceReport", "agentEditSpace", "agentMoveToSpace"].includes(method)) {
         if (p.environmentId !== undefined) {
           if (s !== "personal") fail(403, "Spaces bridge requires the Personal sync scope.");
           if (typeof p.threadId !== "string" || !p.threadId) fail(400, "Spaces need the calling conversation.");
         }
         const caller = p.environmentId === undefined ? space : agentSpace(p.environmentId, p.threadId, p.parentThreadId);
         if (method === "agentSpaceStatus") return agentSpaceStatus(caller, p, signal);
+        if (method === "agentSpaceReport") return agentSpaceReport(caller, p, signal);
         if (method === "agentMoveToSpace") return agentMove(caller, p, signal);
         return method === "agentListSpaces" ? listAgentSpaces(caller, p, signal) : modified(await editAgentSpace(caller, p, signal));
       }
@@ -974,6 +1116,7 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
     }
     const reminders = () => assistant.background.reminders(s);
     const monitors = () => assistant.background.monitors(s);
+    const entrusted = () => assistant.background.entrusted(s);
     switch (method) {
       case "memoryPages": {
         if (!ownerRequest) fail(403, "Use your own Tet home.");
@@ -1192,7 +1335,7 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
       // Who sees to the tasks of a Space when nobody asks: nobody, or the caretaker, which can also choose what comes next.
       case "caretaker": {
         available(caretaker && !space.kataProject && !space.archived);
-        if (p.mode !== undefined || p.threads !== undefined) caretaker.set(space, p);
+        if (p.mode !== undefined || p.threads !== undefined || p.reviews !== undefined) caretaker.set(space, p);
         return caretaker.read(space);
       }
       case "projectTasks":
@@ -1273,12 +1416,13 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
         const history = lib.threads(ownerRequest ? OWNER : s);
         const files = lib.items(ownerRequest ? OWNER : s).map(({ id, spaceId, name, createdAt, kind, revisionId }) =>
           ({ id, spaceId, name, createdAt, kind, revisionId }));
-        const contact = conversation.contact();
+        let contact = conversation.contact();
         let contactLastMessageAt, contactWaiting;
-        if (contact && home.ready && (home.tetOnly || config.connectTet)) {
+        if (contact && home.ready && (home.tetOnly || config.connectTet || !conversation.hasPost(contact.threadId))) {
           const threads = await listThreads(home);
           if (!granted(home) || !home.ready) fail(503, "Reconnect to Tet.");
           const thread = threads.find(row => row.id === contact.threadId);
+          if (!thread && !conversation.hasPost(contact.threadId)) contact = null;
           contactWaiting = !!thread?.pendingRuntimeRequest;
           contactLastMessageAt = thread?.latestVisibleMessage?.updatedAt ?? thread?.latestUserAuthoredMessageAt;
         }
@@ -1307,7 +1451,7 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
           return [{ spaceId, issue: ref, title: shown(spaceId) ? title : undefined, ...(threadIds && { threadIds }),
             ...(closed && { closed }), ...(accept && { accept }) }];
         };
-        return { owner, homeEnvironmentId, tetOnly: home.tetOnly, postCheckpoints: true, tetQuestions: true, spaces, handoffs, assignments, history, files,
+        return { owner, homeEnvironmentId, tetOnly: home.tetOnly, postCheckpoints: true, tetQuestions: true, continuationsFollow: true, spaces, handoffs, assignments, history, files,
           defaultStorageHostId: lib.spaceFiles?.getDefaultBinding().storageHostId,
           canManageStorage: ownerRequest, guidanceSync: ownerRequest && work.syncOptions()
             ? { ...work.syncOptions(), synced: assistant.hostSyncs() } : undefined,
@@ -1318,6 +1462,7 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
           taskBoard: !!assistant.kata,
           caretaker: !!caretaker,
           decisionsPartial: decisions?.partial, integrationActions: assistant.integrationActions(ownerRequest ? named : visibleMatter),
+          entrusted: assistant.background.allEntrusted(ownerRequest ? named : visibleMatter),
           integrationSignIns: ownerRequest ? assistant.integrationSignIns(named) : undefined,
           contact, contactLastMessageAt, contactWaiting,
           notices: p.notices === true ? notifier.notices() : undefined,
@@ -1329,7 +1474,7 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
       case "reminders": return reminders();
       case "watches": {
         const releases = (await watches.list(s)).filter(row => row.status === "active" || row.status === "paused");
-        return { monitors: monitors(), releases: releases.map(row =>
+        return { monitors: monitors(), entrusted: entrusted(), releases: releases.map(row =>
           ({ ...row, source: watches.feeds.find(feed => feed.id === row.feedId)?.name })) };
       }
       case "quietHours": return p.start === undefined && p.end === undefined ? quietHours : setQuietHours(p);
@@ -1337,7 +1482,7 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
         const [panel, local, releaseHelpers, remote] = await Promise.all([
           watches.panel(s), home.tetOnly ? { jobs: [] } : conversation.jobs(s, signal), watches.helpers.status(s), work.jobs(s, signal),
         ]);
-        return { ...panel, reminders: reminders(), monitors: monitors(), jobs: local.jobs.concat(remote.jobs).filter(job => lib.canRead(s, job.ref)), jobsPartial: local.partial || remote.partial,
+        return { ...panel, reminders: reminders(), monitors: monitors(), entrusted: entrusted(), jobs: local.jobs.concat(remote.jobs).filter(job => lib.canRead(s, job.ref)), jobsPartial: local.partial || remote.partial,
           helpers: ownerRequest ? releaseHelpers.concat(helpers.list(s)) : releaseHelpers, workHosts: work.list() };
       }
       case "history": {
@@ -1433,7 +1578,7 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
       case "pause": case "resume": case "cancel": return watches[method](p.id, s);
       case "changeReminder": {
         const { args } = parseCall("change_matter", { id: p.id, action: p.action, reminder: p.reminder });
-        const find = () => [...reminders(), ...monitors()].find(row => row.id === args.id);
+        const find = () => [...reminders(), ...monitors(), ...entrusted()].find(row => row.id === args.id);
         available(find());
         const updated = await assistant.background.manage(s, args.id, args.action, args.reminder, p.revision);
         const current = find();
@@ -1456,7 +1601,7 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
         const ref = liveRef(p.environmentId, randomUUID());
         if (p.archive) {
           available(imported(p.archive) && lib.spaceOf(p.archive) === s);
-          const live = lib.linkContinuation(p.archive, ref);
+          const live = lib.linkContinuation(p.archive, ref, p.replaces);
           if (live.environmentId !== p.environmentId) fail(409, "Open the continuation on its work host.");
           return modified(live);
         }
@@ -1545,7 +1690,11 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
             !["undefined", "string"].includes(typeof p.always)) fail(400, "Choose an action to approve or decline.");
         return assistant.resolveIntegrationAction(s, p.id, p.approve, signal, p.choice, p.always);
       case "contactMemory": {
-        const ref = conversation.contact();
+        let ref = conversation.contact();
+        if (ref && home.ready && granted(home) && !conversation.hasPost(ref.threadId) &&
+            !(await listThreads(home)).some(row => row.id === ref.threadId)) {
+          ref = null;
+        }
         if (!ownerRequest || ref?.threadId !== p.targetThreadId) fail(403, "Use your own Tet conversation.");
         if (!ref) {
           if (p.undoRevision !== undefined) fail(403, "Use your own Tet conversation.");

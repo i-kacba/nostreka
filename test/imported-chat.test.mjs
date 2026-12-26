@@ -55,7 +55,11 @@ function workHost(t, native) {
           if (engine.has(input.threadId)) throw Object.assign(new Error("Failed to launch thread"), { threadIdTaken: true });
           accepted.add(input.commandId);
           created.push(input);
-          engine.set(input.threadId, { id: input.threadId });
+          engine.set(input.threadId, { id: input.threadId, title: input.title });
+        },
+        getSnapshot: async id => {
+          if (!engine.has(id)) throw Object.assign(new Error(), { status: 404 });
+          return { projection: { thread: engine.get(id) } };
         },
         get: async id => ({ thread: { id, runtimeMode: "auto", modelSelection: { instanceId: "codex", model: "example" } }, runs: [] }),
         async send(id, input) {
@@ -70,7 +74,9 @@ function workHost(t, native) {
         },
       } } };
   const latest = new Map();
-  const work = { host, created, sent, list, latest, slow: false };
+  // Deleting takes the thread off every list, but the engine still knows its ID.
+  const remove = id => { engine.get(id).deletedAt = "2026-12-26T09:00:00Z"; host.threads.delete(id); };
+  const work = { host, created, sent, list, remove, latest, slow: false };
   const message = ({ messageId, text }, threadId) => ({ id: messageId, role: "user", text, files: [], ref: { source: "seszat", environmentId, threadId, messageId } });
   work.app = workspace({ hosts: new Map([[environmentId, host]]), native, pickedFile: file => file,
     emit(type, { id, update } = {}) { if (type === "view" && update.state) latest.set(id, update.state); },
@@ -93,7 +99,7 @@ async function openPortal(t, { tet, work }) {
   const { host, app } = work;
   const toHost = async (action, data) => {
     if (action === "navigation") return { environments: [{ environmentId: "laptop", name: "Laptop", ready: true }],
-      threads: [...host.threads.values()].map(({ id }) => ({ environmentId: "laptop", threadId: id, title: "Nowy" })) };
+      threads: [...host.threads.values()].map(({ id, title = "Nowy" }) => ({ environmentId: "laptop", threadId: id, title })) };
     if (action === "open") {
       if (data.threadId && !host.threads.has(data.threadId)) throw Object.assign(new Error(), { status: 404 });
       const id = randomUUID();
@@ -133,7 +139,7 @@ async function openPortal(t, { tet, work }) {
     { ...exchanges, reconcileHandoffs, binaryExchange: channel => channel.invoke, connectRoute, attachControl: async () => ({ close() {}, subscribe() {} }),
       document: Object.assign(new EventTarget(), { hidden: false }), window, crypto, AbortController, AbortSignal, Blob,
       BroadcastChannel: class { close() {} }, isSecureContext: true, location: {}, setTimeout, clearTimeout, setInterval, clearInterval,
-      localStorage: { getItem() {} }, defaultHost: () => null, forgetDevice() {}, t: en => en, button() {},
+      localStorage: { getItem() {} }, choices: { getItem() {} }, defaultHost: () => null, forgetDevice() {}, t: en => en, button() {},
       device: async () => ({ client: { id: "browser", unlocked: true, attach() {}, status: async () => ({}),
         routes: async () => routes.map(r => ({ ...r })) }, names: new Map([["host", "Laptop"]]) }) });
   const portal = connectPortal({ gate() {}, resetView() {}, guidanceChanged() {}, forget() {}, pause() {}, active: () => state.view,
@@ -198,7 +204,7 @@ function tab({ portal, sealed, state }) {
     view: null, current: null, lastThread: null, generation: 0, opened: true, choosingHost: false, drafts: new Map(), slot: "slot", login: "browser",
     opening: state.opening ??= { hidden: true }, noConfirmation: () => "No confirmation received.", notSent: "The message wasn’t sent.", report() {}, publish() {}, browse() {}, observe() {}, observeArchive() {}, get: () => element,
     pause: ms => new Promise(resolve => setTimeout(resolve, ms)), location: { hash: "", pathname: "", search: "" }, history: { replaceState() {} },
-    sessionStorage: storage, localStorage: storage, nav: { spaces: [] }, starting: new Set(), spaceThreads: () => ({}), t: en => en, AbortSignal, setTimeout,
+    sessionStorage: storage, localStorage: storage, choices: storage, nav: { spaces: [] }, starting: new Set(), spaceThreads: () => ({}), t: en => en, AbortSignal, setTimeout,
     async replyDraft(scope, value) {
       if (value === undefined) return sealed.has(scope) ? JSON.parse(sealed.get(scope)) : null;
       if (value) sealed.set(scope, JSON.stringify(value)); else sealed.delete(scope);
@@ -206,6 +212,26 @@ function tab({ portal, sealed, state }) {
 }
 const chat = () => ({ mode: "thread", originRef: archive });
 const texts = ({ created, sent }) => [...created.map(c => c.initialMessage), ...sent.map(([, m]) => m)].map(m => m.text.split("\n")[0]);
+
+// A worker in a split portal sees Personal. Only the home can prove which Space received the first message.
+test("retrying a new draft in the visible composer keeps its Space and sends it once", { timeout: 20_000 }, async t => {
+  const { tet, lib, space } = importedHome(t, { isolated: true });
+  const work = workHost(t);
+  const portal = await openPortal(t, { tet, work });
+  const page = tab(portal);
+  await page.show({ environmentId: "laptop", spaceId: space });
+  page.type("Studio notes");
+  portal.state.lose = "all";
+  await assert.rejects(page.send(), /No confirmation/);
+  assert.equal(page.text(), "Studio notes");
+  portal.state.lose = false;
+  const sent = await page.send();
+  assert.deepEqual(texts(work), ["Studio notes"]);
+  assert.equal(lib.spaceOf({ source: "seszat", ...sent }, { requireAssignment: true }), space);
+  work.list();
+  await page.show(sent);
+  assert.equal(portal.portal.navigation().threads.find(row => row.threadId === sent.threadId).spaceId, space);
+});
 
 // Catches a second thread for one chat, a text lost by the tab that came second, and a first reply without its context,
 // its available photos or the count of the missing ones.
@@ -235,10 +261,53 @@ test("two tabs replying at once share one thread and each text is sent once", { 
   assert.deepEqual(payload.notAttached, { pictures: 5, otherFiles: 0 });
   assert.deepEqual(payload.entries.flatMap(e => e.files), ["zdjecie-12.png"]);
 
+  // A thread renamed on its computer shows the new name here too.
   const { threads } = exchanges.portalNavigation([{ route: {}, nav: { environments: [], threads: [{ ...live(), title: "Nowy" }] } }],
     [{ route: {}, nav: { home: true, homeId: "home", spaces: [{ id: "personal" }], history: [{ ref: archive, title: "Pomidory",
       spaceId: "personal", live: live() }] } }], new Map());
-  assert.deepEqual(threads.map(row => [row.threadId, row.title, row.originRef]), [[live().threadId, "Pomidory", archive]]);
+  assert.deepEqual(threads.map(row => [row.threadId, row.title, row.originRef]), [[live().threadId, "Nowy", archive]]);
+});
+
+test("a refused web message stays in the field of a new thread", async t => {
+  const { tet } = importedHome(t);
+  const work = workHost(t);
+  const page = tab(await openPortal(t, { tet, work }));
+  await page.show({ environmentId: "laptop", spaceId: "personal" });
+  page.type("Plan");
+  work.host.client.threads.create = refuseCommand;
+  await assert.rejects(page.send(), /The message wasn’t sent/);
+  assert.equal(page.text(), "Plan");
+  assert.equal(page.field().unconfirmed, false);
+});
+
+function refuseCommand() {
+  throw Object.assign(new Error("Rejected"), { _tag: "OrchestrationDispatchCommandError" });
+}
+
+test("the web distinguishes an engine refusal from a reply already accepted", async t => {
+  const { tet } = importedHome(t);
+  const work = workHost(t);
+  const page = tab(await openPortal(t, { tet, work }));
+  await page.show(chat());
+  page.type("Ile krzaków?");
+  const { threads } = work.host.client, { create } = threads;
+  threads.create = refuseCommand;
+  await assert.rejects(page.send(), /The message wasn’t sent/);
+  assert.equal(page.text(), "Ile krzaków?");
+  assert.equal(page.field().unconfirmed, false);
+
+  // A refusal on retry also settles the earlier attempt with the same IDs.
+  threads.create = async () => { throw new Error("Connection lost"); };
+  await assert.rejects(page.send(), /No confirmation/);
+  assert.equal(page.field().unconfirmed, true);
+  threads.create = refuseCommand;
+  await assert.rejects(page.send(), /The message wasn’t sent/);
+  assert.equal(page.field().unconfirmed, false);
+
+  threads.create = async input => { await create(input); refuseCommand(); };
+  await page.send();
+  assert.deepEqual(texts(work), ["Ile krzaków?"]);
+  assert.equal(page.text(), "");
 });
 
 // Catches a lost answer sent twice: while the host does not list the thread yet, and again after a reload.
@@ -475,7 +544,7 @@ test("an imported ChatGPT conversation takes a reply on a work host", { timeout:
 
 // Catches a tab menu without everyday actions for a continued chat, or with Delete and handoff: the home keeps pointing at this
 // thread, so without it nobody could reply to the imported chat again.
-test("the tab menu of a continued chat keeps the thread its home points at", () => {
+test("a continued chat can be moved and deleted once its home follows the thread", () => {
   const source = readFileSync(new URL("../overlay/src/zen/urlbar/Nostreka.sys.mjs", import.meta.url), "utf8");
   const element = () => ({ children: [], classList: { add() {} }, append(...items) { this.children.push(...items); }, prepend(...items) { this.children = items; },
     setAttribute(name, value) { this[name] = value; }, toggleAttribute() {}, querySelectorAll: () => [], addEventListener(type, run) { this[type] = run; } });
@@ -484,10 +553,10 @@ test("the tab menu of a continued chat keeps the thread its home points at", () 
     threadMenu: { operate: true, move: true, handoff: true, presets: [] } };
   const menu = element();
   const tab = { isConnected: true };
-  function labels(originRef) {
+  function labels(originRef, catalog = null) {
     const view = { threadId: "live", environmentId: "laptop", originRef };
     runInNewContext(source.match(/^function installThreadMenu\([\s\S]*?^}/m)[0] + "\ninstallThreadMenu", { pl: false, Services: { prompt: {} }, Cc: { "@mozilla.org/widget/clipboardhelper;1": { getService() {} } }, Ci: {},
-      viewFor: () => view, ownerOf: () => owner, isContactThread: () => false, closing: new Set(), catalog: null, spaceOf: () => "personal",
+      viewFor: () => view, ownerOf: () => owner, isContactThread: () => false, closing: new Set(), catalog, spaceOf: () => "personal",
       busy: () => false, canStopOnSettle: () => false, snoozeChoices: () => [] })({ document: { getElementById: () => menu, createDocumentFragment: element, createXULElement: element },
       TabContextMenu: { contextTab: tab } });
     menu.popupshowing({ target: menu });
@@ -496,6 +565,7 @@ test("the tab menu of a continued chat keeps the thread its home points at", () 
   const ordinary = labels();
   assert.ok(ordinary.includes("Rename thread") && ordinary.includes("Settle thread"));
   assert.deepEqual(ordinary.filter(label => !labels(archive).includes(label)), ["Move to another computer…", "Delete"]);
+  assert.deepEqual(labels(archive, { continuationsFollow: true }), ordinary);
 });
 
 // Catches an imported chat that stays empty on the desktop because the work host answered before the home sent its history.
@@ -617,13 +687,16 @@ test("a sent text never looks unsent", { timeout: 20_000 }, async t => {
   const { work, portal, page } = await spacePage(t);
   const shown = await page();
   shown.type("Plan");
-  const gate = Promise.withResolvers(), { call } = work.app;
+  const reached = Promise.withResolvers(), gate = Promise.withResolvers(), { call } = work.app;
   work.app.call = async (id, method, ...rest) => {
-    if (method === "send") await gate.promise;
+    if (method === "send") {
+      reached.resolve();
+      await gate.promise;
+    }
     return call(id, method, ...rest);
   };
   const started = shown.start();
-  await delay(30);
+  await reached.promise;
   await shown.show({ environmentId: "laptop" });
   await shown.show({ mode: "space", spaceId: "personal" });
   assert.equal(shown.text(), "Plan");
@@ -657,14 +730,15 @@ test("a text refused after the person left is free again", { timeout: 20_000 }, 
       await assert.rejects(shown.start(), /No confirmation/, name);
     }
     shown.type("Plan");
-    const gate = Promise.withResolvers(), { call } = work.app;
+    const reached = Promise.withResolvers(), gate = Promise.withResolvers(), { call } = work.app;
     work.app.call = async (id, method, ...rest) => {
       if (method !== refused) return call(id, method, ...rest);
+      reached.resolve();
       await gate.promise;
       throw Object.assign(new Error("No model is ready."), { status: 409 });
     };
     const started = assert.rejects(shown.start(), { message: "No model is ready." }, name);
-    await delay(20);
+    await reached.promise;
     await shown.show({ environmentId: "laptop" });
     const home = { mode: "space", spaceId: "personal" };
     if (back === "before") {
@@ -881,4 +955,99 @@ test("the desktop gives back only a text that did not leave", { timeout: 20_000 
   await page.start();
   assert.deepEqual([page.text(), page.state()], ["", { sending: false, unconfirmed: false }]);
   assert.deepEqual(texts(work), ["Plan"]);
+});
+
+// Catches a chat that nobody can answer again because its home still points at a deleted thread.
+test("a reply after the continuation was deleted starts a new thread with the history", { timeout: 20_000 }, async t => {
+  const { tet, live } = importedHome(t);
+  const work = workHost(t, async () => {});
+  work.app.setHome(homeGrant(tet));
+  await work.app.refresh();
+  const reply = async (id, text) => {
+    await work.app.open({ id, environmentId: "laptop", originRef: archive });
+    await work.app.call(id, "send", { text });
+    work.list();
+  };
+  await reply("first", "Pierwsza");
+  const old = live().threadId;
+  work.app.close("first");
+  work.remove(old);
+  await reply("second", "Druga");
+  assert.equal(work.created.length, 2);
+  assert.notEqual(work.created[1].threadId, old);
+  assert.equal(live().threadId, work.created[1].threadId);
+  assert.match(JSON.stringify(work.created[1].initialMessage.context), /Wpis 13/);
+});
+
+test("a web reply after the continuation was deleted starts a new thread with the history", { timeout: 20_000 }, async t => {
+  const { tet, live, lib } = importedHome(t);
+  const work = workHost(t);
+  const page = tab(await openPortal(t, { tet, work }));
+  await page.show(chat());
+  page.type("Pierwsza");
+  await page.send();
+  work.list();
+  // A thread that came from another computer has an ID of another form.
+  const old = "thread:import:" + "a".repeat(32);
+  lib.moveContinuation(live(), { environmentId: "laptop", threadId: old });
+  await work.host.client.threads.create({ threadId: old, commandId: "moved", initialMessage: { messageId: "moved", text: "Przeniesiona" } });
+  work.remove(old);
+  await page.show(chat());
+  page.type("Druga");
+  await page.send();
+  assert.deepEqual(texts(work), ["Pierwsza", "Przeniesiona", "Druga"]);
+  assert.notEqual(work.created[2].threadId, old);
+  assert.equal(live().threadId, work.created[2].threadId);
+  assert.equal(work.created[2].title, "Pomidory");
+});
+
+test("an imported chat follows its thread to another computer", async t => {
+  const { home, lib, space, live } = importedHome(t, { isolated: true });
+  const from = { environmentId: "laptop", threadId: "one" };
+  lib.linkContinuation(archive, { source: "seszat", ...from });
+  const { handoffId, ...to } = await home.call("reserve", space, { environmentId: "desk", handoffFrom: from }, t.signal, true);
+  await home.call("finishHandoff", "personal", { ...to, handoffId, handoffFrom: from, arrived: true }, t.signal, true);
+  assert.deepEqual([live().environmentId, live().threadId], ["desk", to.threadId]);
+  // Without a reservation the home sees the move in the thread list.
+  assert.equal(lib.moveContinuation(to, { environmentId: "laptop", threadId: "three" }), true);
+  assert.equal(live().threadId, "three");
+  assert.equal(lib.spaceOf({ source: "seszat", environmentId: "laptop", threadId: "three" }), space);
+  assert.equal(lib.moveContinuation(from, to), false);
+});
+
+// Catches a synced tab, or one that opened before the home learned about a move, without the older messages.
+test("a tab that names only the thread shows the older messages of its imported chat", { timeout: 20_000 }, async t => {
+  const { tet, lib } = importedHome(t);
+  const work = workHost(t, async () => {});
+  work.host.threads.set("one", { id: "one" });
+  lib.linkContinuation(archive, { source: "seszat", environmentId: "laptop", threadId: "one" });
+  work.app.setHome(homeGrant(tet));
+  await work.app.refresh();
+  await work.app.open({ id: "synced", environmentId: "laptop", threadId: "one" });
+  while (work.latest.get("synced")?.messages.length !== 14) await delay(5);
+  assert.equal(work.latest.get("synced").threadId, "one");
+  // The tab it was moved away from keeps its own thread.
+  lib.moveContinuation({ environmentId: "laptop", threadId: "one" }, { environmentId: "desk", threadId: "two" });
+  const left = await work.app.open({ id: "left", environmentId: "laptop", threadId: "one", originRef: archive });
+  assert.equal(left.threadId, "one");
+});
+
+// Catches a reply sent to the home's own computer after the thread had moved away from it.
+test("a chat that moved away from the home's computer is answered where it is now", { timeout: 20_000 }, async t => {
+  const { tet, lib } = importedHome(t);
+  const work = workHost(t, async () => {});
+  work.host.threads.set("one", { id: "one" });
+  lib.linkContinuation(archive, { source: "seszat", environmentId: "laptop", threadId: "one" });
+  // A home that also runs threads, on the same computer as the browser.
+  const { request } = tet;
+  work.app.setHome({ ...homeGrant({ ...tet, async request(input, signal) {
+    const answer = await request(input, signal);
+    if (input.method === "catalog") answer.data.value.tetOnly = false;
+    return answer;
+  } }), remote: false });
+  await work.app.refresh();
+  await work.app.open({ id: "desktop", environmentId: "laptop", originRef: archive });
+  while (!work.latest.get("desktop")?.currentModel) await delay(5);
+  await work.app.call("desktop", "send", { text: "Halo?" });
+  assert.deepEqual(work.sent.map(([id]) => id), ["one"]);
 });
