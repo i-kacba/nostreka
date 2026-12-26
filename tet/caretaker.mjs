@@ -7,6 +7,18 @@ import { listThreads } from "./lineage.mjs";
 import { isPullLink, judging, pullLink, settled } from "./pull-reviews.mjs";
 
 const minute = 60_000, hour = 60 * minute, day = 24 * hour;
+const instant = at => Date.parse(at?.toJSON?.() ?? at) || 0;
+
+// The shell has no heartbeat for a silent command. Silence warrants a closer look, never a stop.
+export function threadActivity(row, now) {
+  const at = Math.max(instant(row.updatedAt), instant(row.activityRunStartedAt), instant(row.latestRunStartedAt));
+  const waiting = row.pendingRuntimeRequest || row.hasBackgroundTasks || row.pendingBackgroundTasks?.length || row.runningSubagentCount ||
+    row.blockedOnThreadWait || row.activityRunStatus === "waiting" || row.status === "waiting";
+  const active = !!(waiting || row.busy || busy(row));
+  const quiet = !!(row.activeRunId && !waiting && at && now - at >= hour);
+  return { active, at, quiet, runId: row.activeRunId };
+}
+
 // Threads at work in one Space, unless the person chose another number.
 const SLOTS = 3;
 const MOST = 10;
@@ -267,11 +279,17 @@ export function createCaretaker(db, { kata, spaces, projectsIn, readers, taskHos
     sql.run`DELETE FROM tet_care_starts WHERE uid=${task.uid}`;
   }
 
-  // A check or a subagent in the background wakes the thread again.
-  const look = async (job, states) => states.get(job.ref.threadId)?.active ? { status: "working" } : await result(job.spaceId, job, signal).catch(error => {
-    signal.throwIfAborted();
-    return { status: error.status === 503 ? "away" : "unknown" };
-  });
+  // A check or a subagent in the background wakes the thread again. A thread that has been silent for long is looked at closer.
+  const look = async (job, states) => {
+    const state = states.get(job.ref.threadId);
+    const found = state?.active && !state.quiet ? { status: "working" } : await result(job.spaceId, job, signal).catch(error => {
+      signal.throwIfAborted();
+      return { status: error.status === 503 ? "away" : "unknown" };
+    });
+    // Even an old list entry may describe a different turn, or the host may be restarting.
+    const confirmed = found.runId && found.runId === state?.runId && ["completed", "failed", "cancelled"].includes(found.status);
+    return state?.active && !confirmed && found.status !== "deleted" ? { ...found, status: "working" } : found;
+  };
 
   // Settles what a thread did. Returns whether it takes up one of the places.
   async function follow(job, board, projects, { states }, handed) {
@@ -292,6 +310,8 @@ export function createCaretaker(db, { kata, spaces, projectsIn, readers, taskHos
       save(Object.assign(job, { quiet: { status, runId, at: now() } }));
       if (status === "failed") rest(job.spaceId);
     }
+    // A disconnected computer can still be working. Keep the reservation even after lending the slot.
+    if (status === "away" || status === "unknown") return now() - job.quiet.at < hour;
     const tasks = job.tasks.map(({ uid }) => board.tasks.find(task => task.uid === uid));
     if (board.partial && tasks.includes(undefined)) return true;
     // What this thread leaves unsettled. A task that another thread works on is that thread's.
@@ -301,13 +321,12 @@ export function createCaretaker(db, { kata, spaces, projectsIn, readers, taskHos
     // A restart picks a stopped turn up again and a new turn takes a moment to start, so only a lasting silence counts.
     // A turn fails mostly because the models are at their limits, so each next try waits longer.
     const failures = job.failures ?? 0;
-    const silence = { completed: open.length ? 30 * minute : 0, failed: 30 * minute * 2 ** failures, cancelled: 5 * minute, away: day }[status] ?? hour;
-    // Threads go on after a restart, so for a while they keep their places. A computer away for longer does not hold up the others.
-    if (now() - job.quiet.at < silence) return status !== "away" || now() - job.quiet.at < hour;
+    const silence = { completed: open.length ? 30 * minute : 0, failed: 30 * minute * 2 ** failures, cancelled: 5 * minute }[status] ?? hour;
+    if (now() - job.quiet.at < silence) return true;
     // The person wrote there and leads the work now.
     const theirs = found.inputs?.some(input => !job.sent.includes(input.id));
     if (status === "completed" && !open.length && !theirs) save(Object.assign(job, { settled: true }));
-    if (!open.length || theirs || off(job.spaceId) || status === "unknown" || status === "away") return void end(job, status);
+    if (!open.length || theirs || off(job.spaceId)) return void end(job, status);
     if (status === "cancelled") {
       // Stopped by the person, so it waits until they resume the task.
       const { failed } = await kata.change(projects, open.map(({ project, ref }) => ({ project, ref, set: { paused: true } })), signal);
@@ -328,7 +347,6 @@ export function createCaretaker(db, { kata, spaces, projectsIn, readers, taskHos
 
   // The threads on the person's computers: when each last moved and whether it is at work or was stopped.
   // `complete` when every computer answered, so a thread that is missing does not exist any more.
-  const instant = at => Date.parse(at?.toJSON?.() ?? at) || 0;
   let looked;
   async function threadStates() {
     const states = new Map();
@@ -336,11 +354,11 @@ export function createCaretaker(db, { kata, spaces, projectsIn, readers, taskHos
     await Promise.all([...readers.values()].map(async host => {
       const rows = host.ready && await listThreads(host).catch(() => null);
       if (!rows) complete = false;
-      for (const row of rows || []) states.set(row.id, { environmentId: host.environmentId, wrote: instant(row.latestUserAuthoredMessageAt), at: instant(row.updatedAt),
+      for (const row of rows || []) states.set(row.id, { environmentId: host.environmentId, wrote: instant(row.latestUserAuthoredMessageAt), ...threadActivity(row, now()),
         title: row.title, parent: row.delegatedFrom?.threadId ?? row.lineage?.parentThreadId, ended: instant(row.settledAt ?? row.archivedAt),
         pulls: (row.pullRequests ?? []).filter(pull => pull.snapshot?.state === "open" && pull.source !== "stack-dismissed").map(pull => pull.url).filter(isPullLink),
         child: !!(row.delegatedFrom || row.lineage?.relationshipToParent === "subagent" || row.lineage?.sideChat || row.lineage?.workflowStep),
-        closed: !!(row.settledAt || row.archivedAt), active: !!(row.busy ?? busy(row)),
+        closed: !!(row.settledAt || row.archivedAt),
         stopped: ["cancelled", "interrupted"].includes(row.status) && !dropped(row) });
     }));
     // A thread the person writes in is theirs, and belongs on their list. Clocks of two computers differ a little.
@@ -587,14 +605,17 @@ export function createCaretaker(db, { kata, spaces, projectsIn, readers, taskHos
     // The board is older than what just happened to these tasks. The next round sees them as they are.
     const taken = new Set(jobs.flatMap(job => job.tasks.map(task => task.uid)));
     const of = task => (task.threadIds ?? []).map(id => states.get(id)).filter(Boolean);
+    function active(task) {
+      const last = task.threadIds?.at(-1);
+      // A missing computer may still have the task, even if it never got as far as claiming it.
+      return (last && !states.has(last) && !threads.complete) || of(task).some(state => state.active);
+    }
     function left(task, time) {
       const last = task.threadIds?.at(-1);
-      // The last thread may be on a computer that is away and still hold the work.
-      if (last && !states.has(last) && !threads.complete) return now() - Date.parse(task.updatedAt) > 7 * day;
       return !states.get(last)?.stopped && of(task).every(state => now() - state.at > time);
     }
     const reviewed = task => !!sql.get`SELECT 1 FROM tet_care_reviews WHERE uid=${task.uid} AND at>${now() - REVIEW}`;
-    const plan = planWork(board.tasks, { mode: setting.mode, now: now(), taken, left, reviewed, handed: isHanded, active: task => of(task).some(state => state.active) });
+    const plan = planWork(board.tasks, { mode: setting.mode, now: now(), taken, left, reviewed, handed: isHanded, active });
     for (const { reason, project, tasks } of plan) {
       const current = settings(space.id);
       if (signal.aborted || off(space.id)) break;

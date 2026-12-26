@@ -2,7 +2,7 @@
 import { randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { busy, connectHost, fail, granted, liveRef, online } from "../shared/seszat.mjs";
+import { connectHost, fail, granted, liveRef, online } from "../shared/seszat.mjs";
 import { reconcileHandoffs, storageRoute } from "../shared/transport.mjs";
 import { chunkSize } from "../client/space-download.mjs";
 import { addonState } from "./addon-state.mjs";
@@ -10,7 +10,7 @@ import { available, createCatalog } from "./catalog.mjs";
 import { awaitsPerson } from "./task-board.mjs";
 import { handedNow, handing, headOf, judging, pullLink } from "./pull-reviews.mjs";
 import { spaceStatus } from "./space-status.mjs";
-import { createCaretaker } from "./caretaker.mjs";
+import { createCaretaker, threadActivity } from "./caretaker.mjs";
 import { createBackup } from "./backup.mjs";
 import { createAssistant } from "./assistant.mjs";
 import { createDynamicHelpers } from "./dynamic-helpers.mjs";
@@ -625,11 +625,15 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
     assistant.background.labelHelpers(assignments, id => id === holder);
     caretaker?.hide(assignments);
     // Tet's helpers are its own business, and what the caretaker's threads achieved is on the tasks.
-    const threads = assignments.filter(row => !row.hiddenHelper || (row.hiddenHelper === "caretaker" && busy(row.thread)))
-      .sort((a, b) => Date.parse(b.thread.updatedAt) - Date.parse(a.thread.updatedAt)).map(({ thread, hiddenHelper }) => ({ threadId: thread.id, title: thread.title,
-      status: thread.pendingRuntimeRequest ? "asks the person" : busy(thread) ? "running" : "ended its turn", ...(hiddenHelper && { caretaker: true }) }));
+    const now = (config.now ?? Date.now)();
+    const threads = assignments.flatMap(({ thread, hiddenHelper }) => {
+      const { active, quiet, at } = threadActivity(thread, now);
+      if (hiddenHelper && !(hiddenHelper === "caretaker" && active)) return [];
+      return [{ threadId: thread.id, title: thread.title, at, ...(quiet && { quietSince: new Date(at).toISOString() }),
+        status: thread.pendingRuntimeRequest ? "asks the person" : active ? "running" : "ended its turn", ...(hiddenHelper && { caretaker: true }) }];
+    }).sort((a, b) => b.at - a.at);
     const setting = caretaker && !row.kataProject && !row.archived && projects.length ? caretaker.read(row) : undefined;
-    return { space: row.name, ...spaceStatus({ projects, board, threads, away, offset, now: (config.now ?? Date.now)(),
+    return { space: row.name, ...spaceStatus({ projects, board, threads, away, offset, now,
       caretaker: setting && { mode: setting.mode, threads: setting.threads, rest: setting.rest, ...(setting.host === false && { cannotStart: true }),
         reviewsPullRequests: setting.reviews, work: setting.work.map(({ reason, tasks }) => ({ reason, tasks: tasks.map(task => task.title) })) } }) };
   }
