@@ -289,7 +289,9 @@ export function taskBoard({ keyed, openTask, place }) {
       task.stage !== "done" && task.involve && el("span", "accent", task.involve === "accept" ? t("You accept", "Odbiór") : t("You decide", "Decyduję")),
       task.deep && el("span", "accent", deepLabel));
     const say = view.stage === "accept" || view.stage === "decide" ? task.next : undefined;
-    const open = button(el("span", "task-text", el("strong", "", task.title), stageMark(task), meta, say && el("span", "task-say", say)), () => openTask(task), "task-open");
+    // What waits here can be a result to try or a reviewed pull request to merge. Only the text tells.
+    const result = task.stage === "accept" ? task.text : undefined;
+    const open = button(el("span", "task-text", el("strong", "", task.title), stageMark(task), meta, result && el("span", "task-say task-result", result), say && el("span", "task-say", say)), () => openTask(task), "task-open");
     open.title = (nameOf(task.project) ?? "") + "#" + task.ref;
     const watch = tool((task.watch ? t("Stop watching: ", "Przestań obserwować: ") : t("Watch: ", "Obserwuj: ")) + task.title, "bookmark",
       () => changeTasks(changesFor([task], { watch: !task.watch }), adopt));
