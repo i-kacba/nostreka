@@ -87,6 +87,7 @@
   font-size: 13px; border: 1px solid var(--line); border-radius: 13px; box-shadow: var(--lift); padding: 6px 12px;
 }
 :is(.host-details, .file-popover) .location { padding-block: 6px; }
+:is(.host-details, .file-popover) .location > small { display: block; }
 :is(.host-details, .file-popover) .location.expired bdi { color: var(--muted); }
 :is(.host-details, .file-popover) .location-actions { gap: 6px; margin-top: 6px; flex-wrap: wrap; }
 :is(.host-details, .file-popover) .location-actions button { font-size: 12px; padding: 4px 8px; }

@@ -85,7 +85,7 @@ function sameRepository(a, b) {
 
 export function preferredPrepareSource(expired, active) {
   const reference = active.find(entry => entry.attachment.role === "reference" &&
-    entry.location.gitDirectory !== null && sameRepository(entry, expired));
+    !entry.attachment.managedReference?.expired && entry.location.gitDirectory !== null && sameRepository(entry, expired));
   return reference?.location.id ?? expired.location.id;
 }
 
@@ -112,6 +112,7 @@ export async function inspect(host, projection, writable, signal) {
       repository: repository?.displayName ?? null,
       role: attachment.role,
       branch,
+      ...(attachment.managedReference && { managedReference: attachment.managedReference }),
     }))
     : null;
   const expiredLocations = matching

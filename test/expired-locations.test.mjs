@@ -97,3 +97,25 @@ test("preferredPrepareSource matches by repository canonicalKey when common dir 
   };
   assert.equal(preferredPrepareSource(expired, active), "loc-ref");
 });
+
+test("a managed reference reaches the client and an expired one is never the prepare source", async () => {
+  const managedReference = { commitSha: "a1b2c3d4".repeat(5), branch: "main", checkedAt: "2026-12-27T10:00:00.000Z", offline: true };
+  const repository = { canonicalKey: "github.com/nostreka/app", displayName: "nostreka/app" };
+  const read = async managed => inspect(hostWith({
+    threadId: "thread-1",
+    attachments: [
+      { attachment: { id: "att-ref", threadId: "thread-1", role: "reference", detachedAt: null, managedReference: managed },
+        location: { id: "loc-ref", cwd: "/views/app", gitDirectory: "/store/.git/worktrees/app" }, repository, branch: null },
+      { attachment: { id: "att-exp", threadId: "thread-1", role: "working", detachedAt: "2026-12-25T10:00:00.000Z" },
+        location: { id: "loc-exp", cwd: "/worktrees/app", gitDirectory: "/repos/app/.git/worktrees/old" }, repository, branch: "feat/old" },
+    ],
+  }), projection, true, AbortSignal.timeout(1000));
+
+  const live = await read(managedReference);
+  assert.deepEqual(live.locations[0].managedReference, managedReference);
+  assert.equal(live.expiredLocations[0].sourceLocationId, "loc-ref");
+
+  const expired = await read({ ...managedReference, expired: true });
+  assert.equal(expired.locations[0].managedReference.expired, true);
+  assert.deepEqual(expired.expiredLocations.map(entry => [entry.id, entry.sourceLocationId]), [["att-exp", "loc-exp"]]);
+});
