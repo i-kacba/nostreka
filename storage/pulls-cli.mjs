@@ -33,7 +33,8 @@ export async function runPullsCli(argv, env = process.env) {
   if (!["hand-over", "status"].includes(command) || !pull || extra.length) throw failure(400, HELP);
   const endpoint = turnBridge(env);
   if (!endpoint) throw failure(401, "This is available only in the owner's own conversations and their subagents.");
-  console.log(JSON.stringify(await apiJson(endpoint, "POST", "/pulls/" + command, { pull, ...values }, env), null, 2));
+  const action = command === "hand-over" && values.merges !== undefined ? "claim" : command;
+  console.log(JSON.stringify(await apiJson(endpoint, "POST", "/pulls/" + action, { pull, ...values }, env), null, 2));
 }
 
 if (import.meta.main) {

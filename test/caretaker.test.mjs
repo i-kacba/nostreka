@@ -753,6 +753,25 @@ test("a merging tool takes over what its author handed over and keeps one review
   assert.equal(sent.length, 1);
 });
 
+// Catches a subagent that approves its own change once its parent has handed it to the tool.
+test("neither the subagent that wrote a change nor its parent reviews it after the parent takes it to a merging tool", async t => {
+  const { refs: [ref], reviews, submit, judge, restart, patch, handed, verdict } = await openSpace(t, ["Start faster"]);
+  await reviews(true);
+  const change = { pull: pull(1), head: sha("a") };
+  await submit(ref, change);
+  await submit(ref, { ...change, merges: "ship", threadId: "author", parentThreadId: undefined });
+  const refused = async () => { for (const id of ["child", "author"]) await assert.rejects(judge(change.pull, change.head, "ok", undefined, id), { status: 403 }); };
+  await refused();
+  const [{ thread, by }] = (await handed())[0].pulls;
+  assert.deepEqual([thread, by], ["author", "child"]);
+  await patch(ref, { "nostreka.pulls": { [change.pull]: { head: change.head, thread: "author", merges: "ship", at: new Date(Date.now() + 1000).toISOString() } } });
+  await refused();
+  await restart();
+  await refused();
+  await judge(change.pull, change.head, "ok");
+  assert.equal(await verdict(ref, change.pull), "ok");
+});
+
 test("a tool that merges first keeps the pull request, with reviews off and before it has written on the task", async t => {
   const { refs: [ref], reviews, submit, status, stage, handed } = await openSpace(t, ["Start faster"]);
   const change = { pull: pull(1), head: sha("a") };

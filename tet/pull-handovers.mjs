@@ -166,7 +166,10 @@ export function createPullHandovers(db, { kata, getSpace, findProject, discoverP
     const target = await kata.pullTask(project, ref, signal);
     if (target.stage === "done") fail(409, "This task is closed. Name an open one.");
     if (op && !op.external && !wrote(op, by, thread) && !current(op, target)) return taken(op, caller);
-    const same = op?.pull.head === head, links = op && !op.external ? openTasks(op) : [];
+    const same = op?.pull.head === head;
+    // A parent can announce what its subagent wrote. Neither of them may review that commit.
+    if (same && wrote(op, by, thread)) ({ thread, by } = op.pull);
+    const links = op && !op.external ? openTasks(op) : [];
     const next = { ...op, id, spaceId, external: merges, base: base ?? (same ? op.base : undefined), environmentId, caller: caller.id,
       pull: { url: op?.pull.url ?? url, head, thread, by, merges, at: at(), ...(same && { review: op.pull.review }) },
       tasks: [linkOf(target), ...links.filter(link => link.uid !== target.uid)],

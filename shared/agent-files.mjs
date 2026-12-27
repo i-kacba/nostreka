@@ -127,7 +127,9 @@ const HOME_ROUTES = new Map([
   ["/spaces/report", ["agentSpaceReport", ["space", "since", "until"]]],
   ["/spaces/edit", ["agentEditSpace", ["space", "name", "description", "archived", "moveTo", "caretaker", "caretakerThreads", "reviewPullRequests"]]],
   ["/spaces/move", ["agentMoveToSpace", ["to", "thread", "item", "preview", "plan"]]],
-  ["/pulls/hand-over", ["agentHandOverPull", ["pull", "head", "base", "task", "title", "merges"]]],
+  ["/pulls/hand-over", ["agentHandOverPull", ["pull", "head", "base", "task", "title"]]],
+  // Its own method, so that an older home refuses it instead of taking it for a handover to be reviewed there.
+  ["/pulls/claim", ["agentClaimPull", ["pull", "head", "base", "task", "merges"]]],
   ["/pulls/status", ["agentPullStatus", ["pull"]]],
   ["/pulls/review", ["agentRecordReview", ["pull", "head", "verdict", "text"]]],
   ["/models/read", ["agentReadModelPolicy", []]],

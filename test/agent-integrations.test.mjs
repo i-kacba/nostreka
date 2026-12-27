@@ -70,12 +70,13 @@ async function setup(t, tasks) {
   }, () => {}, tasks);
   t.after(() => home.close());
 
-  const homeMethods = [];
+  const homeMethods = [], unknown = new Set();
   const sync = { access: "sync", homeEnvironmentId: "athena-home", spaceId: "personal", environmentId: "paired-env" };
   const handleGuidance = guidanceGrant({
     homeEnvironmentId: "athena-home",
     async guidance({ method, spaceId, params }, signal) {
       homeMethods.push(method);
+      if (unknown.has(method)) return { status: 403, data: { error: "This access is unavailable." } };
       try {
         return { status: 200, data: { value: await home.call(method, spaceId, params, signal, true) } };
       } catch (error) {
@@ -104,7 +105,7 @@ async function setup(t, tasks) {
       return result;
     };
   }
-  return { home, fake, secret, descriptor, homeMethods, responses, connect };
+  return { home, fake, secret, descriptor, homeMethods, unknown, responses, connect };
 }
 
 const parsed = result => JSON.parse(result.content[0].text);
@@ -180,7 +181,7 @@ test("an agent hands its pull request over and another one records the verdict",
   const daemon = await startTasksDaemon({ dir });
   t.after(async () => { await daemon.close(); fs.rmSync(dir, { recursive: true, force: true }); });
   const tasks = createTasksClient(daemon.endpoint);
-  const { home, descriptor, connect } = await setup(t, tasks);
+  const { home, descriptor, homeMethods, unknown, connect } = await setup(t, tasks);
   home.start();
   const env = { NTSK_SERVER: descriptor.url, NTSK_AUTH_TOKEN: descriptor.token };
   const author = await connect(env), reviewer = await connect({ ...env, SESZAT_THREAD_ID: "thread-reviewer" });
@@ -211,6 +212,15 @@ test("an agent hands its pull request over and another one records the verdict",
   assert.deepEqual(await pulls("hand-over", pull, "--head", head, "--task", handed.task), handed);
   assert.deepEqual(await pulls("status", pull), { status: "handed-over", owner: "nostreka", head, tasks: [handed.task], yours: true });
   assert.equal((await tasks.request("GET", "/api/v1/issues")).data.issues.length, 1);
+  // A tool that merges announces itself. An older home refuses that and never takes it for a handover of its own.
+  const other = "https://github.com/studio/app/pull/9", announce = () => pulls("hand-over", other, "--head", head, "--task", handed.task, "--merges", "ship");
+  unknown.add("agentClaimPull");
+  homeMethods.length = 0;
+  await assert.rejects(announce(), { code: 1 });
+  assert.deepEqual(homeMethods, ["agentClaimPull"]);
+  assert.equal((await pulls("status", other)).status, "not-handed-over");
+  unknown.clear();
+  assert.deepEqual(await announce(), { status: "handed-over", owner: "ship", head, tasks: [handed.task] });
   assert.equal((await author("record_review", { pull, head, verdict: "ok" })).isError, true);
   assert.equal((await reviewer("record_review", { pull, head: "c".repeat(40), verdict: "ok" })).isError, true);
   assert.equal((await reviewer("record_review", { pull, head, verdict: "faults" })).isError, true);
