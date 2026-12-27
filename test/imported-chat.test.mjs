@@ -205,7 +205,7 @@ function tab({ portal, sealed, state }) {
       return submit(active, "send", { text: draft().text, files: [] }, async (method, params, operationId) =>
         (await post("call", { id: active.id, method, params, operationId })).value).then(sent => { edit({ text: "" }); return sent; });
     }
-    ({ show, send, type: text => edit({ text }), text: () => draft().text, start: spaceId => startThread("laptop", draft().text.trim(), spaceId ?? view.route.spaceId),
+    ({ show, send, type: (text, spaceId) => edit({ text, spaceId }), text: () => draft().text, target: () => draft().spaceId, start: spaceId => startThread("laptop", draft().text.trim(), spaceId ?? view.route.spaceId),
       field: () => ({ sending: typeof sending === "function" && sending(), unconfirmed: !!view.pending?.unconfirmed }), settle: () => recoverSend(view) })`, { portal, state, crypto, AbortController, DOMException,
     view: null, current: null, lastThread: null, generation: 0, opened: true, choosingHost: false, drafts: new Map(), slot: "slot", login: "browser",
     opening: state.opening ??= { hidden: true }, noConfirmation: () => "No confirmation received.", notSent: "The message wasn’t sent.", continuationDeleted: exchanges.continuationDeleted, report() {}, publish() {}, browse() {}, observe() {}, observeArchive() {}, get: () => element,
@@ -721,6 +721,24 @@ test("a sent text never looks unsent", { timeout: 20_000 }, async t => {
   await shown.start();
   assert.equal(shown.text(), "");
   assert.deepEqual(texts(work), ["Plan", "Another"]);
+});
+
+// Catches a text written for one Space on the page of all of them that a reload turns into a text for Personal.
+test("a reload keeps the Space chosen for a text", { timeout: 20_000 }, async t => {
+  const { space, portal } = await spacePage(t);
+  const all = async () => {
+    const shown = tab(portal);
+    await shown.show({ mode: "space", spaceId: "personal", all: true });
+    return shown;
+  };
+  const first = await all();
+  first.type("Compare offers", space);
+  await delay(20);
+  const reloaded = await all();
+  assert.deepEqual([reloaded.text(), reloaded.target()], ["Compare offers", space]);
+  // Opening the page seals the draft again, so a second reload must find the same.
+  await delay(20);
+  assert.equal((await all()).target(), space);
 });
 
 // Catches a field that stays locked, or an earlier unconfirmed text that is forgotten, when the computer refuses after

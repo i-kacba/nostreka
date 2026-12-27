@@ -381,8 +381,8 @@ function storeDraft(next) {
 // Only an answer from the engine that this exact text arrived removes it and its unconfirmed send.
 function sealReply({ sealed, draft, pending }) {
   if (!sealed) return;
-  const text = drafts.get(draft)?.content.text;
-  void replyDraft(draft, text ? { text, pending } : null);
+  const { text, spaceId } = drafts.get(draft)?.content ?? {};
+  void replyDraft(draft, text ? { text, spaceId, pending } : null);
 }
 
 function replyDraft(scope, value) {
@@ -2477,7 +2477,7 @@ async function open({ follow, show, ...route }, { reconnect = false, background 
     binary: value.binary === true, checkpoint: value.checkpoint === true || route.mode === "space", archive };
   if (view.checkpoint) view.pending = JSON.parse(sessionStorage.getItem(sendKey(view)) || "null");
   if (kept) {
-    drafts.set(view.draft, { content: { text: kept.text } });
+    drafts.set(view.draft, { content: { text: kept.text, spaceId: kept.spaceId } });
     // Keep it for the next view of this chat too, not only for this one.
     if (view.checkpoint && !view.pending && kept.pending) saveSend(view, kept.pending);
   }
