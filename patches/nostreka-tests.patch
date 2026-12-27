@@ -58,6 +58,81 @@ diff --git a/src/zen/tests/folders/browser_folder_density.js b/src/zen/tests/fol
    gUIDensity.update();
    await removeFolder(folder);
  });
+diff --git a/src/zen/tests/library/browser_library_closed_tab_icon.js b/src/zen/tests/library/browser_library_closed_tab_icon.js
+--- a/src/zen/tests/library/browser_library_closed_tab_icon.js
++++ b/src/zen/tests/library/browser_library_closed_tab_icon.js
+@@ -26,7 +26,10 @@ add_task(async function test_closed_tab_keeps_its_icon() {
+     "session store kept the tab's icon"
+   );
+ 
+-  const Library = customElements.get("zen-library");
++  const { ZenLibrary: Library } = ChromeUtils.importESModule(
++    "moz-src:///zen/library/ZenLibrary.mjs",
++    { global: "current" }
++  );
+   Library.toggle("history");
+   let row;
+   await TestUtils.waitForCondition(() => {
+diff --git a/src/zen/tests/library/browser_library_customize_tabs.js b/src/zen/tests/library/browser_library_customize_tabs.js
+--- a/src/zen/tests/library/browser_library_customize_tabs.js
++++ b/src/zen/tests/library/browser_library_customize_tabs.js
+@@ -5,7 +5,10 @@
+ 
+ const HIDDEN_TABS_PREF = "zen.library.hidden-tabs";
+ 
+-const Library = customElements.get("zen-library");
++const { ZenLibrary: Library } = ChromeUtils.importESModule(
++  "moz-src:///zen/library/ZenLibrary.mjs",
++  { global: "current" }
++);
+ 
+ registerCleanupFunction(() => {
+   Services.prefs.clearUserPref(HIDDEN_TABS_PREF);
+diff --git a/src/zen/tests/library/browser_library_download_click.js b/src/zen/tests/library/browser_library_download_click.js
+--- a/src/zen/tests/library/browser_library_download_click.js
++++ b/src/zen/tests/library/browser_library_download_click.js
+@@ -7,7 +7,10 @@ const { DownloadsCommon } = ChromeUtils.importESModule(
+   "moz-src:///browser/components/downloads/DownloadsCommon.sys.mjs"
+ );
+ 
+-const Library = customElements.get("zen-library");
++const { ZenLibrary: Library } = ChromeUtils.importESModule(
++  "moz-src:///zen/library/ZenLibrary.mjs",
++  { global: "current" }
++);
+ 
+ function finishedDownload(name) {
+   const tmp = Services.dirsvc.get("TmpD", Ci.nsIFile).path;
+diff --git a/src/zen/tests/library/browser_library_download_speed.js b/src/zen/tests/library/browser_library_download_speed.js
+--- a/src/zen/tests/library/browser_library_download_speed.js
++++ b/src/zen/tests/library/browser_library_download_speed.js
+@@ -46,7 +46,10 @@ add_task(async function test_downloads_rows_show_speed() {
+ add_task(async function test_downloads_rows_show_speed() {
+   await SpecialPowers.pushPrefEnv({ set: [["zen.library.enabled", true]] });
+ 
+-  const Library = customElements.get("zen-library");
++  const { ZenLibrary: Library } = ChromeUtils.importESModule(
++    "moz-src:///zen/library/ZenLibrary.mjs",
++    { global: "current" }
++  );
+   Library.toggle("downloads");
+   let section;
+   await TestUtils.waitForCondition(() => {
+diff --git a/src/zen/tests/library/browser_library_toggle_sidebar_width.js b/src/zen/tests/library/browser_library_toggle_sidebar_width.js
+--- a/src/zen/tests/library/browser_library_toggle_sidebar_width.js
++++ b/src/zen/tests/library/browser_library_toggle_sidebar_width.js
+@@ -25,7 +25,10 @@ add_task(async function test_toggle_sidebar_restores_width_after_library() {
+       ["zen.view.use-single-toolbar", false],
+     ],
+   });
+-  const Library = customElements.get("zen-library");
++  const { ZenLibrary: Library } = ChromeUtils.importESModule(
++    "moz-src:///zen/library/ZenLibrary.mjs",
++    { global: "current" }
++  );
+   const command = document.getElementById("cmd_zenToggleSidebar");
+ 
+   Library.toggle();
 diff --git a/src/zen/tests/performance/browser_tabswitch.js b/src/zen/tests/performance/browser_tabswitch.js
 --- a/src/zen/tests/performance/browser_tabswitch.js
 +++ b/src/zen/tests/performance/browser_tabswitch.js
