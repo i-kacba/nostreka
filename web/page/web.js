@@ -538,6 +538,7 @@ function showSpaceTray(row) {
 }
 
 function startRowDrag(event, row) {
+  endRowDrag();
   draggedRow = row;
   rowDrag = { mover: rowMover(row), looks: new Map() };
   event.dataTransfer.effectAllowed = "move";
@@ -3135,6 +3136,8 @@ get("side").addEventListener("drop", event => {
   void moveRowToSpace(row, spaceId, drag);
 });
 window.addEventListener("dragend", endRowDrag);
+// The end gets lost when the list is drawn again meanwhile. The mouse only moves like this once the drag is over.
+window.addEventListener("mousemove", event => { if (draggedRow && !event.buttons) endRowDrag(); });
 narrow.addEventListener("change", () => { browse(false); if (nav && current) recent(); });
 window.addEventListener("keydown", event => {
   if (!nav || alone || event.isComposing || event.defaultPrevented || document.querySelector("dialog[open], .previewing") || get("desk").hidden) return;

@@ -1509,7 +1509,7 @@ async function handle(entry, method, params, current = () => valid(entry)) {
       // Only the native picker supplies a filesystem destination to the broker.
       return broker(method, { id, file, destination: picker.file.path, replace: result === Ci.nsIFilePicker.returnReplace });
     }
-    if (method.startsWith("spaceFiles") || ["spaceTasks", "spaceDocuments", "projectTasks", "projectDocuments", "resolveTaskProposal", "taskBoard", "createTask", "changeTasks", "answerTask", "caretaker"].includes(method))
+    if (method.startsWith("spaceFiles") || ["spaceTasks", "spaceDocuments", "projectTasks", "projectDocuments", "resolveTaskProposal", "taskBoard", "createTask", "changeTasks", "answerTask", "caretaker", "delivery"].includes(method))
       return call(method, params);
     // The page of a Space links to its projects.
     if (method === "openSpace") return openSpace(win, view.threadTab ? spaceId : params.all ? allSpaces : params.spaceId, params.document, separate, params.show);

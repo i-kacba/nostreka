@@ -15,7 +15,7 @@ export function spaceLines(open) {
     el("div", "space-line-row space-line-head", el("span", ""), ...columns.map(([, label]) => el("span", "", label))), body);
   const rows = new Map();
   function rowFor(id) {
-    const care = caretaker(change => request("caretaker", { ...change, spaceId: id }), true);
+    const care = caretaker(change => request("caretaker", { ...change, spaceId: id }), true, change => request("delivery", { ...change, spaceId: id }));
     const name = button("", () => open(id), "space-link");
     const threads = el("small", "");
     const cells = columns.map(([stage]) => button("", () => open(id, { tab: "tasks", stage }), "space-line-number"));

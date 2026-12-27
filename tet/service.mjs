@@ -12,6 +12,7 @@ import { spaceReport } from "./space-report.mjs";
 import { createPullHandovers } from "./pull-handovers.mjs";
 import { spaceStatus } from "./space-status.mjs";
 import { createCaretaker, threadActivity } from "./caretaker.mjs";
+import { createDeliveryGrants } from "./delivery-grants.mjs";
 import { createBackup } from "./backup.mjs";
 import { createAssistant } from "./assistant.mjs";
 import { createDynamicHelpers } from "./dynamic-helpers.mjs";
@@ -522,6 +523,11 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
     kata: assistant.kata, getSpace: lib.space, now: config.now, discoverProjects,
     care: space => caretaker.read(space), findProject: (caller, name) => findAgentSpace(caller, name, row => row.kataProject),
   });
+  const grants = handovers && createDeliveryGrants(db, {
+    handovers, now: config.now, hosts: () => work.deliveryHosts(), targets: (...args) => work.deliveryTargets(...args),
+    task: (link, signal) => assistant.kata.pullTask(lib.space(link.project), link.ref, signal),
+    active: id => granted(home) && lib.spaces().some(row => row.id === id && !row.archived),
+  });
   caretaker = assistant.kata && createCaretaker(db, {
     handovers,
     kata: assistant.kata, readers, projectsIn, changed, result: (s, job, signal) => assistant.jobResult(s, job, signal, { inputsOnly: true }), taskHost: () => work.taskHost(), now: config.now,
@@ -932,7 +938,7 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
     }
     if ([
       "getGuidance", "editGuidance", "syncSnapshot", "agentEditGuidance", "tasksProxy", "spaceFilesResolve", "spaceFilesHomeOp",
-      "integrationsFind", "integrationsCall", "integrationsTransfer", "agentListSpaces", "agentSpaceStatus", "agentSpaceReport", "agentEditSpace", "agentMoveToSpace", "agentHandOverPull", "agentRecordReview", "agentReadModelPolicy", "agentEditModelPolicy", "placeThread", "addonState", "undoGuidance", "resolveGuidanceProposal",
+      "integrationsFind", "integrationsCall", "integrationsTransfer", "agentListSpaces", "agentSpaceStatus", "agentSpaceReport", "agentEditSpace", "agentMoveToSpace", "agentHandOverPull", "agentClaimPull", "agentPullStatus", "agentRecordReview", "agentReadModelPolicy", "agentEditModelPolicy", "placeThread", "addonState", "undoGuidance", "resolveGuidanceProposal",
       "importRepoSource", "removeRepoSource", "listGitSources", "attachGitSource", "updateGitSourceScope", "refreshGitSource", "detachGitSource",
     ].includes(method)) {
       if (!ownerRequest) fail(403, "Guidance access unavailable.");
@@ -975,12 +981,14 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
         if (!home.ready) fail(503, "Tet is offline.");
         return method === "agentReadModelPolicy" ? assistant.modelPolicy(signal) : assistant.updateModelRouting(p, signal);
       }
-      if (method === "agentHandOverPull" || method === "agentRecordReview") {
+      if (["agentHandOverPull", "agentClaimPull", "agentPullStatus", "agentRecordReview"].includes(method)) {
         if (s !== "personal") fail(403, "Reviews require the Personal sync scope.");
         if (!handovers) fail(404, "This home has no tasks.");
         await meetThread(p);
         const caller = agentSpace(p.environmentId, p.threadId, p.parentThreadId);
-        const result = await (method === "agentHandOverPull" ? handovers.handOverPull : handovers.recordReview)(caller, p, signal);
+        if (method === "agentPullStatus") return handovers.pullStatus(caller, p, signal);
+        const result = method === "agentRecordReview" ? await handovers.recordReview(caller, p, signal) :
+          await handovers.handOverPull(caller, { ...p, merges: method === "agentClaimPull" ? p.merges ?? "" : undefined }, signal);
         if (result.recorded || result.review) void caretaker.check();
         return modified(result);
       }
@@ -1324,6 +1332,16 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
         available(caretaker && !space.kataProject && !space.archived);
         if (p.mode !== undefined || p.threads !== undefined || p.reviews !== undefined) caretaker.set(space, p);
         return caretaker.read(space);
+      }
+      // Where Nostreka may act on pull requests for the person. Only they decide it, so agents have no tool for it.
+      case "delivery": {
+        if (!ownerRequest) fail(403, "Use your own Tet home.");
+        available(grants && !space.kataProject && !space.archived);
+        if (p.look) return work.deliveryTargets(p.look.environmentId, { repository: p.look.repository }, signal);
+        if (p.add) await grants.add(space, p.add, signal);
+        else if (p.change) grants.change(space, p.change);
+        else if (p.remove) grants.remove(space, p.remove);
+        return grants.read(space);
       }
       case "projectTasks":
       case "resolveTaskProposal": {

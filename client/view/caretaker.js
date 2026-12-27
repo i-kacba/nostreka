@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 // Who sees to the tasks of a Space when the person is away: nobody, or the caretaker, which can also choose what comes next.
+import { deliveryGrants } from "./delivery-grants.js";
 import { button, el, locale, report, request, t } from "./ui.js";
 
 const modes = {
@@ -13,8 +14,8 @@ const plural = new Intl.PluralRules(locale);
 const countOf = n => t(n + (n === 1 ? " task" : " tasks"), n + " " + ({ one: "zadanie", few: "zadania" }[plural.select(n)] ?? "zadań"));
 const hour = new Intl.DateTimeFormat(locale, { timeStyle: "short" });
 
-// `ask` reads the caretaker of one Space and changes it. In a line of `compact` size its mode opens the settings.
-export function caretaker(ask = change => request("caretaker", change), compact = false) {
+// `ask` reads the caretaker of one Space and changes it, and `askDelivery` where it acts on pull requests. In a line of `compact` size its mode opens the settings.
+export function caretaker(ask = change => request("caretaker", change), compact = false, askDelivery) {
   let state, useful = false, saving = false;
   // An answer from before a choice or from another Space is out of date.
   let version = 0;
@@ -27,6 +28,7 @@ export function caretaker(ask = change => request("caretaker", change), compact 
   if (!compact) heading.append(mode);
   const expanded = button(compact ? el("span", "", t("Caretaker: ", "Opiekun: "), mode) : t("Settings", "Ustawienia"), () => {
     settings.hidden = !settings.hidden;
+    if (!settings.hidden) void grants.load();
     expanded.setAttribute("aria-expanded", String(!settings.hidden));
   }, "accent");
   expanded.setAttribute("aria-expanded", "false");
@@ -45,7 +47,8 @@ export function caretaker(ask = change => request("caretaker", change), compact 
   const review = el("label", "role-switch", el("span", "", el("strong", "", t("Review agents’ pull requests", "Przeglądaj PR-y agentów")),
     el("small", "", t("A fresh agent looks at every pull request that agents hand over. This uses your model limits.",
       "Świeży agent przegląda każdy PR, który agenci oddadzą. Zużywa to Twoje limity modeli."))), reviews);
-  const settings = el("div", "care-settings", group, hint, review, limit);
+  const grants = deliveryGrants(askDelivery);
+  const settings = el("div", "care-settings", group, hint, review, limit, grants.node);
   settings.hidden = true;
   const head = compact ? expanded : el("div", "row", heading, expanded);
   const node = compact ? head : el("section", "space-caretaker", head, settings);
@@ -122,6 +125,7 @@ export function caretaker(ask = change => request("caretaker", change), compact 
     place: () => state,
     reset(place) {
       settings.hidden = true;
+      grants.reset();
       expanded.setAttribute("aria-expanded", "false");
       version++;
       saving = false;

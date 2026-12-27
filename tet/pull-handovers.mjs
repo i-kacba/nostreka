@@ -27,6 +27,18 @@ export function createPullHandovers(db, { kata, getSpace, findProject, discoverP
   const holder = project => space(project)?.parentId ?? "personal";
   const current = (op, task) => holder(task.project) === op.spaceId && op.tasks.some(link => link.uid === task.uid && link.project === task.project);
   const at = () => new Date(now()).toISOString();
+  const openTasks = op => op.tasks.filter(link => !link.closed && space(link.project));
+  const wrote = (op, threadId, parentThreadId) => [op.pull.thread, op.pull.by].some(id => id && (id === threadId || id === parentThreadId));
+
+  // Who takes this pull request further. The tasks, the commit and the verdict only for a caller who sees the project.
+  function stands(op, caller) {
+    const owner = op.external ?? "nostreka", first = space(op.tasks[0].project);
+    if (!first || !sees(caller, first)) return { owner };
+    const { head, review } = op.pull;
+    return { owner, head, tasks: openTasks(op).map(link => `${space(link.project).kataProject}#${link.ref}`),
+      ...(review && { verdict: review.verdict }) };
+  }
+  const taken = (op, caller) => ({ ...elsewhere, ...stands(op, caller) });
 
   // One home serves the ledger. Keep a second request out between looking up a project and creating its first task,
   // and a late caretaker note out between a verdict and its projection. Never hold SQLite across a ledger request.
@@ -46,6 +58,8 @@ export function createPullHandovers(db, { kata, getSpace, findProject, discoverP
     if (project && holder(project.id) !== op.spaceId) {
       op.spaceId = holder(project.id);
       delete op.caller;
+      // What the person allows in the new Space is about changes handed over there.
+      delete op.handedAt;
       save(op);
     }
     const candidates = rows.filter(({ task, pull }) => {
@@ -71,7 +85,9 @@ export function createPullHandovers(db, { kata, getSpace, findProject, discoverP
     if (op.external && !same && (elapsed < 0 || (elapsed === 0 && op.previous.includes(pull.head)))) return op;
     if (!op.external || !same || elapsed > 0) {
       if (!same) op.previous.push(op.pull.head);
-      op.pull = { ...pull, review: same ? op.pull.review : undefined };
+      // The tool names one thread. Keep the author and its parent when it is one of them, so that neither reviews the change.
+      const { thread, by } = pull.thread && [op.pull.thread, op.pull.by].includes(pull.thread) ? op.pull : pull;
+      op.pull = { ...pull, thread, by, review: same ? op.pull.review : undefined };
       op.external = pull.merges;
       op.tasks = tasks;
       save(op);
@@ -146,25 +162,60 @@ export function createPullHandovers(db, { kata, getSpace, findProject, discoverP
     return [...result.values()];
   }
 
-  async function handOverPull(caller, { pull, head, base, task, title, threadId, parentThreadId, environmentId }, signal) {
+  // The tool keeps its own queue and names the pull request on the task itself. Where the home already did that, the entry
+  // passes to the tool at once, so that nobody else acts on it until then.
+  async function claim(caller, op, { id, url, head, base, merges, thread, by, environmentId, project, ref, spaceId }, signal) {
+    const target = await kata.pullTask(project, ref, signal);
+    if (target.stage === "done") fail(409, "This task is closed. Name an open one.");
+    if (op && !op.external && !wrote(op, by, thread) && !current(op, target)) return taken(op, caller);
+    const same = op?.pull.head === head;
+    // A parent can announce what its subagent wrote. Neither of them may review that commit.
+    if (same && wrote(op, by, thread)) ({ thread, by } = op.pull);
+    const links = op && !op.external ? openTasks(op) : [];
+    const next = { ...op, id, spaceId, external: merges, base: base ?? (same ? op.base : undefined), environmentId, caller: caller.id,
+      pull: { url: op?.pull.url ?? url, head, thread, by, merges, at: at(), ...(same && { review: op.pull.review }) },
+      tasks: [linkOf(target), ...links.filter(link => link.uid !== target.uid)],
+      previous: [...op?.previous ?? [], ...(op && !same ? [op.pull.head] : [])] };
+    delete next.undelivered;
+    save(next);
+    for (const link of links) await kata.changePulls(space(link.project), link.ref, ({ issue, metadata, pulls }) => {
+      const found = pulls.find(item => keyOf(pullLink(item.url)) === id);
+      if (issue.uid === link.uid && issue.status === "open" && found && !found.merges)
+        return { "nostreka.pulls": { ...metadata["nostreka.pulls"], [found.url]: { head, thread, by, at: next.pull.at, merges } } };
+    }, signal);
+    return { status: "handed-over", ...stands(next, caller) };
+  }
+
+  async function pullStatus(caller, { pull, threadId, parentThreadId }, signal) {
+    const id = keyOf(pullLink(pull)), rows = (await entries(signal)).get(id) ?? [], op = observe(id, rows);
+    if (!op) return { status: rows.length ? "already-handed-over" : "not-handed-over" };
+    return { status: "handed-over", ...stands(op, caller), yours: wrote(op, threadId, parentThreadId) };
+  }
+
+  async function handOverPull(caller, { pull, head, base, task, title, merges, threadId, parentThreadId, environmentId }, signal) {
     const parsed = pullLink(pull), id = keyOf(parsed);
     headOf(head);
     if (base !== undefined) headOf(base);
     if (typeof threadId !== "string" || !threadId) fail(400, "Hand it over from the conversation that made the change.");
+    if (merges !== undefined && (typeof merges !== "string" || !/^[\w.-]{1,40}$/.test(merges) || merges === "nostreka"))
+      fail(400, "Give the name of the tool that merges.");
+    if (merges && task === undefined) fail(400, "Name the task as project#ref.");
     const rows = (await entries(signal)).get(id) ?? [];
     let op = observe(id, rows);
     if (!op && rows.length) return elsewhere;
     let repair = false;
-    if (op) {
+    if (op && merges) {
+      const first = space(op.tasks[0].project);
+      if ((op.external && op.external !== merges) || !first || !sees(caller, first)) return taken(op, caller);
+    } else if (op) {
       const first = space(op.tasks[0].project);
       if (op.external || !first || !sees(caller, first) || holder(first.id) !== op.spaceId ||
-          (op.environmentId && op.environmentId !== environmentId)) return elsewhere;
-      const authors = [op.pull.thread, op.pull.by];
-      repair = !authors.includes(threadId) && (!parentThreadId || !authors.includes(parentThreadId));
+          (op.environmentId && op.environmentId !== environmentId)) return taken(op, caller);
+      repair = !wrote(op, threadId, parentThreadId);
       if (repair) {
         if (!op.undelivered || op.pull.review?.verdict !== "faults" || op.pull.head === head ||
-            (caller.parentId ?? caller.id) !== op.spaceId) return elsewhere;
-      } else if (op.caller && op.caller !== caller.id) return elsewhere;
+            (caller.parentId ?? caller.id) !== op.spaceId) return taken(op, caller);
+      } else if (op.caller && op.caller !== caller.id) return taken(op, caller);
     }
     let project, ref;
     if (task !== undefined) {
@@ -186,7 +237,10 @@ export function createPullHandovers(db, { kata, getSpace, findProject, discoverP
       if (!project || !sees(caller, project)) fail(404, "The project of this repository is unavailable here. Name a task as project#ref.");
     }
     const owner = space(holder(project.id));
-    if (op && op.spaceId !== owner?.id) return elsewhere;
+    if (op && op.spaceId !== owner?.id) return taken(op, caller);
+    // A tool that merges owns the delivery whether or not somebody reviews here. It learns that from the verdict.
+    if (merges && owner) return claim(caller, op, { id, url: parsed.url, head, base, merges, thread: parentThreadId || threadId, by: threadId,
+      environmentId, project, ref, spaceId: owner.id }, signal);
     if (op?.previous.includes(head)) fail(409, "A newer commit was handed over. Check the current head before continuing.");
     if (!owner || owner.archived) return manual;
     const { reviews, work } = care(owner);
@@ -204,7 +258,7 @@ export function createPullHandovers(db, { kata, getSpace, findProject, discoverP
       // The caretaker can start the repair before the new thread appears on the task.
       const assigned = work.some(job => job.environmentId === environmentId && job.threadId === entry.thread &&
         !["pull", "review"].includes(job.reason) && job.tasks.some(item => item.project === project.id && item.ref === ref));
-      if (!current(op, target) || !(assigned || target.threadIds?.includes(entry.thread))) return elsewhere;
+      if (!current(op, target) || !(assigned || target.threadIds?.includes(entry.thread))) return taken(op, caller);
       op.caller = caller.id;
     }
     if (!op) op = { id, spaceId: owner.id, pull: { url, ...entry }, tasks: [], previous: [] };
@@ -212,6 +266,8 @@ export function createPullHandovers(db, { kata, getSpace, findProject, discoverP
     op.caller ??= caller.id;
     op.environmentId ??= environmentId;
     op.base ??= base;
+    // A consent of the person covers only what an agent handed over after it.
+    op.handedAt = entry.at;
     if (op.pull.head !== head) {
       op.previous.push(op.pull.head);
       op.pull = { url, ...entry, before: op.pull.review };
@@ -251,8 +307,14 @@ export function createPullHandovers(db, { kata, getSpace, findProject, discoverP
   }
 
   return {
+    // Who takes it further and in which Space as of now, also when a tool or a move changed that since the last round.
+    receipt: (pull, signal) => serial(async () => {
+      const id = keyOf(pullLink(pull));
+      return observe(id, (await entries(signal)).get(id) ?? []);
+    }),
     handed: signal => serial(() => handed(signal)),
     handOverPull: (...args) => serial(() => handOverPull(...args)),
+    pullStatus: (...args) => serial(() => pullStatus(...args)),
     recordReview: (...args) => serial(() => recordReview(...args)),
     undelivered: pull => serial(() => {
       const op = read(keyOf(pullLink(pull.url)));
