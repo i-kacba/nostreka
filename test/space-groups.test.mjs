@@ -6,6 +6,11 @@ import { runInNewContext } from "node:vm";
 import { groupOpenThreads, isWorkingMoveError, moveByPlan, moveChangesAccess, movedNote, moveReviewLines, pageRequestOf, saidLine, spaceFoldSummary, spaceLabel, tetOfflineMoveNote, threadLines, waitingBySpace, waitingCount, workingMoveNote } from "../client/view/integration.js";
 import { threadNavigation } from "../build/seszat/web/host.mjs";
 
+const chrome = name => readFileSync(new URL("../overlay/src/zen/urlbar/Nostreka" + name + ".sys.mjs", import.meta.url), "utf8")
+  .replace(/^import [\s\S]*?;$/gm, "").replace(/^export /gm, "");
+// The real one, because an exception in it stops the sidebar while it is being built.
+const { shortcutTooltip } = runInNewContext(chrome("Shortcuts") + "\n({ shortcutTooltip })", { ShortcutUtils: { prettifyShortcut: () => "Alt+Shift+Down" }, pl: false });
+
 // Catches wrong heading thresholds, project rows shown as Spaces, lost catalog order, unlabelled hidden Spaces, or broken pinned/waiting/unknown placement.
 test("groups open threads by Space with variant 2a rules and counts projects and hidden Spaces like the others", () => {
   const spaces = [
@@ -116,10 +121,8 @@ test("threadNavigation preserves pinned and settled flags for open-thread Space 
 // Catches an ordinary tab keeping nostreka-space-hidden after dissolving a folded split view,
 // and TabSelect running layout or updateClear twice on normal tab switches.
 test("dissolving a folded split clears hidden pages and TabSelect skips unnecessary layouts", () => {
-  const src = readFileSync(new URL("../overlay/src/zen/urlbar/NostrekaConversations.sys.mjs", import.meta.url), "utf8")
-    .replace(/^import [\s\S]*?;$/gm, "").replace(/^export /gm, "");
-  const { installConversations } = runInNewContext(src + "\n({ installConversations })", {
-    pl: false, t: en => en, groupOpenThreads, spaceFoldSummary, spaceLabel, threadLines, waitingBySpace, waitingCount, waitingAction() {}, matchesShortcut: () => false, shortcutTooltip() {},
+  const { installConversations } = runInNewContext(chrome("Conversations") + "\n({ installConversations })", {
+    pl: false, t: en => en, groupOpenThreads, spaceFoldSummary, spaceLabel, threadLines, waitingBySpace, waitingCount, waitingAction() {}, matchesShortcut: () => false, shortcutTooltip,
   });
 
   function mkEl(tag, cls = "") {

@@ -63,7 +63,7 @@ export function matchesShortcut(event, id) {
 // The combination can change at any time, so read it when the pointer arrives. Without an ID the text stands alone.
 export function shortcutTooltip(button, id, text) {
   button.onmouseenter = () => {
-    const node = id && button.ownerDocument.getElementById(id);
+    const node = id ? button.ownerDocument.getElementById(id) : null;
     const shortcut = (node?.hasAttribute("key") || node?.hasAttribute("keycode")) && ShortcutUtils.prettifyShortcut(node);
     button.setAttribute("tooltiptext", shortcut ? `${text} (${shortcut})` : text);
   };
