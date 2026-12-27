@@ -423,6 +423,12 @@ async function fleet(t, services = ["host"], peers = []) {
             r.host === g.host && r.device === g.device && r.service === g.service))) {
           return new Response(null, { status: 409 });
         }
+        const current = approve ? -1 : routes.findIndex(r => r.service === "host" && body.service === "host" &&
+          r.host === body.host && r.device === body.device);
+        if (current >= 0) {
+          if (info.keepsRoutes || routes[current].pending) return new Response(null, { status: 409 });
+          routes.splice(current, 1);
+        }
         for (const grant of grants.filter(r => r.service === "manage")) {
           const device = devices.find(d => d.id === grant.device);
           if (!here.manager || !device || device.operator ||
@@ -451,6 +457,7 @@ async function fleet(t, services = ["host"], peers = []) {
         break;
       case "/v1/revoke":
         assert.ok(here.manager);
+        if (!routes.some(r => r.id === body.id)) return new Response(null, { status: 404 });
         routes.find(r => r.id === body.id).pending = true;
         break;
       default: assert.fail("Unexpected directory request");
@@ -1846,7 +1853,7 @@ test("createFleetVault accepts confirmed roles and rejects two Tet homes", async
 });
 
 test("only manager-attested installed desktop host routes open the agent browser channel", async t => {
-  const { owner, host, phrase, origin, routes } = await fleet(t, ["host", "tet", "storage"]);
+  const { owner, host, phrase, origin, routes, info } = await fleet(t, ["host", "tet", "storage"]);
   const homeDir = mkdtempSync(join(tmpdir(), "browser-attest-"));
   t.after(() => rmSync(homeDir, { recursive: true }));
   mkdirSync(join(homeDir, "userdata/secrets"), { recursive: true });
@@ -1916,6 +1923,13 @@ test("only manager-attested installed desktop host routes open the agent browser
     .find(r => r.device === legacy.id && r.service === "host");
   assert.equal(beforeUpgrade.desktop, undefined);
   assert.equal(probe(beforeUpgrade), undefined);
+
+  // An older Connect server refuses the upgrade. Fleet still opens with the current route.
+  info.keepsRoutes = true;
+  await legacy.unlockFleet(phrase, undefined, { installed: true });
+  await legacy.allowFleet({ recipient: legacy.id });
+  assert.ok((await legacy.routes(await legacy.status())).some(r => r.id === beforeUpgrade.id));
+  info.keepsRoutes = false;
 
   await legacy.unlockFleet(phrase, undefined, { installed: true });
   await legacy.allowFleet({ recipient: legacy.id });
