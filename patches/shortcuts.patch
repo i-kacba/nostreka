@@ -18,3 +18,47 @@ diff --git a/src/zen/kbs/ZenKeyboardShortcuts.sys.mjs b/src/zen/kbs/ZenKeyboardS
    }
  
    /**
+diff --git a/src/browser/components/customkeys/CustomKeys-sys-mjs.patch b/src/browser/components/customkeys/CustomKeys-sys-mjs.patch
+--- a/src/browser/components/customkeys/CustomKeys-sys-mjs.patch
++++ b/src/browser/components/customkeys/CustomKeys-sys-mjs.patch
+@@ -96,7 +96,7 @@
+        defaultKey &&
+        modifiers == defaultKey.modifiers &&
+        key == defaultKey.key &&
+-@@ -199,6 +235,9 @@ export const CustomKeys = {
++@@ -199,10 +235,14 @@ export const CustomKeys = {
+      if (keycode) {
+        data.keycode = keycode;
+      }
+@@ -106,10 +106,30 @@
+      for (const window of windows.keys()) {
+        applyToKeyEl(window, id);
+      }
+-@@ -274,6 +313,21 @@ export const CustomKeys = {
+      config.saveSoon();
+++    Services.obs.notifyObservers(null, "nostreka-shortcuts-changed");
+    },
+  
++   /**
++@@ -220,6 +260,7 @@ export const CustomKeys = {
++     }
++     delete original[id];
++     config.saveSoon();
+++    Services.obs.notifyObservers(null, "nostreka-shortcuts-changed");
++   },
++ 
++   /**
++@@ -272,8 +313,28 @@ export const CustomKeys = {
++       delete original[id];
++     }
++     config.saveSoon();
+++    Services.obs.notifyObservers(null, "nostreka-shortcuts-changed");
++   },
++ 
+++  customization(id) {
+++    return structuredClone(config.data[id]);
+++  },
+++
+ +  getZenConflict(id) {
+ +    return config.data[id]?.[ZEN_CONFLICT];
+ +  },

@@ -17,7 +17,7 @@ A [private terminal](OWNER.md#start-without-the-desktop-app) can initialize serv
 
 ## Change who has access
 
-Every computer with an unlocked Fleet can manage it. Pairing a host, changing roles and granting or removing access ask for the Fleet passphrase if you last typed it on this computer more than 30 minutes ago. Unlocking with the passphrase starts the same 30 minutes. Using Fleet does not extend them, and automatic unlock does not start them. After you type it, the browser finishes the change you chose. Turning on tab, bookmark or history sync on a computer for the first time counts as granting access. Pausing, resuming and turning off any of them does not.
+Every computer with an unlocked Fleet can manage it. Pairing a host, changing roles and granting or removing access ask for the Fleet passphrase if you last typed it on this computer more than 30 minutes ago. Unlocking with the passphrase starts the same 30 minutes. Using Fleet does not extend them, and automatic unlock does not start them. After you type it, the browser finishes the change you chose. Turning on tab, bookmark, history or settings sync on a computer for the first time counts as granting access. Pausing, resuming and turning off any of them does not.
 
 The passphrase opens the vault with two keys. The first opens the names and the list of hosts, and automatic unlock may save it. The second opens the owner's credentials. No computer saves it, so a lost computer with automatic unlock cannot act as the owner. [Block it](#remove-access) to end its access. A computer taken within 30 minutes of typing the passphrase, or one with a program recording the keyboard, can still expose the owner.
 
@@ -31,15 +31,16 @@ Browser data stays on this computer until you turn it on under **This computer &
 
 ## Choose what a browser syncs
 
-Unlock Fleet, open **This computer & Sync → Browser Sync** and turn on **Tabs**, **Bookmarks** or **Browsing history**. Each is a separate choice for this computer, and no other computer has to approve it. The first computer creates the shared data. If the browser uses assigned hosts, [verify the assignments](#switch-an-assigned-profile) and restart first.
+Unlock Fleet, open **This computer & Sync → Browser Sync** and turn on **Tabs**, **Bookmarks**, **Browsing history** or **Settings**. Each is a separate choice for this computer, and no other computer has to approve it. The first computer creates the shared data. If the browser uses assigned hosts, [verify the assignments](#switch-an-assigned-profile) and restart first.
 
 - **Tabs** shares full URLs, Essentials, folders, pinned and ordinary tabs, and Split View. The first time, this computer's tabs join the shared ones. Existing workspace IDs and tab assignments stay intact. Turning tabs off later does not separate them. Closing a shared tab or deleting a shared folder affects every computer that syncs tabs.
 - **Bookmarks** and **Browsing history** work without tabs. Deleting a shared bookmark or clearing shared history also affects the other computers.
+- **Settings** is off by default in every profile, including after an update. It shares sidebar layout, toolbar tint and compact mode flashes, website color scheme, custom keyboard shortcuts, app language (after restart), the startup workspace choice, tab switching and closing, pinned tab behavior, link previews for Essentials, and the space key for site search. When you first turn it on, this computer adopts existing shared choices and adds its other customizations. Later edits and resets sync individually. System shortcuts, site permissions, notification choices, download paths, host configuration and model choices stay local.
 - Private windows, unsent drafts, saved sign-ins, pairings and access to hosts are not part of sync.
 
-**Pause sync** stops all of it on this computer. You can turn off any of the three while sync is paused, Fleet is locked or the computer is offline, and turn it back on, without the passphrase. After you resume, changes made during the pause sync for everything still turned on. To keep the history from that time on this computer, turn off **Browsing history** before you resume. Turning it on again later also shares visits from the time it was off.
+**Pause sync** stops all of it on this computer. You can turn off any of the four while sync is paused, Fleet is locked or the computer is offline, and turn it back on, without the passphrase. After you resume, changes made during the pause sync for everything still turned on. To keep the history from that time on this computer, turn off **Browsing history** before you resume. Turning it on again later also shares visits from the time it was off.
 
-If this profile contains a tab set protected by the operating system, sync pauses in both directions for tabs, bookmarks and history. Viewing the set after authenticating does not lift that protection. Local data and your choices stay intact. Host and Tet access continue, and you can still block or remove another computer. The lock applies only on this computer. Earlier copies on other devices may still be accessible.
+If this profile contains a tab set protected by the operating system, sync pauses in both directions for tabs, bookmarks, history and settings. Viewing the set after authenticating does not lift that protection. Local data and your choices stay intact. Host and Tet access continue, and you can still block or remove another computer. The lock applies only on this computer. Earlier copies on other devices may still be accessible.
 
 ## Add a computer to an existing Fleet
 

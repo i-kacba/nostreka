@@ -50,9 +50,11 @@ for (const { options = [] } of itemsOf("homepage")) {
 Preferences.addSetting({
   id: "nostrekaLanguage",
   get: languageChoice,
-  set(value, _, setting) {
-    chooseLanguage(value);
-    setting.onChange();
+  set: chooseLanguage,
+  setup(emitChange) {
+    const changed = () => emitChange();
+    Services.obs.addObserver(changed, "nostreka-language-changed");
+    return () => Services.obs.removeObserver(changed, "nostreka-language-changed");
   },
 });
 Preferences.addSetting({

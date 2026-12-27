@@ -11,6 +11,19 @@ function system(list) {
 }
 const isPolish = tag => /^pl\b/i.test(tag);
 
+const pref = "intl.locale.requested";
+const pending = "nostreka.language.pending";
+const values = { system: "", pl: "pl", en: "en-US" };
+
+function applyPendingLanguage() {
+  const value = Services.prefs.getStringPref(pending, "");
+  if (!Object.hasOwn(values, value) || Services.prefs.prefIsLocked(pref)) return;
+  Services.prefs.setStringPref(pref, values[value]);
+  Services.prefs.clearUserPref(pending);
+}
+
+// A crash can skip the quit observer. Recover before reading the UI language or syncing.
+applyPendingLanguage();
 export const polish = isPolish(Services.locale.appLocaleAsBCP47);
 export const t = (english, inPolish) => polish ? inPolish : english;
 
@@ -26,19 +39,22 @@ function withRegion(language) {
 export const locale = withRegion(polish ? "pl" : "en");
 
 // The choice in Settings → General. An empty preference follows the system.
-const pref = "intl.locale.requested";
-const values = { system: "", pl: "pl", en: "en-US" };
 const requested = Services.prefs.getStringPref(pref, "");
 let choice = !requested ? "system" : isPolish(requested) ? "pl" : "en";
 let waiting = false;
 
 export const languageChoice = () => choice;
 export function chooseLanguage(value) {
+  if (value === choice || !Object.hasOwn(values, value)) return;
+  // Persist the choice (including system) before sync can commit it as the new baseline.
+  Services.prefs.setStringPref(pending, value);
+  Services.prefs.savePrefFile(null);
   choice = value;
+  Services.obs.notifyObservers(null, "nostreka-language-changed");
   if (waiting) return;
   waiting = true;
   // Firefox translates its own screens as soon as the preference changes. Ours would stay as they were.
-  Services.obs.addObserver(() => Services.prefs.setStringPref(pref, values[choice]), "quit-application-granted");
+  Services.obs.addObserver(applyPendingLanguage, "quit-application-granted");
 }
 export function languageNeedsRestart() {
   if (choice !== "system") return isPolish(choice) !== polish;
