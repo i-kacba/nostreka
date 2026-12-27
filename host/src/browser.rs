@@ -27,6 +27,10 @@ fn default_base() -> AppResult<PathBuf> {
     Ok(install::data_dir()?.with_file_name(BASE))
 }
 
+pub(crate) fn offer(root: &Path, origin: &str) -> AppResult<()> {
+    setup::offer(root, &default_base()?, origin)
+}
+
 fn in_install(root: &Path) -> bool {
     root.parent()
         .and_then(Path::file_name)

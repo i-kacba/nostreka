@@ -467,9 +467,13 @@ export function webFleet({ fleet, computers: managed, openComputerSettings, init
     if (addWizard.stage === 1) {
       const heading = el("h3", "", t("1 of 3 · Get the Host ID", "1 z 3 · Pobierz ID hosta"));
       heading.tabIndex = -1;
-      const cmd = isBrowser
-        ? "curl -fsSL https://nos.re/install-browser.sh | sh"
-        : "curl -fsSL https://nos.re/install.sh | sh";
+      const cmd = `curl -fsSL https://nostreka.com/install-ai.sh | sh -s -- setup${isBrowser ? " --role browser" : ""} --origin ${fleet.origin}`;
+      const pair = `${isBrowser ? "nostreka-ai-browser" : "nostreka-ai"} pair --origin ${fleet.origin}`;
+      const where = addWizard.computer
+        ? t(`Run this on ${addWizard.computer} and sign in. Then paste its Host ID here.`,
+          `Uruchom to na komputerze ${addWizard.computer} i zaloguj się. Potem wklej tu jego ID hosta.`)
+        : t("Run this on the other computer and sign in. Then paste its Host ID here.",
+          "Uruchom to na drugim komputerze i zaloguj się. Potem wklej tu jego ID hosta.");
       const idInput = Object.assign(el("input"), {
         value: addWizard.id, placeholder: t("43-character Host ID", "43-znakowe ID hosta"), autocomplete: "off",
       });
@@ -512,13 +516,20 @@ export function webFleet({ fleet, computers: managed, openComputerSettings, init
       }, "primary");
       const opts = el("details", "",
         el("summary", "", t("Options and existing installations", "Opcje i istniejące instalacje")),
-        el("p", "muted", t("If Nostreka AI is already installed, run `nostreka-ai pair` in its terminal to get a new Host ID.",
-          "Jeśli Nostreka AI jest już zainstalowane, uruchom `nostreka-ai pair` w terminalu, żeby uzyskać nowe ID hosta.")));
+        el("p", "muted", isBrowser
+          ? t("If the remote browser is already installed there, run this to get a new Host ID.",
+            "Jeśli zdalna przeglądarka jest tam już zainstalowana, uruchom to polecenie, żeby uzyskać nowe ID hosta.")
+          : t("If Nostreka AI is already installed there, run this to get a new Host ID.",
+            "Jeśli Nostreka AI jest tam już zainstalowana, uruchom to polecenie, żeby uzyskać nowe ID hosta.")),
+        el("pre", "fleet-code", pair));
       content.append(
         el("div", "row", back),
         heading,
         noticeText && el("p", "fleet-notice", noticeText),
         driftText && el("p", "warning", driftText),
+        el("p", "", where),
+        isBrowser ? el("p", "muted", t("It needs Linux x86-64 and should stay on. A computer that already runs Nostreka AI works too and keeps its threads and settings.",
+          "Potrzebny jest Linux x86-64, najlepiej na stale włączonym komputerze. Może to być komputer, na którym działa już Nostreka AI. Jego wątki i ustawienia się nie zmienią.")) : "",
         el("pre", "fleet-code", cmd),
         el("div", "actions", button(t("Copy command", "Kopiuj polecenie"), () => navigator.clipboard.writeText(cmd), "secondary")),
         opts,
@@ -551,6 +562,7 @@ export function webFleet({ fleet, computers: managed, openComputerSettings, init
         sw.onchange = () => { addWizard.peer = sw.checked; };
         switches.push(el("label", "row", el("span", "grow", t("Link to my other computers", "Połącz z moimi innymi komputerami")), sw));
       }
+      const currentBrowser = fleetView?.hosts?.find(h => h.services.includes("browser") && h.placement === "open");
       const addBtn = button(t("Add computer", "Dodaj komputer"), async () => {
         const name = nameInput.value.trim();
         if (!name) {
@@ -580,6 +592,11 @@ export function webFleet({ fleet, computers: managed, openComputerSettings, init
         el("p", "muted", t("Services: ", "Usługi: ") + (info.services ?? []).join(", ")),
         el("label", "", t("Private name", "Prywatna nazwa"), nameInput),
         ...switches,
+        info.services?.includes("browser") ? el("p", "muted", currentBrowser
+          ? t(`New tabs keep opening on ${currentBrowser.name}. You can change that later in Fleet.`,
+            `Nowe karty nadal będą się otwierać na komputerze ${currentBrowser.name}. Możesz to później zmienić we Flocie.`)
+          : t("Agents on your computers will be able to use it. You can turn that off for each computer in Fleet.",
+            "Agenci na Twoich komputerach będą mogli jej używać. Możesz to wyłączyć dla każdego komputera we Flocie.")) : "",
         el("p", "muted", t("Your other computers get access right away. On other web and phone sessions, unlock Fleet to reach it.",
           "Twoje pozostałe komputery dostaną dostęp od razu. Na innych sesjach webowych i telefonach odblokuj Flotę, żeby z niego korzystać.")),
         err,
@@ -843,6 +860,23 @@ export function webFleet({ fleet, computers: managed, openComputerSettings, init
                   button(currentHome ? t("Change…", "Zmień…") : t("Choose…", "Wybierz…"), () => openTetHomeDialog(currentHome?.id ?? null, tetHosts), "secondary")));
               }
             }
+          }
+
+          // One remote browser serves every computer, so the offer ends with the first one.
+          if (supported && !hasRemoteBrowser && !c.household && !c.blocked && c.pins.some(p => p.services.includes("host"))) {
+            body.append(c.system === "macOS"
+              ? el("p", "muted", t("Remote tabs can’t run on a Mac. To use a Linux computer, choose Add computer → Remote browser.",
+                "Zdalne karty nie działają na Macu. Aby użyć komputera z Linuksem, wybierz Dodaj komputer → Zdalna przeglądarka."))
+              : el("div", "row", el("span", "grow", t("Remote tabs", "Zdalne karty"),
+                  el("small", "muted", c.online
+                    ? t("Keep pages open here for you and your agents, on all your devices.",
+                      "Trzymaj tu otwarte strony dla siebie i agentów, na wszystkich urządzeniach.")
+                    : t("This computer is offline. Turn it on before you set them up.", "Ten komputer jest offline. Włącz go przed konfiguracją."))),
+                button(t("Set up…", "Skonfiguruj…"), () => {
+                  step = "add-browser";
+                  addWizard = { kind: "browser", stage: 1, id: "", name: "", error: "", computer: c.name };
+                  render();
+                }, "secondary")));
           }
 
           // Shared with household

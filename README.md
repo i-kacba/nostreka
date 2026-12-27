@@ -23,7 +23,7 @@
 ## What it does
 
 - **Conversations live in your sidebar.** Keep agent threads beside localhost, pull requests and docs in Split View. Closing an idle tab leaves running work on its host; reopening it brings back unread replies and pending approvals.
-- **Share browser tabs safely.** Watch an agent test a page, click **Take over** to step in, use **Private sign-in** to hide credentials from the agent and other viewers, or **Point out a change** directly on an element or image. [Set up Browser](HOST.md#install-browser-on-a-dedicated-host) on a Linux host to keep pages running when your computer sleeps.
+- **Share browser tabs safely.** Watch an agent test a page, click **Take over** to step in, use **Private sign-in** to hide credentials from the agent and other viewers, or **Point out a change** directly on an element or image. [Set up Browser](HOST.md#install-browser) on a Linux host to keep pages running when your computer sleeps.
 - **Continue on another device.** Open [Remote tabs](HOST.md#work-on-a-remote-page) on your phone or in the web app to finish a form you started on your computer. With personal tabs you can browse on your own and invite an agent to a page when you need help.
 - **Chat and Pro views on the same thread.** Switch between a quiet chat view and full work logs, Git changes, subagent tabs and device previews without changing the model or losing your draft.
 - **Any harness, one setup.** Run the agent harnesses you already use (including [Codex CLI](https://developers.openai.com/codex/cli/), [Claude Code](HOST.md#use-a-local-claude-code-installation), Antigravity, OpenCode, and ACP agents) with shared rules, skills, and routing. Projects, files and conversation history stay on the computer running the host.

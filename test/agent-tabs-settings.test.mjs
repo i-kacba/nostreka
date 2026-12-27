@@ -44,3 +44,27 @@ test("Fleet keeps host exclusions independent of the local agent tab switch", ()
   assert.equal(rows[1].checked, false);
   assert.equal(saved.has("two"), false);
 });
+
+test("Fleet offers remote tabs on an existing computer until a browser is paired", () => {
+  const opened = [];
+  const node = text => ({ text, dataset: {} });
+  const offer = runInNewContext(section("  function remoteTabsOffer(", "  function accessRows(") + "remoteTabsOffer", {
+    t: en => en, element: (_, text) => node(text), info: (title, caption) => node(title + ": " + caption),
+    line: (...items) => ({ items, lastChild: items.at(-1) }), button: (text, click) => ({ ...node(text), click }),
+    terminal: (...args) => opened.push(args),
+  });
+  const host = { services: ["host", "tools"] };
+  const render = (hosts, ...args) => {
+    const body = [];
+    offer({ append: item => body.push(item) }, { hosts }, "Desk", ...args);
+    return body;
+  };
+  const [row] = render([host], undefined);
+  row.lastChild.click();
+  assert.deepEqual(opened, [[true, "Desk"]]);
+  assert.match(render([host], "Linux", false)[0].items[0].text, /offline/);
+  const [mac] = render([host], "macOS");
+  assert.match(mac.text, /can’t run on a Mac/);
+  assert.equal(mac.items, undefined);
+  assert.deepEqual(render([host, { services: ["browser"] }], "Linux"), []);
+});

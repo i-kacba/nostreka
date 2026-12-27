@@ -51,11 +51,59 @@ fn approve(prompt: &str) -> AppResult<bool> {
     Ok(sys::is_tty(0) && matches!(service::prompt_line(prompt)?.as_str(), "y" | "Y"))
 }
 
-fn preflight(base: &Path, foreground: bool) -> AppResult<()> {
+/// What no package can fix on this computer.
+fn supported() -> AppResult<()> {
     require(
         sys::current_platform() == Some("linux-x64") && sys::getuid() != 0,
         "Browser requires an unprivileged user on Linux x86-64.",
     )?;
+    let version = Command::new("getconf").arg("GNU_LIBC_VERSION").output()?;
+    let version = String::from_utf8_lossy(&version.stdout);
+    require(
+        version
+            .trim()
+            .strip_prefix("glibc 2.")
+            .and_then(|v| v.parse::<u32>().ok())
+            .is_some_and(|v| v >= 35),
+        "Browser requires glibc 2.35 or later.",
+    )
+}
+
+/// Asks about Remote Tabs once the host is set up and paired. Whatever happens
+/// here, that host is ready, so a failure only says how to retry.
+pub(super) fn offer(root: &Path, base: &Path, origin: &str) -> AppResult<()> {
+    if !sys::is_tty(0) || base.symlink_metadata().is_ok() {
+        return Ok(());
+    }
+    if let Err(reason) = supported() {
+        println!(
+            "Remote Tabs can’t run on this computer. {reason} To use another one, open Fleet → Add computer → Remote browser."
+        );
+        return Ok(());
+    }
+    println!(
+        "\nRemote Tabs keep pages open in a separate Firefox on this computer. You and your agents can use the same page from any of your devices.\nOne computer with Remote Tabs is enough for all the others. Setup needs 3 GiB of free space and one more approval in Fleet."
+    );
+    if !approve("Set up Remote Tabs here too? [y/N] ")? {
+        return Ok(());
+    }
+    // NOSTREKA_HOME names the conversation host. Browser has a home of its own.
+    let done = Command::new(root.join("nostreka-ai"))
+        .args(["setup", "--role", "browser", "--origin", origin])
+        .env_remove("NOSTREKA_HOME")
+        .status()
+        .is_ok_and(|status| status.success());
+    if !done {
+        eprintln!(
+            "Nostreka AI is ready, but Remote Tabs setup did not finish. To try again, run {} setup --role browser --origin {origin}",
+            install::installation()?.join("ai/nostreka-ai").display()
+        );
+    }
+    Ok(())
+}
+
+fn preflight(base: &Path, foreground: bool) -> AppResult<()> {
+    supported()?;
     let parent = base
         .ancestors()
         .find(|p| p.is_dir())
@@ -67,16 +115,6 @@ fn preflight(base: &Path, foreground: bool) -> AppResult<()> {
     if !foreground {
         systemctl(&["show", "--property=Version", "--quiet"])?;
     }
-    let version = Command::new("getconf").arg("GNU_LIBC_VERSION").output()?;
-    let version = String::from_utf8_lossy(&version.stdout);
-    require(
-        version
-            .trim()
-            .strip_prefix("glibc 2.")
-            .and_then(|v| v.parse::<u32>().ok())
-            .is_some_and(|v| v >= 35),
-        "Browser requires glibc 2.35 or later.",
-    )?;
     let libs = Command::new("/sbin/ldconfig").arg("-p").output()?;
     let found = String::from_utf8_lossy(&libs.stdout);
     let mut missing = vec![];
@@ -460,6 +498,67 @@ fn deletes_the_1password_key_with_the_profile() {
     delete_profile(home).unwrap();
     assert!(kept.iter().all(|path| home.join(path).exists()));
     assert!(gone.iter().all(|path| !home.join(path).exists()));
+}
+
+/// Catches an offer that installs without a yes, asks again where Browser exists, hands
+/// Browser the conversation host's home, or fails the setup it follows.
+#[cfg(target_os = "linux")]
+#[test]
+fn offers_remote_tabs_after_setup() {
+    use std::io::Write;
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::unix::fs::PermissionsExt;
+    const ORIGIN: &str = "https://connect.example.org";
+    if let Some(dir) = std::env::var_os("BROWSER_OFFER_TEST").map(PathBuf::from) {
+        return offer(&dir, &dir.join("nostreka-browser"), ORIGIN).unwrap();
+    }
+    let tmp = sys::create_temp_dir(&std::env::temp_dir(), "browser-offer-").unwrap();
+    let dir = tmp.path();
+    let ran = dir.join("ran");
+    let program = dir.join("nostreka-ai");
+    fs::write(
+        &program,
+        format!(
+            "#!/bin/sh\necho \"${{NOSTREKA_HOME-unset}} $*\" >> '{}'\nexit 1\n",
+            ran.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+    let answer = |text: &str| {
+        let (mut person, mut terminal) = (0, 0);
+        // SAFETY: both descriptors are writable and the optional arguments are null.
+        let opened = unsafe {
+            libc::openpty(
+                &mut person,
+                &mut terminal,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(opened, 0);
+        // SAFETY: openpty returned two new descriptors that nothing else owns.
+        let (mut person, terminal) =
+            unsafe { (File::from_raw_fd(person), OwnedFd::from_raw_fd(terminal)) };
+        person.write_all(text.as_bytes()).unwrap();
+        let exit = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "browser::setup::offers_remote_tabs_after_setup"])
+            .env("BROWSER_OFFER_TEST", dir)
+            .env("HOME", dir)
+            .env("XDG_DATA_HOME", dir)
+            .env("NOSTREKA_HOME", dir.join("host"))
+            .stdin(terminal)
+            .status()
+            .unwrap();
+        assert!(exit.success());
+        fs::read_to_string(&ran).unwrap_or_default()
+    };
+    assert_eq!(answer("\n"), "");
+    let once = format!("unset setup --role browser --origin {ORIGIN}\n");
+    assert_eq!(answer("y\n"), once);
+    fs::create_dir(dir.join("nostreka-browser")).unwrap();
+    assert_eq!(answer("y\n"), once);
 }
 
 /// Retrying a failed first download must use the new installer, while an
