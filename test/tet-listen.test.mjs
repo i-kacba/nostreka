@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { createServer } from "node:net";
@@ -9,12 +10,20 @@ import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import test from "node:test";
-import { migrateTetDatabase } from "../host/migrate/tet.mjs";
+import { migrateTetDatabase, migrateWorkDatabase } from "../host/migrate/tet.mjs";
 import { issue, revoke } from "../build/seszat/tet/devices.mjs";
 
 const main = new URL("../build/seszat/tet/main.mjs", import.meta.url).pathname;
 const secret = () => randomBytes(32).toString("base64url");
 const json = { "content-type": "application/json" };
+
+// Pass requests to the contact that main gives Connect, including its real owner-method allowlist.
+const bridge = `import { workHosts as open } from "${new URL("../build/seszat/tet/work-hosts.mjs", import.meta.url)}?real";
+  export function workHosts(file, home, changed, connect, ...rest) {
+    process.on("message", async input => process.send(await connect.request(input, AbortSignal.timeout(5000))));
+    process.channel.unref();
+    return open(file, home, changed, connect, ...rest);
+  }`;
 
 // Stands in for Seszat in the Tet process.
 const engine = `import { registerHooks } from "node:module";
@@ -25,8 +34,15 @@ const engine = `import { registerHooks } from "node:module";
       return { async connect() {}, async reconnect() {}, async close() {}, async getState() { return state; },
         async *subscribeState(signal) { yield state; await new Promise(resolve => signal.addEventListener("abort", resolve)); },
         async rpc() { throw new Error("Not in this test."); },
-        threads: { async list() { return []; }, async *subscribeList() {}, async *subscribe() {} } };
+        async getDescriptor() { return { environmentId }; },
+        async getSessionState() { return { authenticated: true, scopes: ["orchestration:read"] }; },
+        threads: { async list() { return JSON.parse(process.env.TEST_THREADS).map(id => ({ id, title: "Test job" })); },
+          async getSnapshot(id) { return { projection: { thread: { id }, runs: [], messages: [{ text: "private body" }] } }; },
+          async *subscribeList() {}, async *subscribe() {} } };
     }`)};
+  if (process.send) registerHooks({ resolve: (name, context, next) =>
+    name === "./work-hosts.mjs" && context.parentURL.endsWith("/tet/service.mjs")
+      ? { url: "data:text/javascript," + encodeURIComponent(${JSON.stringify(bridge)}), shortCircuit: true } : next(name, context) });
   registerHooks({ resolve: (name, context, next) => name === "@seszat/sdk" && context.parentURL.endsWith("/shared/seszat.mjs")
     ? { url: "data:text/javascript," + encodeURIComponent(source), shortCircuit: true } : next(name, context) });`;
 
@@ -38,7 +54,7 @@ async function freePort() {
   return port;
 }
 
-function launch(t, { listen, tetOnly, config: extra, root = mkdtempSync(join(tmpdir(), "nostreka-listen-")) }) {
+function launch(t, { listen, tetOnly, config: extra, threads = [], root = mkdtempSync(join(tmpdir(), "nostreka-listen-")) }) {
   const dir = join(root, "tet");
   mkdirSync(dir, { mode: 0o700, recursive: true });
   const socket = join(dir, "tet.sock"), file = join(dir, "config.json"), descriptor = join(dir, "tasks-local.json");
@@ -48,9 +64,9 @@ function launch(t, { listen, tetOnly, config: extra, root = mkdtempSync(join(tmp
     hosts: [{ environmentId: "home", name: "Home", url: "http://127.0.0.1:1", auth: { type: "bearer", token: secret() } }],
     ...extra }), { mode: 0o600 });
   const child = spawn(process.execPath, ["--import", "data:text/javascript," + encodeURIComponent(engine), main, file], {
-    env: { PATH: process.env.PATH, HOME: root, NOSTREKA_HOME: root, NOSTREKA_DOCUMENTS_MCP_TOKEN: documents, NOSTREKA_TASKS_TOKEN: tasks,
+    env: { PATH: process.env.PATH, HOME: root, TEST_THREADS: JSON.stringify(threads), NOSTREKA_HOME: root, NOSTREKA_DOCUMENTS_MCP_TOKEN: documents, NOSTREKA_TASKS_TOKEN: tasks,
       ...(listen !== undefined && { NOSTREKA_TET_LISTEN: listen }) },
-    stdio: ["ignore", "pipe", "pipe"],
+    stdio: ["ignore", "pipe", "pipe", ...(extra?.mergedEngineId ? ["ipc"] : [])],
   });
   let errors = "";
   child.stderr.on("data", data => { errors += data; });
@@ -62,6 +78,13 @@ function launch(t, { listen, tetOnly, config: extra, root = mkdtempSync(join(tmp
     rmSync(root, { recursive: true, force: true });
   });
   return { root, stop: () => { child.kill(); return exited; }, socket, file, descriptor, device, documents, tasks, errors: () => errors,
+    async request(method, params = {}, spaceId = "personal", expected = 200) {
+      const pending = once(child, "message", { signal: AbortSignal.timeout(10000) });
+      child.send({ method, params, spaceId });
+      const [{ status, data }] = await pending;
+      assert.equal(status, expected, `${method}: ${data.error ?? status}`);
+      return data.value;
+    },
     started: Promise.race([ready, exited.then(() => false)]) };
 }
 
@@ -172,13 +195,13 @@ test("a dedicated contact keeps its grants when its threads move onto the work e
     assert.equal(catalog.status, 200);
     const { tetOnly, assignments } = JSON.parse(catalog.text).value;
     assert.equal(tetOnly, true);
-    assert.deepEqual(assignments, []);
+    assert.deepEqual(assignments, [{ ref, spaceId: "personal" }]);
     const panel = await request("panel");
     assert.equal(panel.status, 200);
     assert.deepEqual(JSON.parse(panel.text).value.workHosts, []);
     assert.equal((await request("preparePost", { kind: "tet", commandId: randomUUID() })).status, 200);
     for (const [method, params] of [["startWork", {}], ["startWork", { targetEnvironmentId: "work" }],
-      ["continueArchive", {}], ["reserve", { environmentId: "work" }], ["preparePost", { kind: "work" }],
+      ["continueArchive", {}], ["preparePost", { kind: "work" }],
       ["preparePost", { kind: "archive" }], ["postOutcome", { kind: "work" }], ["reference", { ref }],
       ["openFile", { ref }], ["stopWork", { ref }], ["steerWork", { ref }], ["stopWork", { id: "local" }],
       ["steerWork", { id: "local", ref: { ...ref, environmentId: "remote" } }]]) {
@@ -190,6 +213,69 @@ test("a dedicated contact keeps its grants when its threads move onto the work e
   assert.equal((await tools(tcp, home.documents)).status, 200);
   await revoke({ config: home.file, tag: paired.tag });
   assert.equal((await call(tcp, paired.token, "catalog")).status, 401);
+});
+
+test("Connect keeps placements and adopted jobs across a merge without granting engine access", { timeout: 90000 }, async t => {
+  const first = launch(t, { tetOnly: true, config: { connectFile: undefined } });
+  assert.ok(await first.started, first.errors());
+  await first.stop();
+  const { root } = first, path = join(root, "tet/tet.sqlite"), jobs = join(root, "work.sqlite");
+  migrateTetDatabase(path, "home", "work");
+  const contact = secret(), agent = secret();
+  for (const [file, operator] of [["tet/connect.json", contact], ["seszat.json", agent]]) {
+    using db = new DatabaseSync(join(root, file + ".fleet.sqlite"));
+    db.exec("CREATE TABLE routes(id,operator,retired); CREATE TABLE blocked(id)");
+    db.prepare("INSERT INTO routes VALUES('tools',?,0)").run(operator);
+  }
+  {
+    using db = new DatabaseSync(jobs);
+    db.exec("CREATE TABLE jobs(grantId,commandId,space,threadId,messageId)");
+    db.prepare("INSERT INTO jobs VALUES('tools',?,'personal','adopted',NULL)").run(randomUUID());
+  }
+  assert.equal(migrateWorkDatabase(path, jobs, "work", contact, agent).imported, 1);
+  const start = threads => launch(t, { root, threads, tetOnly: false, config: {
+    connectFile: undefined, mergedEngineId: "work",
+    hosts: [{ environmentId: "work", name: "Work", url: "http://127.0.0.1:1", auth: { type: "bearer", token: secret() } }],
+  } });
+  const before = start(["adopted"]);
+  assert.ok(await before.started, before.errors());
+  const { id } = await before.request("createSpace", { name: "Studio" });
+  const ref = await before.request("reserve", { environmentId: "work" }, id);
+  await before.stop();
+  {
+    using db = new DatabaseSync(path);
+    const archived = { source: "backup", environmentId: "previous", threadId: "archive" };
+    db.prepare("INSERT INTO lib_threads(key,spaceId,info,continuation) VALUES(?,?,?,?)")
+      .run(JSON.stringify(archived), id, JSON.stringify({ ref: archived }), JSON.stringify(ref));
+    db.prepare("INSERT INTO tet_delivery_grants VALUES('existing',?,'github.com/studio/app','main',?)")
+      .run(id, JSON.stringify({ environmentId: "work", actions: { merge: "2026-03-28T19:00:00Z" } }));
+  }
+  const after = start(["adopted", ref.threadId]);
+  assert.ok(await after.started, after.errors());
+  const { request } = after;
+  const placement = async () => (await request("catalog")).assignments.find(row => row.ref.threadId === ref.threadId).spaceId;
+  assert.equal(await placement(), id);
+  assert.deepEqual((await request("catalog")).history[0].live, ref);
+  const handoff = await request("reserve", { environmentId: "laptop", handoffFrom: ref }, id);
+  assert.equal((await request("catalog")).handoffs[0].handoffId, handoff.handoffId);
+  assert.equal(await request("finishHandoff", { ...handoff, handoffFrom: ref, arrived: false }, id), true);
+  const move = { ref, to: "personal" };
+  const plan = await request("previewMove", move, id);
+  assert.deepEqual(Object.keys(plan).sort(), ["busy", "preview", "readers", "unavailable"]);
+  const result = await request("move", { ...move, preview: plan.preview }, id);
+  assert.deepEqual(Object.keys(result).sort(), ["preview", "readers", "unavailable", "undo"]);
+  assert.equal(await placement(), "personal");
+  const panel = await request("panel");
+  assert.deepEqual(panel.jobs.map(job => [job.ref.threadId, job.status]), [["adopted", "idle"]]);
+  await request("startWork", { targetEnvironmentId: "work" }, id, 403);
+  await request("reference", { ref }, "personal", 403);
+  const local = { environmentId: "work", repository: "github.com/studio/app" };
+  await request("delivery", { look: local }, id, 403);
+  await request("delivery", { add: local }, id, 403);
+  const change = { id: "existing", action: "merge", on: false };
+  assert.deepEqual((await request("delivery", { change }, id)).grants[0].actions, []);
+  await request("delivery", { change: { ...change, on: true } }, id, 403);
+  assert.deepEqual((await request("delivery", { remove: change.id }, id)).grants, []);
 });
 
 // Catches a combined home that opens its listener to the network, and a dedicated one that no longer can in its container.

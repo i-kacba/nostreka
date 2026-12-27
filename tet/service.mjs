@@ -1086,9 +1086,12 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
           (p.id || p.ref?.source !== "seszat" || p.ref.environmentId === homeEnvironmentId)) {
         fail(403, "Choose a remote work thread.");
       }
-      if (!visibleToContact(p.handoffFrom) || !visibleToContact(p.workPreview) ||
-          (method === "finishHandoff" && !visibleToContact(p))) fail(403, "Only Tet is available on this home.");
-      for (const ref of [p.ref, p.thread, p.statement, p.origin]) {
+      // Space placement still belongs to the contact. A move returns a plan, never the thread snapshot.
+      const moving = config.mergedEngineId && (method === "move" || method === "previewMove");
+      if (!visibleToContact(p.workPreview)) fail(403, "Only Tet is available on this home.");
+      if (home.tetOnly && (p.handoffFrom?.environmentId === homeEnvironmentId ||
+          (method === "finishHandoff" && p.environmentId === homeEnvironmentId))) requireWorker();
+      for (const ref of [moving ? null : p.ref, p.thread, p.statement, p.origin]) {
         if (ref && (ref.source === "seszat" || !ref.source) && !visibleToContact(ref)) fail(403, "Only Tet is available on this home.");
       }
       // A dedicated home can contribute the Tet conversation, never worker threads.
@@ -1337,11 +1340,14 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
       case "delivery": {
         if (!ownerRequest) fail(403, "Use your own Tet home.");
         available(grants && !space.kataProject && !space.archived);
+        const excludedHost = contactOnly ? homeEnvironmentId : undefined;
+        if (contactOnly && (p.look?.environmentId === homeEnvironmentId || p.add?.environmentId === homeEnvironmentId))
+          fail(403, "Choose a remote work host.");
         if (p.look) return work.deliveryTargets(p.look.environmentId, { repository: p.look.repository }, signal);
         if (p.add) await grants.add(space, p.add, signal);
-        else if (p.change) grants.change(space, p.change);
+        else if (p.change) grants.change(space, p.change, excludedHost);
         else if (p.remove) grants.remove(space, p.remove);
-        return grants.read(space);
+        return grants.read(space, excludedHost);
       }
       case "projectTasks":
       case "resolveTaskProposal": {
@@ -1398,9 +1404,9 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
         return lib.finishHandoff(p) ? modified(true) : false;
       }
       case "catalog": {
-        const handoffs = ownerRequest ? lib.handoffs().filter(row => visibleToContact(row) && visibleToContact(row.handoffFrom)) : undefined;
+        const handoffs = ownerRequest ? lib.handoffs() : undefined;
         const refs = contactOnly ? [] : p.threads ?? [];
-        const assignments = refs.length ? [] : lib.assignments().filter(row => visibleToContact(row.ref));
+        const assignments = refs.length ? [] : lib.assignments();
         await loadThreads(hosts, refs);
         for (const { environmentId, threadId } of refs) {
           const ref = liveRef(environmentId, threadId);
@@ -1419,7 +1425,6 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
         assistant.background.labelHelpers(assignments, visibleMatter);
         caretaker?.hide(assignments);
         const history = lib.threads(ownerRequest ? OWNER : s);
-        for (const entry of history) if (!visibleToContact(entry.live)) entry.live = null;
         const files = lib.items(ownerRequest ? OWNER : s).map(({ id, spaceId, name, createdAt, kind, revisionId }) =>
           ({ id, spaceId, name, createdAt, kind, revisionId }));
         let contact = conversation.contact();
@@ -1486,14 +1491,13 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
       case "quietHours": return p.start === undefined && p.end === undefined ? quietHours : setQuietHours(p);
       case "panel": {
         const [panel, local, releaseHelpers, remote] = await Promise.all([
-          watches.panel(s), contactOnly ? { jobs: [] } : conversation.jobs(s, signal), watches.helpers.status(s), work.jobs(s, signal),
+          watches.panel(s), home.tetOnly ? { jobs: [] } : conversation.jobs(s, signal), watches.helpers.status(s), work.jobs(s, signal),
         ]);
         return { ...panel, reminders: reminders(), monitors: monitors(), entrusted: entrusted(), jobs: local.jobs.concat(remote.jobs).filter(job => lib.canRead(s, job.ref)), jobsPartial: local.partial || remote.partial,
           helpers: ownerRequest ? releaseHelpers.concat(helpers.list(s)) : releaseHelpers, workHosts: work.list().filter(row => !contactOnly || row.environmentId !== homeEnvironmentId) };
       }
       case "history": {
         const page = conversation.history(s, p);
-        if (!visibleToContact(page.live)) page.live = null;
         if (!p.before && imported(p.ref) && !page.isDocument) {
           page.contextFiles = [];
           page.context = conversation.prior(s, p.ref, page.contextFiles);
@@ -1596,11 +1600,12 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
     switch (method) {
       case "reserve": {
         // A browser may reserve a brand-new ID, never reassign an existing conversation.
-        if (p.environmentId === homeEnvironmentId) requireWorker(contactOnly);
         if (typeof p.environmentId !== "string" || !p.environmentId || p.environmentId.length > 256)
           fail(400, "Invalid destination.");
-        // Connect has its own work channel. Only the owner may reserve a fresh ID there.
-        if (!ownerRequest || hosts.has(p.environmentId)) online(hosts, p.environmentId);
+        // The paired owner still reserves placement through Tet and opens the thread over the host channel.
+        if (contactOnly && p.environmentId === homeEnvironmentId) {
+          if (home.tetOnly || !ownerRequest) fail(403, "Choose a remote work host.");
+        } else if (!ownerRequest || hosts.has(p.environmentId)) online(hosts, p.environmentId);
         if (p.handoffFrom) {
           if (!ownerRequest || p.archive) fail(403, "Use your own Tet home.");
           return modified(lib.reserveHandoff(s, p.handoffFrom, p.environmentId));

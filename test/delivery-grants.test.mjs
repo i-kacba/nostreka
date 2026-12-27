@@ -122,13 +122,17 @@ test("only the chosen computer and account may act", { timeout: 30000 }, async t
   const [{ id }] = grants.read(work).grants;
   assert.throws(() => grants.change(home, { id, action: "merge", on: false }), refused(404));
   grants.remove(home, id);
+  // A contact may withdraw an existing consent on the merged engine, never switch it on.
+  assert.deepEqual(grants.read(work, "host").hosts, []);
+  assert.deepEqual(grants.read(work, "other").hosts.map(row => row.environmentId), ["host"]);
+  assert.throws(() => grants.change(work, { id, action: "retry", on: true }, "host"), refused(403));
   host.actions = [];
   assert.equal(await may(), "unsupported");
   const { grants: [grant], hosts } = grants.read(work);
   assert.deepEqual([grant.actions, grant.supported, hosts], [["merge"], [], []]);
   // It can still be taken back.
-  grants.change(work, { id, action: "merge", on: false });
-  assert.deepEqual(grants.read(work).grants[0].actions, []);
+  grants.change(work, { id, action: "merge", on: false }, "host");
+  assert.deepEqual(grants.read(work, "host").grants[0].actions, []);
 });
 
 // Catches Nostreka taking over a pull request that another tool merges, or carrying a consent into another Space.
