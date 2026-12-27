@@ -573,23 +573,34 @@ fn merged_home(data: &Path, agent: &Map<String, Value>) -> AppResult<bool> {
         )?;
     }
     require(!crate::connect::truthy(tet.get("person")), "Expected a dedicated Tet contact.")?;
-    // An individually paired agent keeps its OIDC identity. The contact must belong
+    // An individually paired agent keeps its owner identity. The contact must belong
     // to the sole admitted owner, including after a change to the offline copy.
     let oidc_path = data.join("oidc.json");
+    let local_path = data.join("local-owner.json");
+    let local = local_path.try_exists()?;
     if let Some(person) = agent.get("person").filter(|p| crate::connect::truthy(Some(p))) {
-        sys::private(&oidc_path, FileKind::Regular)?;
-        let oidc = read_json_map(&oidc_path)?;
+        let path = if local { &local_path } else { &oidc_path };
+        sys::private(path, FileKind::Regular)?;
+        let owner = read_json_map(path)?;
         let subject = person["subject"].as_str().unwrap_or_default();
+        if local {
+            require(
+                !oidc_path.try_exists()?
+                    && owner.get("environmentId").and_then(Value::as_str) == Some(engine)
+                    && owner.contains_key("sessionSubjectPrefix"),
+                "Conflicting or incomplete local owner configuration.",
+            )?;
+        }
         require(
             !subject.trim().is_empty() && subject.trim() == subject
                 && config.get("mergedOwnerSubject").and_then(Value::as_str) == Some(subject)
-                && oidc.get("ownerSubjects") == Some(&serde_json::json!([subject]))
-                && oidc.get("environmentOwnerSubject").is_none_or(|id| id == subject)
-                && person["prefix"] == oidc.get("sessionSubjectPrefix").cloned().unwrap_or_else(|| Value::from("oidc:")),
-            "The agent must be paired with its only OIDC owner.",
+                && owner.get("ownerSubjects") == Some(&serde_json::json!([subject]))
+                && owner.get("environmentOwnerSubject").is_none_or(|id| id == subject)
+                && person["prefix"] == owner.get("sessionSubjectPrefix").cloned().unwrap_or_else(|| Value::from("oidc:")),
+            "The agent must be paired with its only owner.",
         )?;
     } else {
-        require(!oidc_path.exists() && !config.contains_key("mergedOwnerSubject"), "Missing OIDC owner binding.")?;
+        require(!local && !oidc_path.try_exists()? && !config.contains_key("mergedOwnerSubject"), "Missing owner binding.")?;
     }
     let contact = config.get("homeEnvironmentId").and_then(Value::as_str).unwrap_or_default();
     let same = |key| agent.get(key).and_then(Value::as_str).is_some_and(|id| !id.is_empty())
@@ -777,7 +788,7 @@ fn select_home(args: &SetupArgs, base: &Path) -> AppResult<ManagedConfig> {
             "Existing Connect roles differ.",
         )?;
     }
-    if data.join("oidc.json").exists() {
+    if data.join("oidc.json").try_exists()? || data.join("local-owner.json").try_exists()? {
         require(
             (role == "agent" && external) || merged,
             "A shared installation requires individual grants.",
@@ -1890,6 +1901,16 @@ mod tests {
             sys::write_state_atomic(&oidc, &json!({"ownerSubjects":users})).unwrap();
             assert!(paired().is_err());
         }
+        let local = data.join("local-owner.json");
+        let mut identity = json!({"environmentId":"work","ownerSubjects":["one"],"sessionSubjectPrefix":"oidc:"});
+        sys::write_state_atomic(&local, &identity).unwrap();
+        assert!(paired().is_err());
+        fs::remove_file(&oidc).unwrap();
+        assert!(paired().unwrap());
+        assert!(check(&tet).is_err());
+        identity["environmentId"] = json!("another");
+        sys::write_state_atomic(&local, &identity).unwrap();
+        assert!(paired().is_err());
     }
 
     #[test]
