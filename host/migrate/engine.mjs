@@ -179,10 +179,14 @@ function merge(db, tet) {
       ? `SELECT ${columns} FROM tet.${table} EXCEPT SELECT ${columns} FROM main.${table}`
       // Some reads break ties by rowid, so keep the order the rows were written in.
       : `SELECT ${values} FROM tet.${table}${withoutRowid ? "" : " ORDER BY rowid"}`;
+    // Seszat replays Tet events last. A session has one current projection and a separate binding for each thread.
+    const conflict = table === "orchestration_v2_projection_provider_sessions"
+      ? " ON CONFLICT(provider_session_id) DO UPDATE SET thread_id=excluded.thread_id, updated_at=excluded.updated_at, payload_json=excluded.payload_json"
+      : "";
     let changes;
     try {
       ({ changes } = db.prepare(
-        `INSERT ${AGENT_WINS.has(table) ? "OR IGNORE " : ""}INTO main.${table} (${columns}) ${from}`,
+        `INSERT ${AGENT_WINS.has(table) ? "OR IGNORE " : ""}INTO main.${table} (${columns}) ${from}${conflict}`,
       ).run());
     } catch (cause) {
       throw new Error(`Cannot merge ${table}: ${cause.message}`, { cause });
@@ -285,6 +289,22 @@ function checkSchemas(db) {
 
 /** Conflicts that no unique key of the schema would catch. */
 function checkConflicts(db) {
+  // An installation can have the same application session on both engines. Never combine unrelated processes.
+  const sessions = db.prepare(`SELECT t.provider_session_id AS id, t.provider_instance_id AS instance,
+    a.status='stopped' AND t.status='stopped' AND a.driver=t.driver AND a.provider=t.provider
+      AND a.provider_instance_id=t.provider_instance_id AND a.model IS t.model AS compatible,
+    ta.payload_json->>'$.applicationAgent.agentId' AS agent, tt.payload_json->>'$.applicationAgent.agentId' AS incoming,
+    ta.payload_json->>'$.applicationAgent.sessionId' AS session, tt.payload_json->>'$.applicationAgent.sessionId' AS other
+    FROM tet.orchestration_v2_projection_provider_sessions t
+    JOIN main.orchestration_v2_projection_provider_sessions a USING(provider_session_id)
+    LEFT JOIN main.orchestration_v2_projection_threads ta ON ta.thread_id=a.thread_id
+    LEFT JOIN tet.orchestration_v2_projection_threads tt ON tt.thread_id=t.thread_id`);
+  for (const row of sessions.iterate()) {
+    if (!row.compatible || !row.agent || row.agent !== row.incoming || !row.session || row.session !== row.other ||
+        row.id !== `provider-session:app:${encodeURIComponent(row.instance)}:${row.session}`) {
+      throw new Error("The engines have a conflicting provider session.");
+    }
+  }
   const stream = db.prepare(`SELECT aggregate_kind AS kind, stream_id AS id FROM tet.orchestration_events
     INTERSECT SELECT aggregate_kind, stream_id FROM main.orchestration_events LIMIT 1`).get();
   if (stream) throw new Error(`Both engines have events of ${stream.kind} ${stream.id}.`);

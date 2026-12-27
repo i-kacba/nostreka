@@ -24,6 +24,9 @@ CREATE TABLE orchestration_events (sequence INTEGER PRIMARY KEY AUTOINCREMENT, e
   payload_json TEXT NOT NULL, application_event_version INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE orchestration_command_receipts (command_id TEXT PRIMARY KEY, result_sequence INTEGER NOT NULL);
 CREATE TABLE provider_session_runtime (thread_id TEXT PRIMARY KEY, resume_cursor_json TEXT);
+CREATE TABLE orchestration_v2_projection_provider_sessions (provider_session_id TEXT PRIMARY KEY, thread_id TEXT, provider TEXT NOT NULL,
+  status TEXT NOT NULL, model TEXT, updated_at TEXT NOT NULL, payload_json TEXT NOT NULL, driver TEXT, provider_instance_id TEXT);
+CREATE TABLE orchestration_v2_projection_provider_session_bindings (provider_session_id TEXT NOT NULL, thread_id TEXT NOT NULL, PRIMARY KEY(provider_session_id, thread_id));
 CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, workspace_root TEXT NOT NULL, deleted_at TEXT);
 CREATE TABLE auth_pairing_links (id TEXT PRIMARY KEY, credential TEXT NOT NULL UNIQUE);
 CREATE TABLE auth_sessions (session_id TEXT PRIMARY KEY, subject TEXT NOT NULL);
@@ -252,6 +255,31 @@ test("copies the workflow journal with 64-bit ids", () => {
   assert.deepEqual(read(merge(agentEngine(journal(first)), tetEngine(journal(second))).output), [first, second]);
   refuses(agentEngine(journal(first)), tetEngine(journal(first)), /Cannot merge cluster_messages/);
   merge(agentEngine(), tetEngine((_, db) => db.exec("CREATE TABLE cluster_locks (shard_id TEXT PRIMARY KEY)")));
+});
+
+test("a stopped application session keeps both thread bindings and the last replayed state", () => {
+  const sessionId = "a".repeat(64), id = `provider-session:app:assistant:${sessionId}`;
+  const session = (thread, { status = "stopped", driver = "codex", agentId = "assistant" } = {}) => (add, db) => {
+    const applicationAgent = { agentId, sessionId };
+    db.prepare("UPDATE orchestration_v2_projection_threads SET payload_json=? WHERE thread_id=?")
+      .run(JSON.stringify({ applicationAgent }), thread);
+    const payload = { id, status, driver, providerInstanceId: "assistant", cwd: "/" + thread };
+    add("orchestration_v2_projection_provider_sessions", { provider_session_id: id, thread_id: thread, provider: "assistant",
+      provider_instance_id: "assistant", driver, status, payload_json: JSON.stringify(payload) });
+    add("orchestration_v2_projection_provider_session_bindings", { provider_session_id: id, thread_id: thread });
+  };
+  const agent = agentEngine(session("agent"));
+  const { output } = merge(agent, tetEngine(session("tet")));
+  using db = new DatabaseSync(output, { readOnly: true });
+  const sessions = rows(db, "SELECT thread_id, payload_json FROM orchestration_v2_projection_provider_sessions");
+  assert.equal(sessions.length, 1);
+  assert.equal(sessions[0].thread_id, "tet");
+  assert.equal(JSON.parse(sessions[0].payload_json).cwd, "/tet");
+  assert.deepEqual(rows(db, "SELECT thread_id FROM orchestration_v2_projection_provider_session_bindings ORDER BY thread_id"),
+    [{ thread_id: "agent" }, { thread_id: "tet" }]);
+  for (const mismatch of [{ status: "running" }, { driver: "claude" }, { agentId: "other" }]) {
+    refuses(agent, tetEngine(session("tet", mismatch)), /conflicting provider session/);
+  }
 });
 
 test("refuses rows that both engines hold differently", () => {
