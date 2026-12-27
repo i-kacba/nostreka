@@ -58,10 +58,16 @@ function workHost(t, native) {
           engine.set(input.threadId, { id: input.threadId, title: input.title });
         },
         getSnapshot: async id => {
-          if (!engine.has(id)) throw Object.assign(new Error(), { status: 404 });
+          // The real engine answers the same for a deleted thread and for one that never started.
+          if (!engine.has(id) || engine.get(id).deletedAt) throw Object.assign(new Error(), { status: 404 });
           return { projection: { thread: engine.get(id) } };
         },
-        get: async id => ({ thread: { id, runtimeMode: "auto", modelSelection: { instanceId: "codex", model: "example" } }, runs: [] }),
+        get: async id => {
+          // A test can also list a thread without starting it here.
+          if (engine.get(id)?.deletedAt || (!engine.has(id) && !host.threads.has(id)))
+            throw Object.assign(new Error("Failed to load thread"), { _tag: "OrchestrationV2GetThreadProjectionError" });
+          return { thread: { id, runtimeMode: "auto", modelSelection: { instanceId: "codex", model: "example" } }, runs: [] };
+        },
         async send(id, input) {
           if (accepted.has(input.commandId)) return;
           accepted.add(input.commandId);
@@ -202,7 +208,7 @@ function tab({ portal, sealed, state }) {
     ({ show, send, type: text => edit({ text }), text: () => draft().text, start: () => startThread("laptop", draft().text.trim()),
       field: () => ({ sending: typeof sending === "function" && sending(), unconfirmed: !!view.pending?.unconfirmed }), settle: () => recoverSend(view) })`, { portal, state, crypto, AbortController, DOMException,
     view: null, current: null, lastThread: null, generation: 0, opened: true, choosingHost: false, drafts: new Map(), slot: "slot", login: "browser",
-    opening: state.opening ??= { hidden: true }, noConfirmation: () => "No confirmation received.", notSent: "The message wasn’t sent.", report() {}, publish() {}, browse() {}, observe() {}, observeArchive() {}, get: () => element,
+    opening: state.opening ??= { hidden: true }, noConfirmation: () => "No confirmation received.", notSent: "The message wasn’t sent.", continuationDeleted: exchanges.continuationDeleted, report() {}, publish() {}, browse() {}, observe() {}, observeArchive() {}, get: () => element,
     pause: ms => new Promise(resolve => setTimeout(resolve, ms)), location: { hash: "", pathname: "", search: "" }, history: { replaceState() {} },
     sessionStorage: storage, localStorage: storage, choices: storage, nav: { spaces: [] }, starting: new Set(), spaceThreads: () => ({}), t: en => en, AbortSignal, setTimeout,
     async replyDraft(scope, value) {
@@ -977,6 +983,7 @@ test("a reply after the continuation was deleted starts a new thread with the hi
   assert.notEqual(work.created[1].threadId, old);
   assert.equal(live().threadId, work.created[1].threadId);
   assert.match(JSON.stringify(work.created[1].initialMessage.context), /Wpis 13/);
+  assert.deepEqual(work.created[1].initialMessage.attachments.map(f => f.name), ["zdjecie-12.png"]);
 });
 
 test("a web reply after the continuation was deleted starts a new thread with the history", { timeout: 20_000 }, async t => {

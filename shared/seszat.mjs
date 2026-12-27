@@ -447,6 +447,14 @@ export function chooseModel(choices, complexity, family) {
 
 // A launch and the initial message are one command. Retries reuse both IDs.
 // Never start work as a side effect of reading a projection or reconnecting.
+export const continuationDeleted = "The thread that continued this conversation was deleted.";
+// A deleted thread and one that never started read alike. Only a start tells them apart: the deleted one keeps its ID.
+export async function refuseTaken(host, threadId) {
+  const deleted = await host.client.threads.getSnapshot(threadId, { bounded: true })
+    .then(({ projection }) => projection.thread.deletedAt != null, error => error?.status === 404);
+  fail(409, deleted ? continuationDeleted : "This conversation already continues in another window.");
+}
+
 export async function send(host, ref, message, {
   create = false, projectId = null, modelSelection, routedComplexity, automatic = false, title, commandId, messageId, delivery = "auto", targetRunId, signal,
   applicationAgentId, freshContext = false, runtimeMode: shownMode,

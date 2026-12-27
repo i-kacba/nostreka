@@ -3,7 +3,7 @@ import { device, leaveDevice } from "./device.js";
 import { browserSlot, choices, defaultHost, forgetDevice, loadDevice, markTemporaryTabHidden, saveChoice, saveDefaultHost, saveDevice, saveThreadView, signInSlot, threadViews } from "./profile.js";
 import { connectRoute, readHosts, reconcileHandoffs, storageRoute } from "./transport.mjs";
 import { attachControl } from "./control.mjs";
-import { binaryExchange, excludesPersonalGuidance, guidanceSpace, dictationHosts, portalNavigation, remoteTabPlace, searchResults, storageExchange } from "./exchange.js";
+import { binaryExchange, continuationDeleted, excludesPersonalGuidance, guidanceSpace, dictationHosts, portalNavigation, remoteTabPlace, searchResults, storageExchange } from "./exchange.js";
 import { guidanceSession } from "./channel.mjs";
 import { button, date, t } from "./ui.js";
 
@@ -472,8 +472,8 @@ export function connectPortal({ gate, resetView, renderNav, open, active, restor
     return id;
   }
 
-  async function prepareReply(view, { repeat, bytes = 0, ...params }, signal, replaces) {
-    const { host: home, archive } = view, sent = params;
+  async function prepareReply(view, { repeat, bytes = 0, ...params }, signal) {
+    const { host: home, archive } = view;
     const spaceId = chatSpace(view)?.id;
     if (!spaceId) throw failure(503, t("Tet is offline.", "Tet jest offline.") + draftStays());
     const environmentId = replyHost(archive);
@@ -482,7 +482,7 @@ export function connectPortal({ gate, resetView, renderNav, open, active, restor
     // Reach the host first. The home ties the chat to it for good.
     let id = await openReply(view, environmentId, undefined, signal);
     try {
-      const { context, contextFiles = [], ...ref } = await home.request("reserve", { environmentId, spaceId, archive, replaces }, signal);
+      const { context, contextFiles = [], ...ref } = await home.request("reserve", { environmentId, spaceId, archive, replaces: view.gone }, signal);
       if (ref.environmentId !== environmentId || !ref.threadId) throw ended();
       const files = [];
       // Repeating the message that starts the thread stays a start, even when the thread turned up meanwhile.
@@ -511,13 +511,11 @@ export function connectPortal({ gate, resetView, renderNav, open, active, restor
       if (!exists && context && !value.archive) {
         throw failure(426, t("Update Nostreka on the computer that answers.", "Zaktualizuj Nostrekę na komputerze, który odpowiada."));
       }
-      view.reply = { id, files };
+      view.gone = undefined;
+      view.reply = { id, files, ref };
       return { value };
     } catch (error) {
       void post("close", { id }).catch(() => {});
-      if (!replaces && error.message === "The thread that continued this conversation was deleted.") {
-        return prepareReply(view, { repeat, bytes, ...sent }, signal, { source: "seszat", environmentId, threadId: params.reservedThreadId });
-      }
       throw error;
     }
   }
@@ -526,10 +524,12 @@ export function connectPortal({ gate, resetView, renderNav, open, active, restor
     if (method === "prepareSend") return prepareReply(view, params, signal);
     if (method === "send") {
       if (!view.reply) throw ended();
-      const { id, files } = view.reply;
+      const { id, files, ref } = view.reply;
       try {
         return await post("call", { id, method, operationId, params: { ...params, files: [...files, ...params.files] } }, signal);
       } catch (error) {
+        // The page repeats the reply, and its next preparation starts a new thread.
+        if (error.message === continuationDeleted) view.gone = { source: "seszat", environmentId: ref.environmentId, threadId: ref.threadId };
         if (error.message !== "This conversation already continues in another window.") throw error;
         throw Object.assign(failure(409, t("This thread already continues in another window. Send again to add your message.",
           "Ten wątek trwa już w innym oknie. Wyślij ponownie, żeby dodać wiadomość.")), { refused: true });

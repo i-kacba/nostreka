@@ -68,7 +68,7 @@ function composer(split) {
     portal: split ? { target(route) { route.environmentId ??= "home"; route.grant = "grant-" + route.environmentId; }, findVoices() {} } : null,
     saveDefaultHost: id => defaults.push(id), location: { hash: "" }, get: () => ({}), browse() {}, recover() {}, observe() {},
     publish() {}, update({ state }) { page.current = state; }, t: text => text, AbortController, crypto,
-    continuing: () => false, uncertain: () => new Error("Unconfirmed"), sealReply() {}, button: (label, action) => ({ label, action, focus() {} }),
+    continuing: () => false, continuationDeleted: "deleted", uncertain: () => new Error("Unconfirmed"), sealReply() {}, button: (label, action) => ({ label, action, focus() {} }),
     el: (_, __, ...items) => items, dialog(_, __, buttons) { page.buttons = buttons; return { close() {} }; },
     async post(action, route) {
       if (action === "close") return;

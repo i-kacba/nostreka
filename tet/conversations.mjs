@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 import { randomUUID } from "node:crypto";
-import { busy, checkReplyModel, contextMessage, fail, granted, liveRef, online, send } from "../shared/seszat.mjs";
+import { busy, checkReplyModel, contextMessage, fail, granted, liveRef, online, refuseTaken, send } from "../shared/seszat.mjs";
 import { readHosts } from "../shared/transport.mjs";
 import { belongsToThread, outgoing, replySelection } from "../client/transcript.mjs";
 import { listThreads } from "./lineage.mjs";
@@ -369,6 +369,7 @@ export function createConversations(db, { lib, catalog, hosts, home, memory, cha
       else if (!landed) await dispatch(false);
     } catch (error) {
       signal.throwIfAborted();
+      if (kind === "archive" && error?.threadIdTaken) await refuseTaken(home, threadId);
       if (!applicationAgentId || error.status) throw error;
       if (error.message === "No provider reserved for application agents is available. Enable one that is signed in and has an eligible model.") {
         fail(503, "The provider reserved for Tet is not available. Check its sign-in and model access on the home host. Your draft is still here.");

@@ -2,7 +2,7 @@
 import { applyViewDelta, bind, forgetGuidance, publish } from "./bridge.js";
 import { fileDraft, fileDraftKey, forgetSessionDrafts, savedTheme } from "./profile.js";
 import { freshNotices, groupOpenThreads, isWorkingMoveError, jobKey, jobRequest, moveByPlan, moveChangesAccess, movedNote, moveReviewLines, noticeDefault, noticeKinds, noticeText, pageNeed, pageRequestOf, sees, spaceActivity, spaceChoices, spaceFoldSummary, spaceLabel, tetOfflineMoveNote, waitingAction, waitingCount, workingMoveNote } from "./integration.js";
-import { jobPages, normalize, remoteAddress, searchTerms, waitingRows, waitingTabs } from "./exchange.js";
+import { continuationDeleted, jobPages, normalize, remoteAddress, searchTerms, waitingRows, waitingTabs } from "./exchange.js";
 import { button, confirm, dialog, el, field, flash, icon, locale, noBrowserAccess, noConfirmation, notice, notSent, openSpaceButton, report, reset, t, tool } from "./ui.js";
 
 const query = new URLSearchParams(location.search);
@@ -2059,7 +2059,7 @@ async function openContinuation(active, { environmentId, threadId }) {
   return openStarted(active, { environmentId, threadId, archive, spaceId });
 }
 
-async function submit(active, method, params, call) {
+async function submit(active, method, params, call, again = false) {
   if (!active.checkpoint) return call(method, params);
   if (active.sending || active.checking) throw uncertain();
   const operationId = crypto.randomUUID();
@@ -2091,6 +2091,11 @@ async function submit(active, method, params, call) {
     return sent;
   } catch (error) {
     if (view !== active) throw error;
+    if (prepared && !again && error.message === continuationDeleted) {
+      saveSend(active, null);
+      active.sending = false;
+      return submit(active, method, params, call, true);
+    }
     // A verified refusal settles even a repeated command. A preparation error only concerns this attempt.
     if (prepared && error.status === 409 && error.message === "The computer refused the message.") {
       saveSend(active, earlier === previous ? null : earlier);
