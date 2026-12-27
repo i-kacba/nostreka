@@ -71,6 +71,26 @@ test("a remote tab takes only public web addresses that work over https and carr
 const source = readFileSync(new URL("../web/page/web.js", import.meta.url), "utf8");
 const part = name => source.match(new RegExp(`^(async )?function ${name}\\([\\s\\S]*?^}`, "m"))[0];
 const constant = name => source.match(new RegExp(`^const ${name} = [\\s\\S]*?;$`, "m"))[0];
+
+test("cleanup sends each Browser only its displayed pages and refreshes after a partial refusal", async () => {
+  const asked = [], messages = [];
+  let refresh = 0;
+  const close = runInNewContext("let closingUnused = false;\n" + part("closeUnusedTabs") + "\ncloseUnusedTabs",
+    { generation: 1, tabsPage: { hidden: false }, renderTabs() {}, readTabs() { refresh++; },
+      flash: message => messages.push(message), t: message => message });
+  const other = tab("away");
+  other.remote.browser = "other";
+  const source = { async closeUnused(id, group) {
+    asked.push([id, Array.from(group, item => item.remote.thread)]);
+    if (id === "other") throw new Error("Offline");
+    return { closed: 1 };
+  } };
+  const rows = [tab("open"), other, tab("settled")];
+  await Promise.all([close(source, rows), close(source, rows)]);
+  assert.deepEqual(asked, [["browser", ["open", "settled"]], ["other", ["away"]]]);
+  assert.deepEqual(messages, ["Closed 1 of 3 tabs."]);
+  assert.equal(refresh, 1);
+});
 // Catches a stale row that shows another tab in place of the one that is gone, or one that needs its thread's computer.
 test("a row shows its page only while Browser still has that exact tab", async () => {
   const listed = tab("open");

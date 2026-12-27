@@ -1854,6 +1854,7 @@ export function connectPortal({ gate, resetView, renderNav, open, active, restor
   const remoteTabs = () => browserSessions === 1 ? {
     browsers: browserNames(),
     list: (id, background = false) => onBrowser(id, route => browser.catalog(route, { background })),
+    closeUnused: (id, pages) => onBrowser(id, route => browser.closeUnused(route, pages)),
     capabilities: (id, background = false) => onBrowser(id, route => browser.capabilities(route, { background })),
     personal: (id, url, ref) => onBrowser(id, route => browser.personal(route, url, ref)),
     invite: (id, tab, target, ref) => onBrowser(id, route => browser.invite(route, tab, target, ref)),

@@ -45,6 +45,11 @@ function browser(features = {}, manage) {
     if (q.op === "reopen") return { meta: saved.has(q.tab) ? { record: { ...tabs[0], tab: "again" } } : { refused: "expired" } };
     if (q.op === "catalog") return { meta: { catalog: { revision: 1, tabs: structuredClone(tabs), closed: structuredClone(closed) } } };
     const record = tabs.find(row => row.tab === q.tab);
+    if (q.op === "closeUnused") {
+      if (!record?.canCloseUnused || record.generation !== q.generation) return { meta: { refused: "protected" } };
+      tabs.splice(tabs.indexOf(record), 1);
+      return { meta: { closed: true, tab: q.tab } };
+    }
     if (q.op === "invite") {
       if (q.generation !== record.generation) return { meta: { refused: "controller" } };
       Object.assign(record, q.target ?? { peer: "@personal", thread: "page", environment: "personal" });
@@ -127,6 +132,34 @@ test("the owner lists pages across conversations without capturing or taking the
   tabs.length = 0;
   assert.deepEqual(await pages.catalog(route), []);
   assert.deepEqual([jobs, controls], [[], []]);
+});
+
+test("cleanup sends the displayed generations, skips changed pages and never falls back to close", async t => {
+  const { connect, tabs } = browser({ closeUnused: true });
+  const executor = await attach(t, connect, random(), "executor");
+  for (const tab of tabs) Object.assign(tab, { canCloseUnused: true, peer: executor.device });
+  const scope = { environment: "work", thread: "thread" };
+  const catalog = await executor.client.call({ op: "catalog", ...scope });
+  assert.equal(catalog.meta.tabs.length, 2);
+  assert.equal(catalog.meta.tabs[0].canCloseUnused, undefined);
+  let route, channel;
+  await attach(t, connect, random(), "owner", "web", dialed => { ({ route, channel } = dialed); });
+  const pages = browserTabs((_, handlers) => { queueMicrotask(() => handlers.onopen(channel)); return channel; });
+  t.after(() => pages.close());
+  const rows = await pages.catalog(route);
+  tabs[0].generation++;
+  assert.deepEqual(await pages.closeUnused(route, rows), { closed: 1 });
+  assert.deepEqual(tabs.map(t => t.tab), ["one"]);
+  const { meta } = await executor.client.call({ op: "run", ...scope, run: "cleanup" });
+  const reply = await executor.client.call({ op: "closeUnused", ...scope, run: "cleanup", execution: meta.generation,
+    worker: "boot", tab: "one", generation: 2 });
+  assert.equal(reply.meta.closed, true);
+  assert.equal(tabs.length, 0);
+  const legacy = browser();
+  legacy.tabs[0].canCloseUnused = true;
+  const owner = await attach(t, legacy.connect);
+  assert.ok((await owner.client.call({ op: "closeUnused", worker: "boot", tab: "one", generation: 1 })).meta.refused);
+  assert.equal(legacy.tabs.length, 2);
 });
 
 test("a personal tab belongs to no executor until invited, and leaves its catalog on detach", async t => {

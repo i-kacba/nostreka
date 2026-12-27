@@ -22,7 +22,7 @@ import { follow, savedThread } from "./thread.mjs";
 import { controlCommand } from "./background-commands.mjs";
 import { goalControls, threadCommands } from "./thread-status.mjs";
 import { matchMediaTab, openDevice } from "./thread-tabs.mjs";
-import { browserRequest, closeRemoteTab, inviteTab, keptSignIns, onePassword, pageHolders, personalTab, remoteTabCatalog, remoteViewer, reopenRemoteTab } from "./browser-service.mjs";
+import { browserRequest, closeRemoteTab, closeUnusedRemoteTabs, inviteTab, keptSignIns, onePassword, pageHolders, personalTab, remoteTabCatalog, remoteViewer, reopenRemoteTab } from "./browser-service.mjs";
 import { mediaSession } from "./thread-media.mjs";
 import { excerpt, searchQuery, searchThreads, threadsFirst } from "./search.mjs";
 import { AUTO_TIERS, availableMode, draftPermissions, modeChoice, picker } from "./models.mjs";
@@ -134,11 +134,12 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
   }
   const signInActions = { browserSignIns: "signIns", browserSignOut: "signOut", browserSignOutAll: "signOutAll", browserKeepSignIns: "keepSignIns" };
   // Native owner controls only. This never goes through a conversation's call API.
-  async function browserAdmin(method, { host, routeId, tab, worker, generation, tabSet, liveTabs, site, keep, url, page, target, ref }) {
+  async function browserAdmin(method, { host, routeId, tab, worker, generation, tabSet, liveTabs, site, keep, url, page, pages, target, ref }) {
     const service = browserHosts.get(host);
     if (!service || service.route.id !== routeId || service.info.scope !== "owner")
       fail(403, "Browser access unavailable.");
     if (method === "browserCatalog") return remoteTabCatalog(service);
+    if (method === "browserCloseUnused") return closeUnusedRemoteTabs(service, pages);
     if (method === "browserPersonal") {
       const address = URL.parse(url);
       if (address?.protocol !== "https:" || address.username || address.password || address.port || !address.hostname.includes("."))

@@ -216,6 +216,7 @@ async function command(method, args, transfer) {
     }
     case "closeDevServer": return closeDevServer(args.id);
     case "browserCatalog":
+    case "browserCloseUnused":
     case "browserPersonal":
     case "browserAddress":
     case "browserInvite":

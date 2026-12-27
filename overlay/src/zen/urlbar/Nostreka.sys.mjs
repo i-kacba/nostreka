@@ -822,8 +822,10 @@ function release(view) {
   // The page can no longer send the answer it offers to take back.
   const { heldAnswer } = view, entry = sessions.get(view.id);
   delete view.heldAnswer;
-  if (entry && heldAnswer) handle(entry, heldAnswer.method, heldAnswer.params).catch(unavailable);
-  if (sessions.delete(view.id)) broker("close", { id: view.id }).catch(() => {});
+  const sent = entry && heldAnswer && handle(entry, heldAnswer.method, heldAnswer.params).catch(unavailable);
+  const { id } = view, close = () => broker("close", { id }).catch(() => {});
+  // Closing the view stops what is still on its way.
+  if (sessions.delete(id)) sent ? sent.then(close) : close();
 }
 
 function valid(entry) {
@@ -3585,6 +3587,15 @@ function remoteTabsFor(win) {
     setup: () => openSettings(win, "fleet-browser"),
     create: () => newRemoteTab(win),
     load: route => sync.browserAdmin(sync.fleet, route.host, "catalog"),
+    async closeUnused(pages) {
+      const fleet = sync.fleet;
+      let closed = 0;
+      for (const [host, group] of Map.groupBy(pages, page => page.remote.browser)) {
+        const result = await sync.browserAdmin(fleet, host, "closeUnused", { pages: group }).catch(() => null);
+        closed += result?.closed ?? 0;
+      }
+      return { closed };
+    },
     // Another device can change a personal tab’s invitation. Follow only the same live document.
     reconcile(pages) {
       for (const tab of tabs(win)) {

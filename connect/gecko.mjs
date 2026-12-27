@@ -135,7 +135,7 @@ export function executorBridge(home, environment, verify = authorized) {
       return { meta: { ok: true } };
     }
     if (!binding || binding.run !== run || binding.socket !== socket) return refused("revoked");
-    if (!["open", "command", "close", "outcome"].includes(op)) return refused("request");
+    if (!["open", "command", "close", "closeUnused", "outcome"].includes(op)) return refused("request");
     if (op === "outcome" && !browser && validRequest(body.ref)) {
       const known = (await Promise.all(peers.map(async service => {
         const execution = binding.executions.get(service);

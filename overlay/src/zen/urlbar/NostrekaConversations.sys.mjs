@@ -318,35 +318,62 @@ export function installConversations(win, { locale, remoteTabs, parentOf, expand
     remotePanel.hidden = !remotePanel.hidden;
     remoteToggle.setAttribute("aria-expanded", String(!remotePanel.hidden));
     remoteReload.hidden = remotePanel.hidden;
-    if (!remotePanel.hidden) reloadRemote();
+    if (!remotePanel.hidden) { closeStatus.hidden = true; reloadRemote(); }
   }, true);
   remoteToggle.setAttribute("aria-expanded", "false");
   const remoteCount = element("span", "remote-count");
   remoteToggle.append(remoteCount, icon("disclosure"));
-  const remoteReload = button("remote-reload", "refresh", t("Refresh remote tabs", "Odśwież zdalne karty"), () => reloadRemote());
+  const remoteReload = button("remote-reload", "refresh", t("Refresh remote tabs", "Odśwież zdalne karty"), () => {
+    closeStatus.hidden = true;
+    return reloadRemote();
+  });
   const remoteNew = button("remote-new", "plus", t("New remote tab", "Nowa zdalna karta"), () => remoteTabs.create().catch(onError));
   const remoteSearch = element("input");
   remoteSearch.type = "search";
   remoteSearch.placeholder = t("Search remote tabs", "Szukaj zdalnych kart");
   remoteSearch.setAttribute("aria-label", remoteSearch.placeholder);
-  remoteSearch.addEventListener("input", renderRemote);
+  remoteSearch.addEventListener("input", () => { closeStatus.hidden = true; renderRemote(); });
   remoteSearch.addEventListener("keydown", event => {
     if (event.key === "Enter") remoteList.querySelector("button.remote-page")?.click();
     event.stopPropagation();
   });
   const remoteList = element("div", "remote-list");
-  const remotePanel = element("div", "remote-panel", remoteSearch, remoteList);
+  const remoteClose = button("remote-action", "clear", "", closeUnused, true);
+  const closeStatus = element("div", "remote-notice");
+  closeStatus.setAttribute("role", "status");
+  closeStatus.hidden = remoteClose.hidden = true;
+  const remotePanel = element("div", "remote-panel", remoteSearch, remoteClose, closeStatus, remoteList);
   remotePanel.hidden = remoteReload.hidden = true;
   const remoteBox = element("div", "", element("div", "remote-bar", remoteToggle, remoteReload, remoteNew), remotePanel);
   remoteBox.id = "nostreka-remote-tabs";
   for (const type of ["mousedown", "click", "dblclick"]) remoteBox.addEventListener(type, e => e.stopPropagation());
   let routeIds, request = 0, remotePages = [], notice = "", rendered, setup = false;
+  let unusedPages = [];
+  async function closeUnused() {
+    if (remoteClose.disabled || !unusedPages.length) return;
+    const pages = unusedPages;
+    remoteClose.disabled = true;
+    closeStatus.hidden = true;
+    try {
+      const { closed } = await remoteTabs.closeUnused(pages);
+      if (closed < pages.length) {
+        closeStatus.textContent = t(`Closed ${closed} of ${pages.length} tabs.`, `Zamknięto ${closed} z ${pages.length} kart.`);
+        closeStatus.hidden = false;
+      }
+    } catch {
+      closeStatus.textContent = t("Couldn’t close unused tabs.", "Nie udało się zamknąć nieużywanych kart.");
+      closeStatus.hidden = false;
+    }
+    try { if (!win.closed) await reloadRemote(); }
+    finally { remoteClose.disabled = false; }
+  }
   function updateRemote() {
     remoteBox.hidden = !remoteTabs;
     if (!remoteTabs) return;
     const key = JSON.stringify([remoteTabs.routes().map(route => route.id), remoteTabs.connected(), remoteTabs.configured()]);
     if (key !== routeIds) {
       routeIds = key;
+      closeStatus.hidden = true;
       remotePages = [];
       remoteSearch.value = remoteCount.textContent = "";
       return reloadRemote();
@@ -387,6 +414,14 @@ export function installConversations(win, { locale, remoteTabs, parentOf, expand
     const rows = remotePages.map(page => ({ page, ...remoteTabs.describe(page) }))
       .filter(row => !query || normalized([row.title, row.detail, row.site].filter(Boolean).join(" ")).includes(query))
       .sort((a, b) => Number(b.waiting) - Number(a.waiting) || a.page.idle - b.page.idle);
+    unusedPages = rows.filter(({ page, waiting }) => page.canCloseUnused === true && !waiting).map(({ page }) => page);
+    remoteClose.hidden = !unusedPages.length;
+    if (unusedPages.length) {
+      const label = t("Close unused agent tabs", "Zamknij nieużywane karty agentów") + ` (${unusedPages.length})`;
+      remoteClose.lastChild.textContent = label;
+      remoteClose.setAttribute("aria-label", label);
+      remoteClose.setAttribute("tooltiptext", label);
+    }
     const key = JSON.stringify([rows.map(({ page, ...row }) => [page.remote, page.environmentId, row]), notice, setup]);
     if (rendered === key) return;
     rendered = key;

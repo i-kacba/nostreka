@@ -306,6 +306,8 @@ A personal tab starts under your control. It has separate site storage even if y
 
 The Browser service keeps pages alive when you switch tabs or disconnect. Pages opened by the agent appear under the conversation without changing your current view. Select one to watch it. A page opened by a subagent carries its name. Each agent can access only its own thread's remote tabs.
 
+Settling a conversation closes its agents’ remote tabs once work stops. In **Remote tabs**, **Close unused agent tabs** closes the matching tabs in the current list after ten minutes without use, including viewing. The number on the button reflects your search. Personal tabs, tabs you control, private tabs and pages with unsaved edits stay open. Browser also closes forgotten agent tabs after four hours of inactivity. Updating Browser preserves that timer.
+
 An agent can click, double-click and drag on a canvas, including in a frame from another site. It uses the visible page’s CSS pixels. A screenshot can have twice as many pixels in each direction. Native HTML drag and drop, such as dragging a link, is unsupported.
 
 An open tab reconnects automatically when Browser comes back. After an update it loads its address again. If Firefox itself crashes or you restart it from Fleet, the page expires. If the address is still available, you can open it in a fresh tab. A reopened personal page has no invited agent. Check whether any pending action succeeded before repeating it. Browser never resubmits a form on reconnect.

@@ -33,10 +33,11 @@ async function open(t) {
   const work = { id: "work", name: "Work" }, home = { id: "home", name: "Home" };
   const clock = { now: Date.now() };
   const host = { environmentId: "host", name: "Desk", ready: true, actions: ["merge", "retry"] };
-  const world = { account: "1", during: undefined };
+  const world = { account: "1", during: undefined, asked: [], answer: async () => ({ state: "done" }) };
   const handovers = createPullHandovers(db, { kata, getSpace: id => [app, work, home].find(row => row.id === id), findProject: () => app,
     now: () => clock.now, care: () => ({ reviews: true, work: [] }) });
   const grants = createDeliveryGrants(db, { handovers, now: () => clock.now, hosts: () => [host], active: () => !world.archived,
+    perform: async (...args) => { world.asked.push(args.slice(0, 2)); return world.answer(args[1]); },
     targets: async (id, { repository }) => ({ repository, accountId: world.account, account: "ada", base: "main", branches: ["main", "next"] }),
     async task(link, signal) {
       const row = await kata.pullTask(app, link.ref, signal);
@@ -50,6 +51,7 @@ async function open(t) {
       const { allowed, reason } = await grants.permits({ pull: url, action: "merge", environmentId: "host", accountId: "1", base: "main", head, ...more }, t.signal);
       return allowed || reason;
     },
+    run: more => grants.run({ commandId: "one", pull: url, action: "merge", base: "main", head, ...more }, t.signal),
     say: state => tasks.request("POST", `${issues}/${ref}/metadata`, { body: { actor: "agent", patch: state } }) };
 }
 
@@ -152,6 +154,45 @@ test("another tool's handover and a moved project stay manual", { timeout: 30000
   clock.now += 1000;
   await say({ "nostreka.pulls": { [url]: { head, at: new Date(clock.now).toISOString(), merges: "ship" } } });
   assert.equal(await may(), "manual");
+});
+
+// Catches an action without a consent, one sent again after a lost answer, and a lost answer nobody can ask about any more.
+test("an action runs on the chosen computer only with a consent, and its outcome stays readable without one", { timeout: 30000 }, async t => {
+  const { hand, run, allow, world, grants, work, say } = await open(t);
+  await hand();
+  assert.deepEqual(await run(), { allowed: false, reason: "manual" });
+  await allow();
+  await hand();
+  assert.deepEqual(await run({ action: "retry", checkUrl: "https://github.com/studio/app/actions/runs/1/job/2" }), { allowed: false, reason: "manual" });
+  assert.deepEqual(world.asked, []);
+  world.answer = () => { throw Object.assign(new Error("Offline"), { status: 503 }); };
+  await assert.rejects(run(), refused(503));
+  const { confirm } = world.asked[0][1];
+  assert.equal(await confirm(), true);
+  delete world.asked[0][1].confirm;
+  const request = { action: "merge", repository, number: 7, accountId: "1", base: "main", head };
+  assert.deepEqual(world.asked.splice(0), [["host", { ...request, checkUrl: undefined, commandId: "one" }]]);
+  grants.remove(work, grants.read(work).grants[0].id);
+  world.answer = async () => ({ state: "done" });
+  assert.deepEqual(await run(), { allowed: true, state: "done" });
+  assert.deepEqual(world.asked.splice(0), [["host", { ...request, commandId: "one", lookup: true }]]);
+  await assert.rejects(run({ base: "next" }), refused(409));
+  // It never left, and the consent is gone by now.
+  world.answer = async () => null;
+  assert.deepEqual(await run(), { allowed: false, reason: "manual" });
+  // Taken back, or put on hold, while the computer reads the pull request.
+  await allow();
+  await hand();
+  const denied = async ({ confirm }) => { assert.equal(await confirm(), false); throw Object.assign(new Error("No."), { status: 403 }); };
+  world.answer = async input => { await say({ "nostreka.paused": true }); return denied(input); };
+  assert.deepEqual(await run({ commandId: "two" }), { allowed: false, reason: "on-hold" });
+  await say({ "nostreka.paused": null });
+  world.answer = async input => {
+    if (input.lookup) return null;
+    grants.remove(work, grants.read(work).grants[0].id);
+    return denied(input);
+  };
+  assert.deepEqual(await run({ commandId: "two" }), { allowed: false, reason: "manual" });
 });
 
 // Catches a home on its own server that refuses its paired devices the setting, which they take for an older home and hide.

@@ -27,6 +27,7 @@ document.querySelector("main").after(tabsPage);
 // What each Browser last said, only while the list is open.
 const tabLists = new Map();
 let tabsRead = 0, tabChoice = 0, tabsSignature, tabsTimer, tabsReading = 0;
+let closingUnused = false;
 // The page on screen here, instead of the list. `alone` means that no conversation is open behind it.
 let shownTab = null, alone = false;
 // Viewers opened here. The bridge sends their calls to Browser and not to a conversation.
@@ -995,6 +996,23 @@ const tabsSetup = () => el("section", "tabs-setup", el("h2", "", t("Browse on on
   portal && button(t("Add remote browser", "Dodaj zdalną przeglądarkę"), () => fleetSettings("add-browser"), "primary"),
   link(t("Installation guide", "Instrukcja instalacji"), "https://github.com/nostreka/nostreka/blob/main/HOST.md#browse-with-an-agent"));
 
+async function closeUnusedTabs(source, pages) {
+  if (closingUnused) return;
+  const started = generation;
+  closingUnused = true;
+  renderTabs();
+  try {
+    const results = await Promise.all([...Map.groupBy(pages, page => page.remote.browser)].map(
+      ([id, group]) => source.closeUnused(id, group).catch(() => ({ closed: 0 }))));
+    const closed = results.reduce((sum, result) => sum + result.closed, 0);
+    if (started === generation && closed < pages.length)
+      flash(t(`Closed ${closed} of ${pages.length} tabs.`, `Zamknięto ${closed} z ${pages.length} kart.`));
+  } finally {
+    closingUnused = false;
+    if (started === generation && !tabsPage.hidden) await readTabs(false);
+  }
+}
+
 function renderTabs() {
   if (tabsPage.hidden) return;
   const source = portal?.remoteTabs();
@@ -1017,8 +1035,8 @@ function renderTabs() {
     return { id, name, problem, personal, count: tabs?.length, rows };
   });
   // Threads change all the time. Draw again only for what the list shows, so a click never loses its button.
-  const signature = JSON.stringify([browsers, words, portal.navigation().spaces.length, groups.map(({ rows, ...group }) =>
-    [group, rows?.map(({ tab: { generation, ...tab }, asks, place: { own, row, space, agent, concealed } }) =>
+  const signature = JSON.stringify([browsers, words, closingUnused, portal.navigation().spaces.length, groups.map(({ rows, ...group }) =>
+    [group, rows?.map(({ tab, asks, place: { own, row, space, agent, concealed } }) =>
       [tab, asks, own, !!row, row?.title, space && spaceLabel(space, t), agent?.title, concealed])])]);
   if (signature === tabsSignature) return;
   tabsSignature = signature;
@@ -1029,8 +1047,15 @@ function renderTabs() {
   const outdated = groups.some(({ personal }) => personal === false) && !groups.some(({ personal }) => personal);
   const opener = Object.assign(button(t("New remote tab", "Nowa zdalna karta"), () => newRemoteTab(), "primary", "add"), { disabled: outdated });
   opener.dataset.tab = "new";
+  const unused = groups.flatMap(({ rows }) => rows?.filter(({ tab, asks }) => tab.canCloseUnused && !asks).map(({ tab }) => tab) ?? []);
+  const cleanup = unused.length > 0 && button(t("Close unused agent tabs", "Zamknij nieużywane karty agentów") +
+    ` (${unused.length})`, () => closeUnusedTabs(source, unused), "secondary");
+  if (cleanup) {
+    cleanup.dataset.tab = "cleanup";
+    cleanup.disabled = closingUnused;
+  }
   const content = !browsers.length ? [tabsSetup()] : [
-    el("div", "row wrap tabs-tools", count > 0 && el("label", "grow", tabsFilter), opener),
+    el("div", "row wrap tabs-tools", count > 0 && el("label", "grow", tabsFilter), opener, cleanup),
     outdated && el("p", "muted", t("To open your own tabs, update Browser in Fleet in Nostreka on a computer.",
       "Żeby otwierać własne karty, zaktualizuj Browser we Flocie w Nostrece na komputerze.")),
     ...groups.every(group => group.count === 0) ? [status(t("No remote tabs are open.", "Nie ma otwartych zdalnych kart.")), el("p", "muted", introduction)] :
@@ -3182,6 +3207,8 @@ window.addEventListener("hashchange", () => {
   else if (view.route.mode === "space") open({ mode: "tet" }).catch(report);
 });
 window.addEventListener("pagehide", () => {
+  // What still waits goes out while the view is open. Its own listener can run after this one.
+  publish({ type: "flushDraft" });
   clearSearch();
   if (portal) drafts.clear();
   if (view) {
