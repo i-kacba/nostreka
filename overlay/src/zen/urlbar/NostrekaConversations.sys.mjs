@@ -748,6 +748,9 @@ export function installConversations(win, { locale, remoteTabs, parentOf, expand
     openTray(...chips);
   }
   function onDragStart(event) {
+    endDrag();
+    // A press on a row's button that slips starts no drag, so nothing would tell that it is over.
+    if (event.target?.closest?.(".tab-close-button, .tab-reset-button")) return;
     const tab = event.target?.closest?.(".tabbrowser-tab[nostreka-thread]");
     if (!tab || tab.hasAttribute("nostreka-tet") || tab.multiselected) return;
     if ((groupSpaces?.() ?? []).length < 2) return;
@@ -792,6 +795,8 @@ export function installConversations(win, { locale, remoteTabs, parentOf, expand
   win.addEventListener("dragover", onSpaceDrag, true);
   win.addEventListener("drop", onSpaceDrag, true);
   win.addEventListener("dragend", endDrag, true);
+  // The end gets lost when the row leaves the list meanwhile. The mouse only moves like this once the drag is over.
+  win.addEventListener("mousemove", event => { if (draggedTab && !event.buttons) endDrag(); }, true);
   const observer = new win.MutationObserver(records => {
     if (records.some(({ target }) => target === strip || target.matches(
       ".tabbrowser-tab, tab-group, .tab-group-container"

@@ -277,6 +277,44 @@ test("dissolving a folded split clears hidden pages and TabSelect skips unnecess
   assert.ok(invalidated >= 1, "TabSelect on folded tab invalidates visible tabs");
 });
 
+// Catches the choice of Spaces for a dragged thread staying on screen for good: after a press on the row's cross that
+// slips, which drags nothing, and after the row left the list, which loses the end of its drag.
+test("the tray for a dragged thread goes away with the drag", () => {
+  const spaces = [{ id: "personal", name: "Personal" }, { id: "work", name: "Work" }];
+  const node = (tag, name, ...children) => ({ name, children, dataset: {}, append() {}, remove() {}, classList: { add() {}, remove() {} } });
+  const listen = () => { const on = {}; return { on, addEventListener: (type, fn) => { on[type] = fn; } }; };
+  const src = readFileSync(new URL("../overlay/src/zen/urlbar/NostrekaConversations.sys.mjs", import.meta.url), "utf8");
+  const rows = listen(), win = { ...listen(), gBrowser: { tabContainer: rows }, setTimeout: run => run(), clearTimeout() {} };
+  const tray = runInNewContext(`(() => { ${src.slice(src.indexOf("  // Dragging a thread onto a Space heading"), src.indexOf("  const observer = new win.MutationObserver"))} return () => !!tray; })()`, {
+    win, pl: false, element: node, headNodes: new Map(), groupSpaces: () => spaces, spaceOfTab: () => "personal",
+    doc: { getElementById: () => node(), documentElement: { getAttribute: () => "true" } } });
+  const row = { hasAttribute: () => false };
+  const press = on => ({ target: { closest: selector => selector.includes(on) && row } });
+  rows.on.dragstart(press(".tab-close-button"));
+  assert.equal(tray(), false);
+  rows.on.dragstart(press("[nostreka-thread]"));
+  win.on.mousemove({ buttons: 1 });
+  assert.equal(tray(), true);
+  win.on.mousemove({ buttons: 0 });
+  assert.equal(tray(), false);
+
+  const web = readFileSync(new URL("../web/page/web.js", import.meta.url), "utf8"), page = listen();
+  const code = ["clearSpaceDrop", "endRowDrag", "showSpaceTray", "startRowDrag"].map(name => web.match(new RegExp(`^function ${name}\\([\\s\\S]*?^}`, "m"))[0]).join("\n");
+  let closed = 0;
+  const list = runInNewContext(`let spaceDropTarget, trayTimer, spaceTray, draggedRow, rowDrag; ${code}
+    ${web.match(/^window\.addEventListener\("(?:dragend|mousemove)".*$/gm).join("\n")}
+    ({ startRowDrag, tray: () => !!spaceTray })`, { window: page, el: node, get: () => node(), dropHint: "", currentTopSpaces: spaces, shownGroupHeadIds: new Set(),
+    setTimeout: run => run(), clearTimeout() {}, rowMover: () => ({ close() { closed++; } }) });
+  const start = () => list.startRowDrag({ dataTransfer: { setData() {} } }, { spaceId: "personal" });
+  start();
+  start();
+  assert.deepEqual([list.tray(), closed], [true, 1]);
+  page.on.mousemove({ buttons: 1 });
+  assert.equal(list.tray(), true);
+  page.on.mousemove({ buttons: 0 });
+  assert.deepEqual([list.tray(), closed], [false, 2]);
+});
+
 // Catches a sidebar drop that moves before the person sees who gains access without saying so, or one without a way back.
 test("a thread dragged in the sidebar shows what its move changes and can be taken back", async () => {
   const src = readFileSync(new URL("../overlay/src/zen/urlbar/NostrekaConversations.sys.mjs", import.meta.url), "utf8");
