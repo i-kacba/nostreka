@@ -5,6 +5,7 @@ import { basename, dirname, resolve } from "node:path";
 import { Connect } from "../overlay/src/zen/urlbar/NostrekaConnect.sys.mjs";
 import { binding, bindingPath, requireBinding } from "../connect/pair.mjs";
 import { observe, serve } from "../connect/listener.mjs";
+import { localPullActions } from "../connect/pull-actions.mjs";
 import { requireWorkHost } from "../shared/host-grant.mjs";
 import { operator } from "../connect/directory.mjs";
 import { routingDocument } from "../client/model-routing.mjs";
@@ -32,6 +33,7 @@ export function workHosts(file, home, changed, tet, people, onImportGrants, onSt
   // A personal installation has one credential for the host, contact and
   // outbound work. The local Tet supervisor already lives as long as that host.
   const local = file && !tet ? resolve(dirname(file), "../..") : null;
+  const pullAction = local && db ? localPullActions(db, local, home.environmentId, home.person?.subject) : null;
   const browser = local && !home.person ? executorBridge(local, home.environmentId) : null;
   let saved;
   function idle(target) {
@@ -246,9 +248,9 @@ export function workHosts(file, home, changed, tet, people, onImportGrants, onSt
       const target = targets.get(route.id);
       if (current() && target?.request === request) jobSettled?.(space, liveRef(target.environmentId, threadId));
     });
-    const { environmentId, name, result, adopt, prepare, guidanceSync, gitSources, modelRouting, modelChoices, history, threadStates, settle, machine, delivery } = await request("hello");
+    const { environmentId, name, result, adopt, prepare, guidanceSync, gitSources, modelRouting, modelChoices, history, threadStates, settle, machine, pullActions } = await request("hello");
     // An older computer names nothing it can do on a pull request.
-    const actions = Array.isArray(delivery) ? delivery.filter(action => typeof action === "string") : [];
+    const actions = Array.isArray(pullActions) ? pullActions.filter(action => typeof action === "string") : [];
     if (!current()) return;
     if (!environmentId || environmentId === home.environmentId ||
         [...targets].some(([id, t]) => id !== route.id && t.environmentId === environmentId)) return channel.close();
@@ -466,11 +468,16 @@ export function workHosts(file, home, changed, tet, people, onImportGrants, onSt
     deliveryHosts() {
       const hosts = Array.from(targets.values(), ({ environmentId, name, ready, delivery }) => ({ environmentId, name, ready, actions: delivery ?? [] }));
       if (!home.tetOnly && (!home.person || home.environmentOwnerSubject === home.person.subject))
-        hosts.unshift({ environmentId: home.environmentId, name: home.name, ready: home.ready, actions: [...deliveryActions] });
+        hosts.unshift({ environmentId: home.environmentId, name: home.name, ready: home.ready, actions: pullAction ? deliveryActions(home.config) : [] });
       return hosts;
     },
     deliveryTargets(environmentId, input, signal) {
       return environmentId === home.environmentId ? deliveryTargets(home.client, input, signal) : this.call(environmentId, "deliveryTargets", input, signal);
+    },
+    // Asked only after the consent (tet/delivery-grants.mjs). An offline computer refuses and no other one takes over.
+    pullAction(environmentId, { action, ...input }, signal) {
+      if (environmentId !== home.environmentId) return this.call(environmentId, "pullAction", { ...input, kind: action }, signal);
+      return pullAction ? pullAction({ ...input, action }, signal) : fail(503, "This computer can’t do that yet.");
     },
     list() {
       const hosts = Array.from(targets.values(), ({ environmentId, name, ready, result, adopt, machine }) =>

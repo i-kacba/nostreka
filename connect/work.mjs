@@ -202,6 +202,7 @@ export function serveWork(channel, path, grant, host) {
   // The listener has already verified the tools grant and the local identity.
   // Non-owner people on shared installations cannot change environment routing.
   const routing = !host.person || host.environmentOwnerSubject === host.person.subject;
+  const pullAction = host.pullActions?.(db);
   async function syncRouting({ document, resetRevision }) {
     const current = await routingDocument(client, signal);
     signal.throwIfAborted();
@@ -268,6 +269,21 @@ export function serveWork(channel, path, grant, host) {
     }
   }
   if (client.shell) void notifySettled().catch(() => {}); // Polling also covers a lost subscription.
+  // Asks the home about a request it is still waiting for. Without an answer the request goes no further.
+  const confirming = new Map();
+  async function confirm(id) {
+    const { promise, resolve } = Promise.withResolvers();
+    const stop = AbortSignal.any([signal, AbortSignal.timeout(20_000)]), no = () => resolve(false);
+    stop.addEventListener("abort", no, { once: true });
+    confirming.set(id, resolve);
+    try {
+      await channel.send({ id, confirm: true });
+      return await promise;
+    } finally {
+      confirming.delete(id);
+      stop.removeEventListener("abort", no);
+    }
+  }
   const uploads = new Map();
   const writing = new Set();
   function receive(id, files) {
@@ -293,11 +309,15 @@ export function serveWork(channel, path, grant, host) {
     if (signal.aborted) fail(503, "Connection closed.");
     // Result 3 stays compatible with homes that predate thread adoption.
     // History 1: the read-only history actions below for Tet's memory.
-    if (action === "hello") return { name, environmentId, result: 3, adopt: true, prepare: true, guidanceSync: true,
+    if (action === "hello") {
+      const config = await client.getConfig().catch(() => null);
+      return { name, environmentId, result: 3, adopt: true, prepare: true, guidanceSync: true,
       modelRouting: routing, modelChoices: routing, gitSources: typeof host.gitSources === "function", history: 1, threadStates: true, settle: true,
-      ...(routing && { delivery: deliveryActions }),
+      // Homes that read these from `delivery` offered a consent they could not act on.
+      ...(routing && pullAction && { pullActions: deliveryActions(config) }),
       // What kind of computer this is, so the home can prefer one that stays on.
-      machine: (await client.getConfig().catch(() => null))?.environment.platform?.machine };
+      machine: config?.environment.platform?.machine };
+    }
     if (action === "routingCatalog" && routing) {
       const config = await client.getConfig();
       if (!config.environment.capabilities.threadModelRouting) fail(426, "Model routing unavailable.");
@@ -323,6 +343,11 @@ export function serveWork(channel, path, grant, host) {
     }
     if (action === "syncRouting" && routing) return syncRouting(rest);
     if (action === "deliveryTargets" && routing) return deliveryTargets(client, rest, signal);
+    // The home has asked the person's consent for exactly this action. Nothing else of the pull request can be changed here.
+    if (action === "pullAction" && routing && pullAction) {
+      if (await verifyAccess(host, undefined, signal) == null) fail(503, "Reconnect to the work host.");
+      return pullAction({ ...rest, commandId, lookup, action: rest.kind, confirm: () => confirm(id) }, signal);
+    }
     if (["backupThreads", "backupMessages", "backupFile"].includes(action)) {
       const value = await readBackup(host, action, { threadId, messageId, fileId }, signal);
       return action === "backupFile" && value !== null ? sendFile(channel, id, value, signal) : value;
@@ -480,6 +505,7 @@ export function serveWork(channel, path, grant, host) {
   channel.onmessage = message => {
     const { id } = message;
     if (!Number.isSafeInteger(id)) return channel.close();
+    if (message.confirmed !== undefined) return confirming.get(id)?.(message.confirmed === true);
     if (message.end) return uploads.get(id)?.transfer.end();
     if (uploads.has(id)) return channel.close();
     const reply = data => { if (!signal.aborted) return channel.send({ id, ...data }); };
@@ -497,6 +523,7 @@ export function workClient(channel, onSettled) {
   channel.onbinary = (id, bytes) => waiting.get(id)?.write?.(bytes);
   channel.onmessage = reply => {
     if (reply.id === undefined && validId(reply.settled) && validId(reply.space)) onSettled?.(reply.space, reply.settled);
+    else if (reply.confirm) waiting.get(reply.id)?.confirm();
     else waiting.get(reply.id)?.(reply);
   };
   channel.onclose = () => { for (const finish of waiting.values()) finish(); };
@@ -506,7 +533,7 @@ export function workClient(channel, onSettled) {
     const parts = [];
     let size = 0;
     const download = action === "file" || action === "backupFile";
-    const timer = setTimeout(finish, action.startsWith("backup") ? 120_000 : 35_000);
+    const timer = setTimeout(finish, action.startsWith("backup") || action === "pullAction" ? 120_000 : 35_000);
     const abort = () => finish();
     signal?.addEventListener("abort", abort, { once: true });
     function finish(reply) {
@@ -526,7 +553,12 @@ export function workClient(channel, onSettled) {
       parts.push(bytes);
     };
     waiting.set(id, finish);
-    const { files, ...params } = fields ?? {};
+    const { files, confirm, ...params } = fields ?? {};
+    // The computer asks this right before it acts. Whatever goes wrong here is a no.
+    finish.confirm = async () => {
+      const confirmed = await Promise.resolve(confirm?.()).catch(() => false) === true && waiting.has(id);
+      await channel.send({ id, confirmed }).catch(() => finish());
+    };
     void (async () => {
       const metadata = files?.map(({ name, mime, base64 }) => ({ name, mime, size: Buffer.byteLength(base64, "base64") }));
       await channel.send({ ...params, files: metadata, id, action });
