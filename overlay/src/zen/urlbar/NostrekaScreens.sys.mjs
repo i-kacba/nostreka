@@ -101,6 +101,16 @@ export function installScreens(win, { inner, back: goBack }) {
     enter(tab, from);
   }
 
+  // The sign-in code must go back to this exact form, even after switching tabs.
+  function keepSettingsTab(tab) {
+    if (!isSettings(tab) || !isScreen(tab)) return;
+    for (const copy of [tab, ...copies(tab)]) {
+      copy.removeAttribute(mark);
+      SessionStore.deleteCustomTabValue(copy, mark);
+    }
+    gBrowser.showTab(tab);
+  }
+
   // Settings has no view that remembers this.
   function restored(tab) {
     if (SessionStore.getCustomTabValue(tab, mark) === "true") hideScreen(tab);
@@ -113,5 +123,5 @@ export function installScreens(win, { inner, back: goBack }) {
   for (const tab of gBrowser.tabs) restored(tab);
   win.addEventListener("TabClose", ({ target }) => { trail = trail.filter(tab => tab !== target); });
 
-  return { enter, showSettings };
+  return { enter, showSettings, keepSettingsTab };
 }

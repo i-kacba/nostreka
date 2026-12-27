@@ -928,7 +928,8 @@ export function computerSettings({
     const { box, instanceId } = auth;
     const { phase, interaction, flowId, methods = [] } = state;
     const finished = ["succeeded", "failed", "cancelled"].includes(phase);
-    if ((auth.started && finished) || (phase === "failed" && !flowId && !methods.length)) {
+    // A previous client’s failed attempt has a null flowId. A broken subscription omits it.
+    if ((auth.started && finished) || (phase === "failed" && flowId === undefined)) {
       endAuth();
       if (phase === "failed") message("managementStatus", t("Sign-in failed. Try again.", "Logowanie nie powiodło się. Spróbuj ponownie."), true);
       else readProviders(true);
