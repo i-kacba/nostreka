@@ -2,14 +2,14 @@
 // Catches regressions in signed AI latest-feed verification, rollback rejection, up-to-date short-circuiting
 // and reading the packaged engine's migration head.
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import test from "node:test";
-import { migrationHead, validate } from "../ai-release.mjs";
+import { migrationHead, pinnedSources, provenance, validate } from "../ai-release.mjs";
 
 const REPO = "https://github.com/nostreka/nostreka/releases/download/";
 const LATEST = "https://raw.githubusercontent.com/nostreka/nostreka/browser-updates/updates/ai/latest.json";
@@ -177,4 +177,174 @@ test("migrationHead reads the bundled engine's last migration and refuses an unr
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("stage, sign, verify and offline inspect bind workflow commit, published assets and pinned sources", async t => {
+  const tmp = mkdtempSync(join(tmpdir(), "nostreka-provenance-"));
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const pubPem = publicKey.export({ type: "spki", format: "pem" });
+  const privPem = privateKey.export({ type: "pkcs8", format: "pem" });
+  const pubPath = join(tmp, "ai.pub.pem");
+  const privPath = join(tmp, "ai.priv.pem");
+  writeFileSync(pubPath, pubPem);
+  writeFileSync(privPath, privPem);
+
+  const commit = "1".repeat(40);
+  const tag = "ai-v0.1.0-alpha.999";
+  const build = "2401";
+  const archives = join(tmp, "archives");
+  mkdirSync(archives);
+
+  const scriptPath = new URL("../ai-release.mjs", import.meta.url).pathname;
+  const baseEnv = {
+    ...process.env,
+    NOSTREKA_AI_BUILD: build,
+    NOSTREKA_AI_UPDATE_KEY: pubPath,
+    NOSTREKA_AI_SIGNING_KEY: privPath,
+    NOSTREKA_AI_COMMIT: commit,
+    NOSTREKA_REVISION: commit,
+  };
+
+  for (const platform of ["linux-x64", "darwin-arm64"]) {
+    const stageRoot = join(tmp, `stage-${platform}`, "nostreka-ai");
+    const dist = join(stageRoot, "node_modules/@seszat/server/dist");
+    mkdirSync(dist, { recursive: true });
+    writeFileSync(join(dist, "Migrations-1.mjs"), "const D=[[1,`InitialSchema`,S],[2,`Next`,N]];");
+    writeFileSync(join(stageRoot, "platform"), platform);
+    execFileSync(process.execPath, [scriptPath, "stage", stageRoot], { env: baseEnv });
+    execFileSync("/usr/bin/tar", ["-czf", join(archives, `nostreka-ai-${platform}.tar.gz`), "-C", join(tmp, `stage-${platform}`), "nostreka-ai"]);
+  }
+
+  writeFileSync(join(archives, `nostreka-ai-${commit}-source.tar`), "source-archive");
+  writeFileSync(join(archives, "nostreka-ai-linux-amd64.oci.tar.gz"), "oci-archive");
+  writeFileSync(join(archives, "system-packages.tsv"), "pkg\t1.0\tamd64\tsrc\t1.0\n");
+  writeFileSync(join(archives, "system-sources.tar"), "system-sources");
+
+  // Sign and verify.
+  execFileSync(process.execPath, [scriptPath, "sign", tag, archives], { env: baseEnv });
+  const manifestPath = join(archives, "nostreka-ai.json");
+  const firstManifest = readFileSync(manifestPath, "utf8");
+  execFileSync(process.execPath, [scriptPath, "verify", tag, archives], { env: baseEnv });
+
+  // Repeating sign on the same inputs is deterministic and still verifies.
+  execFileSync(process.execPath, [scriptPath, "sign", tag, archives], { env: baseEnv });
+  assert.equal(readFileSync(manifestPath, "utf8"), firstManifest);
+  execFileSync(process.execPath, [scriptPath, "verify", tag, archives], { env: baseEnv });
+
+  // Offline inspect works without GitHub access and returns pinned commit, assets and nested sources.
+  const expectedSources = pinnedSources();
+  const inspected = JSON.parse(execFileSync(process.execPath, [scriptPath, "inspect", manifestPath, tag], {
+    env: { ...process.env, NOSTREKA_AI_UPDATE_KEY: pubPath },
+    encoding: "utf8",
+  }));
+  assert.equal(inspected.tag, tag);
+  assert.equal(inspected.build, Number(build));
+  assert.equal(inspected.commit, commit);
+  assert.deepEqual(inspected.sources, expectedSources);
+  assert.equal(inspected.assets["nostreka-ai-linux-x64.tar.gz"], inspected.sha256["linux-x64"]);
+  assert.equal(inspected.assets["nostreka-ai-darwin-arm64.tar.gz"], inspected.sha256["darwin-arm64"]);
+  assert.equal(inspected.assets[`nostreka-ai-${commit}-source.tar`],
+    createHash("sha256").update("source-archive").digest("hex"));
+  assert.equal(inspected.assets["nostreka-ai-linux-amd64.oci.tar.gz"],
+    createHash("sha256").update("oci-archive").digest("hex"));
+
+  // Backwards compatibility with docs/install-ai.sh sed parsers on payload.json and release.json.
+  const payloadJson = Buffer.from(JSON.parse(firstManifest).payload, "base64").toString("utf8");
+  const payloadFile = join(tmp, "payload.json");
+  writeFileSync(payloadFile, payloadJson);
+  for (const platform of ["linux-x64", "darwin-arm64"]) {
+    const parsed = spawnSync("/bin/sh", ["-c", `
+      origin=$(sed -n 's/.*"origin":"\\([^"]*\\)".*/\\1/p' "$1")
+      tag=$(sed -n 's/.*"tag":"\\([^"]*\\)".*/\\1/p' "$1")
+      build=$(sed -n 's/.*"build":\\([0-9][0-9]*\\).*/\\1/p' "$1")
+      sha=$(sed -n "s/.*\\"$2\\":\\"\\([0-9a-f]\\{64\\}\\)\\".*/\\1/p" "$1")
+      printf '%s\\n%s\\n%s\\n%s\\n' "$origin" "$tag" "$build" "$sha"
+    `, "--", payloadFile, platform], { encoding: "utf8" });
+    assert.equal(parsed.status, 0);
+    assert.deepEqual(parsed.stdout.trim().split("\n"), [REPO, tag, build, inspected.sha256[platform]]);
+  }
+  const stagedReleaseJson = join(tmp, "stage-linux-x64/nostreka-ai/release.json");
+  const curBuild = spawnSync("/bin/sh", ["-c",
+    `sed -n 's/.*"build":[[:space:]]*\\([0-9][0-9]*\\).*/\\1/p' "$1"`, "--", stagedReleaseJson], { encoding: "utf8" });
+  assert.equal(curBuild.stdout.trim(), build);
+
+  // Moved tag or wrong commit must fail verification.
+  assert.throws(() => execFileSync(process.execPath, [scriptPath, "verify", "ai-v0.1.0-alpha.998", archives], {
+    env: baseEnv, stdio: "pipe",
+  }));
+  assert.throws(() => execFileSync(process.execPath, [scriptPath, "verify", tag, archives], {
+    env: { ...baseEnv, NOSTREKA_AI_COMMIT: "2".repeat(40) }, stdio: "pipe",
+  }));
+  assert.throws(() => provenance(JSON.parse(firstManifest), "ai-v0.1.0-alpha.998", pubPem));
+
+  // Tampering with a published asset after signing must fail verification.
+  writeFileSync(join(archives, "nostreka-ai-linux-amd64.oci.tar.gz"), "tampered-oci");
+  assert.throws(() => execFileSync(process.execPath, [scriptPath, "verify", tag, archives], {
+    env: baseEnv, stdio: "pipe",
+  }));
+});
+
+test("legacy alpha.122 manifest stays valid and returns unknown commits instead of guessing", () => {
+  const pubPem = readFileSync(new URL("../updates/nostreka-ai.pub.pem", import.meta.url), "utf8");
+  // Real signed manifest from public release ai-v0.1.0-alpha.122 (build 1883).
+  const alpha122 = {
+    payload: "eyJvcmlnaW4iOiJodHRwczovL2dpdGh1Yi5jb20vbm9zdHJla2Evbm9zdHJla2EvcmVsZWFzZXMvZG93bmxvYWQvIiwidGFnIjoiYWktdjAuMS4wLWFscGhhLjEyMiIsImJ1aWxkIjoxODgzLCJzaGEyNTYiOnsibGludXgteDY0IjoiMGI0MGNhNjk1NzQxNGMwOGVjYzdkZTdlNzkzODFiNmI4ZWIxMTU1NDMxZDYxOTEzZWZkNDZmNjZmMzRlMzk1MSIsImRhcndpbi1hcm02NCI6IjQwNzc2ZjhjNTNkZTY1OTgwMDIwYzI5MTc2MzVkODYzODI5YTA2ZWU0YWYzMDA3ZjUyMDFhNDQwMjhjODBiZTEifX0=",
+    signature: "2Wg1uT2u1w9ijauDVkg/6Zigdhf0xoiZiE0nE8ekEi4WHqCWJ77fTsLPNxloNrZyodCpJfGB29M9odXNFUHjBw==",
+  };
+  const info = provenance(alpha122, "ai-v0.1.0-alpha.122", pubPem);
+  assert.equal(info.tag, "ai-v0.1.0-alpha.122");
+  assert.equal(info.build, 1883);
+  assert.equal(info.commit, null);
+  assert.equal(info.assets, null);
+  assert.deepEqual(info.sources, {});
+
+  // A source without commit evidence preserves version and reports commit: null.
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const testPub = publicKey.export({ type: "spki", format: "pem" });
+  const sha = "a".repeat(64);
+  const partialBytes = Buffer.from(JSON.stringify({
+    origin: REPO,
+    tag: "ai-v0.1.0-alpha.124",
+    build: 1900,
+    commit: null,
+    sha256: { "linux-x64": sha, "darwin-arm64": sha },
+    sources: {
+      seszat: { repository: "nostreka/seszat", version: "1.2.85", commit: null, sha256: { "seszat-server-1.2.85.tgz": sha } },
+    },
+  }));
+  const partialEnv = {
+    payload: partialBytes.toString("base64"),
+    signature: sign(null, partialBytes, privateKey).toString("base64"),
+  };
+  const partial = provenance(partialEnv, "ai-v0.1.0-alpha.124", testPub);
+  assert.equal(partial.commit, null);
+  assert.equal(partial.sources.seszat.version, "1.2.85");
+  assert.equal(partial.sources.seszat.commit, null);
+
+  // Malformed commit or mismatched assets must be rejected.
+  const badCommitBytes = Buffer.from(JSON.stringify({
+    origin: REPO,
+    tag: "ai-v0.1.0-alpha.124",
+    build: 1900,
+    commit: "not-a-sha",
+    sha256: { "linux-x64": sha, "darwin-arm64": sha },
+  }));
+  assert.throws(() => validate({
+    payload: badCommitBytes.toString("base64"),
+    signature: sign(null, badCommitBytes, privateKey).toString("base64"),
+  }, "ai-v0.1.0-alpha.124", testPub));
+
+  const badAssetsBytes = Buffer.from(JSON.stringify({
+    origin: REPO,
+    tag: "ai-v0.1.0-alpha.124",
+    build: 1900,
+    sha256: { "linux-x64": sha, "darwin-arm64": sha },
+    assets: { "nostreka-ai-linux-x64.tar.gz": "b".repeat(64), "nostreka-ai-darwin-arm64.tar.gz": sha },
+  }));
+  assert.throws(() => validate({
+    payload: badAssetsBytes.toString("base64"),
+    signature: sign(null, badAssetsBytes, privateKey).toString("base64"),
+  }, "ai-v0.1.0-alpha.124", testPub));
 });

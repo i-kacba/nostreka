@@ -36,13 +36,16 @@ exports `nostreka-ai-linux-amd64.oci.tar.gz` (checking `oci-layout` and
 `index.json`), packages `python3 sources.py --ai`, and the two jobs upload
 `nostreka-ai-linux` and `nostreka-ai-darwin`. Packaging reads the engine's
 migration head from the migration list in the bundled `@seszat/server` and
-fails when it cannot find exactly one. Signed builds record it as
-`migrationHead` in `release.json`, and signing refuses an archive without it.
+fails when it cannot find exactly one. Signed builds record it alongside the
+source commit and pinned Seszat and Tasks commits and checksums in
+`release.json`, and signing refuses an archive that disagrees with them.
 
 To pin a newer Seszat release before releasing `nostreka-ai`, run
 `./build-seszat.sh --bump [version]` (defaults to the latest `nostreka/seszat`
-release), which updates `build-seszat.sh` and `seszat/SHA256SUMS` and checks
-that `seszat/standalone.patch` applies cleanly.
+release), which updates `release`, `release_commit` and `seszat/SHA256SUMS` and
+checks that `seszat/standalone.patch` applies cleanly. Use
+`./build-seszat.sh --bump-tasks [version]` to pin a newer `nostreka/tasks`
+release (`tasks_release`, `tasks_commit` and `tasks/SHA256SUMS`).
 
 The Ubuntu image records the binary package, version, architecture, source
 package and source version in `/usr/share/doc/nostreka-ai/system-packages.tsv`.
@@ -94,7 +97,9 @@ changing the host archive.
    See [Browser runtime](#browser-runtime-for-remote-tabs).
 4. In the `publish` job (`ubuntu-latest`, `environment: release`), the workflow
    downloads the signed `nostreka-ai-darwin-signed` artifact and `nostreka-ai-linux`,
-   signs `nostreka-ai.json` (covering both `.tar.gz` archives) in one
+   signs `nostreka-ai.json` (covering the workflow commit, both `.tar.gz`
+   archives, the published release assets, and the pinned Seszat and Tasks
+   commits and checksums) in one
    secret-bearing step via `ai-release.mjs sign`, verifies it without the
    private key via `ai-release.mjs verify`, publishes both `.tar.gz` archives,
    `nostreka-ai-linux-amd64.oci.tar.gz`, `system-packages.tsv`,

@@ -201,6 +201,7 @@ jobs:
         env:
           TAG: ${{ inputs.tag }}
           NOSTREKA_AI_BUILD: ${{ needs.sign-darwin.outputs.build }}
+          NOSTREKA_AI_COMMIT: ${{ github.sha }}
           NOSTREKA_AI_SIGNING_KEY_B64: ${{ secrets.NOSTREKA_AI_SIGNING_KEY_B64 }}
         run: |
           umask 077
@@ -217,6 +218,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag }}
           NOSTREKA_AI_BUILD: ${{ needs.sign-darwin.outputs.build }}
+          NOSTREKA_AI_COMMIT: ${{ github.sha }}
         run: |
           NOSTREKA_AI_UPDATE_KEY="$RUNNER_TEMP/ai-update.pub.pem" \
           node ai-release.mjs verify "$TAG" build/archives
