@@ -796,11 +796,15 @@ export function start(mark) {
     pairActions(t("Pair through a terminal", "Połącz przez terminal"), () => terminal());
   }
 
-  function terminal(browser = false) {
+  function terminal(browser = false, computer = "") {
     pairPage(browser ? t("1 of 3 · Pair a remote browser", "1 z 3 · Połącz zdalną przeglądarkę")
       : t("1 of 3 · Get the Host ID", "1 z 3 · Skopiuj Host ID"),
-      t("Run this on the other computer and sign in. Paste the full Host ID from its terminal here.",
-        "Na wybranym komputerze uruchom polecenie i zaloguj się. Wklej tutaj pełny Host ID z terminala."));
+      computer ? t(`Run this on ${computer} and sign in. Paste the full Host ID from its terminal here.`,
+        `Na komputerze ${computer} uruchom polecenie i zaloguj się. Wklej tutaj pełny Host ID z terminala.`)
+        : t("Run this on the other computer and sign in. Paste the full Host ID from its terminal here.",
+          "Na wybranym komputerze uruchom polecenie i zaloguj się. Wklej tutaj pełny Host ID z terminala."));
+    if (browser) pairPanel.append(element("p", t("It needs Linux x86-64 and should stay on. A computer that already runs Nostreka AI works too and keeps its threads and settings.",
+      "Potrzebny jest Linux x86-64, najlepiej na stale włączonym komputerze. Może to być komputer, na którym działa już Nostreka AI. Jego wątki i ustawienia się nie zmienią.")));
     const origin = "'" + sync.origin.replaceAll("'", "'\\''") + "'";
     const role = browser ? " --role browser" : "";
     const command = element("code", `curl -fsSL https://nostreka.com/install-ai.sh | sh -s -- setup${role} --origin ${origin}`);
@@ -880,6 +884,9 @@ export function start(mark) {
           browserHosts.set(host.id, roleSwitch(pairPanel, fleet.devices[host.id]?.browserAccess !== false, host.name));
         }
       }
+      const current = fleet.hosts.find(h => h.services.includes("browser") && h.placement === "open");
+      if (current) pairPanel.append(element("p", t(`New tabs keep opening on ${current.name}. You can change that later in Fleet.`,
+        `Nowe karty nadal będą się otwierać na komputerze ${current.name}. Możesz to później zmienić we Flocie.`)));
     } else pairPanel.append(element("p", storageAccess));
     const browser = services.includes("host") && fleet.hosts.some(h => h.services.includes("browser"))
       ? roleSwitch(pairPanel, true, browserHere) : null;
@@ -908,6 +915,8 @@ export function start(mark) {
             "Po potwierdzeniu otwórz pierwszą stronę HTTPS tutaj lub użyj przycisku + obok zdalnych kart.")),
             button(t("New remote tab", "Nowa zdalna karta"), () => Nostreka.newRemoteTab(win())));
         }
+        // The terminal setup of another computer has already offered it there.
+        if (local && services.includes("host")) remoteTabsOffer(pairPanel, pairFleet, privateName, system);
         if (services.includes("tools")) pairPanel.append(element("p",
           t("After connecting tools to Tet, you can sync Rules, Skills and Tasks with Tet home on supported computers.",
             "Po połączeniu narzędzi z Tetem możesz synchronizować Zasady, Umiejętności i Zadania z domem Teta na obsługiwanych komputerach.")));
@@ -1170,6 +1179,23 @@ export function start(mark) {
     });
   }
 
+  // One remote browser serves every computer, so the offer ends with the first one.
+  function remoteTabsOffer(body, fleet, name, os, online = true) {
+    if (fleet.hosts.some(h => h.services.includes("browser"))) return;
+    if (os === "macOS") {
+      body.append(element("p", t("Remote tabs can’t run on a Mac. To use a Linux computer, choose Add computer → Remote browser.",
+        "Zdalne karty nie działają na Macu. Aby użyć komputera z Linuksem, wybierz Dodaj komputer → Zdalna przeglądarka.")));
+      return;
+    }
+    const row = line(info(t("Remote tabs", "Zdalne karty"), online
+      ? t("Keep pages open here for you and your agents, on all your devices.",
+        "Trzymaj tu otwarte strony dla siebie i agentów, na wszystkich urządzeniach.")
+      : t("This computer is offline. Turn it on before you set them up.", "Ten komputer jest offline. Włącz go przed konfiguracją.")),
+      button(t("Set up…", "Skonfiguruj…"), () => terminal(true, name)));
+    row.lastChild.dataset.focus = "remote-tabs:" + name;
+    body.append(row);
+  }
+
   function accessRows(body, details, group, routes, names, peerNotes) {
     const fleet = pairFleet;
     const hosts = group.map(d => fleetHost(d.id)).filter(Boolean);
@@ -1188,6 +1214,9 @@ export function start(mark) {
           browserSwitch(body, fleet, device.id, meta?.browserAccess ?? !meta?.household, label);
         }
       }
+    } else {
+      const host = group.find(d => !d.blocked && fleetHost(d.id)?.services.includes("host") && !fleet.devices[d.id]?.household);
+      if (host) remoteTabsOffer(body, fleet, names.get(host.id), group.map(d => fleet.devices[d.id]?.system).find(Boolean), host.online !== false);
     }
     agentTabExclusions(body, fleet, hosts, group);
     const workers = hosts.filter(h => h.services.includes("tools") && h.roles && !fleet.roles?.proposal);
