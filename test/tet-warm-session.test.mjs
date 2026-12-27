@@ -330,7 +330,7 @@ test("one chosen model runs everything Tet does", async t => {
   const settings = { providerInstances: {}, projectSettingsOverrides: {}, defaultModelSelection: { instanceId: "cursor", model: "auto" } };
   const { client } = h.home, sent = [];
   client.getConfig = async () => ({ settings, providers });
-  client.rpc = async (_, input) => { runs.push(input.modelSelection); return { output: { allowed: true } }; };
+  client.rpc = async (_, input) => { runs.push(input.modelSelection); return { output: { allowed: true, reason: "" } }; };
   const { create, send } = client.threads;
   client.threads.create = async input => { sent.push(input.modelSelection); await create(input); threads.get(input.threadId).modelSelection = input.modelSelection; };
   client.threads.send = async (id, input) => { sent.push(input.modelSelection); await send(id, input); if (input.modelSelection) threads.get(id).modelSelection = input.modelSelection; };
@@ -357,7 +357,7 @@ test("one chosen model runs everything Tet does", async t => {
   await submit("I jeszcze raz");
   assert.deepEqual(sent.slice(2), [opus, undefined]);
   assert.deepEqual(h.sends.slice(1).map(row => row.freshContext), [true, false]);
-  assert.equal(await authorizeCheck(h.home, "Zrób to", {}, signal), true);
+  assert.equal((await authorizeCheck(h.home, "Zrób to", {}, signal)).allowed, true);
   assert.deepEqual(runs, [opus]);
 
   await h.home.model.settings({ choice: null });
@@ -1036,4 +1036,95 @@ test("queued messages, events and choice answers rotate Spaces and only an unint
   assert.deepEqual(JSON.parse(choice.context).recentConversation.at(-1), { role: "assistant", text: "Zrobić karmnik?" });
   assert.doesNotMatch(choice.context, /Poufne dane raportu/);
   await agent.close();
+});
+
+// A model the work host refuses must not leave a matter behind, and a chosen one must reach the launch and the reply.
+test("Tet starts a helper on the model the person named", async t => {
+  using db = new DatabaseSync(":memory:");
+  const signal = AbortSignal.timeout(5000), starts = [], asked = [];
+  const worker = { source: "seszat", environmentId: "work", threadId: "server" };
+  const model = { complexity: "complex", pin: { instanceId: "codex", model: "astra" }, name: "Astra" };
+  const h = makeHarness(db, {
+    work: { list: () => [{ environmentId: "work", ready: true, result: true }], async call(environmentId, action, fields) {
+      if (action !== "modelChoices") return { status: "working", runId: "run" };
+      asked.push(fields);
+      return [{ family: "openai", available: true, name: model.name, pin: model.pin }];
+    } },
+    call(method, space, args) { starts.push(args); h.lib.assign(worker, space); return { ref: worker, messageId: "brief" }; },
+  });
+  const agent = h.makeAgent();
+  t.after(() => agent.close());
+  const { messageId, ref } = await h.conversation.submit("personal", "tet", { commandId: randomUUID(), text: "Na Codexie" }, signal, agent);
+  const use = (name, args) => h.invoke({ threadId: ref.threadId, runId: messageId, userMessageId: messageId, name, arguments: args, signal });
+  await use("seszat_turn_context", { sessionState: "fresh" });
+  const work = { environmentId: "work", title: "Raport", brief: "Przygotuj raport" };
+  await assert.rejects(use("start_matter", { ...work, family: "google" }), /No google model/);
+  assert.equal(agent.background.contactWork(() => true).matters.length, 0);
+  const started = await use("start_matter", { ...work, family: "openai", complexity: "complex" });
+  assert.equal(started.model, "Astra");
+  assert.deepEqual(asked[1], { space: "personal", complexity: "complex" });
+  assert.deepEqual(starts.map(args => args.model), [model]);
+});
+
+// The host started the helper but its answer got lost. By the time Tet tries again another model is on offer, and the
+// person must still hear the name of the one that works.
+test("a repeated start names the model the helper runs on", async t => {
+  using db = new DatabaseSync(":memory:");
+  const signal = AbortSignal.timeout(5000), starts = [];
+  const worker = { source: "seszat", environmentId: "work", threadId: "server" };
+  const choice = name => ({ family: "openai", available: true, name, pin: { instanceId: "codex", model: name.toLowerCase() } });
+  let choices = [choice("Astra")];
+  const h = makeHarness(db, {
+    work: { list: () => [{ environmentId: "work", ready: true, result: true }], async call(environmentId, action) {
+      if (action === "modelChoices") return choices;
+      if (action === "jobs") return [{ ref: worker, messageId: "brief" }];
+      return { status: "working", runId: "run" };
+    } },
+    call(method, space, args) {
+      starts.push(args.model.name);
+      h.lib.assign(worker, space);
+      throw Object.assign(Error("Lost answer."), { status: 503 });
+    },
+  });
+  const agent = h.makeAgent();
+  t.after(() => agent.close());
+  const { messageId, ref } = await h.conversation.submit("personal", "tet", { commandId: randomUUID(), text: "Na Codexie" }, signal, agent);
+  const use = (name, args) => h.invoke({ threadId: ref.threadId, runId: messageId, userMessageId: messageId, name, arguments: args, signal });
+  await use("seszat_turn_context", { sessionState: "fresh" });
+  const start = () => use("start_matter", { environmentId: "work", title: "Raport", brief: "Przygotuj raport", family: "openai" });
+  await assert.rejects(start());
+  choices = [choice("Borealis")];
+  assert.equal((await start()).model, "Astra");
+  assert.deepEqual(starts, ["Astra"]);
+});
+
+// "Tak" to Tet's question must reach the check together with that question, and a refusal must say why.
+test("a short yes to a rule is checked against the question before it", async t => {
+  using db = new DatabaseSync(":memory:");
+  const signal = AbortSignal.timeout(5000), checks = [];
+  let previous = { role: "assistant", text: "Zapisać zasadę, że odpowiadam po polsku?", streaming: false };
+  let output = { allowed: true, reason: "" };
+  const h = makeHarness(db);
+  const read = h.home.client.threads.readMessageContext;
+  h.home.client.threads.readMessageContext = async input => ({ ...await read(input), before: input.before ? [previous] : [] });
+  h.home.client.rpc = async (_, { prompt }) => { checks.push(JSON.parse(prompt.slice(prompt.lastIndexOf("\n") + 1))); return { output }; };
+  const agent = h.makeAgent();
+  t.after(() => agent.close());
+  const save = async name => {
+    const { messageId, ref } = await h.conversation.submit("personal", "tet", { commandId: randomUUID(), text: "Tak" }, signal, agent, true);
+    const use = (name, args) => h.invoke({ threadId: ref.threadId, runId: messageId, userMessageId: messageId, name, arguments: args, signal });
+    await use("seszat_turn_context", { sessionState: "fresh" });
+    return use("edit_guidance", { action: "save", kind: "instruction", name, instructions: "Odpowiadaj po polsku." });
+  };
+  assert.equal((await save("polish")).status, "saved");
+  assert.equal(checks[0].message, "Tak");
+  assert.equal(checks[0].asked, previous.text);
+
+  // The person's own earlier message is not a question from Tet.
+  previous = { role: "user", text: "Pogoda?", streaming: false };
+  output = { allowed: false, reason: "The message does not name a rule." };
+  const refused = await save("other");
+  assert.equal(refused.status, "proposal_required");
+  assert.equal(refused.why, output.reason);
+  assert.equal(checks[1].asked, undefined);
 });

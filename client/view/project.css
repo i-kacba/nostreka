@@ -61,8 +61,15 @@
 .space-more svg { width: 15px; height: 15px; }
 .space-page section > .muted { padding: 8px 0; border-top: 1px solid var(--line); }
 .space-page details > summary { padding: 9px 0; border-top: 1px solid var(--line); color: var(--muted); font-size: 13px; cursor: pointer; }
-.space-caretaker > .space-pick { margin: 0; }
+.space-caretaker .care-settings { margin: 8px 0; }
+.care-settings .space-tabs { flex-wrap: wrap; margin-bottom: 8px; }
+.care-settings .muted { font-size: 13px; }
+.space-caretaker.needs-attention h2 small { color: var(--warning); }
 .space-caretaker h2 { margin: 0; }
+.space-caretaker .role-switch { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-top: 10px; font-size: 14.5px; }
+.space-caretaker .role-switch strong { font-weight: 520; }
+.space-caretaker .role-switch small { display: block; margin-top: 2px; }
+.space-caretaker .role-switch input { flex: none; }
 .space-most { display: flex; align-items: center; gap: 8px; width: fit-content; margin-top: 4px; color: var(--muted); font-size: 14px; }
 .space-most select { width: auto; padding: 5px 8px; font-size: 14px; color: var(--ink); }
 .space-pair { display: grid; column-gap: 34px; align-items: start; }
@@ -255,6 +262,7 @@ dialog.copy-dialog { width: min(920px, 100% - 24px); }
 .task-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 10px; color: var(--muted); font-size: 12.5px; font-weight: 430; }
 .task-first { color: var(--danger); font-weight: 600; }
 .task-say { display: block; margin-top: 2px; max-width: 72ch; font-weight: 430; line-height: 1.5; }
+.task-say.task-result { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
 .task-item > .tool[aria-pressed=true] { background: none; color: var(--blue); }
 .task-item > .tool[aria-pressed=true] svg { fill: currentColor; }
 .task-work > .row { gap: 6px 10px; }

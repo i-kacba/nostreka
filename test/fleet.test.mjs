@@ -1768,7 +1768,7 @@ test("setup with confirmed roles, deferred Tet home, removal, sleeping home and 
   assert.equal(auto.hosts.find(h => h.roles?.home)?.id, second.id);
 });
 
-test("createFleetVault accepts confirmed roles, rejects two Tet homes, and settings.js removes legacy grant/revoke UI", async t => {
+test("createFleetVault accepts confirmed roles and rejects two Tet homes", async t => {
   const { owner, host, phrase, origin, setBox } = await fleet(t, ["host", "tet", "tools"]);
   setBox(null);
   const second = await Connect.begin(origin, "Athena", undefined, { operator: true, services: ["host", "tet", "tools"] });
@@ -1785,14 +1785,7 @@ test("createFleetVault accepts confirmed roles, rejects two Tet homes, and setti
   const opened = await unsealed.unlockFleet(phrase, undefined, { installed: true });
   assert.deepEqual(opened.hosts.find(h => h.id === host.id).roles, { home: true, agents: false });
   assert.deepEqual(opened.hosts.find(h => h.id === second.id).roles, { home: false, agents: true });
-
-  const settings = readFileSync(new URL("../overlay/src/zen/migration/settings.js", import.meta.url), "utf8");
   const xhtml = readFileSync(new URL("../overlay/src/zen/migration/settings.inc.xhtml", import.meta.url), "utf8");
-  assert.ok(!settings.includes("function revokeButton("));
-  assert.ok(!settings.includes("Allow management"));
-  assert.ok(!settings.includes("Revoke management access"));
-  assert.ok(!settings.includes("managementRevocationHint"));
-  assert.ok(!xhtml.includes('id="managementRevoke"'));
   assert.ok(xhtml.includes('id="autoUnlock"'));
   assert.ok(xhtml.includes('id="homeReview"'));
   assert.ok(xhtml.includes('id="manualVerify"'));

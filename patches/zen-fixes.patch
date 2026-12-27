@@ -1,0 +1,96 @@
+diff --git a/locales/en-US/browser/browser/zen-boosts.ftl b/locales/en-US/browser/browser/zen-boosts.ftl
+--- a/locales/en-US/browser/browser/zen-boosts.ftl
++++ b/locales/en-US/browser/browser/zen-boosts.ftl
+@@ -76,5 +76,7 @@ zen-boost-back = Back
+ zen-boost-shuffle =
+     .tooltiptext = Shuffle Boost Settings
++zen-boost-magic-theme =
++    .tooltiptext = Magic Theme
+ zen-boost-invert =
+     .tooltiptext = Smart Invert Colors
+ zen-boost-controls =
+diff --git a/locales/pl/browser/browser/zen-boosts.ftl b/locales/pl/browser/browser/zen-boosts.ftl
+--- a/locales/pl/browser/browser/zen-boosts.ftl
++++ b/locales/pl/browser/browser/zen-boosts.ftl
+@@ -63,5 +63,7 @@ zen-boost-back = Wstecz
+ zen-boost-shuffle = 
+     .tooltiptext = Losuj ustawienia Boosta
++zen-boost-magic-theme =
++    .tooltiptext = Automatyczny motyw
+ zen-boost-invert = 
+     .tooltiptext = Inteligentne odwrócenie kolorów
+ zen-boost-controls = 
+diff --git a/src/zen/boosts/ZenBoostsEditor.mjs b/src/zen/boosts/ZenBoostsEditor.mjs
+--- a/src/zen/boosts/ZenBoostsEditor.mjs
++++ b/src/zen/boosts/ZenBoostsEditor.mjs
+@@ -723,24 +723,42 @@ export class nsZenBoostEditor {
+   }
+ 
+   async onUpdateZapButtonVisual() {
+-    const actor = this.zenBoostsParent;
+-    for (const mode of ["zap", "focus"]) {
+-      const button = this.doc.getElementById(`zen-boost-${mode}`);
+-      const enabled = await actor.sendQuery("ZenBoost:ZapModeEnabled", {
+-        mode,
+-      });
+-      const any = await actor.sendQuery("ZenBoost:ZapModeAny", { mode });
+-      button.setAttribute("enabled", enabled || any ? "true" : "false");
++    try {
++      const actor = this.zenBoostsParent;
++      for (const mode of ["zap", "focus"]) {
++        const button = this.doc.getElementById(`zen-boost-${mode}`);
++        const enabled = await actor.sendQuery("ZenBoost:ZapModeEnabled", {
++          mode,
++        });
++        const any = await actor.sendQuery("ZenBoost:ZapModeAny", { mode });
++        if (this.editorWindow.closed) {
++          return;
++        }
++        button.setAttribute("enabled", enabled || any ? "true" : "false");
++      }
++    } catch (error) {
++      if (error?.name !== "AbortError") {
++        throw error;
++      }
+     }
+   }
+ 
+   async onUpdatePickerButtonVisual() {
+-    const pickerButton = this.doc.getElementById("zen-boost-css-picker");
+-    const selectEnabled = await this.zenBoostsParent.sendQuery(
+-      "ZenBoost:SelectorPickerModeEnabled"
+-    );
+-
+-    pickerButton.setAttribute("enabled", selectEnabled ? "true" : "false");
++    try {
++      const pickerButton = this.doc.getElementById("zen-boost-css-picker");
++      const selectEnabled = await this.zenBoostsParent.sendQuery(
++        "ZenBoost:SelectorPickerModeEnabled"
++      );
++      if (this.editorWindow.closed) {
++        return;
++      }
++
++      pickerButton.setAttribute("enabled", selectEnabled ? "true" : "false");
++    } catch (error) {
++      if (error?.name !== "AbortError") {
++        throw error;
++      }
++    }
+   }
+ 
+   #addPickerObserver() {
+diff --git a/src/zen/split-view/ZenViewSplitter.mjs b/src/zen/split-view/ZenViewSplitter.mjs
+--- a/src/zen/split-view/ZenViewSplitter.mjs
++++ b/src/zen/split-view/ZenViewSplitter.mjs
+@@ -283,7 +283,9 @@ class nsZenViewSplitter extends nsZenDOMOperatedFeature {
+ 
+       const node = this.getSplitNodeFromTab(tab);
+       const toUpdate = this.removeNode(node);
+-      this.applyGridLayout(toUpdate);
++      if (groupIndex === this.currentView) {
++        this.applyGridLayout(toUpdate);
++      }
+       // Select next tab if the removed tab was selected
+       if (gBrowser.selectedTab === tab) {
+         gBrowser.selectedTab = group.tabs[0];

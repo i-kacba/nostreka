@@ -315,7 +315,9 @@ export function createConversations(db, { lib, catalog, hosts, home, memory, cha
     });
     const automatic = kind === "tet" || kind === "work";
     const queue = kind === "tet" ? !create : params.queue;
-    let modelSelection = automatic || targetRunId ? undefined : params.modelSelection;
+    // Only Tet's own launch names a model for work. The client's work requests stay automatic.
+    const chosen = kind === "work" ? params.model : undefined;
+    let modelSelection = chosen ? chosen.pin : automatic || targetRunId ? undefined : params.modelSelection;
     check();
     const context = [];
     let title = kind === "work" ? params.title : undefined;
@@ -359,7 +361,8 @@ export function createConversations(db, { lib, catalog, hosts, home, memory, cha
       fresh = await assistant.shouldStartFresh(s, { ...ref, messageId }, { signal });
       check();
     }
-    const dispatch = freshContext => send(home, ref, message, { create, title, commandId, messageId, automatic, modelSelection, applicationAgentId,
+    const dispatch = freshContext => send(home, ref, message, { create, title, commandId, messageId, automatic: automatic && !chosen, modelSelection,
+      routedComplexity: chosen?.complexity, applicationAgentId,
       freshContext, fromApp: kind !== "work", delivery: targetRunId ? "steer" : queue ? "queue" : "auto", targetRunId, signal });
     try {
       if (kind === "tet") await assistant.dispatchTurn(s, fresh, dispatch, { commandId });
@@ -501,7 +504,7 @@ export function createConversations(db, { lib, catalog, hosts, home, memory, cha
   }
 
   // The same protocol as a work host: stop the current run, or write by command ID.
-  async function control(s, action, { ref, text, files = [], commandId, runId, lookup, report, known = [], settled }, signal) {
+  async function control(s, action, { ref, text, files = [], commandId, runId, lookup, report, known = [], settled, discard, expected }, signal) {
     if (commandId != null && (typeof commandId !== "string" || !/^[\da-f-]{36}$/i.test(commandId))) fail(400, "Invalid command ID.");
     const host = catalog.requireAccess(s, ref);
     available(sql.get`SELECT 1 FROM tet_work WHERE environmentId=${ref.environmentId} AND threadId=${ref.threadId}`);
@@ -515,7 +518,7 @@ export function createConversations(db, { lib, catalog, hosts, home, memory, cha
       changed();
       return result;
     }
-    if (action === "settle") return settleWork(host, ref.threadId, { known, settled }, signal);
+    if (action === "settle") return settleWork(host, ref.threadId, { known, settled, discard, expected }, signal);
     const { messageId } = available(sql.get`SELECT p.messageId FROM tet_work w JOIN tet_posts p USING(threadId)
       WHERE w.environmentId=${ref.environmentId} AND w.threadId=${ref.threadId} AND p.kind='work' AND p.spaceId=${s}`);
     const current = await workResult(host, { ...ref, messageId, statusOnly: true }, signal);

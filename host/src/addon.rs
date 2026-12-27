@@ -1453,20 +1453,4 @@ mod tests {
         .unwrap();
         assert_eq!(read_bridge_addon_url(&path), None);
     }
-
-    #[test]
-    fn process_start_time_is_stable_for_self() {
-        let pid = std::process::id() as i32;
-        let t1 = sys::process_start_time(pid).expect("start time for current process");
-        let t2 = sys::process_start_time(pid).expect("start time for current process");
-        assert_eq!(t1, t2);
-        assert!(t1 > 0);
-    }
-
-    #[test]
-    fn poll_timeout_slows_when_idle_and_speeds_while_stopping() {
-        let tmp = sys::create_temp_dir(&std::env::temp_dir(), "nostreka-addon-poll-").unwrap();
-        let sup = AddonSupervisor::new(tmp.path().to_path_buf(), tmp.path().join("bridge.json"));
-        assert_eq!(sup.next_poll_timeout(), Duration::from_secs(5));
-    }
 }

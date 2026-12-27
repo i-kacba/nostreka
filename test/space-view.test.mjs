@@ -103,6 +103,9 @@ function openPages(answers = {}) {
     submitOnEnter: event => event.key === "Enter", buildPendingUserInputAnswers() {}, togglePendingUserInputOptionSelection() {},
     storageView: () => ({ bar: el("div", "storage-bar"), refresh() {}, update() {}, dispose() {} }), spaceFiles: () => () => {},
     caretaker: () => ({ node: Object.assign(el("section"), { hidden: true }), on: false, load() {}, show() {}, place() {}, reset() {} }),
+    clearReplyDrafts() {},
+    spaceQueue: () => ({ node: el("section"), reset() {}, update() {} }),
+    spaceDelivery: () => ({ summary: el("div"), prs: el("div"), releases: el("div"), reset() {}, update() {} }),
     currentSpace: state => state.spaces.find(s => s.id === state.spaceId),
     tellPlace: (...place) => places.push(place),
     async details({ ref }, current) {

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // What a task tells the person: its stage, what is true now and how much they want to be involved.
 // Every setting is its own metadata key in Tasks, so the person and an agent never overwrite each other.
+import { createHash } from "node:crypto";
 import { fail } from "../shared/seszat.mjs";
 
 const flags = ["watch", "deep", "paused"];
@@ -28,6 +29,15 @@ function now(value) {
 // Labels come as text in a list and as records in a single task.
 export const labelsOf = issue => (Array.isArray(issue.labels) ? issue.labels : []).map(row => row?.label ?? row).filter(row => typeof row === "string");
 
+export const digest = value => createHash("sha256").update(JSON.stringify(value)).digest("base64url");
+
+// Names the question or the result as the person sees it, so their answer cannot land on another one. Whatever else
+// changes on the task leaves it alone. The last answer counts too, because the same words asked again are a new question.
+export function askedOf(issue) {
+  const { stage, text, next } = taskState({ ...issue, status: "open" });
+  return digest([stage, text, next, text || next ? null : issue.body, issue.metadata?.["nostreka.answered"]?.at]);
+}
+
 export function taskState(issue) {
   const metadata = issue.metadata ?? {};
   const { stage, ...said } = now(metadata["nostreka.now"]);
@@ -40,6 +50,9 @@ export function taskState(issue) {
     priority: Number.isInteger(issue.priority) ? issue.priority : undefined,
     ...Object.fromEntries(flags.filter(key => metadata["nostreka." + key] === true).map(key => [key, true])),
     involve: involvements.includes(involve) ? involve : undefined,
+    // The person works on it only together with an agent. Under a plan set like this it is the title of the plan, or
+    // empty when the plan belongs to another project. Its own field, because older clients know no other value of `involve`.
+    together: involve === "together" || undefined,
     // The person said to get it done. The caretaker starts it.
     go: metadata["nostreka.go"] === true || undefined,
     labels: labels.length ? labels : undefined,
@@ -53,7 +66,7 @@ export function taskChange(set) {
   let priority;
   for (const [key, value] of Object.entries(set)) {
     if (flags.includes(key) && typeof value === "boolean") patch["nostreka." + key] = value || null;
-    else if (key === "involve" && ["report", ...involvements].includes(value)) patch["nostreka.involve"] = value === "report" ? null : value;
+    else if (key === "involve" && ["report", "together", ...involvements].includes(value)) patch["nostreka.involve"] = value === "report" ? null : value;
     else if (key === "priority" && (value === null || (Number.isInteger(value) && value >= 0 && value <= 4))) priority = value;
     else fail(400, "Invalid task change.");
   }

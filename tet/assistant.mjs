@@ -3,7 +3,7 @@ import { sees } from "./library.mjs";
 import { createHash, randomBytes } from "node:crypto";
 import { WS_METHODS } from "@seszat/contracts";
 import { createSeszatClient } from "@seszat/sdk";
-import { fail, granted, liveRef } from "../shared/seszat.mjs";
+import { chooseModel, fail, granted, liveRef, modelChoices } from "../shared/seszat.mjs";
 import { mergeRoutingPools, modelRouting, publishRouting, routingCatalog, routingDocument, routingSnapshot, validateRouting } from "../client/model-routing.mjs";
 import { messageContext } from "./catalog.mjs";
 import { memoryContext } from "./conversations.mjs";
@@ -1178,6 +1178,16 @@ export function createAssistant(db, { home, hosts, readers = hosts, lib, helpers
     }
   }
 
+  // A short answer such as "Tak" says nothing without the message right before it. The text of a choice has its question.
+  async function askedBefore({ threadId, messageId }, signal) {
+    if (messageId.startsWith("async-answer:")) return;
+    let last;
+    try {
+      last = (await home.client.threads.readMessageContext({ threadId, messageId, before: 1, after: 0 })).before?.at(-1);
+    } catch { signal.throwIfAborted(); } // Without it the check only sees the answer.
+    return last?.role === "assistant" && !last.streaming ? last.text.slice(-4000) : undefined;
+  }
+
   function visible(s, ref, item, open = matters.list(s)) {
     if (item.source !== "seszat") return true;
     return same(item, ref) || turns.get(ref.messageId)?.visible.some(other => same(item, other)) ||
@@ -1217,6 +1227,7 @@ export function createAssistant(db, { home, hosts, readers = hosts, lib, helpers
         runId: turns.get(ref.messageId)?.runId ?? ref.messageId,
         messageId: ref.messageId,
         userMessageText: words,
+        asked: await askedBefore(ref, signal),
         args,
         signal,
         baseRevision: turns.get(ref.messageId)?.guidance?.revision,
@@ -1284,14 +1295,26 @@ export function createAssistant(db, { home, hosts, readers = hosts, lib, helpers
         const emoji = args.emoji?.trim().match(/^\p{RGI_Emoji}$/v)?.[0];
         const idea = args.idea && matters.ideas.read(s, args.idea);
         if (args.idea && !idea) fail(404, "Suggestion unavailable here.");
+        // Settle the model first, so that a refusal leaves no matter behind. A repeat after a lost answer finds the helper
+        // that was started then, on the model of then, whatever is available by now.
+        const earlier = matters.launched(commandId);
+        let model = earlier?.model;
+        if (!earlier && (args.complexity || args.family)) {
+          const { complexity = "standard", family } = args;
+          const choices = await (environmentId === home.environmentId ? modelChoices(home, complexity, signal)
+            : work.call(environmentId, "modelChoices", { space: s, complexity }, signal));
+          model = chooseModel(choices, complexity, family);
+          checkLatest(ref);
+        }
         if (entrusted && !matters.entrustedActive(s, entrusted)) fail(403, "This entrusted matter is no longer active.");
         // The home records the brief, the asking message, its Space and Tet's run before dispatch.
         const text = threadOnly ? brief : "Tet delegated this matter. This brief is revision 1 and the full scope." +
           (language && !consultation ? " Write your reports for the person in " + (language === "pl" ? "Polish" : "English") + "." : "") + "\n" + brief;
-        return matters.launch(s, ref, { commandId, environmentId, title, emoji, brief, language, tell, consultation, delegated: !threadOnly, ...(idea && { idea: idea.id }),
+        const launched = await matters.launch(s, ref, { commandId, environmentId, title, emoji, brief, language, tell, consultation, delegated: !threadOnly, ...(model && { model }), ...(idea && { idea: idea.id }),
           ...(entrusted && { entrusted }), tetRunId: turns.get(ref.messageId)?.runId },
           signal, onReserved => call("startWork", s, { targetEnvironmentId: environmentId, text, files, commandId, consultation,
-            requireResult: !threadOnly, onReserved }, signal));
+            requireResult: !threadOnly, ...(model && { model }), onReserved }, signal));
+        return model ? { ...launched, model: model.name } : launched;
       }
       case "write_to_matter":
         return matters.write(matterSpace, { id: args.id, text: args.text, answers: args.answers, answer: args.answer,
@@ -1507,7 +1530,7 @@ export function createAssistant(db, { home, hosts, readers = hosts, lib, helpers
       fail(403, "Only the owner’s current request can use custom helpers.");
     if (name === "entrust_matter" && !ownerTurn) fail(403, "Only the owner’s current request can entrust a matter.");
     if (name === "standing_rules" && !ownerTurn) fail(403, "Only the owner’s current request can use their rules.");
-    if (["list_spaces", "space_status", "edit_space", "move_to_space"].includes(name) && !ownerTurn) fail(403, "Only the owner’s current request can list or change Spaces.");
+    if (["list_spaces", "space_status", "space_report", "edit_space", "move_to_space"].includes(name) && !ownerTurn) fail(403, "Only the owner’s current request can list or change Spaces.");
     if (name === "connect_integration" && (target.context?.guest || !thisTurn || !turn.ownerRequest)) {
       fail(403, "Only the owner can start connecting an integration.");
     }
@@ -1559,6 +1582,7 @@ export function createAssistant(db, { home, hosts, readers = hosts, lib, helpers
         return { ...data, helpers: panel.helpers, helperSpaces, watches: watchesVisible, jobs };
       }
       case "space_status": return call("agentSpaceStatus", s, args, signal, ownerTurn);
+      case "space_report": return call("agentSpaceReport", s, args, signal, ownerTurn);
       case "list_spaces": return call("agentListSpaces", s, args, signal, ownerTurn);
       case "move_to_space": return call("agentMoveToSpace", s, args, signal, ownerTurn);
       case "threads": {
