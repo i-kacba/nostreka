@@ -127,7 +127,7 @@ const HOME_ROUTES = new Map([
   ["/spaces/report", ["agentSpaceReport", ["space", "since", "until"]]],
   ["/spaces/edit", ["agentEditSpace", ["space", "name", "description", "archived", "moveTo", "caretaker", "caretakerThreads", "reviewPullRequests"]]],
   ["/spaces/move", ["agentMoveToSpace", ["to", "thread", "item", "preview", "plan"]]],
-  ["/pulls/hand-over", ["agentHandOverPull", ["pull", "head", "task", "title"]]],
+  ["/pulls/hand-over", ["agentHandOverPull", ["pull", "head", "base", "task", "title"]]],
   ["/pulls/review", ["agentRecordReview", ["pull", "head", "verdict", "text"]]],
   ["/models/read", ["agentReadModelPolicy", []]],
   ["/models/edit", ["agentEditModelPolicy", ["expectedRevision", "policy"]]],

@@ -182,16 +182,22 @@ test("an agent hands its pull request over and another one records the verdict",
   const env = { NTSK_SERVER: descriptor.url, NTSK_AUTH_TOKEN: descriptor.token };
   const author = await connect(env), reviewer = await connect({ ...env, SESZAT_THREAD_ID: "thread-reviewer" });
   const pull = "https://github.com/studio/app/pull/7", head = "a".repeat(40);
-  const change = { pull: pull + "?tab=files", head, title: "Aplikacja uruchamia się szybciej" };
+  const change = { pull: pull + "?tab=files", head, base: "c".repeat(40), title: "Aplikacja uruchamia się szybciej" };
 
   assert.equal(parsed(await author("hand_over_pull_request", change)).review, false);
   assert.equal((await tasks.request("GET", "/api/v1/issues")).data.issues?.length ?? 0, 0);
   assert.equal(parsed(await author("edit_space", { space: "personal", reviewPullRequests: true })).reviewPullRequests, true);
 
-  const handed = parsed(await author("hand_over_pull_request", change));
+  const [handed, again] = await Promise.all([change, change]
+    .map(async args => parsed(await author("hand_over_pull_request", args))));
+  assert.deepEqual(handed, again);
+  const rows = home.db.prepare("SELECT data FROM tet_pull_handovers").all();
+  assert.equal(rows.length, 1);
+  const receipt = JSON.parse(rows[0].data);
+  assert.deepEqual([receipt.environmentId, receipt.base, receipt.spaceId], ["paired-env", change.base, "personal"]);
   assert.equal(handed.review, true);
   // The answer got lost, so the agent asks again.
-  assert.equal(parsed(await author("hand_over_pull_request", change)).task, handed.task);
+  assert.equal(parsed(await author("hand_over_pull_request", { ...change, pull: "https://GITHUB.COM:443/Studio/App/pull/07/" })).task, handed.task);
   assert.equal((await tasks.request("GET", "/api/v1/issues")).data.issues.length, 1);
   assert.match(handed.task, /^app#/);
   const task = async () => (await tasks.request("GET", "/api/v1/issues")).data.issues.find(issue => handed.task.endsWith("#" + issue.short_id));
@@ -205,6 +211,8 @@ test("an agent hands its pull request over and another one records the verdict",
   assert.equal((await task()).metadata["nostreka.now"].state, "working");
   // The same task again, without naming it twice.
   assert.equal(parsed(await author("hand_over_pull_request", { pull, head: "b".repeat(40), task: handed.task })).task, handed.task);
+  assert.equal((await author("hand_over_pull_request", change)).isError, true);
+  assert.equal((await reviewer("record_review", { pull, head, verdict: "ok" })).isError, true);
   // A tool named an older version of it on another task. The verdict belongs to the task with this one.
   await tasks.request("POST", `/api/v1/projects/${(await task()).project_id}/issues`, { body: { title: "Druga sprawa", body: "", actor: "agent", force_new: true,
     metadata: { "nostreka.pulls": { [pull]: { head: "d".repeat(40), at: "2026-01-01T00:00:00Z", merges: "ship" } } } } });

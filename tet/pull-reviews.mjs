@@ -2,19 +2,26 @@
 // Pull requests that agents hand over for a review. Two keys of a task hold them, apart from `nostreka.now`, which many
 // hands overwrite: `nostreka.pulls` says what was handed over and `nostreka.reviews` what came of it, both by link.
 // A tool that merges needs nothing but these two keys.
+import { taskState } from "./task-board.mjs";
 import { fail } from "../shared/seszat.mjs";
 
 const link = /^https?:\/\/([^/\s?#]+)\/([^\s?#]+?)\/(?:pull|pulls|~pulls|-\/merge_requests|pull-requests|pullrequest)\/(\d+)\/?(?:[?#]\S*)?$/;
 const commit = /^[0-9a-f]{40,64}$/;
 const verdicts = new Set(["started", "ok", "faults", "skipped", "unavailable"]);
 const LONGEST = 8000;
-export const isPullLink = value => typeof value === "string" && link.test(value);
-
-// The address without its tail, and the repository the way Tasks names it.
+// Keep the original URL as the task key. Identity ignores tails, default ports, spelling of the pull path,
+// and on GitHub, repository case. A different forge may distinguish case.
+function parseLink(value) {
+  if (typeof value !== "string" || value.length > 1000 || !link.test(value.trim()) || !URL.canParse(value)) return;
+  const address = new URL(value);
+  const [, , path, number] = link.exec(address.href) ?? [];
+  if (!path || address.username || address.password || !Number.isSafeInteger(Number(number))) return;
+  const repo = address.host === "github.com" ? path.toLowerCase() : path;
+  return { url: value.trim().replace(/[?#].*$/, "").replace(/\/$/, ""), repository: `${address.host}/${repo}`, number: Number(number) };
+}
+export const isPullLink = value => !!parseLink(value);
 export function pullLink(value) {
-  const [, host, path, number] = typeof value === "string" && value.length <= 1000 && link.exec(value.trim()) || [];
-  if (!host) fail(400, "Give the full link of the pull request.");
-  return { url: value.trim().replace(/[?#].*$/, "").replace(/\/$/, ""), repository: `${host.toLowerCase()}/${path}`, number: Number(number) };
+  return parseLink(value) ?? fail(400, "Give the full link of the pull request.");
 }
 export function headOf(value) {
   if (typeof value !== "string" || !commit.test(value)) fail(400, "Give the full hash of the newest commit.");
@@ -29,7 +36,7 @@ const instant = value => Number.isNaN(Date.parse(value)) ? undefined : new Date(
 export function pullsOf(metadata) {
   const reviews = record(metadata?.["nostreka.reviews"]);
   return Object.entries(record(metadata?.["nostreka.pulls"])).flatMap(([url, entry]) => {
-    if (!link.test(url) || !commit.test(entry?.head)) return [];
+    if (!isPullLink(url) || !commit.test(entry?.head)) return [];
     const { head, thread, by, merges } = entry, at = instant(entry.at);
     const said = record(reviews[url]);
     const found = commit.test(said.head) && verdicts.has(said.verdict) &&
@@ -91,11 +98,15 @@ export function deliveryOf(metadata) {
 
 const polish = (...texts) => texts.some(text => /[ąćęłńśźż]/i.test(text ?? ""));
 
+const held = issue => ["paused", "decide", "answered"].includes(taskState(issue).stage);
+
 // Hands a version over. The same one again changes nothing, so a repeat after a lost answer starts no second review.
 export const handing = (url, entry) => ({ issue, metadata, pulls }) => {
   if (issue.status !== "open") fail(409, "This task is closed. Name an open one, or give a title for a new one.");
   if (pulls.some(pull => pull.url === url && pull.head === entry.head)) return;
-  return { "nostreka.pulls": { ...record(metadata["nostreka.pulls"]), [url]: entry }, "nostreka.now": handedNow(url, entry, issue.title, metadata["nostreka.now"]?.text) };
+  const patch = { "nostreka.pulls": { ...record(metadata["nostreka.pulls"]), [url]: entry } };
+  if (!held(issue)) patch["nostreka.now"] = handedNow(url, entry, issue.title, metadata["nostreka.now"]?.text);
+  return patch;
 };
 export const handedNow = (url, { at }, ...texts) => ({ state: "review", at, ...(polish(...texts) ?
   { text: "Zmiana jest gotowa. Świeży agent przegląda PR.", next: `Po dobrym wyniku PR będzie gotowy do scalenia: ${url}` } :
@@ -112,9 +123,8 @@ export const judging = (url, review) => ({ issue, metadata, pulls }) => {
     fail(409, `The pull request was handed over again at commit ${pull.head}. Read what has changed since and record your verdict for that one.`);
   }
   if (!said && pull.review && !(pull.review.verdict === "started" && review.verdict !== "started")) return;
-  const kept = Object.entries(record(metadata["nostreka.reviews"])).filter(([key]) => pulls.some(pull => pull.url === key));
-  const patch = { "nostreka.reviews": { ...Object.fromEntries(kept), [url]: review } };
-  if (pull.merges || review.verdict === "started") return patch;
+  const patch = { "nostreka.reviews": { ...record(metadata["nostreka.reviews"]), [url]: review } };
+  if (pull.merges || held(issue) || review.verdict === "started") return patch;
   const pl = polish(issue.title, metadata["nostreka.now"]?.text), { at } = review, links = pulls.map(pull => pull.url).join("\n");
   if (review.verdict === "faults") return { ...patch, "nostreka.now": { state: "working", at,
     text: pl ? "Przegląd znalazł błędy. Autor je poprawia." : "The review found faults. The author repairs them." } };

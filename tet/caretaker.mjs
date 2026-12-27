@@ -4,7 +4,7 @@
 import { randomUUID } from "node:crypto";
 import { busy, fail } from "../shared/seszat.mjs";
 import { listThreads } from "./lineage.mjs";
-import { isPullLink, judging, pullLink, settled } from "./pull-reviews.mjs";
+import { isPullLink, pullLink, settled } from "./pull-reviews.mjs";
 
 const minute = 60_000, hour = 60 * minute, day = 24 * hour;
 const instant = at => Date.parse(at?.toJSON?.() ?? at) || 0;
@@ -180,7 +180,7 @@ const stuck = tasks => polish(tasks.map(task => task.text))
 const faulty = pull => `The review of ${pull.url} at commit ${pull.review.head} found faults:\n\n${pull.review.text}\n\n` +
   "Check each one. Repair what is right, push it and hand the pull request over again with `hand_over_pull_request`. If you are sure that all are wrong, have a fresh subagent judge that. It records its own verdict for the same commit with `record_review`.";
 
-export function createCaretaker(db, { kata, spaces, projectsIn, readers, taskHost, start, adopt, result, write, settle, changed, now = Date.now, every = minute }) {
+export function createCaretaker(db, { kata, handovers, spaces, projectsIn, readers, taskHost, start, adopt, result, write, settle, changed, now = Date.now, every = minute }) {
   db.exec(`CREATE TABLE IF NOT EXISTS tet_care (spaceId TEXT PRIMARY KEY, mode TEXT NOT NULL, rest INTEGER NOT NULL DEFAULT 0);
     CREATE TABLE IF NOT EXISTS tet_care_starts (uid TEXT PRIMARY KEY, starts INTEGER NOT NULL, answer TEXT);
     CREATE TABLE IF NOT EXISTS tet_care_reviews (uid TEXT PRIMARY KEY, at INTEGER NOT NULL);
@@ -440,19 +440,19 @@ export function createCaretaker(db, { kata, spaces, projectsIn, readers, taskHos
   }
 
   // Records a verdict of the home's own, also for the rest of this round.
-  async function note(space, task, pull, verdict) {
+  async function note(pull, verdict) {
     const review = { head: pull.head, verdict, at: new Date(now()).toISOString() };
-    await kata.changePulls(space, task.ref, judging(pull.url, review), signal);
+    await handovers.note(pull, review, signal);
     pull.review = review;
   }
   const versionOf = pull => pull.url + "@" + pull.head;
 
   // Follows a thread that reviews. It is done once each of its versions has a verdict or a newer one has taken its place.
-  async function followReview(job, waiting, projects, { states }) {
+  async function followReview(job, waiting, { states }) {
     if (!job.ref || job.message) {
       if (reviews(job.spaceId)) await dispatch(job);
       else end(job);
-      if (job.ref && !job.message) await begun(job, waiting, projects);
+      if (job.ref && !job.message) await begun(job, waiting);
       return true;
     }
     const found = await look(job, states), { status, runId } = found;
@@ -478,10 +478,10 @@ export function createCaretaker(db, { kata, spaces, projectsIn, readers, taskHos
     }
     end(job, status);
     // A review the person stopped is not started again behind their back.
-    if (status === "cancelled") for (const { pull, task } of open) await note(projects.find(row => row.id === task.project), task, pull, "unavailable");
+    if (status === "cancelled") for (const { pull } of open) await note(pull, "unavailable");
   }
-  async function begun(job, waiting, projects) {
-    for (const { pull, task } of waiting) if (job.pulls.includes(versionOf(pull)) && !pull.review) await note(projects.find(row => row.id === task.project), task, pull, "started");
+  async function begun(job, waiting) {
+    for (const { pull } of waiting) if (job.pulls.includes(versionOf(pull)) && !pull.review) await note(pull, "started");
   }
 
   // Starts a review for every version that has none. Those of one task go to one thread, because they belong together.
@@ -499,7 +499,7 @@ export function createCaretaker(db, { kata, spaces, projectsIn, readers, taskHos
         text: reviewBrief(rows.map(({ pull }) => ({ ...pull, name: owner.kataProject, ref: task.ref, title: task.title })), { space: space.name }) };
       const spent = rows.filter(({ pull }) => sql.get`SELECT 1 FROM tet_care_starts WHERE uid=${versionOf(pull)} AND starts>=${TRIES}`);
       if (spent.length) {
-        for (const { pull } of spent) await note(owner, task, pull, "unavailable");
+        for (const { pull } of spent) await note(pull, "unavailable");
         continue;
       }
       try { job.environmentId = taskHost(); } catch { return used; }
@@ -510,7 +510,7 @@ export function createCaretaker(db, { kata, spaces, projectsIn, readers, taskHos
       const sent = await dispatch(job);
       changed();
       if (!sent) return used;
-      await begun(job, rows, projects);
+      await begun(job, rows);
     }
     return used;
   }
@@ -546,6 +546,7 @@ export function createCaretaker(db, { kata, spaces, projectsIn, readers, taskHos
       const [text, next, options] = polish([task.title, task.text]) ? [`Przegląd PR-a znalazł błędy, a wątek autora już ich nie przyjmie.\n\n${pull.review.text}`, `Poprawić to czy odpuścić? Polecam poprawić. PR: ${pull.url}`, ["Popraw", "Odpuść"]] :
         [`The review of the pull request found faults, and its author's thread can't take them any more.\n\n${pull.review.text}`, `Repair it or let it go? I recommend repairing it. Pull request: ${pull.url}`, ["Repair it", "Let it go"]];
       await kata.say(owner, task.ref, { state: "decide", text, next, options, at: new Date(now()).toISOString() }, signal);
+      await handovers.undelivered(pull);
       save({ ...job, message: undefined });
       end(job);
     }
@@ -613,7 +614,7 @@ export function createCaretaker(db, { kata, spaces, projectsIn, readers, taskHos
     for (const task of mine) for (const pull of task.pulls) if (!(Date.parse(latest.get(pull.url)?.pull.at) >= Date.parse(pull.at))) latest.set(pull.url, { task, pull });
     const waiting = [...latest.values()];
     // A tool that merges learns from the task that nobody reviews here.
-    if (!reviews(space.id)) for (const { task, pull } of waiting) if (!settled(pull)) await note(every.find(row => row.id === task.project), task, pull, "skipped");
+    if (!reviews(space.id)) for (const { pull } of waiting) if (!settled(pull)) await note(pull, "skipped");
     if (settings(space.id).mode === "off" && !jobs.length && !threadsLeft(space.id).length && !(reviews(space.id) && waiting.length)) return;
     const over = new Set(mine.map(task => task.uid)), isHanded = task => over.has(task.uid);
     // Read after the threads, the board has everything that the idle ones wrote.
@@ -622,7 +623,12 @@ export function createCaretaker(db, { kata, spaces, projectsIn, readers, taskHos
     let used = 0;
     // Before the rest of the round, which goes on from what the board says now.
     await close(space.id, board, threads);
-    for (const job of jobs) if (await (job.reason === "pull" ? followReview(job, waiting, every, threads) : follow(job, board, projects, threads, isHanded))) used++;
+    for (const job of jobs) {
+      // Never retry an unsent message for a superseded verdict.
+      if (job.message && job.id.startsWith("faults:") && !waiting.some(({ pull }) =>
+          !pull.merges && pull.review?.verdict === "faults" && job.id === "faults:" + versionOf(pull))) end(job);
+      else if (await (job.reason === "pull" ? followReview(job, waiting, threads) : follow(job, board, projects, threads, isHanded))) used++;
+    }
     const setting = settings(space.id);
     if (reviews(space.id)) used = await returnFaults(space, waiting, every, threads, used);
     if (setting.rest > now()) return;
@@ -717,16 +723,17 @@ export function createCaretaker(db, { kata, spaces, projectsIn, readers, taskHos
         // The ledger or a computer is away. The next round reads everything again.
         const failed = error => { if (!signal.aborted) console.warn("The caretaker's round failed:", error.status ?? error.name); };
         try {
-          sql.run`DELETE FROM tet_care_work WHERE ended<${now() - 30 * day} AND NOT EXISTS
-            (SELECT 1 FROM tet_care_threads t WHERE t.threadId=tet_care_work.data->>'$.ref.threadId' AND t.theirs=0 AND t.closed=0)`;
           looked = undefined;
-          const handed = await kata.handed(signal).catch(error => { failed(error); });
+          const handed = await handovers.handed(signal);
+          // Keep the receipt while this version can still return faults, even after the ordinary job history expires.
+          const versions = handed.flatMap(task => task.pulls.map(pull => "faults:" + versionOf(pull)));
+          sql.run`DELETE FROM tet_care_work WHERE ended<${now() - 30 * day} AND id NOT IN (SELECT value FROM json_each(${JSON.stringify(versions)})) AND NOT EXISTS
+            (SELECT 1 FROM tet_care_threads t WHERE t.threadId=tet_care_work.data->>'$.ref.threadId' AND t.theirs=0 AND t.closed=0)`;
           for (const space of spaces()) {
-            await care(space, handed ?? []).catch(failed);
+            await care(space, handed).catch(failed);
             if (signal.aborted) return;
           }
-          // Without knowing what was handed over, nothing can be called lost.
-          if (handed && spaces().some(space => reviews(space.id))) await findLost((looked || await threadStates()).states, handed).catch(failed);
+          if (spaces().some(space => reviews(space.id))) await findLost((looked || await threadStates()).states, handed).catch(failed);
           // The person can also write in a thread after they switched the caretaker off.
           if (!looked && sql.get`SELECT 1 FROM tet_care_threads WHERE theirs=0`) await threadStates();
         } catch (error) { failed(error); }
