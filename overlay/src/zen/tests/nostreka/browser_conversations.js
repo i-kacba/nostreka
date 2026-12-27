@@ -70,3 +70,36 @@ add_task(function test_thread_navigation_order() {
   is(window.Nostreka.sidebarInsertionPoint(newest), page, "Inserting before a thread targets the start of Tabs");
   is(window.Nostreka.sidebarInsertionPoint(second), second, "An ordinary tab keeps its insertion point");
 });
+
+add_task(async function test_files_action_before_library_loads() {
+  const { host } = ChromeUtils.importESModule("resource:///modules/NostrekaHost.sys.mjs");
+  const { conversationActions } = ChromeUtils.importESModule("resource:///modules/Nostreka.sys.mjs");
+  const savedEnabled = host.enabled;
+  const newTab = gURLBar.getAttribute("zen-newtab");
+  host.enabled = true;
+  gURLBar.setAttribute("zen-newtab", "true");
+  try {
+    ok(!customElements.get("zen-library"), "Library is not loaded at window startup");
+    const { actions } = conversationActions({ searchString: "", maxResults: 10 }, window);
+    const filesAction = actions.find(action => action.label === "Files" || action.label === "Pliki");
+    ok(filesAction, "Files action is offered in a fresh window before Library loads");
+    filesAction.command(window);
+    const Library = customElements.get("zen-library");
+    ok(Library, "Running Files action loads ZenLibrary");
+    const lib = document.querySelector("zen-library");
+    await TestUtils.waitForCondition(
+      () => Library.libraryProgress === 1 && !lib.hasAttribute("transitioning"),
+      "Library opens on the Files section"
+    );
+    is(lib.activeTab, "files", "Library opened on the files section");
+    Library.toggle("files");
+    await TestUtils.waitForCondition(
+      () => !Library.isLibraryOpen && Library.libraryProgress === 0,
+      "Library closes cleanly"
+    );
+  } finally {
+    host.enabled = savedEnabled;
+    if (newTab === null) gURLBar.removeAttribute("zen-newtab");
+    else gURLBar.setAttribute("zen-newtab", newTab);
+  }
+});

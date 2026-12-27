@@ -5719,12 +5719,18 @@ export function conversationActions(context, win) {
       },
       extraPayload: { prettyName: t("Active, settled and archived", "Aktywne, dokończone i zarchiwizowane") },
     });
-    const library = win.document.querySelector("zen-library")?.constructor;
-    if (library?.isAvailable && !win.gZenWorkspaces.privateWindowOrDisabled) {
+    if (
+      Services.prefs.getBoolPref("zen.library.enabled", false) &&
+      !win.gZenVerticalTabsManager.hidesTabsToolbar &&
+      !win.gZenWorkspaces.privateWindowOrDisabled
+    ) {
       actions.push({
         label: t("Files", "Pliki"),
         icon: "chrome://browser/skin/zen-icons/folder.svg",
-        command: () => library.toggle("files"),
+        command: (window) =>
+          window.ChromeUtils.importESModule("moz-src:///zen/library/ZenLibrary.mjs", {
+            global: "current",
+          }).ZenLibrary.toggle("files"),
         extraPayload: { prettyName: t("Library", "Biblioteka") },
       });
     }
