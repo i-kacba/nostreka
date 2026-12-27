@@ -78,6 +78,11 @@ test("an invisible handover or an external merger cannot be displaced by a compe
     hand("other", { title: "A different task", pull: "https://github.com/ORG/Project/pulls/42#note" })]);
   assert.equal(accepted.task, task);
   assert.equal(conflict.status, "already-handed-over");
+  // Catches an author who drops the rest of the work, waits for the result or merges.
+  for (const { next } of [accepted, conflict]) {
+    assert.match(next, /Continue any work already requested in this thread[^]*even within the same task\. End your turn when no such work remains\.$/);
+    assert.match(next, /Don't [^.]*review[^.]* merge/);
+  }
   assert.doesNotMatch(JSON.stringify(conflict), /studio|Private|writer|parent|computer/);
   assert.equal((await tasks.request("GET", "/api/v1/issues")).data.issues.length, 1);
   await assert.rejects(judge("other"), { status: 404 });

@@ -9,7 +9,8 @@ const keyOf = ({ repository, number }) => `${repository}#${number}`;
 const linkOf = ({ project, ref, uid }) => ({ project, ref, uid });
 const matches = (entry, pull) => entry?.head === pull.head && entry.review?.verdict === pull.review?.verdict &&
   entry.review?.at === pull.review?.at && entry.review?.text === pull.review?.text;
-const elsewhere = { review: false, status: "already-handed-over", next: "This pull request already has an owner. End your turn. Don't arrange another review or merge it." };
+const goOn = "Continue any work already requested in this thread that can proceed without the result, even within the same task. End your turn when no such work remains.";
+const elsewhere = { review: false, status: "already-handed-over", next: "This pull request already has an owner. Don't arrange another review or merge it. " + goOn };
 const manual = { review: false, next: "Nobody reviews pull requests here by itself. Where the change deserves it " +
   "or the project asks for it, have a fresh subagent review it first. Then go on with this project's own way of delivery." };
 
@@ -226,7 +227,7 @@ export function createPullHandovers(db, { kata, getSpace, findProject, discoverP
       if (!link.closed && !matches(row?.pull, op.pull)) await projectToTask(op, link, signal);
     }
     return { review: true, task: `${project.kataProject}#${ref}`, next: "A fresh agent reviews it. You get a message only if it finds a real fault. " +
-      "End your turn now. Don't wait for the review or for CI, and don't merge." };
+      "Don't wait for the review or for CI, and don't merge. " + goOn };
   }
 
   async function recordReview(caller, { pull, head, verdict, text, threadId }, signal) {

@@ -941,6 +941,14 @@ test("whoever takes on a task reads first what was agreed", () => {
   }
 });
 
+// Catches a task marked as waiting, or a turn that ends, while work that needs no result is still left.
+test("whoever hands a change to a tool first finishes what does not depend on it", () => {
+  const tasks = [{ name: "studio", ref: "ab12", title: "Start faster" }];
+  for (const reason of ["answered", "first", "next", "resume", "check"])
+    assert.match(brief({ reason, tasks }, { space: "Work" }), /leave its review and delivery to the tool\. Continue any work[^]*even within the same task\. Set `waiting` on a task only when nothing but that result is left/, reason);
+  for (const reason of ["release", "review"]) assert.doesNotMatch(brief({ reason, tasks }, { space: "Work" }), /leave its review and delivery/, reason);
+});
+
 // Catches finished work that is never checked because a queued message left its thread before the turn began.
 test("only a stop holds finished work back, not a message dropped from the queue", { timeout: 30000 }, async t => {
   const { refs, say, join, mode, pass, work } = await openSpace(t, ["Dropped", "Stopped", "Stopped early", "Archived"]);
