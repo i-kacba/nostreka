@@ -3182,6 +3182,8 @@ window.addEventListener("hashchange", () => {
   else if (view.route.mode === "space") open({ mode: "tet" }).catch(report);
 });
 window.addEventListener("pagehide", () => {
+  // What still waits goes out while the view is open. Its own listener can run after this one.
+  publish({ type: "flushDraft" });
   clearSearch();
   if (portal) drafts.clear();
   if (view) {
