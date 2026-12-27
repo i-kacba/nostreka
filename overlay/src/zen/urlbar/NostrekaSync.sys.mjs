@@ -97,6 +97,7 @@ class SidebarSync {
       entry.publicKey === device.publicKey && same(entry.services, services);
   }
   get services() { return this.#routes; }
+  isContactOnly(id) { return this.#client?.isContactOnly(id) === true; }
   canGrantServices(choices) {
     const active = this.#routes.filter(r => !r.pending);
     return new Set([...active, ...choices].map(homeOperator).filter(Boolean)).size <= 1;

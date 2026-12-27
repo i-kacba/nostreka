@@ -259,7 +259,7 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
     },
     undefined,
     {
-      readers, db, observeHandoffs,
+      readers, db, observeHandoffs, contactOnly: !!config.mergedEngineId,
       jobSettled(space, ref) {
         assistant.background.jobSettled(space, ref);
         void caretaker?.check();

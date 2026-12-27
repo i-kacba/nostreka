@@ -110,6 +110,27 @@ test("a dedicated operator keeps an existing management grant classified across 
   }
 });
 
+test("a merged contact retires management and refuses stale routes even on an older directory", async t => {
+  const { file, saved, self, devices, a, status, client } = setup(t);
+  const grant = { ...a, id: id(), service: "manage" };
+  let contactOnly, retirements = 0, accepted;
+  client.status = async () => ({ ...status, devices, routes: [a, grant], contactOnly });
+  client.retireManagement = async () => { retirements++; contactOnly = [self.id]; };
+  const update = list => { accepted = list; };
+  update.prune = () => {};
+  for (const support of [undefined, [], [self.id]]) {
+    contactOnly = support;
+    const directory = operator(saved, client, update, {
+      file, contactOnly: true, services: self.services, select: () => true, signal: new AbortController().signal,
+    });
+    try {
+      await directory.tick();
+      assert.deepEqual(accepted.map(r => r.id), [a.id]);
+    } finally { directory.close(); }
+  }
+  assert.equal(retirements, 1);
+});
+
 // A combined Tet home must not keep dialing peers when its local engine has no bridge.
 test("the operator advertises and opens peer routes only while the bridge is available", async t => {
   const { file, saved, self, devices, a, c, status, client, socket } = setup(t);
