@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
+import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import test from "node:test";
 import { migrateTetDatabase } from "../host/migrate/tet.mjs";
@@ -102,7 +103,13 @@ for (const tetOnly of [false, true]) {
     assert.deepEqual(JSON.parse(listed.text).result.tools.map(tool => tool.name).sort(), ["list_documents", "read_document", "write_document"]);
     for (const token of [undefined, secret(), device, paired.token, tasks]) assert.equal((await tools(tcp, token)).status, 401);
 
-    for (const token of [device, paired.token]) assert.equal((await call(tcp, token, "catalog")).status, 200);
+    for (const token of [device, paired.token]) {
+      const catalog = await call(tcp, token, "catalog");
+      assert.equal(catalog.status, 200);
+      assert.equal(JSON.parse(catalog.text).value.tetOnly, tetOnly);
+      const local = await call(tcp, token, "preparePost", { kind: "work", commandId: randomUUID() });
+      assert.equal(local.status, tetOnly ? 403 : 200);
+    }
     for (const token of [undefined, secret(), documents, tasks]) assert.equal((await call(tcp, token, "catalog")).status, 401);
     // Only the local key on the private socket speaks for the owner.
     assert.equal((await call(socket, device, "getGuidance")).status, 200);
@@ -142,7 +149,13 @@ test("a dedicated contact keeps its grants when its threads move onto the work e
   assert.ok(await first.started, first.errors());
   const paired = await issue({ config: first.file, url: "https://home.example", tag: "a".repeat(32) });
   await first.stop();
-  migrateTetDatabase(join(first.root, "tet/tet.sqlite"), "home", "work");
+  const ref = { source: "seszat", environmentId: "work", threadId: "private" };
+  const path = join(first.root, "tet/tet.sqlite");
+  {
+    using db = new DatabaseSync(path);
+    db.prepare("INSERT INTO lib_threads(key,spaceId) VALUES (?,'personal')").run(JSON.stringify(ref));
+  }
+  migrateTetDatabase(path, "home", "work");
   const port = await freePort();
   const home = launch(t, { root: first.root, listen: `127.0.0.1:${port}`, tetOnly: false, config: {
     connectFile: undefined, mergedEngineId: "work",
@@ -153,6 +166,26 @@ test("a dedicated contact keeps its grants when its threads move onto the work e
   const identity = await call(tcp, paired.token, "identity");
   assert.equal(identity.status, 200);
   assert.deepEqual(JSON.parse(identity.text).value, { owner: "local:home", homeEnvironmentId: "home" });
+  for (const target of [tcp, { socketPath: home.socket }]) {
+    const request = (method, params) => call(target, paired.token, method, params);
+    const catalog = await request("catalog", { threads: [ref] });
+    assert.equal(catalog.status, 200);
+    const { tetOnly, assignments } = JSON.parse(catalog.text).value;
+    assert.equal(tetOnly, true);
+    assert.deepEqual(assignments, []);
+    const panel = await request("panel");
+    assert.equal(panel.status, 200);
+    assert.deepEqual(JSON.parse(panel.text).value.workHosts, []);
+    assert.equal((await request("preparePost", { kind: "tet", commandId: randomUUID() })).status, 200);
+    for (const [method, params] of [["startWork", {}], ["startWork", { targetEnvironmentId: "work" }],
+      ["continueArchive", {}], ["reserve", { environmentId: "work" }], ["preparePost", { kind: "work" }],
+      ["preparePost", { kind: "archive" }], ["postOutcome", { kind: "work" }], ["reference", { ref }],
+      ["openFile", { ref }], ["stopWork", { ref }], ["steerWork", { ref }], ["stopWork", { id: "local" }],
+      ["steerWork", { id: "local", ref: { ...ref, environmentId: "remote" } }]]) {
+      const result = await request(method, { commandId: randomUUID(), ...params });
+      assert.equal(result.status, 403, method);
+    }
+  }
   assert.equal((await ledger(tcp, home.tasks)).status, 200);
   assert.equal((await tools(tcp, home.documents)).status, 200);
   await revoke({ config: home.file, tag: paired.tag });

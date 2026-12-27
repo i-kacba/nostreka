@@ -295,7 +295,8 @@ function reach(t, path) {
   return {
     write: threadId => !!db.prepare("SELECT 1 FROM tet_work WHERE environmentId=? AND threadId=?").get(ENGINE, threadId),
     stop: (space, threadId) => db.prepare(`SELECT p.messageId FROM tet_work w JOIN tet_posts p USING(threadId)
-      WHERE w.environmentId=? AND w.threadId=? AND p.kind='work' AND p.spaceId=?`).all(ENGINE, threadId, space).map(row => row.messageId),
+      WHERE w.environmentId=? AND w.threadId=? AND p.kind='work' AND p.spaceId=?
+      AND p.spaceId=coalesce((SELECT spaceId FROM lib_threads WHERE key=?),'personal')`).all(ENGINE, threadId, space, json(ref(ENGINE, threadId))).map(row => row.messageId),
     recover: (space, commandId) => db.prepare("SELECT threadId FROM tet_posts WHERE kind='work' AND spaceId=? AND commandId=?").get(space, commandId)?.threadId,
   };
 }
@@ -304,10 +305,10 @@ function reach(t, path) {
 test("a job on the agent can be continued, stopped and recovered in the merged home", t => {
   const { path, work, run } = pair({
     jobs: [[GRANT, command(1), "alpha", "started", "first"], [GRANT, command(2), "personal", "adopted", null], [GRANT, command(3), "kata-1", "project", "p"],
-      [GRANT, command(4), "alpha", "moved", "m"], [GRANT, command(5), "alpha", "gone", "x"]],
+      [GRANT, command(4), "alpha", "same-parent", "m"], [GRANT, command(5), "alpha", "gone", "x"]],
     fill(add) {
       add("lib_threads", { key: json(ref(ENGINE, "started")), spaceId: "alpha", placedBy: "person" });
-      add("lib_threads", { key: json(ref(ENGINE, "moved")), spaceId: "personal", placedBy: "person" });
+      add("lib_threads", { key: json(ref(ENGINE, "same-parent")), spaceId: "kata-1", placedBy: "person" });
       add("lib_removed", { key: json(ref(ENGINE, "gone")) });
       add("tet_matters", { id: "matter", spaceId: "alpha", kind: "job", status: "active", origin: "{}", checkpoint: "null",
         data: json({ work: { ref: ref(ENGINE, "started"), messageId: "first" } }) });
@@ -318,16 +319,17 @@ test("a job on the agent can be continued, stopped and recovered in the merged h
   assert.deepEqual(before.stop("alpha", "started"), []);
   assert.deepEqual(run(), { imported: 4, present: 0, removed: 1, left: 0 });
   const after = reach(t, path);
-  for (const [space, thread, message, id] of [["alpha", "started", "first", 1], ["personal", "adopted", null, 2], ["kata-1", "project", "p", 3], ["alpha", "moved", "m", 4]]) {
+  for (const [space, thread, message, id] of [["alpha", "started", "first", 1], ["personal", "adopted", null, 2], ["alpha", "project", "p", 3], ["alpha", "same-parent", "m", 4]]) {
     assert.ok(after.write(thread));
     assert.deepEqual(after.stop(space, thread), [message]);
     assert.equal(after.recover(space, command(id)), thread);
   }
   // Another Space cannot stop it, and a removed thread stays away.
   assert.deepEqual(after.stop("personal", "started"), []);
+  assert.deepEqual(after.stop("kata-1", "project"), []);
   assert.equal(after.write("gone"), false);
   const db = dump(path);
-  assert.deepEqual(db.lib_threads.map(row => [JSON.parse(row.key).threadId, row.spaceId]), [["started", "alpha"], ["moved", "personal"], ["project", "alpha"]]);
+  assert.deepEqual(db.lib_threads.map(row => [JSON.parse(row.key).threadId, row.spaceId]), [["started", "alpha"], ["same-parent", "alpha"], ["project", "alpha"]]);
   assert.deepEqual(readFileSync(work), original);
   assert.deepEqual(run(), { imported: 0, present: 4, removed: 1, left: 0 });
   assert.deepEqual(dump(path), db);
@@ -359,6 +361,8 @@ test("an unproven or ambiguous takeover is refused and changes nothing", () => {
   unavailable({ tet: null }, /Tet's Connect ledger/);
   unavailable({ agent: null }, /agent's Connect ledger is missing/);
   unavailable({ jobs: [[GRANT, command(1), "deleted", "job", "first"]] }, /Space no longer exists/);
+  unavailable({ fill: add => add("lib_threads", { key: json(ref(ENGINE, "job")), spaceId: "personal", placedBy: "person" }) },
+    /moved outside the grant's Space/);
   unavailable({ fill: add => add("tet_contact", { id: 1, threadId: "job" }) }, /Tet's own conversation/);
   unavailable({ fill: add => add("tet_matters", { id: "m", kind: "job", data: json({ work: { ref: ref(ENGINE, "job"), messageId: "other" } }) }) }, /another first message/);
   for (const post of [{ commandId: command(1), threadId: "else" }, { commandId: command(9), threadId: "job" }]) {

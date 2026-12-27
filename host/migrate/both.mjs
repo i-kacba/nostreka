@@ -141,10 +141,19 @@ export function migrateBoth({ agent, operator = agent, tet, output, home = outpu
   checkDb(join(directory(join(folder, "tasks")), "tasks.db"));
   requireState(binding.credentials.publicKey && contact.credentials.publicKey &&
     binding.credentials.publicKey !== contact.credentials.publicKey, "Expected two distinct paired devices.");
-  for (const file of [join(op, bindingName), join(folder, "connect.json")]) {
+  const contactDevice = hash("sha256", contact.credentials.publicKey, "base64url");
+  const contactFile = join(folder, "connect.json");
+  for (const file of [join(op, bindingName), contactFile]) {
     using history = readDb(file + ".fleet.sqlite");
     history.prepare("SELECT id, operator, retired FROM routes LIMIT 0").all();
     history.prepare("SELECT id FROM blocked LIMIT 0").all();
+    if (file !== contactFile) continue;
+    // Management of the private engine cannot authorize changes to the agent.
+    const scope = history.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='contact_scope'").get() &&
+      history.prepare("SELECT managed FROM contact_scope WHERE operator=?").get(contactDevice);
+    requireState(scope, "Refresh the dedicated Tet pairing with this release before making new offline copies.");
+    requireState(scope.managed === 0,
+      "A device can manage the dedicated Tet engine. Resolve that grant in Fleet before merging the engines.");
   }
   if (external) {
     using sessions = readDb(join(op, "seszat.json.lock"));
@@ -197,7 +206,7 @@ export function migrateBoth({ agent, operator = agent, tet, output, home = outpu
     report.references = migrateTetDatabase(tetDb, contactId, engineId);
     const jobs = join(secrets, "work.sqlite");
     if (stat(jobs)) {
-      report.jobs = migrateWorkDatabase(tetDb, jobs, engineId, hash("sha256", contact.credentials.publicKey, "base64url"),
+      report.jobs = migrateWorkDatabase(tetDb, jobs, engineId, contactDevice,
         hash("sha256", binding.credentials.publicKey, "base64url"));
     }
     // The local SDK grant and runtime descriptors belonged to the old private engine.
@@ -226,6 +235,7 @@ if (import.meta.main) {
     const hint = error instanceof MigrationError ? error.message :
       error.message.startsWith("Rules & Skills limited") ? "Review rules and Git sources limited to the old Tet engine." :
       error.message.startsWith("A Space keeps") ? "Move Space files stored on the agent to the Tet home first." :
+      error.message.includes("moved outside the grant's Space") ? "A job moved to another Space. Resolve its assignment before merging." :
       error.message.startsWith("A thread is still") ? "Finish pending thread moves before copying." :
       error.message.includes("migration 36") || error.message.includes("schema") ? "Use matching Seszat schemas at migration 36." :
       "Check the offline databases, Connect histories and conflicting records.";

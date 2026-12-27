@@ -342,8 +342,13 @@ function importJob(db, engineId, { commandId, space, threadId, messageId }) {
   const key = JSON.stringify({ source: "seszat", environmentId: engineId, threadId });
   // The person removed this thread from Tet. The job must not bring it back.
   if (db.prepare("SELECT 1 FROM lib_removed WHERE key=?").get(key)) return "removed";
-  const target = db.prepare("SELECT id, parentId FROM lib_spaces WHERE id=?").get(space);
-  if (!target) conflict("its Space no longer exists.");
+  // Like THREAD_METHODS in the home, project work belongs to its parent Space.
+  const holder = db.prepare("SELECT coalesce(parentId,id) AS id FROM lib_spaces WHERE id=?");
+  const target = holder.get(space)?.id;
+  if (!target || holder.get(target)?.id !== target) conflict("its Space no longer exists.");
+  const assigned = db.prepare("SELECT spaceId FROM lib_threads WHERE key=?").get(key);
+  if (assigned && holder.get(assigned.spaceId)?.id !== target) conflict("the thread moved outside the grant's Space.");
+  space = target;
   if (db.prepare("SELECT 1 FROM tet_contact WHERE threadId=?").get(threadId)) conflict("it is Tet's own conversation.");
   const matter = db.prepare(`SELECT 1 FROM tet_matters WHERE kind='job' AND data->>'$.work.ref.environmentId'=?
     AND data->>'$.work.ref.threadId'=? AND data->>'$.work.messageId' IS NOT ?`).get(engineId, threadId, messageId);
@@ -354,14 +359,15 @@ function importJob(db, engineId, { commandId, space, threadId, messageId }) {
     post.threadId === threadId && post.messageId === messageId;
   if (posts.some(post => !same(post))) conflict("Tet already uses its thread or command for something else.");
   const known = posts.length > 0 && !!db.prepare("SELECT 1 FROM tet_work WHERE environmentId=? AND threadId=?").get(engineId, threadId);
+  if (assigned && assigned.spaceId !== space) {
+    db.prepare("UPDATE lib_threads SET spaceId=? WHERE key=?").run(space, key);
+  } else if (!assigned && space !== "personal") {
+    db.prepare("INSERT INTO lib_threads(key,spaceId,placedBy) VALUES (?,?,'person')").run(key, space);
+  }
   if (known) return "present";
   db.prepare("INSERT OR IGNORE INTO tet_posts(commandId,spaceId,kind,threadId,messageId,delivered) VALUES (?,?,'work',?,?,1)")
     .run(commandId, space, threadId, messageId);
   // Seszat still knows the current run. The home looks it up when it needs it.
   db.prepare("INSERT OR IGNORE INTO tet_work(environmentId,threadId,runId) VALUES (?,?,NULL)").run(engineId, threadId);
-  // Without an assignment a thread belongs to Personal. Where the thread was moved since, it stays.
-  if ((target.parentId ?? target.id) !== "personal") {
-    db.prepare("INSERT OR IGNORE INTO lib_threads(key,spaceId,placedBy) VALUES (?,?,'person')").run(key, target.parentId ?? target.id);
-  }
   return "imported";
 }

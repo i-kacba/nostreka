@@ -7,10 +7,18 @@ import { binding, checkOperator, requireBinding } from "./pair.mjs";
 
 // A directory can withdraw authority, never restore it. Record withdrawals
 // before acknowledging retire or opening a channel, including after a crash.
-function history(file, operator) {
+function history(file, operator, contact) {
   const db = new DatabaseSync(file + ".fleet.sqlite", { timeout: 1000 });
   db.exec("CREATE TABLE IF NOT EXISTS routes (id TEXT PRIMARY KEY, operator TEXT, retired INTEGER);" +
     "CREATE TABLE IF NOT EXISTS blocked (id TEXT PRIMARY KEY)");
+  // The offline merger needs a verified listing for this pairing, even when it
+  // has no grants. Keep the existing three-column revocation ledger compatible.
+  let scope;
+  if (contact) {
+    db.exec("CREATE TABLE IF NOT EXISTS contact_scope (operator TEXT PRIMARY KEY, managed INTEGER NOT NULL)");
+    scope = db.prepare(`INSERT INTO contact_scope VALUES (?,?) ON CONFLICT(operator) DO UPDATE
+      SET managed=excluded.managed WHERE managed<>excluded.managed`);
+  }
   const block = db.prepare("INSERT OR IGNORE INTO blocked VALUES (?)");
   const blocked = db.prepare("SELECT 1 FROM blocked WHERE id=?");
   const active = db.prepare("SELECT id FROM routes WHERE operator=? AND retired=0");
@@ -19,6 +27,7 @@ function history(file, operator) {
   const retired = db.prepare("SELECT 1 FROM routes WHERE id=? AND retired=1");
   return {
     close: () => db.close(),
+    confirmed: routes => scope?.run(operator, Number(routes.some(r => r.service === "manage"))),
     block: id => block.run(id),
     revoke: id => retire.run(id, operator),
     retired: id => !!retired.get(id),
@@ -75,7 +84,7 @@ function peerRetired(file, id) {
 
 export function operator(saved, client, update, { file, services, select, reconcile, observe, onHint, onStatus, signal, people, peerAvailable }) {
   requireBinding(saved);
-  const local = history(file, client.id);
+  const local = history(file, client.id, saved.owner);
   const expected = JSON.stringify(saved);
   const lifetime = new AbortController();
   const stopped = AbortSignal.any([lifetime.signal, signal]);
@@ -274,6 +283,7 @@ export function operator(saved, client, update, { file, services, select, reconc
       checked = start;
       mono = started;
       if (!authorized()) throw new Error("Stale directory.");
+      local.confirmed(wanted);
       // The supervisor confirms an update only after such a refresh.
       if (file && started - marked >= 60000) {
         marked = started;

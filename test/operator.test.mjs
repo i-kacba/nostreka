@@ -5,6 +5,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { DatabaseSync } from "node:sqlite";
 import { operator } from "../connect/directory.mjs";
 import { attachControl } from "../shared/control.mjs";
 
@@ -86,6 +87,27 @@ test("an operator remembers withdrawals across restarts, including outbound tool
   const fresh = { ...a, id: id() };
   const edit = { ...a, id: id(), service: "guidance", tetRouteId: a.id };
   assert.deepEqual(await restart([edit, a, b, c, { ...c, id: id() }, fresh]), [fresh]);
+});
+
+test("a dedicated operator keeps an existing management grant classified across restarts and withdrawal", async t => {
+  const { file, saved, self, devices, a, status, client } = setup(t);
+  const grant = { ...a, service: "manage" };
+  async function restart(routes) {
+    client.status = async () => ({ ...status, devices, routes });
+    const update = () => {};
+    update.prune = () => {};
+    const directory = operator(saved, client, update, {
+      file, services: self.services, select: () => true, signal: new AbortController().signal,
+    });
+    try { await directory.tick(); } finally { directory.close(); }
+    using db = new DatabaseSync(file + ".fleet.sqlite", { readOnly: true });
+    return db.prepare("SELECT managed, retired FROM routes JOIN contact_scope USING(operator) WHERE id=?").get(grant.id);
+  }
+  for (const [routes, retired] of [[[grant], 0], [[grant], 0], [[], 1], [[grant], 1]]) {
+    const row = await restart(routes);
+    assert.equal(row.managed, 1 - retired);
+    assert.equal(row.retired, retired);
+  }
 });
 
 // A combined Tet home must not keep dialing peers when its local engine has no bridge.

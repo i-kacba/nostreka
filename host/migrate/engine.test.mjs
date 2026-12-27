@@ -297,7 +297,10 @@ function pairOfHomes(t) {
   for (const [file, key] of [[join(a, "seszat.json"), "worker"], [join(b, "connect.json"), "contact"]]) {
     using history = new DatabaseSync(file + ".fleet.sqlite");
     history.exec("CREATE TABLE routes(id PRIMARY KEY,operator,retired); CREATE TABLE blocked(id PRIMARY KEY)");
-    history.prepare("INSERT INTO routes VALUES('grant',?,0),('withdrawn',?,1)").run(...Array(2).fill(createHash("sha256").update(key).digest("base64url")));
+    const device = createHash("sha256").update(key).digest("base64url");
+    history.prepare("INSERT INTO routes VALUES('grant',?,0),('withdrawn',?,1)").run(device, device);
+    if (key === "contact") history.exec(`CREATE TABLE contact_scope(operator PRIMARY KEY,managed);
+      INSERT INTO contact_scope SELECT operator,0 FROM routes WHERE id='grant'`);
   }
   using sessions = new DatabaseSync(join(a, "seszat.json.lock"));
   sessions.exec("CREATE TABLE sessions(tag PRIMARY KEY, route UNIQUE); INSERT INTO sessions VALUES('issued','grant')");
@@ -318,6 +321,7 @@ function pairOfHomes(t) {
     CREATE TABLE tet_devices(tag TEXT PRIMARY KEY,digest BLOB); INSERT INTO tet_devices VALUES('retired',NULL);
     CREATE TABLE tet_contact(id INTEGER PRIMARY KEY,threadId); INSERT INTO tet_contact VALUES(1,'tet');
     CREATE TABLE lib_removed(key PRIMARY KEY); CREATE TABLE lib_spaces(id PRIMARY KEY,parentId);
+    CREATE TABLE lib_threads(key PRIMARY KEY,spaceId,placedBy);
     INSERT INTO lib_spaces VALUES('personal',NULL); CREATE TABLE tet_matters(kind,data);
     CREATE TABLE tet_posts(commandId PRIMARY KEY,spaceId,kind,threadId,messageId,delivered);
     CREATE TABLE tet_work(environmentId,threadId,runId,PRIMARY KEY(environmentId,threadId));`);
@@ -398,6 +402,20 @@ test("an interrupted output stays untouched and a fresh attempt rejects missing 
   migrateBoth(fresh);
   assert.ok(existsSync(join(fresh.output, "userdata/state.sqlite")));
   assert.equal(readFileSync(join(partial, "fixture"), "utf8"), "previous");
+});
+
+test("the move requires a confirmed pairing without a dedicated management grant", t => {
+  const homes = pairOfHomes(t);
+  const path = join(homes.tet, "userdata/secrets/tet/connect.json.fleet.sqlite");
+  const update = sql => { using db = new DatabaseSync(path); db.exec(sql); };
+  update("UPDATE contact_scope SET managed=1");
+  assert.throws(() => migrateBoth(homes), /manage the dedicated Tet engine/);
+  assert.ok(!existsSync(homes.output));
+  update("UPDATE contact_scope SET operator='another-device', managed=0");
+  assert.throws(() => migrateBoth(homes), /Refresh the dedicated Tet pairing/);
+  update("DROP TABLE contact_scope");
+  assert.throws(() => migrateBoth(homes), /Refresh the dedicated Tet pairing/);
+  assert.ok(!existsSync(homes.output));
 });
 
 test("refuses cross-account pairing and can retry a partial export after a file collision", t => {
