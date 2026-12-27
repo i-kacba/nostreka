@@ -73,19 +73,21 @@ export function describeAction(action, t, locale = t("en", "pl")) {
     expiry: t("Expires ", "Wygasa ") + deadline.toLocaleString(locale, { dateStyle: "short", timeStyle: "short" }) };
 }
 
-// A quiet catalog can outlive the deadline. Redraw once when the next decision expires.
-// The Spaces a person can open, each with what waits for them there. An archived one shows only while something waits.
-export function spaceChoices(spaces, waiting) {
-  const holders = new Map(spaces.map(s => [s.id, s.parentId ?? s.id])), counts = new Map();
+// Stands for every Space at once where a function takes the ID of one.
+export const allSpaces = "all";
+
+// How much waits for the person in each Space, with what waits in its projects.
+export function waitingBySpace(spaces, waiting) {
+  const holders = new Map(spaces.map(s => [s.id, s.parentId ?? s.id])), counts = {};
   for (const { spaceId, action } of waiting) {
     if (action && (action.status !== "pending" || Date.parse(action.expiresAt) <= Date.now())) continue;
     const id = holders.get(spaceId);
-    counts.set(id, (counts.get(id) ?? 0) + 1);
+    if (id) counts[id] = (counts[id] ?? 0) + 1;
   }
-  return spaces.filter(s => !s.parentId && (!s.archived || counts.has(s.id))).sort((a, b) => !!a.archived - !!b.archived)
-    .map(({ id, name, archived }) => ({ id, name, waiting: counts.get(id) ?? 0, ...(archived && { archived }) }));
+  return counts;
 }
 
+// A quiet catalog can outlive the deadline. Redraw once when the next decision expires.
 export function waitingCount(rows, win, refresh) {
   const now = Date.now();
   let count = 0, next = Infinity;
@@ -346,9 +348,11 @@ export const pageRequestOf = row => row.notices?.find(notice => notice.tag)?.req
 export const jobKey = ({ environmentId, threadId, requestId }) => "tet/" + JSON.stringify([environmentId, threadId, requestId]);
 export const jobRequest = key => JSON.parse(key.slice(4))[2] ?? undefined;
 
-// What goes on in one Space, for its page. `rows` describe threads the way the web list does.
-export function spaceActivity(spaceId, spaces, rows, { decisions = [], waiting = [], loading = false } = {}) {
-  const inside = new Map(spaces.filter(s => (s.parentId ?? s.id) === spaceId).map(s => [s.id, s]));
+// What goes on in one Space or in `allSpaces`, for the page. `rows` describe threads the way the web list does, and
+// `counts` is what waitingBySpace says about every Space.
+export function spaceActivity(spaceId, spaces, rows, { decisions = [], waiting = [], loading = false, counts } = {}) {
+  const inside = new Map(spaces.filter(s => spaceId === allSpaces || (s.parentId ?? s.id) === spaceId).map(s => [s.id, s]));
+  const holder = id => inside.get(id).parentId ?? id;
   const order = ["waiting", "failed", "limit", "", "background", "running"];
   const threads = rows.flatMap(row => {
     const { environmentId, threadId, title, unread } = row;
@@ -363,14 +367,14 @@ export function spaceActivity(spaceId, spaces, rows, { decisions = [], waiting =
     const page = status === "waiting" ? row.page ?? row.notices?.find(notice => notice.page)?.page : undefined;
     const requestId = status === "waiting" ? pageRequestOf(row) : undefined;
     const ask = status === "waiting" ? row.notices?.find(notice => ["question", "approval"].includes(notice.kind))?.id : undefined;
-    return [{ environmentId, threadId, status, unread: !!unread, time: Date.parse(row.date) || 0,
+    return [{ environmentId, threadId, spaceId: holder(row.spaceId), status, unread: !!unread, time: Date.parse(row.date) || 0,
       title, ...(page && { page }), ...(status === "background" && { line: row.backgroundDescription }), ...(ask && { ask }), ...(requestId && { requestId }),
       closable: ["", "failed", "limit"].includes(status) && !row.stoppable }];
   }).sort((a, b) => order.indexOf(a.status) - order.indexOf(b.status) || (!a.status && b.unread - a.unread) || b.time - a.time);
-  return { loading, threads, waiting: waiting.filter(row => inside.has(row.spaceId)).map(({ key, title, page }) => ({ key, title, ...(page && { page }) })),
+  return { loading, threads, ...(counts && { counts }), waiting: waiting.filter(row => inside.has(row.spaceId)).map(({ key, title, page, spaceId }) => ({ key, title, spaceId: holder(spaceId), ...(page && { page }) })),
     decisions: decisions.flatMap(({ spaceId: project, issue, title, accept }) => {
       const space = inside.get(project);
-      return space?.parentId ? [{ project, issue, title, name: space.name, ...(space.archived && { archived: true }), ...(accept && { accept }) }] : [];
+      return space?.parentId ? [{ project, spaceId: space.parentId, issue, title, name: space.name, ...(space.archived && { archived: true }), ...(accept && { accept }) }] : [];
     }) };
 }
 

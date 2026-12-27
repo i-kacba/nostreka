@@ -9,11 +9,23 @@ const involvements = ["accept", "decide"];
 // What an agent can say about its work. The rest follows from the task itself.
 const reported = new Set(["working", "review", "waiting", "check", "live", "release", "decide", "accept", "answered"]);
 const LONGEST = 2000;
+const ANSWERS = 6, LONGEST_ANSWER = 120, LONGEST_HINT = 300;
 
 // The stages that Your turn shows.
 export const awaitsPerson = stage => involvements.includes(stage);
 
 const line = value => typeof value === "string" && value.trim() ? value.trim().slice(0, LONGEST) : undefined;
+
+// The answers an agent offers to its question, the one it recommends first. The person's choice goes to the task as its label.
+function answers(value) {
+  if (!Array.isArray(value)) return;
+  const rows = new Map();
+  for (const row of value) {
+    const label = line(typeof row === "string" ? row : row?.label), hint = line(row?.hint);
+    if (label && label.length <= LONGEST_ANSWER && !rows.has(label)) rows.set(label, { label, ...(hint && { hint: hint.slice(0, LONGEST_HINT) }) });
+  }
+  return rows.size ? [...rows.values()].slice(0, ANSWERS) : undefined;
+}
 
 function now(value) {
   if (typeof value === "string") return { text: line(value) };
@@ -22,7 +34,7 @@ function now(value) {
   const wake = value.state === "waiting" && typeof value.wakeAt === "string" && /T.*(Z|[+-]\d\d:\d\d)$/.test(value.wakeAt)
     ? Date.parse(value.wakeAt) : NaN;
   return { stage: reported.has(value.state) ? value.state : undefined, text: line(value.text), next: line(value.next),
-    ...(Number.isFinite(wake) && { wakeAt: new Date(wake).toISOString() }),
+    ...(value.state === "decide" && { options: answers(value.options) }), ...(Number.isFinite(wake) && { wakeAt: new Date(wake).toISOString() }),
     at: Number.isNaN(Date.parse(value.at)) ? undefined : new Date(value.at).toISOString() };
 }
 
@@ -34,8 +46,9 @@ export const digest = value => createHash("sha256").update(JSON.stringify(value)
 // Names the question or the result as the person sees it, so their answer cannot land on another one. Whatever else
 // changes on the task leaves it alone. The last answer counts too, because the same words asked again are a new question.
 export function askedOf(issue) {
-  const { stage, text, next } = taskState({ ...issue, status: "open" });
-  return digest([stage, text, next, text || next ? null : issue.body, issue.metadata?.["nostreka.answered"]?.at]);
+  const { stage, text, next, options } = taskState({ ...issue, status: "open" });
+  // Without options it stays what homes from before them wrote down.
+  return digest([stage, text, next, text || next ? null : issue.body, issue.metadata?.["nostreka.answered"]?.at, ...(options ? [options] : [])]);
 }
 
 export function taskState(issue) {
