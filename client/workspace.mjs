@@ -2145,7 +2145,8 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
         if (pending.create && history) context.push(["archive", "Historical reference only", history]);
         context.push(...selections({ reply, quote, source, preview }));
         if (asking || attachments.length) {
-          await checkReplyModel(host, { threadId: v.ref?.threadId, projectId: view.projectId, modelSelection, runtimeMode, signal });
+          // A thread about to start can't be read yet, and the one it replaces no longer can.
+          await checkReplyModel(host, { threadId: pending.create ? undefined : v.ref?.threadId, projectId: view.projectId, modelSelection, runtimeMode, signal });
           check();
         }
         if (asking) {
