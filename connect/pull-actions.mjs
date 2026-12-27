@@ -1,0 +1,68 @@
+// SPDX-License-Identifier: MPL-2.0
+// One action on a GitHub pull request that the person's home asked this computer for. Seszat performs it under the
+// account signed in here and refuses another account, commit or base branch. The receipt outlives a restart, so the same
+// request is never sent to GitHub twice.
+import { validId } from "../tet/jobs.mjs";
+import { deliveryActions, projectOf } from "../shared/delivery-targets.mjs";
+import { withPullWriter } from "../shared/host-grant.mjs";
+import { fail } from "../shared/seszat.mjs";
+
+const uuid = /^[\da-f]{8}(-[\da-f]{4}){3}-[\da-f]{12}$/i, commit = /^[\da-f]{40}$/;
+
+// `writer` opens the short local session, runs one function with its client and ends the session.
+export function createPullActions(db, writer) {
+  db.exec("CREATE TABLE IF NOT EXISTS pull_actions (id TEXT PRIMARY KEY, request TEXT NOT NULL, state TEXT NOT NULL)");
+  const sql = db.createTagStore();
+  const finish = id => {
+    sql.run`UPDATE pull_actions SET state='done' WHERE id=${id}`;
+    return { state: "done" };
+  };
+
+  // `lookup` only says what became of an earlier request: null means that it was never sent. `confirm` asks the home once
+  // more whether the person still agrees, right before the request leaves.
+  return async ({ commandId: id, lookup, action, repository, number, accountId, base, head, checkUrl, confirm }, signal) => {
+    if (!uuid.test(id ?? "") || !["merge", "update", "retry"].includes(action) || !/^github\.com(\/[\w.-]+){2}$/i.test(repository ?? "") ||
+        !Number.isSafeInteger(number) || number < 1 || !validId(accountId) || !validId(base, 250) || !commit.test(head ?? "") ||
+        (action === "retry") !== validId(checkUrl, 2048)) fail(400, "Invalid pull request action.");
+    const request = JSON.stringify([action, repository.toLowerCase(), number, accountId, base, head, checkUrl ?? null]);
+    const sent = sql.get`SELECT request, state FROM pull_actions WHERE id=${id}`;
+    if (sent && sent.request !== request) fail(409, "This request was already used for another action.");
+    if (sent?.state === "done") return { state: "done" };
+    if (!sent && lookup) return null;
+
+    return writer(async client => {
+      const projectId = await projectOf(client, repository, signal);
+      const [host, owner, name] = repository.toLowerCase().split("/");
+      const pull = { projectId, host, repository: owner + "/" + name, number, expectedAccountId: accountId };
+      const guard = { ...pull, expectedHeadSha: head, expectedBaseBranch: base };
+      // The shorter summary leaves out the commit on GitHub.
+      const read = stop => client.rpc("pullRequests.detail", { ...pull, allowStale: false }, stop);
+      const merged = row => row?.state === "merged" && row.headSha === head && row.baseBranch === base;
+      // GitHub may have acted although its answer got lost. Only a merge can be recognised afterwards.
+      const outcome = async () => action === "merge" && merged(await read(AbortSignal.timeout(30_000)).catch(() => null)) ? finish(id) : { state: "unconfirmed" };
+      if (sent) return outcome();
+
+      // The engine may have changed since this computer said what it can do.
+      if (!deliveryActions(await client.getConfig()).includes(action)) fail(426, "Update Nostreka AI on this computer.");
+      const before = await read(signal);
+      if (before.state !== "open" || before.isDraft || before.headSha !== head || before.baseBranch !== base)
+        fail(409, "The pull request changed.");
+      if (await confirm?.() !== true) fail(403, "The person's consent could not be confirmed.");
+      signal?.throwIfAborted();
+      // Written before the request leaves, so a crash in between can't lead to a second one.
+      if (!sql.run`INSERT INTO pull_actions VALUES (${id},${request},'sent') ON CONFLICT DO NOTHING`.changes) return outcome();
+      const stop = AbortSignal.timeout(120_000);
+      try {
+        // From here on the caller's signal no longer counts: GitHub may already be acting.
+        if (action === "retry") await client.rpc("pullRequests.rerunChecks", { ...guard, checkUrl }, stop);
+        else await client.rpc("pullRequests.runAction", { ...guard, action: action === "merge" ? "merge" : "update-branch" }, stop);
+      } catch { return outcome(); }
+      // An accepted merge is not yet a confirmed one.
+      return action === "merge" ? outcome() : finish(id);
+    }, signal);
+  };
+}
+
+// `owner` is who the calling channel acts for: a person of a shared installation, or nobody on a personal one.
+export const localPullActions = (db, home, environmentId, owner) =>
+  createPullActions(db, (run, signal) => withPullWriter(home, { environmentId, owner }, run, signal));

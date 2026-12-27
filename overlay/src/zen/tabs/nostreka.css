@@ -1045,6 +1045,10 @@ nostreka-files {
   }
   & .remote-list { overflow-y: auto; max-height: 32vh; }
   & .remote-action { padding: 7px 8px; font-weight: 600; }
+  & .remote-panel > .remote-action {
+    max-width: 100%; height: auto; white-space: normal;
+    &:disabled { color: var(--dim); cursor: default; }
+  }
   & .remote-page {
     display: flex; justify-content: start; width: 100%; padding-inline: 8px; height: 44px;
     &:disabled { color: var(--dim); cursor: default; }

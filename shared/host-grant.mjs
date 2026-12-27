@@ -7,7 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { createSeszatClient } from "@seszat/sdk";
-import { endpoint, requirePersonal } from "./seszat.mjs";
+import { endpoint, fail, requirePersonal } from "./seszat.mjs";
 
 const cli = fileURLToPath(import.meta.resolve("@seszat/server/dist/bin.mjs"));
 const run = promisify(execFile);
@@ -132,6 +132,27 @@ export async function answerLinkRequest(home, target, input, signal) {
     await client.rpc("peerLinks.answerRequest", input, signal);
     return true;
   } finally { await auth(home, "session", "revoke", session.sessionId); }
+}
+
+// Runs one checked action on a pull request (connect/pull-actions.mjs). The person's own session never gains
+// source-control:write, and this one neither leaves the computer nor outlives the action.
+export async function withPullWriter(home, { environmentId, owner }, run, signal) {
+  const { local, environmentId: actual } = await host(home, "0".repeat(32));
+  if (actual !== environmentId) throw new Error("Host changed.");
+  signal?.throwIfAborted();
+  const session = await auth(home, "session", "issue", "--scope", "orchestration:read", "--scope", "source-control:write", "--ttl", "5m",
+    "--label", "Nostreka pull request action");
+  try {
+    await using client = createSeszatClient({ url: local, expectedEnvironmentId: environmentId,
+      auth: { type: "bearer", token: session.token }, reconnect: { enabled: false } });
+    await client.connect();
+    const { environmentOwnerSubject } = await client.rpc("people.get", {}, signal);
+    if ((environmentOwnerSubject ?? null) !== (owner ?? null)) fail(403, "Only the owner of this computer can act on pull requests.");
+    return await run(client);
+  } finally {
+    // The answer of GitHub matters more than a failed revocation. The session then ends by itself.
+    await auth(home, "session", "revoke", session.sessionId).catch(() => {});
+  }
 }
 
 export async function attachSeszat({ home, environmentId, person, accountId, credentials }, tag, browser) {
