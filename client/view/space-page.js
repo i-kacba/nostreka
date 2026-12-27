@@ -8,7 +8,11 @@ import { details } from "./project.js";
 import { spaceFiles } from "./space-files.js";
 import { currentSpace } from "./spaces.js";
 import { storageView } from "./storage.js";
-import { taskBoard } from "./task-board.js";
+import { stageMark, taskBoard } from "./task-board.js";
+import { createTask } from "./task-create.js";
+import { clearReplyDrafts } from "./task-drafts.js";
+import { spaceQueue } from "./space-queue.js";
+import { spaceDelivery } from "./space-delivery.js";
 import { threadKey, threadLines } from "./thread-lines.js";
 import { button, el, icon, locale, noConfirmation, notice, report, request, reset, run, t, tool } from "./ui.js";
 
@@ -31,7 +35,7 @@ const quick = ({ kind, questions, id }) => kind === "question" && !pageLost({ id
 // Where the person left each Space: the tab and filter, and with unchanged access also what was on the page, the scroll
 // position and the row they left from. A reload starts fresh.
 const places = new Map();
-export const forgetSpacePages = () => places.clear();
+export function forgetSpacePages() { places.clear(); clearReplyDrafts(); }
 
 // A row is a button itself or holds several.
 const buttonsOf = row => row.matches("button") ? [row] : [...row.querySelectorAll("button")];
@@ -43,7 +47,7 @@ function keyed(build) {
   return { list, sync(items) {
     const active = document.activeElement;
     const place = list.contains(active) && active.closest("[data-key]");
-    const controls = row => [...buttonsOf(row), ...row.querySelectorAll("input")];
+    const controls = row => [...buttonsOf(row), ...row.querySelectorAll("input"), ...row.querySelectorAll("select")];
     const part = place && controls(place).indexOf(active);
     const next = new Map();
     for (const item of items) {
@@ -88,7 +92,7 @@ function mark({ status, unread }) {
 export function spacePage(main) {
   // `isProject` has a ledger of its own. Usually a Space holds it and `parentId` names that Space.
   let state, space, revision, isProject, selection = 0, generation = 0, refreshing = false;
-  // `showing` is what stands in for the overview: the files, the task board or nothing.
+  // The empty place is Start.
   let tab = "inProgress", filter = "", limit = 5, tasks, taskError, documents, files, board, boardPlace, showing = "", entered = "";
   // `left` is the row the person used last, `back` the place to return to, `closed` the thread whose Undo is on offer.
   let left, back, opened, closed, awaited;
@@ -179,10 +183,80 @@ export function spacePage(main) {
   const update = el("p", "muted");
   const allFiles = button(t("All files", "Wszystkie pliki"), () => browse("files"), "space-more", "folder");
   const pair = el("div", "space-pair", el("div", "", recent.node, allFiles), projects.node);
-  const overview = el("div", "", compose, ask, fieldNote, turn.node, work.node, status, care.node, taskSection.node, update, pair);
+  const areas = { "": t("Home", "Start"), tasks: t("Tasks", "Zadania"), prs: t("PRs", "PR-y"),
+    releases: t("Releases", "Wydania"), files: t("Files", "Pliki") };
+  const nav = el("nav", "space-nav");
+  const count = el("span", "");
+  const links = Object.entries(areas).map(([key, name]) => {
+    const link = button(name, () => browse(key));
+    if (key === "tasks") link.append(count);
+    nav.append(link);
+    return [key, link];
+  });
+  const taskLink = task => openTask(isProject ? { ref: task.ref } : task);
+  const queue = spaceQueue({ openTask: taskLink, changed: answered, refresh: () => load(true), automatic: () => care.on });
+  const delivery = spaceDelivery({ openTask: taskLink, browse });
+  const summary = el("div", "space-totals");
+  care.node.append(summary);
+  const columns = el("div", "space-columns", care.node, delivery.summary);
+  const quickFilters = el("section", "space-filters");
+  const overview = el("div", "space-overview", el("div", "space-start", compose, ask), fieldNote,
+    queue.node, columns, quickFilters, turn.node, work.node, status, taskSection.node, update, pair);
+  const extraAreas = { prs: delivery.prs, releases: delivery.releases };
+  let newBox, taskVersion = 0, lastTotals;
+  function showTasks(criteria) {
+    browse("tasks");
+    board.filter(criteria);
+  }
+  function newTask(project, projects) {
+    newBox = createTask(project, projects, async task => {
+      board.filter({ project: task.project });
+      await board.load();
+      return taskLink(task);
+    });
+  }
+  function answered(row) {
+    if (!tasks?.tasks) return;
+    taskVersion++;
+    tasks.tasks = tasks.tasks.map(task => task.project === row.project && task.ref === row.ref ? row : task);
+    drawTasks();
+    threads();
+    void load(true);
+  }
+  function resetOverview() {
+    newBox?.close();
+    queue.reset();
+    delivery.reset();
+    summary.replaceChildren();
+    lastTotals = undefined;
+    nav.hidden = quickFilters.hidden = delivery.summary.hidden = queue.node.hidden = true;
+    delivery.prs.hidden = delivery.releases.hidden = true;
+  }
+  function totals(rows, partial) {
+    const number = stage => rows.filter(task => task.stage === stage).length;
+    const open = rows.length - number("done");
+    const day = new Date().toDateString();
+    const closed = rows.filter(task => task.stage === "done" && new Date(task.closedAt).toDateString() === day).length;
+    const stages = ["ready", "check", "waiting", "paused"];
+    const counts = JSON.stringify([open, closed, number("release"), partial, ...stages.map(number)]);
+    if (lastTotals === counts) return;
+    lastTotals = counts;
+    count.textContent = String(open);
+    const line = (stage, title, n, symbol) => button(el("span", "row grow", el("span", "grow", title), el("small", "", String(n))),
+      () => showTasks(stage === "done" ? { tab: "done", today: true } : { stage }), "space-row", symbol);
+    summary.replaceChildren(line("check", t("To verify", "Do sprawdzenia"), number("check"), "search"),
+      line("release", t("To release", "Do wydania"), number("release"), "send"),
+      line("done", t("Closed today", "Zamknięte dzisiaj"), closed, "closed"));
+    const heading = el("div", "row", el("h2", "grow", areas.tasks, el("small", "", t("Quick filters", "Szybkie filtry"))),
+      button(openCount(open), () => showTasks({}), "accent"));
+    quickFilters.replaceChildren(heading, el("div", "space-counts", ...stages.map(stage =>
+      button(el("span", "row", stageMark({ stage }), String(number(stage))), () => showTasks({ stage })))));
+    if (partial) quickFilters.append(el("small", "", t("Some projects couldn’t be loaded.", "Nie udało się wczytać części projektów.")));
+  }
+  resetOverview();
   const fileArea = el("div", "project-documents");
   const boardArea = el("div", "");
-  const page = el("div", "space-page", crumbs, el("header", "row", title, refresh, manage), lead, storage.bar, overview, fileArea, boardArea);
+  const page = el("div", "space-page", crumbs, el("header", "row", title, nav, refresh, manage), lead, storage.bar, overview, fileArea, boardArea, delivery.prs, delivery.releases);
   const scroller = el("div", "scroll", page);
   main.append(scroller);
   page.addEventListener("click", event => {
@@ -329,9 +403,10 @@ export function spacePage(main) {
     const mine = shown.filter(row => !busy.includes(row));
     const questions = mine.filter(row => row.status === "waiting");
     const items = [...questions.map(describe), ...waiting.map(row => ({ key: row.key, waiting: row.key, title: row.title ?? "", page: row.page })),
-      ...decisions.map(row => ({ key: row.project + "#" + row.issue, ...row })), ...mine.filter(row => !questions.includes(row)).map(describe)];
+      ...decisions.filter(row => !tasks?.tasks || !held().has(row.project) || !tasks.projects.some(project => project.id === row.project)).map(row => ({ key: row.project + "#" + row.issue, ...row })), ...mine.filter(row => !questions.includes(row)).map(describe)];
     turnRows.sync(items);
     workRows.sync(busy.map(describe));
+    turn.node.querySelector("h2").firstChild.data = tasks?.tasks ? t("Threads and requests", "Wątki i prośby") : t("Your turn", "Twoja kolej");
     turn.count(items.length);
     work.count(busy.length);
     turn.node.hidden = !items.length;
@@ -361,7 +436,7 @@ export function spacePage(main) {
       drawPath();
       box.addEventListener("close", () => {
         opened = undefined;
-        if (page.isConnected) drawPath();
+        if (page.isConnected) { drawPath(); drawTasks(); }
         focusLeft();
       });
     } catch (error) { if (current()) throw error; }
@@ -405,12 +480,33 @@ export function spacePage(main) {
     const rows = (tasks?.projects ?? []).filter(row => shown.has(row.id));
     if (opened?.project && !inside(opened.project)) opened.box.close();
     board?.keep(shown);
-    const all = rows.some(row => tabs.some(([key]) => row[key].length));
+    const all = !tasks?.tasks && rows.some(row => tabs.some(([key]) => row[key].length));
     const any = isProject || shown.size > 1;
     // The caretaker rests while the Space is archived.
     care.show(any && !isProject && !space.archived);
     tellable = any && !isProject;
     drawField();
+    if (tasks?.tasks) {
+      const current = tasks.tasks.filter(row => shown.has(row.project));
+      tasks.projects = rows;
+      tasks.tasks = current;
+      for (const project of rows) project.open = current.filter(row => row.project === project.id && row.stage !== "done").length;
+      if (newBox?.open && [...newBox.querySelectorAll("option[data-project]")].some(option => !shown.has(option.value))) newBox.close();
+      if (nav.hidden === any) {
+        nav.hidden = !any;
+        title.textContent = nav.hidden && placeName() || space.name;
+        drawPath();
+      }
+      taskSection.node.hidden = true;
+      quickFilters.hidden = delivery.summary.hidden = !any;
+      update.hidden = !taskError;
+      update.textContent = taskError ?? "";
+      totals(current, tasks.partial);
+      queue.update(current, rows);
+      delivery.update(current, rows, tasks.partial);
+      drawProjects();
+      return;
+    }
     taskSection.node.hidden = !any || taskError === "update" || (!!tasks && !all && !tasks.partial && !rows.some(row => row.open));
     if (filter && tasks && !rows.some(row => row.id === filter)) filter = "";
     const chosen = filter ? rows.filter(row => row.id === filter) : rows;
@@ -500,14 +596,23 @@ export function spacePage(main) {
   }
 
   async function readTasks() {
+    if (isProject || held().size > 1) {
+      try {
+        const board = await request("taskBoard");
+        if (board?.tasks) return board;
+      } catch (error) {
+        if (![403, 404].includes(error.status)) throw error;
+      }
+    }
     if (!isProject) return request("spaceTasks");
     const row = await request("projectTasks");
     return { projects: [{ id: space.id, name: space.name, ...row }], partial: false };
   }
 
   // Both answers draw as soon as they arrive. What was shown before stays until then.
-  async function load() {
-    if (refreshing || !space || state.offline) return;
+  async function load(force = false) {
+    if ((refreshing && !force) || !space || state.offline) return;
+    const version = ++taskVersion;
     refreshing = true;
     const current = generation;
     const settle = async (read, use) => {
@@ -516,16 +621,21 @@ export function spacePage(main) {
       if (current === generation && failure?.name !== "AbortError") use(value, failure);
     };
     await Promise.all([
-      settle(readTasks, (value, failure) => {
-        if (value) tasks = value;
+      !(showing === "tasks" && board && tasks?.tasks) && settle(readTasks, (value, failure) => {
+        if (version !== taskVersion) return;
+        if (value) {
+          if (tasks?.tasks && !value.tasks) resetOverview();
+          tasks = value;
+        }
         taskError = !failure ? undefined : failure.status === 403 && !isProject ? "update" :
           t("Couldn’t load the tasks.", "Nie udało się wczytać zadań.");
         drawTasks();
+        threads();
       }),
       !isProject && !space.archived && care.load(),
       settle(readDocuments, value => { if (value) { documents = value; drawDocuments(); } }),
     ]);
-    if (current === generation) refreshing = false;
+    if (current === generation && version === taskVersion) refreshing = false;
   }
 
   // To the scroll position and the row that the person left.
@@ -537,11 +647,11 @@ export function spacePage(main) {
     return found;
   }
 
-  const placeName = () => showing === "files" ? t("Files", "Pliki") : showing === "tasks" ? t("Tasks", "Zadania") : "";
+  const placeName = () => showing && areas[showing];
   // The way to this place: the Space, its project and the part of the page. A task opens on top of it.
   function drawPath() {
     const holder = space.parentId && state.spaces.find(s => s.id === space.parentId);
-    const steps = [holder && [holder.name, () => request("openSpace", { spaceId: holder.id })], showing && [space.name, () => browse("")]].filter(Boolean);
+    const steps = [holder && [holder.name, () => request("openSpace", { spaceId: holder.id })], showing && nav.hidden && [space.name, () => browse("")]].filter(Boolean);
     if (JSON.stringify(steps.map(([name]) => name)) !== JSON.stringify([...crumbs.children].map(step => step.textContent)))
       crumbs.replaceChildren(...steps.map(([name, go]) => button(name, go, "space-crumb")));
     crumbs.hidden = !steps.length;
@@ -550,7 +660,7 @@ export function spacePage(main) {
       task ?? [placeName(), space.name, holder?.name].filter(Boolean).join(" · "), showing !== entered || !!opened && !opened.direct);
   }
 
-  // The files or the board take the place of the overview.
+  // Keep the Space navigation in place while changing tabs.
   function browse(place, focus = true) {
     const from = showing;
     showing = place;
@@ -559,10 +669,12 @@ export function spacePage(main) {
     if (created) files = spaceFiles(fileArea, space, state.folder, state.fileList, storage.refresh);
     const newBoard = isBoard && !board;
     if (newBoard) {
-      board = taskBoard({ keyed, openTask: task => openTask(isProject ? { ref: task.ref } : task), place: boardPlace });
+      board = taskBoard({ keyed, openTask: taskLink, newTask: state.readOnly ? undefined : newTask, place: boardPlace });
       boardPlace = undefined;
       boardArea.replaceChildren(board.node);
     }
+    for (const [key, area] of Object.entries(extraAreas)) area.hidden = key !== showing;
+    for (const [key, link] of links) link.ariaPressed = String(key === showing);
     fileArea.hidden = !isFiles;
     boardArea.hidden = !isBoard;
     overview.hidden = lead.hidden = !!place;
@@ -571,16 +683,17 @@ export function spacePage(main) {
     manage.hidden = !!place;
     page.classList.toggle("files", isFiles);
     page.classList.toggle("board", isBoard);
-    title.textContent = placeName() || space.name;
+    title.textContent = nav.hidden && placeName() || space.name;
     drawPath();
     if (focus && place) {
-      back = { scroll: scroller.scrollTop };
+      if (!from) back = { scroll: scroller.scrollTop };
       scroller.scrollTop = 0;
-      crumbs.lastElementChild.focus();
+      (nav.hidden ? crumbs.lastChild : links.find(([key]) => key === showing)[1])?.focus({ preventScroll: true });
     } else if (focus) {
-      if (!goBack()) (from === "tasks" ? allTasks : allFiles).focus({ preventScroll: true });
-      if (from === "tasks") void load();
+      if (!goBack()) (nav.hidden ? from === "tasks" ? allTasks : allFiles : links[0][1]).focus({ preventScroll: true });
+      if (from === "tasks") void load(true);
     }
+    if (from === "tasks" && focus && place && !isBoard) void load(true);
     if (created || (isFiles && focus)) void files();
     if (newBoard || (isBoard && focus)) void board.load();
   }
@@ -620,6 +733,7 @@ export function spacePage(main) {
       const known = lines.stop();
       if (space) places.set(space.id, { access: revision, tab, filter, limit, tasks, taskError, documents, known, care: care.place(),
         board: showing === "tasks" ? { ...board.place(), scroll: scroller.scrollTop } : undefined, back: showing ? back : left && { scroll: scroller.scrollTop, left } });
+      resetOverview();
       timers.forEach(clearInterval);
       storage.dispose();
       document.removeEventListener("visibilitychange", resume);
@@ -639,6 +753,7 @@ export function spacePage(main) {
           refreshing = false;
           reset();
           title.textContent = space?.name || "Space";
+          resetOverview();
           overview.hidden = fileArea.hidden = boardArea.hidden = crumbs.hidden = manage.hidden = refresh.hidden = true;
           lead.hidden = false;
           lead.textContent = t("Space unavailable.", "Space jest niedostępny.");
@@ -653,6 +768,8 @@ export function spacePage(main) {
         selection++;
         refreshing = false;
         tasks = taskError = documents = files = board = undefined;
+        if (!first) showing = entered = "";
+        resetOverview();
         care.reset();
         lines.restart();
         fileArea.replaceChildren();

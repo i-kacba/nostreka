@@ -21,7 +21,14 @@ export function caretaker() {
     const choice = button(label, () => choose({ mode: key }));
     return [key, choice];
   });
-  const heading = el("h2", "", t("Caretaker", "Opiekun"));
+  const heading = el("h2", "grow", t("Caretaker", "Opiekun"));
+  const mode = el("small", "");
+  heading.append(mode);
+  const expanded = button(t("Settings", "Ustawienia"), () => {
+    settings.hidden = !settings.hidden;
+    expanded.setAttribute("aria-expanded", String(!settings.hidden));
+  }, "accent");
+  expanded.setAttribute("aria-expanded", "false");
   const group = el("div", "space-tabs", ...choices.map(([, choice]) => choice));
   group.role = "group";
   group.ariaLabel = heading.textContent;
@@ -37,7 +44,9 @@ export function caretaker() {
   const review = el("label", "role-switch", el("span", "", el("strong", "", t("Review agents’ pull requests", "Przeglądaj PR-y agentów")),
     el("small", "", t("A fresh agent looks at every pull request that agents hand over. This uses your model limits.",
       "Świeży agent przegląda każdy PR, który agenci oddadzą. Zużywa to Twoje limity modeli."))), reviews);
-  const node = el("section", "space-caretaker", el("div", "space-pick", heading, group), hint, review, limit);
+  const settings = el("div", "care-settings", group, hint, review, limit);
+  settings.hidden = true;
+  const node = el("section", "space-caretaker", el("div", "row", heading, expanded), settings);
   node.hidden = true;
 
   function draw() {
@@ -58,6 +67,10 @@ export function caretaker() {
     }
     const tasks = state.work.flatMap(row => row.tasks);
     const on = state.mode !== "off" || !!state.reviews;
+    mode.textContent = on && state.host === false ? t("Waiting for a computer", "Czeka na komputer") :
+      on && state.rest ? t("On hold", "Przerwa") :
+      state.mode === "off" && state.reviews ? t("Reviews only", "Tylko przeglądy") : modes[state.mode][0];
+    node.classList.toggle("needs-attention", !!on && (state.host === false || !!state.rest));
     hint.textContent = [state.mode === "off" && state.reviews ? t("Only the reviews below run by themselves. You hand tasks to agents.", "Same ruszają tylko przeglądy poniżej. Zadania przekazujesz agentom ręcznie.") : modes[state.mode][1],
       tasks.length > 0 && (on ? tasks.length === 1 ? t("Working on: ", "Teraz zajmuje się: ") + tasks[0].title + "." : t(`Working on ${countOf(tasks.length)} now.`, `W toku: ${countOf(tasks.length)}.`) :
         t(`Threads that already started will finish ${countOf(tasks.length)}.`, `Rozpoczęte wątki dokończą jeszcze ${countOf(tasks.length)}.`)),
@@ -106,6 +119,8 @@ export function caretaker() {
     },
     place: () => state,
     reset(place) {
+      settings.hidden = true;
+      expanded.setAttribute("aria-expanded", "false");
       version++;
       saving = false;
       state = place;

@@ -489,7 +489,7 @@ test("the view keeps a move only while the thread and its access stay the same",
   const before = { mode: "thread", environmentId: "mac", threadId: "t", spaceId: "personal", accessRevision: 1, offline: false, readOnly: false };
   const kept = change => {
     const calls = [];
-    runInNewContext(slice + "}\nrender(state);", { previous: before, state: { ...before, ...change }, main: {}, view: { currentDraft() {} }, clearAnswers() {}, clearFileTabs() {},
+    runInNewContext(slice + "}\nrender(state);", { previous: before, state: { ...before, ...change }, main: {}, view: { currentDraft() {} }, clearAnswers() {}, clearFileTabs() {}, forgetSpacePages() {},
       conversation: () => ({}), replace: keep => calls.push(["replace", keep]), reset: () => calls.push(["reset"]), document: { querySelector: () => ({}) } });
     return calls;
   };

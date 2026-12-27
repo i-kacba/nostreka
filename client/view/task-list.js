@@ -19,10 +19,12 @@ const orders = {
 };
 
 // The home sends tasks with the first in line on top and then the ones changed last.
-export function visibleTasks(tasks, { tab, query = "", project, stage, priority, involve, sort = "recent" }, projectName) {
+export function visibleTasks(tasks, { tab, query = "", project, stage, priority, involve, today, sort = "recent" }, projectName) {
+  const day = today && new Date().toDateString();
   const words = plain(query).split(/\s+/).filter(Boolean);
   return tasks.filter(task => {
     if (!inTab[tab](task) || (project && task.project !== project) || (stage && stageOf(task) !== stage)) return false;
+    if (today && (task.stage !== "done" || new Date(task.closedAt).toDateString() !== day)) return false;
     if (priority && String(task.priority ?? "none") !== priority) return false;
     if (involve && (involve === "deep" ? !task.deep : task.stage === "done" || involvement(task) !== involve)) return false;
     if (!words.length) return true;
