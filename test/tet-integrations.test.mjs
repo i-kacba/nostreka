@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 import assert from "node:assert/strict";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
@@ -105,6 +108,34 @@ test("a secret echoed by a built-in is redacted", async t => {
   assert.equal(pending.summary, 'House · Send as [redacted] {"to":"anna"}');
   await assert.rejects(integrations.act("personal", "house", "send", { to: "s3cr3t+/value==" }), { status: 400 });
   assert.ok(!JSON.stringify(integrations.actions()).includes("s3cr3t"));
+});
+
+test("a private file supplies a managed secret without exporting it to children", async t => {
+  const root = mkdtempSync(join(tmpdir(), "tet-credentials-"));
+  const file = join(root, "token");
+  t.after(() => {
+    delete process.env.FAKE_SECRET;
+    delete process.env.NOSTREKA_TET_FILE_FAKE_SECRET;
+    rmSync(root, { recursive: true, force: true });
+  });
+  const { integrations } = setup(t);
+  process.env.NOSTREKA_TET_FILE_FAKE_SECRET = file;
+  writeFileSync(file, "private-value\n", { mode: 0o644 });
+  chmodSync(file, 0o644);
+  assert.throws(() => integrations.list("personal"), /private, readable/);
+  chmodSync(file, 0o600);
+  writeFileSync(file, "first\nsecond\n");
+  assert.throws(() => integrations.list("personal"), /single value/);
+  writeFileSync(file, "private-value\n");
+  process.env.FAKE_SECRET = "ambiguous";
+  assert.throws(() => integrations.list("personal"), /either/);
+  delete process.env.FAKE_SECRET;
+  const before = integrations.list("personal")[0].revision;
+  writeFileSync(file, "rotated\n");
+  assert.equal(integrations.list("personal")[0].revision, before);
+  const result = await integrations.read("personal", "house", "echo_secret", {});
+  assert.deepEqual(result.structuredContent, { plain: "[redacted]", encoded: "[redacted]" });
+  assert.equal(process.env.FAKE_SECRET, undefined);
 });
 
 // Catches an action proposed for one account running, or an observer continuing, after its token selects another.
