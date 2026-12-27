@@ -1807,6 +1807,9 @@ pub fn run_setup_or_pair(root: &Path, raw_args: &[String]) -> AppResult<()> {
                 "Nostreka AI is running, but pairing did not finish. Try again with nostreka-ai pair --origin {validated_origin}"
             )));
         }
+        if args.command == "setup" {
+            crate::browser::offer(root, &validated_origin)?;
+        }
     }
     Ok(())
 }

@@ -31,7 +31,7 @@ Tet syncs the Fleet `ModelRoutingPolicy` to paired work hosts over the encrypted
 
 The setup and pairing commands use `connect pair --no-listen` internally. The supervisor starts the listener, including on subsequent logins. A dedicated Tet home handles Connect in its own process. Leave manual listener startup to installations that manage their own processes.
 
-Conversation hosts live under `$XDG_DATA_HOME/nostreka/ai` (by default `~/.local/share/nostreka/ai`), separate from your history and browser profile. Installation alone does not grant access to your computer. For remote tabs, [install the Browser service](#install-browser-on-a-dedicated-host) separately.
+Conversation hosts live under `$XDG_DATA_HOME/nostreka/ai` (by default `~/.local/share/nostreka/ai`), separate from your history and browser profile. Installation alone does not grant access to your computer. After pairing on a compatible Linux computer, setup asks whether to add [Remote Tabs](#install-browser) there too. The default is no.
 
 Linux requires `libatomic.so.1`: install `libatomic1` on Debian and Ubuntu or `libatomic` on Fedora. The optional Vulkan transcription backend also needs `libvulkan.so.1`. macOS needs no additional system runtime.
 
@@ -233,9 +233,18 @@ Choose **Open a device** in **Thread tabs** to select a simulator or emulator on
 
 ## Browse with an agent
 
-### Install Browser on a dedicated host
+<a name="install-browser-on-a-dedicated-host"></a>
 
-Browser requires a signed Nostreka AI release with Browser support, Linux x86-64 with glibc 2.35 or later, a systemd user manager and at least 3 GiB free. In **Fleet → Add computer → Remote browser**, copy the command with your Connect address. Run it as the account that will own the service. To enter the address later, use the following command.
+### Install Browser
+
+Browser runs your remote tabs. One is enough for all your computers. It can share a computer with your agents or Tet, or have one of its own. It requires a signed Nostreka AI release with Browser support, Linux x86-64 with glibc 2.35 or later, a systemd user manager and at least 3 GiB free. It doesn’t run on macOS. A Mac can use a Browser on another computer.
+
+You can add it in two ways. Nothing is installed until you agree.
+
+- **While setting up Nostreka AI.** Once `setup` has paired the computer with Connect, it asks whether to set up Remote Tabs there too. If you agree, Browser gets its own identity, so you approve it in Fleet as a second entry. If this step fails, Nostreka AI keeps working and setup prints the command to try again. Setup doesn’t ask where Browser is already installed, without a terminal or without a Connect address.
+- **Later, in Fleet.** Open a computer that runs agents and choose **Remote tabs → Set up…**, or choose **Add computer → Remote browser**. Copy the command with your Connect address and run it on that computer, as the account that will own the service. Fleet offers **Set up…** until you add your first Browser.
+
+To enter the address later, use the following command.
 
 ```sh
 curl -fsSL https://nostreka.com/install-ai.sh | sh -s -- setup --role browser
