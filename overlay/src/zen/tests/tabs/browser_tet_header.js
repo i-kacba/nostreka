@@ -57,7 +57,9 @@ add_task(async function test_tet_header_geometry() {
   for (const button of header.querySelectorAll("button")) button.hidden = false;
   header.querySelector(".say").textContent = "Your turn";
   header.querySelector(".threads").setAttribute("data-offline", "");
-  header.querySelector(".waiting-filter").lastChild.textContent = "9+";
+  const count = header.querySelector(".spaces b");
+  count.hidden = false;
+  count.textContent = "99+";
   const rect = selector => header.querySelector(selector).getBoundingClientRect();
   document.body.append(header);
   try {
@@ -68,6 +70,7 @@ add_task(async function test_tet_header_geometry() {
       is(bar.height, 42, "The bar stays on one line");
       is(rect(".avatar").bottom - bar.top, 2, "Tet stands on the edge");
       ok(rect(".tet").right <= rect(".spaces").left, "Tet leaves room for Spaces");
+      ok(rect(".spaces b").width >= 16 && rect(".spaces b").right <= width, "The count stays readable at " + width);
       if (width >= 144) is(rect(".threads span").left - bar.left, 14, "Threads aligns with Tabs");
       const create = rect(".create");
       ok(create.width && create.right <= bar.right, "Create fits at " + width);

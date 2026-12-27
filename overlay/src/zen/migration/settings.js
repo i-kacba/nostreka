@@ -15,7 +15,10 @@ const { sync, statusTopic, guidanceRevokedTopic } = ChromeUtils.importESModule("
 
 const get = id => document.getElementById(id);
 const { locale, t } = ChromeUtils.importESModule("resource:///modules/NostrekaLanguage.sys.mjs");
-const collections = { bookmarks: t("Bookmarks", "Zakładki"), history: t("Browsing history", "Historia przeglądania") };
+const collections = {
+  bookmarks: t("Bookmarks", "Zakładki"), history: t("Browsing history", "Historia przeglądania"),
+  settings: t("Settings", "Ustawienia"),
+};
 const syncChoices = { tabs: t("Tabs", "Karty"), ...collections };
 const serviceNames = {
   host: t("Threads and agents", "Wątki i agenci"), tet: "Tet",
@@ -2263,8 +2266,8 @@ export function start(mark) {
   }
 
   const hints = {
-    protected: t("This profile contains a protected tab set. Sync can’t transfer its lock, so tabs, bookmarks and history are all paused. Earlier copies may still be accessible on other computers.",
-      "Ten profil zawiera chroniony zestaw kart. Synchronizacja nie przenosi jego blokady, dlatego karty, zakładki i historia są wstrzymane. Wcześniejsze kopie mogą być nadal dostępne na innych komputerach."),
+    protected: t("This profile contains a protected tab set. Sync can’t transfer its lock, so all browser sync is paused. Earlier copies may still be accessible on other computers.",
+      "Ten profil zawiera chroniony zestaw kart. Synchronizacja nie przenosi jego blokady, dlatego cała synchronizacja przeglądarki jest wstrzymana. Wcześniejsze kopie mogą być nadal dostępne na innych komputerach."),
     devices: t("Connect this computer in Fleet.", "Połącz ten komputer we Flocie."),
     assignments: t("Check your computer assignments in Fleet before syncing.", "Przed synchronizacją sprawdź przypisania komputerów we Flocie."),
     unavailable: t("Sync is unavailable with the current configuration of computers.", "Obecna konfiguracja komputerów nie pozwala na synchronizację."),

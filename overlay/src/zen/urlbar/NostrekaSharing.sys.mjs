@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 // A sidebar reader sees the encrypted collections, never a shared key for all
 // of them. A grant is bound to the recipient and survives unrelated rotations.
-export const collections = ["bookmarks", "history"];
+// Keep the small settings box in the encrypted manifest. Older Connect clients
+// preserve extra metadata, but reject unknown block names in the parts list.
+export const collections = ["bookmarks", "history", "settings"];
 const encode = bytes => ChromeUtils.base64URLEncode(bytes, { pad: false });
 const decode = value => new Uint8Array(ChromeUtils.base64URLDecode(value, { padding: "reject" }));
 const utf8 = new TextEncoder();
@@ -143,9 +145,13 @@ export async function grantCollection(client, name, state, device) {
 }
 
 export async function revokeCollection(client, name, state, ids, remaining) {
-  if (!Array.isArray(ids)) ids = [ids];
   const field = state[name];
-  if (!ids.some(id => field?.keys[id])) return;
+  if (!field) return;
+  // An older manager can remove a device without knowing about every collection.
+  // Never wrap a rotated secret for a reader that left with the previous sidebar.
+  const revoked = new Set(Array.isArray(ids) ? ids : [ids]);
+  ids = Object.keys(field.keys).filter(id => !Object.hasOwn(state.devices, id) || revoked.has(id));
+  if (!ids.length) return;
   const opened = !ids.includes(client.id) && field.keys[client.id] && await readCollection(client, name, field);
   for (const id of ids) delete field.keys[id];
   if (!Object.keys(field.keys).length) delete state[name];

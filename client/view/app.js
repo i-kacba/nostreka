@@ -92,7 +92,7 @@ function render(state) {
     forgetSpacePages();
   }
   const changed = !previous || previous.mode !== state.mode || (state.mode === "space" &&
-    (previous.issue !== state.issue || JSON.stringify(previous.document) !== JSON.stringify(state.document))) ||
+    (previous.issue !== state.issue || !previous.all !== !state.all || JSON.stringify(previous.document) !== JSON.stringify(state.document))) ||
     previous.environmentId !== state.environmentId || previous.spaceId !== state.spaceId ||
     (previous.threadId && previous.threadId !== state.threadId);
   const sameThread = previous?.mode === "thread" && state.mode === "thread" &&
@@ -107,7 +107,7 @@ function render(state) {
       state.mode === "spaces" ? spacesView(main, state) : conversation(main);
     if (draft && !state.draft && !state.readOnly) state = { ...state, draft };
   } else if (state.mode === "thread" && !canMove && document.querySelector("dialog.move[open]")) reset();
-  document.title = state.mode === "space" ? state.document?.name || state.spaces.find(s => s.id === state.spaceId)?.name || "Space" :
+  document.title = state.mode === "space" ? state.document?.name || (state.all ? "Spaces" : state.spaces.find(s => s.id === state.spaceId)?.name) || "Space" :
     state.threadTab ? tabTitle(state.threadTab) : state.mode === "tet" ? "Tet" :
     state.mode === "spaces" ? "Spaces" : !state.threadId && !state.recordKind ?
       t("New thread", "Nowy wątek") : state.title || t("Untitled", "Bez tytułu");
@@ -249,6 +249,7 @@ subscribe(event => {
   else if (event.type === "draftStatus") {
     request("draftStatus", { token: event.token, status: view.draftStatus?.() }).catch(report);
   }
+  else if (event.type === "show") view.show?.(event.show);
   else if (event.type === "flushDraft") view.flushDraft?.();
   else if (event.type === "draft") view?.draft?.(event.draft);
   else if (event.type === "focus") {

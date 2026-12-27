@@ -13,7 +13,9 @@ import { destination, order } from "./NostrekaSharing.sys.mjs";
 import { allHosts } from "./NostrekaHost.sys.mjs";
 import { ZenSpacesSyncApplier } from "resource:///modules/zen/ZenSpacesSyncApplier.sys.mjs";
 
-export const preferences = [
+// Older browsers store these in the layout. Carry their values through a
+// tab edit, but only Settings reads or changes this profile's preferences.
+const legacyPreferences = [
   "zen.tabs.vertical.right-side",
   "zen.view.show-newtab-button-top",
   "zen.view.use-single-toolbar",
@@ -57,7 +59,7 @@ function clean(id, record, allowLocal = false, excluded) {
   const { kind } = record;
   if (id === "layout" && kind === "layout") {
     const data = { spaces: ids(d.spaces), essentialTabs: ids(d.essentialTabs) };
-    for (const pref of preferences) {
+    for (const pref of legacyPreferences) {
       if (typeof d[pref] === "boolean") data[pref] = d[pref];
     }
     return { kind, data };
@@ -245,9 +247,6 @@ export function project(source, { references, importing = false }) {
     if (id === "layout") {
       const d = record.data;
       d.essentialTabs = d.essentials.default;
-      if (!importing) {
-        for (const pref of preferences) d[pref] = Services.prefs.getBoolPref(pref, false);
-      }
     }
     if (record.kind === "space" && !importing) {
       record.data.nostrekaFiles = source.spaces.find((space) => space.uuid === id)?.nostrekaFiles;
@@ -349,15 +348,9 @@ export async function apply(items, local, firstJoin = false, deferred = []) {
         bind.set(id, target);
       } else if (old?.thread || old?.file) continue;
       if (record.kind === "layout") {
+        for (const pref of legacyPreferences) delete data[pref];
+        if (same(old, data)) continue;
         data.essentials = { default: data.essentialTabs };
-        for (const pref of preferences) {
-          if (
-            typeof data[pref] === "boolean" &&
-            Services.prefs.getBoolPref(pref, false) !== data[pref]
-          ) {
-            Services.prefs.setBoolPref(pref, data[pref]);
-          }
-        }
       }
       records.push({ id, cleartext: { kind: record.kind, data } });
     }

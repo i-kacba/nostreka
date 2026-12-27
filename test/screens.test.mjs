@@ -94,3 +94,41 @@ test("only the latest screens stay loaded", () => {
   assert.equal(gBrowser.selectedTab.name, "task 39");
   assert.ok(gBrowser.tabs.some(tab => tab.name === "page"));
 });
+
+const shell = names => [...readFileSync(new URL("../overlay/src/zen/urlbar/Nostreka.sys.mjs", import.meta.url), "utf8")
+  .matchAll(new RegExp(`^(?:async )?function (?:${names})\\([\\s\\S]*?^}`, "gm"))].join("\n");
+
+// Catches the page of every Space and the page of Personal standing in for each other, and a page that stays where it was.
+test("the page of all Spaces and the page of Personal are two screens", () => {
+  const home = { environmentId: "home", account: "me" }, tabs = [], sessions = new Map(), pushed = [], front = [];
+  const { openSpace } = runInNewContext(shell("openSpace") + "\n({ openSpace })", { allSpaces: "all", homeHost: () => home, listedSpace: () => true, tabs: () => tabs,
+    viewFor: tab => tab, ownerOf: () => home, protectLocal: JSON.stringify, sessions, valid: () => true, push: (entry, event) => pushed.push(event),
+    screens: new Map([[null, { enter() {} }]]), focusTab: (_, tab) => { front.push(tab.id); },
+    openScreen(_, view, separate) { tabs.push({ ...view, id: tabs.length, screen: !separate }); } });
+  openSpace(null, "personal");
+  openSpace(null, "all", undefined, false, { tab: "tasks" });
+  assert.deepEqual(tabs.map(({ spaceId, all, show }) => [spaceId, all, show?.tab]), [["personal", undefined, undefined], ["personal", true, "tasks"]]);
+  sessions.set(1, { ready: true });
+  openSpace(null, "all", undefined, false, { tab: "prs" });
+  openSpace(null, "personal", undefined, false, { tab: "files" });
+  assert.deepEqual([front, pushed.map(({ type, show }) => [type, show.tab]), tabs[0].show.tab], [[1, 0], [["show", "prs"]], "files"]);
+  openSpace(null, "all", undefined, true);
+  assert.equal(tabs.length, 3);
+});
+
+// Catches an answer that is lost, or goes out twice, when its tab closes before the time to take it back runs out.
+test("a closing page sends the answer it was holding", async () => {
+  const sent = [], sessions = new Map();
+  const { handle, release } = runInNewContext(shell("handle|release") + "\n({ handle, release })", { sessions, panels: new Map(), ownerOf() {}, unavailable() {},
+    broker: async (action, { method, params }) => { sent.push([action, method, params?.ref]); } });
+  const open = id => { const entry = { view: { id, mode: "space", spaceId: "personal" } }; sessions.set(id, entry); return entry; };
+  const answer = ref => ({ method: "answerTask", params: { ref } });
+  const left = open("a"), done = open("b"), undone = open("c");
+  await handle(left, "holdAnswer", { answer: answer("1") });
+  await handle(done, "holdAnswer", { answer: answer("2") });
+  await handle(done, "answerTask", { ref: "2" });
+  await handle(undone, "holdAnswer", { answer: answer("3") });
+  await handle(undone, "holdAnswer", { answer: null });
+  for (const { view } of [left, done, undone]) release(view);
+  assert.deepEqual(sent, [["call", "answerTask", "2"], ["call", "answerTask", "1"], ["close", undefined, undefined], ["close", undefined, undefined], ["close", undefined, undefined]]);
+});

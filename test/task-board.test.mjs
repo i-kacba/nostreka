@@ -244,6 +244,21 @@ test("an answer reaches only the question the person saw", { timeout: 30000 }, a
   await assert.rejects(send(asked, "Yes"), { status: 409 });
   assert.deepEqual([(await read()).stage, await said()], ["decide", []]);
 
+  // Answers to choose from belong to the question. What the page could not show is left out.
+  const label = "Yes, delete them", offer = [{ label, hint: "The list stays." }, " Keep them ", { label }, { label: "x".repeat(121) }, { hint: "No label" }, 7];
+  const plain = (await read()).asked;
+  await say({ state: "decide", next: "Delete the old ones?", options: offer });
+  const offered = await read();
+  assert.deepEqual(offered.options, [{ label, hint: "The list stays." }, { label: "Keep them" }]);
+  assert.notEqual(offered.asked, plain);
+  assert.deepEqual((await ask("taskBoard")).tasks[0].options, offered.options);
+  await say({ state: "decide", next: "Delete the old ones?", options: offer.slice(0, 1) });
+  await assert.rejects(send(offered.asked, label), { status: 409 });
+  await say({ state: "working", next: "Delete the old ones?", options: offer });
+  assert.equal((await read()).options, undefined);
+  await say({ state: "decide", next: "Delete the old ones?", options: "Yes" });
+  assert.deepEqual([(await read()).options, (await read()).asked], [undefined, plain]);
+
   // An agent asks something else between the check and the write.
   const { request } = tasks;
   const before = (matches, act) => {

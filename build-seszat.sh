@@ -3,18 +3,21 @@
 # --upstream downloads the pinned Seszat, Tasks and Remote Tabs sources and packages.
 # --remote-tabs downloads only Remote Tabs, which the desktop browser needs.
 # --bump [version] pins the latest (or specified) Seszat release and verifies standalone.patch.
+# --bump-tasks [version] pins the latest (or specified) Tasks release.
 # SESZAT_TARGET=darwin-arm64 cross-stages a Mac runtime on Linux.
 set -euo pipefail
 unset CDPATH
 cd "$(dirname "$0")"
 root=$PWD
 release=1.2.85
+release_commit=b1168a029337b30ad1352e3da91f898248369623
 tasks_release=0.2.2
+tasks_commit=0fd9921078618396dd743c8e2a1982468f669f94
 lab=$root/build/packlab
 mode=${1-}
 case "$mode" in
-  ''|--upstream|--remote-tabs|--bump|--prepare|--smoke|--package|--restage|--client) ;;
-  *) echo 'Usage: ./build-seszat.sh [--upstream|--remote-tabs|--bump [version]|--prepare|--smoke|--package|--restage|--client]' >&2; exit 2 ;;
+  ''|--upstream|--remote-tabs|--bump|--bump-tasks|--prepare|--smoke|--package|--restage|--client) ;;
+  *) echo 'Usage: ./build-seszat.sh [--upstream|--remote-tabs|--bump [version]|--bump-tasks [version]|--prepare|--smoke|--package|--restage|--client]' >&2; exit 2 ;;
 esac
 # A patch regenerated from a tree where `patch` left backups would add them to the engine source.
 if grep -Eq '^(diff --git|---|\+\+\+) .*\.(orig|rej)$' seszat/standalone.patch; then
@@ -26,6 +29,39 @@ case $(uname -s)-$(uname -m) in
   Darwin-arm64) native=darwin-arm64; sha=(shasum -a 256) ;;
   *) echo 'Unsupported build platform' >&2; exit 1 ;;
 esac
+resolve_github_tag_commit() {
+  local repo=$1 tag=$2
+  python3 - "$repo" "$tag" <<'PY'
+import json, os, re, sys, urllib.request
+
+repo, tag = sys.argv[1], sys.argv[2]
+token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+
+def get_json(url):
+    headers = {"Accept": "application/vnd.github+json", "User-Agent": "nostreka-build-seszat"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return json.load(resp)
+
+data = get_json(f"https://api.github.com/repos/{repo}/git/ref/tags/{tag}")
+obj = data.get("object") or {}
+for _ in range(5):
+    kind = obj.get("type")
+    if kind == "commit":
+        sha = obj.get("sha", "")
+        if not re.fullmatch(r"[0-9a-f]{40}", sha):
+            raise SystemExit(f"Invalid commit SHA for {repo}@{tag}: {sha}")
+        print(sha)
+        raise SystemExit(0)
+    if kind == "tag" and obj.get("url"):
+        obj = (get_json(obj["url"]) or {}).get("object") or {}
+        continue
+    break
+raise SystemExit(f"Could not resolve commit for {repo}@{tag}")
+PY
+}
 if [[ $mode == --bump ]]; then
   ver=${2-}
   if [[ -z $ver ]]; then
@@ -38,6 +74,7 @@ if [[ $mode == --bump ]]; then
   if [[ ! $ver =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
     echo "Expected Seszat release version X.Y.Z, got: $ver" >&2; exit 2
   fi
+  commit=$(resolve_github_tag_commit nostreka/seszat "v$ver")
   mkdir -p "$lab"
   temp=$(mktemp -d "$lab/.bump.XXXXXXXX")
   trap 'rm -rf -- "$temp"' EXIT
@@ -65,13 +102,16 @@ if seen != expected:
     raise SystemExit(f"Unexpected Seszat release files: {sorted(seen)} != {sorted(expected)}")
 PY
   cp "$temp/SHA256SUMS" "$root/seszat/SHA256SUMS"
-  python3 - "$root/build-seszat.sh" "$ver" <<'PY'
+  python3 - "$root/build-seszat.sh" "$ver" "$commit" <<'PY'
 import re, sys
-path, ver = sys.argv[1], sys.argv[2]
+path, ver, commit = sys.argv[1], sys.argv[2], sys.argv[3]
 text = open(path, encoding="utf-8").read()
 updated, count = re.subn(r'^release=[0-9]+\.[0-9]+\.[0-9]+$', f'release={ver}', text, count=1, flags=re.M)
 if count != 1:
     raise SystemExit("Could not find release= line in build-seszat.sh")
+updated, count = re.subn(r'^release_commit=[0-9a-f]{40}$', f'release_commit={commit}', updated, count=1, flags=re.M)
+if count != 1:
+    raise SystemExit("Could not find release_commit= line in build-seszat.sh")
 open(path, "w", encoding="utf-8").write(updated)
 PY
   "$root/build-seszat.sh" --upstream
@@ -84,7 +124,62 @@ PY
   if [[ -z $sdk ]] || ! grep -Fq "\"$sdk\"" "$root/host/src/claude_sdk.rs"; then
     echo "Seszat $ver uses ${sdk:-an unknown Claude Agent SDK}. Update PACKAGES in host/src/claude_sdk.rs." >&2; exit 1
   fi
-  echo "Pinned Seszat $ver and verified seszat/standalone.patch applies cleanly."
+  echo "Pinned Seszat $ver ($commit) and verified seszat/standalone.patch applies cleanly."
+  exit 0
+fi
+if [[ $mode == --bump-tasks ]]; then
+  ver=${2-}
+  if [[ -z $ver ]]; then
+    ver=$(curl --fail --location --silent --show-error --retry 2 \
+      https://api.github.com/repos/nostreka/tasks/releases/latest |
+      python3 -c 'import json, sys; print(json.load(sys.stdin)["tag_name"].lstrip("v"))')
+  else
+    ver=${ver#v}
+  fi
+  if [[ ! $ver =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "Expected Tasks release version X.Y.Z, got: $ver" >&2; exit 2
+  fi
+  commit=$(resolve_github_tag_commit nostreka/tasks "v$ver")
+  mkdir -p "$lab"
+  temp=$(mktemp -d "$lab/.bump-tasks.XXXXXXXX")
+  trap 'rm -rf -- "$temp"' EXIT
+  url="https://github.com/nostreka/tasks/releases/download/v$ver"
+  curl --fail --location --silent --show-error --retry 2 -o "$temp/SHA256SUMS" "$url/SHA256SUMS"
+  python3 - "$temp/SHA256SUMS" <<'PY'
+import re, sys
+path = sys.argv[1]
+expected = {
+    "ntsk-linux-x64.tar.gz",
+    "ntsk-darwin-arm64.tar.gz",
+    "tasks-source.tar.gz",
+}
+seen = set()
+for line in open(path, encoding="utf-8"):
+    line = line.strip()
+    if not line:
+        continue
+    m = re.fullmatch(r"([0-9a-f]{64})  (\S+)", line)
+    if not m:
+        raise SystemExit(f"Unexpected SHA256SUMS line: {line}")
+    seen.add(m.group(2))
+if seen != expected:
+    raise SystemExit(f"Unexpected Tasks release files: {sorted(seen)} != {sorted(expected)}")
+PY
+  cp "$temp/SHA256SUMS" "$root/tasks/SHA256SUMS"
+  python3 - "$root/build-seszat.sh" "$ver" "$commit" <<'PY'
+import re, sys
+path, ver, commit = sys.argv[1], sys.argv[2], sys.argv[3]
+text = open(path, encoding="utf-8").read()
+updated, count = re.subn(r'^tasks_release=[0-9]+\.[0-9]+\.[0-9]+$', f'tasks_release={ver}', text, count=1, flags=re.M)
+if count != 1:
+    raise SystemExit("Could not find tasks_release= line in build-seszat.sh")
+updated, count = re.subn(r'^tasks_commit=[0-9a-f]{40}$', f'tasks_commit={commit}', updated, count=1, flags=re.M)
+if count != 1:
+    raise SystemExit("Could not find tasks_commit= line in build-seszat.sh")
+open(path, "w", encoding="utf-8").write(updated)
+PY
+  "$root/build-seszat.sh" --upstream
+  echo "Pinned Tasks $ver ($commit)."
   exit 0
 fi
 if [[ -z $mode || $mode == --package || $mode == --restage ]]; then
@@ -92,6 +187,12 @@ if [[ -z $mode || $mode == --package || $mode == --restage ]]; then
   if [[ -z $revision && -e .git ]]; then revision=$(git rev-parse --verify HEAD); fi
   if [[ ! $revision =~ ^[0-9a-f]{40}$ ]]; then
     echo 'Expected a 40-character commit ID in NOSTREKA_REVISION.' >&2; exit 1
+  fi
+  if [[ ! $release_commit =~ ^[0-9a-f]{40}$ ]]; then
+    echo 'Expected a 40-character commit ID in release_commit.' >&2; exit 1
+  fi
+  if [[ ! $tasks_commit =~ ^[0-9a-f]{40}$ ]]; then
+    echo 'Expected a 40-character commit ID in tasks_commit.' >&2; exit 1
   fi
 fi
 key=${SESZAT_TARGET:-$native}
@@ -257,7 +358,7 @@ else
     cp "$host_bin_dir/nostreka-ai" "$stage/nostreka-ai"
   fi
   cp ai-release.mjs HOST.md seszat/{COPYING,COPYING.LESSER} "$stage/"
-  node ai-release.mjs stage "$stage"
+  NOSTREKA_REVISION="$revision" node ai-release.mjs stage "$stage"
   cp web/*.mjs "$stage/web/"
   cp web/page/* overlay/nostreka/nostreka.svg "$stage/web/page/"
   cp connect/{*.mjs,OWNER.md,README.md} "$stage/connect/"

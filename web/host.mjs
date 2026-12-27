@@ -308,7 +308,7 @@ export function connect({ hosts, tet, storageHosts, standaloneLibrary, remote = 
     return reply;
   }
   async function open(client, { mode = "thread", environmentId, threadId, parentThreadId, spaceId = "personal", originRef,
-    focusId, section, projectId, choice, runtimeMode, chatModes, autoTiers, seen, pagesOnly }, signal) {
+    focusId, section, all, show, projectId, choice, runtimeMode, chatModes, autoTiers, seen, pagesOnly }, signal) {
     if (!authorized(client)) fail(401, "Access ended.");
     if (homeOnly && (threadId || parentThreadId || projectId || (environmentId && environmentId !== primary) ||
         (mode === "thread" && !["chatgpt", "backup"].includes(originRef?.source)) || (["spaces", "space"].includes(mode) && originRef) ||
@@ -343,7 +343,7 @@ export function connect({ hosts, tet, storageHosts, standaloneLibrary, remote = 
     views.set(id, v);
     try {
       const initial = await app.open({ id, environmentId, mode, threadId: mode === "thread" ? threadId : null,
-        parentThreadId, spaceId, originRef, focusId, section, projectId, choice, runtimeMode, chatModes, autoTiers });
+        parentThreadId, spaceId, originRef, focusId, section, all, show, projectId, choice, runtimeMode, chatModes, autoTiers });
       // A panel update may precede the contact subscription during open.
       if (!v.state || (initial.contactOnly && !v.state.contactOnly)) setState(v, initial);
       // On a remote channel, a quick projection fits in the opening reply and saves a round trip.

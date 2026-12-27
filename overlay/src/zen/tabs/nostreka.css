@@ -890,7 +890,13 @@ nostreka-files {
     position: relative; z-index: 1; display: flex; align-items: flex-end; height: 50px;
     &:not(:has(button:not([hidden]))) { display: none; }
   }
-  & .spaces { margin: 0 4px 10px auto; gap: 6px; padding: 0 8px; font-size: 13px; font-weight: 600; }
+  & .spaces { position: relative; margin: 0 4px 10px auto; gap: 6px; padding: 0 8px; font-size: 13px; font-weight: 600; }
+  & .spaces b {
+    display: grid; place-items: center; min-width: 20px; height: 20px; padding: 0 6px; border-radius: 10px; corner-shape: round;
+    box-sizing: border-box; background: light-dark(#ffdf9c, #5c4a2c); color: light-dark(#7a4004, #ffcf87);
+    font: 680 12px/1 NostrekaInter, system-ui; font-variant-numeric: tabular-nums;
+    &[hidden] { display: none; }
+  }
   & .spaces svg { width: 20px; height: 20px; stroke: none; }
   & .tet {
     position: relative; align-items: flex-end; gap: 0; flex-shrink: 1;
@@ -943,13 +949,6 @@ nostreka-files {
   }
   & .threads svg { display: none; }
   & .threads[data-offline] .offline { display: block; width: 15px; height: 15px; color: var(--amber); }
-  & .waiting-filter {
-    height: 24px; padding: 0 8px 0 5px; gap: 4px; border-radius: 12px;
-    background: light-dark(#ffedc4, #ffcf8724); color: var(--amber);
-    font-size: 12px; font-weight: 650; font-variant-numeric: tabular-nums;
-    & svg { width: 15px; height: 15px; stroke-width: 2; }
-    &:hover { filter: brightness(1.04) saturate(1.2); }
-  }
   & .find { width: 32px; color: var(--dim); }
   & .create {
     width: 30px; height: 30px; background: light-dark(#dfe9fe, #364868); color: light-dark(#1f4bb0, #d6e5ff);
@@ -964,7 +963,7 @@ nostreka-files {
   }
   @media (forced-colors: active) {
     & .avatar::after, & .threads[data-offline]::after { forced-color-adjust: none; background: Highlight; }
-    & .say:not(:empty), & .waiting-filter { outline: 1px solid ButtonText; }
+    & .say:not(:empty), & .spaces b { outline: 1px solid ButtonText; }
   }
 }
 /* Keep the real tab available to Zen's switcher and split groups. */
@@ -981,6 +980,7 @@ nostreka-files {
 @container conversations (width <= 308px) {
   #nostreka-conversations .spaces { width: 32px; padding: 0; }
   #nostreka-conversations .spaces span { display: none; }
+  #nostreka-conversations .spaces b { position: absolute; top: -4px; right: -4px; min-width: 16px; height: 16px; padding: 0 4px; font-size: 10px; }
 }
 @container conversations (width > 212px) {
   #nostreka-conversations .tet:has(.say:not(:empty)) :is(.nk-tet-bubble, .nk-tet-badge[data-tone=asking]) { display: none; }
@@ -1111,8 +1111,6 @@ nostreka-files {
 .nostreka-tabbar:is(:hover, :focus-within) .clear,
 .zen-workspace-normal-tabs-section:has(.tabbrowser-tab:not([nostreka-thread], [nostreka-thread-tab], [nostreka-child]):hover) .nostreka-tabbar .clear { opacity: 1; }
 @container conversations (width <= 308px) {
-  #nostreka-conversations .waiting-filter { width: 24px; padding: 0; }
-  #nostreka-conversations .waiting-filter svg { display: none; }
   #nostreka-conversations .threadbar { gap: 3px; }
   #nostreka-conversations .clear { width: 26px; padding: 0; }
   #nostreka-conversations .clear span { display: none; }
@@ -1137,9 +1135,6 @@ nostreka-files {
     &:hover { background: #8fb0ff2e; }
   }
   :root[zen-right-side=true] & { left: auto; right: 12px; }
-}
-#nostreka-recent .sheet-top .waiting-filter {
-  color: light-dark(#945008, #ffc879); gap: 3px; padding-inline: 5px; font-variant-numeric: tabular-nums;
 }
 #nostreka-recent .sheet-top button[aria-pressed=true] { background: color-mix(in srgb, currentColor 12%, transparent); }
 :root:not([zen-sidebar-expanded=true]) #nostreka-space-groups { display: none; }
@@ -1423,6 +1418,7 @@ nostreka-files {
 #nostreka-recent .clip { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #nostreka-recent time { font-size: 12px; font-variant-numeric: tabular-nums; color: var(--dim); flex: none; }
 #nostreka-recent .excerpt { font-size: 13px; color: var(--dim); display: flex; align-items: baseline; gap: 6px; }
+#nostreka-recent .computer { flex: none; max-width: 40%; margin-inline-start: auto; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #nostreka-recent .passage {
   display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3;
   overflow: hidden; overflow-wrap: anywhere; color: var(--dim); line-height: 1.45;

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 import { applyViewDelta, bind, forgetGuidance, publish } from "./bridge.js";
 import { fileDraft, fileDraftKey, forgetSessionDrafts, savedTheme } from "./profile.js";
-import { freshNotices, groupOpenThreads, isWorkingMoveError, jobKey, jobRequest, moveByPlan, moveChangesAccess, movedNote, moveReviewLines, noticeDefault, noticeKinds, noticeText, pageNeed, pageRequestOf, sees, spaceActivity, spaceChoices, spaceFoldSummary, spaceLabel, tetOfflineMoveNote, waitingAction, waitingCount, workingMoveNote } from "./integration.js";
+import { allSpaces, freshNotices, groupOpenThreads, isWorkingMoveError, jobKey, jobRequest, moveByPlan, moveChangesAccess, movedNote, moveReviewLines, noticeDefault, noticeKinds, noticeText, pageNeed, pageRequestOf, saidLine, sees, spaceActivity, spaceFoldSummary, spaceLabel, tetOfflineMoveNote, threadLines, waitingAction, waitingBySpace, waitingCount, workingMoveNote } from "./integration.js";
 import { continuationDeleted, jobPages, normalize, remoteAddress, searchTerms, waitingRows, waitingTabs } from "./exchange.js";
 import { button, confirm, dialog, el, field, flash, icon, locale, noBrowserAccess, noConfirmation, notice, notSent, openSpaceButton, report, reset, t, tool } from "./ui.js";
 
@@ -112,17 +112,36 @@ const selectedSpaces = new Set();
 let waiting = false;
 const selectedActions = new Set();
 let expiryTimer;
-const waitingLabel = t("Waiting for you · All Spaces", "Czeka na Ciebie · Wszystkie Spaces");
-const waitingFilter = tool(waitingLabel, "waiting", () => {
-  waiting = !waiting;
-  clearSearch();
-  get("recent").scrollTop = 0;
-  recent();
-});
-waitingFilter.classList.add("waiting-filter");
-const filterLabel = t("Filter threads by Space", "Filtruj wątki według Space");
+const filterLabel = t("Filter threads", "Filtruj wątki");
 const spaceFilter = tool(filterLabel, "filter", chooseSpaces);
 let threadSignature, shortcutSignature, listSignature;
+// What the agents said is read only for the rows on screen, and kept until their thread changes.
+const lines = threadLines(async (environmentId, threadIds) =>
+  (await post("call", { id: view.id, method: "peekThreads", params: { environmentId, threadIds } })).value,
+() => { for (const { fill } of lineRows.values()) fill(); }, () => document.hidden);
+const lineRows = new Map(), seenRows = new Map();
+const sight = new IntersectionObserver(changes => {
+  for (const { target, isIntersecting } of changes) {
+    if (isIntersecting) seenRows.set(target, lineRows.get(target).row);
+    else seenRows.delete(target);
+  }
+  lines.sync([...seenRows.values()], true);
+}, { root: get("recent") });
+
+function watchLine(node, { environmentId, threadId, waiting, running, background, outcome, notices, timestamp }, fill) {
+  const status = waiting ? "waiting" : running ? "running" : outcome || (background ? "background" : "");
+  const ask = notices?.find(notice => ["question", "approval"].includes(notice.kind))?.id;
+  lineRows.set(node, { row: { environmentId, threadId, status, ask, time: timestamp }, fill });
+  fill();
+  sight.observe(node);
+}
+
+function clearList() {
+  sight.disconnect();
+  lineRows.clear();
+  seenRows.clear();
+  get("recent").replaceChildren();
+}
 const systemDark = matchMedia("(prefers-color-scheme: dark)");
 const root = document.documentElement;
 root.dataset.theme = (isPortal ? savedTheme() : localStorage.getItem("nostreka.theme")) || "";
@@ -155,7 +174,8 @@ function resetView() {
   publish({ type: "clear", temporary: !!portal });
   reset();
   document.title = "Nostreka AI";
-  get("recent").replaceChildren();
+  clearList();
+  lines.restart();
   groupVisibility.clear();
   listLimits.clear();
   foldedSpaces.clear();
@@ -231,14 +251,18 @@ async function leave() {
 
 // Keep project names and the authenticated route out of the URL.
 function spaceRoute() {
-  const match = /^#space\/(personal|kata-[a-z0-9]{26}|[a-f0-9-]{36})$/.exec(location.hash);
-  if (match) return { mode: "space", spaceId: match[1] };
+  const match = /^#space\/(all|personal|kata-[a-z0-9]{26}|[a-f0-9-]{36})$/.exec(location.hash);
+  if (match) return pageOf(match[1]);
 }
+
+// The page of all Spaces belongs to Personal, but has an address of its own.
+const pageOf = id => id === allSpaces ? { mode: "space", spaceId: "personal", all: true } : { mode: "space", spaceId: id };
+const spaceHash = ({ all, spaceId }) => "#space/" + (all ? allSpaces : spaceId);
 
 function savedRoute() {
   const space = spaceRoute();
   const saved = JSON.parse(sessionStorage.getItem(slot + ".route") || "{}");
-  if (space && (saved.mode !== "space" || saved.spaceId !== space.spaceId)) return space;
+  if (space && (saved.mode !== "space" || spaceHash(saved) !== spaceHash(space))) return space;
   return saved;
 }
 
@@ -412,10 +436,14 @@ function marker(space) {
 }
 
 function chooseSpaces() {
+  const asks = Object.assign(el("input"), { type: "checkbox", checked: waiting });
+  asks.onchange = () => {
+    waiting = asks.checked;
+    recent();
+  };
   const choices = nav.spaces.filter(s => !s.parentId).sort((a, b) => !!a.archived - !!b.archived).map(space => {
     const check = Object.assign(el("input"), { type: "checkbox", checked: selectedSpaces.has(space.id) });
     check.onchange = () => {
-      waiting = false;
       if (check.checked) selectedSpaces.add(space.id);
       else selectedSpaces.delete(space.id);
       recent();
@@ -423,7 +451,7 @@ function chooseSpaces() {
     return el("div", "row", el("label", "row choice grow", check, marker(space)),
       openSpaceButton(space, () => open({ mode: "space", spaceId: space.id })));
   });
-  const box = dialog(filterLabel, el("div", "choices", ...choices), button(t("All Spaces", "Wszystkie Spaces"), () => {
+  const box = dialog(filterLabel, el("div", "choices", el("label", "row choice", asks, t("Waiting for you", "Czeka na Ciebie")), ...choices), button(t("All Spaces", "Wszystkie Spaces"), () => {
     selectedSpaces.clear();
     waiting = false;
     recent();
@@ -432,16 +460,16 @@ function chooseSpaces() {
 }
 
 function included(row) {
-  return waiting ? row.waiting : !selectedSpaces.size || selectedSpaces.has(row.spaceId);
+  return (!waiting || row.waiting) && (!selectedSpaces.size || selectedSpaces.has(holder(row.spaceId ?? "personal")));
 }
 
 function taskThreads(ids) {
-  const reader = nav.spaces.find(s => s.id === current.spaceId);
+  const reader = current.all || nav.spaces.find(s => s.id === current.spaceId);
   return nav.threads.flatMap(row => {
     const { environmentId, spaceId, space, title } = row;
     const threadId = row.threadId || row.liveThreadId;
     if (!nav.environments.some(h => h.environmentId === environmentId && h.ready)) return [];
-    if (!threadId || !space || !reader || !sees(reader, space)) return [];
+    if (!threadId || !space || !reader || !(current.all || sees(reader, space))) return [];
     const result = ids.includes(threadId) ? [{ environmentId, threadId, spaceId, title }] : [];
     for (const agent of row.agents ?? []) {
       if (ids.includes(agent.threadId)) result.push({ ...agent, environmentId, spaceId, parentThreadId: threadId });
@@ -610,23 +638,14 @@ const filedAway = row => !!row.space?.archived && !row.pinned && !row.waiting &&
 function recent() {
   const desk = get("desk");
   if (desk.hidden || (narrow.matches ? !desk.classList.contains("browse") : desk.classList.contains("compact"))) {
-    if (!listSignature) get("recent").replaceChildren();
+    if (!listSignature) clearList();
     return;
   }
-  spaceFilter.hidden = nav.spaces.filter(s => !s.parentId).length < 2;
   if (!waiting) selectedActions.clear();
-  clearTimeout(expiryTimer);
-  const pending = waitingCount(nav.waiting, window, () => {
-    listSignature = undefined;
-    recent();
-  });
-  expiryTimer = pending.timer;
-  const count = pending.count + (nav.decisionsPartial ? "+" : "");
-  waitingFilter.ariaPressed = String(waiting);
-  waitingFilter.title = waitingFilter.ariaLabel = waitingLabel + " · " + count;
-  waitingFilter.replaceChildren(icon("waiting"), count);
-  spaceFilter.ariaPressed = String(!waiting && !!selectedSpaces.size);
-  spaceFilter.replaceChildren(icon("filter"), !waiting && selectedSpaces.size || "");
+  const filtered = selectedSpaces.size + waiting;
+  spaceFilter.ariaPressed = String(!!filtered);
+  spaceFilter.title = spaceFilter.ariaLabel = filtered ? filterLabel + " · " + filtered : filterLabel;
+  spaceFilter.replaceChildren(icon("filter"), filtered || "");
   const query = get("filter").value.trim();
   if (query) return showSearch(query);
   if (search) clearSearch();
@@ -634,16 +653,16 @@ function recent() {
   const { loading, offline } = portal?.threadSources() ??
     { offline: nav.environments.filter(host => !host.ready).map(host => host.name) };
   const signature = JSON.stringify([loading, offline, waiting, [...selectedSpaces], [...foldedSpaces],
-    current.mode, current.spaceId, current.threadId, current.parentThreadId, current.environmentId, view.route.originRef?.threadId]);
+    current.mode, current.spaceId, current.all, current.threadId, current.parentThreadId, current.environmentId, view.route.originRef?.threadId]);
   if (listSignature === signature && list.childElementCount) return;
   listSignature = signature;
   const focusedFold = document.activeElement?.closest?.("#recent .space-head .fold")?.dataset.fold;
   get("thread-head").querySelector("h2").textContent = threads;
-  list.replaceChildren();
+  clearList();
   if (waiting) {
     shownGroupHeadIds = new Set();
     currentTopSpaces = [];
-    appendThreads(list, nav.waiting.filter(row => !row.action || row.action.status === "pending" || selectedActions.has(row.action.id)), { key: "waiting" });
+    appendThreads(list, nav.waiting.filter(row => included(row) && (!row.action || row.action.status === "pending" || selectedActions.has(row.action.id))), { key: "waiting" });
   } else {
     const openRows = [], settledRows = [], archivedRows = [];
     for (const row of nav.threads.filter(included)) {
@@ -675,7 +694,7 @@ function recent() {
       const summary = shut && spaceFoldSummary(rows, r => !!r.waiting, t);
       const sum = summary ? el("span", "sum" + (summary.waiting ? " ask" : ""), summary.text) : null;
       const plus = Object.assign(tool(t("New thread · ", "Nowy wątek · ") + space.name, "add", () => newConversation(space.id)), { className: "plus" });
-      const head = el("div", "space-head" + (current.mode === "space" && current.spaceId === space.id ? " on" : ""), fold, name, sum, plus);
+      const head = el("div", "space-head" + (current.mode === "space" && !current.all && current.spaceId === space.id ? " on" : ""), fold, name, sum, plus);
       head.dataset.spaceDrop = space.id;
       if (!pinned.length && !idx) head.dataset.first = "";
       const groupEl = el("div", "space-group", head);
@@ -697,6 +716,7 @@ function recent() {
   if (waiting && nav.decisionsPartial) list.append(el("p", "muted", t("Some Kata tasks may be missing.", "Może brakować części zadań z Kata.")));
   if (!list.childElementCount) {
     const note = loading ? t("Loading threads…", "Wczytuję wątki…") :
+      waiting && selectedSpaces.size ? t("Nothing is waiting for you in the chosen Spaces.", "W wybranych Spaces nic na Ciebie nie czeka.") :
       waiting ? t("Nothing is waiting for you.", "Nic na Ciebie nie czeka.") :
       !nav.environments.length && !offline.length ? executorHelp() : t("No threads yet.", "Brak wątków.");
     list.append(el("p", "muted", note + (!loading && offline.length ? " Offline: " + offline.join(", ") + "." : "")));
@@ -708,7 +728,7 @@ const tabLink = () => /^#tab\/([\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12})$/.exec(
 function setHash(hash) {
   if (location.hash !== hash) history.replaceState(history.state, "", location.pathname + location.search + hash);
 }
-const forgetTabLink = () => tabLink() && setHash(view?.route.mode === "space" ? "#space/" + view.route.spaceId : "");
+const forgetTabLink = () => tabLink() && setHash(view?.route.mode === "space" ? spaceHash(view.route) : "");
 
 function showTabs() {
   browse(false);
@@ -1217,13 +1237,12 @@ async function openRemotely(url, thread) {
   if (problem) report(problem);
 }
 
-// A menu by `anchor`, where there is room, or at the pointer. An item is [label, symbol, action, note].
-function openMenu(anchor, items, { clientX, clientY } = {}, className = "") {
+// A menu by `anchor`, where there is room, or at the pointer. An item is [label, symbol, action].
+function openMenu(anchor, items, { clientX, clientY }) {
   document.querySelector(".link-menu")?.remove();
-  const menu = el("div", "link-menu " + className, ...items.filter(Boolean).map(([label, symbol, action, note]) => {
+  const menu = el("div", "link-menu", ...items.filter(Boolean).map(([label, symbol, action]) => {
     const node = button(label, () => { menu.hidePopover(); return action(); }, "", symbol);
     node.role = "menuitem";
-    if (note) node.append(el("small", "", note));
     return node;
   }));
   menu.role = "menu";
@@ -1243,14 +1262,6 @@ function openMenu(anchor, items, { clientX, clientY } = {}, className = "") {
   menu.style.left = Math.max(8, Math.min(pointer ? clientX : left, innerWidth - menu.offsetWidth - 8)) + "px";
   menu.style.top = Math.max(8, Math.min(pointer ? clientY : below, innerHeight - menu.offsetHeight - 8)) + "px";
   menu.firstChild.focus();
-}
-
-function spacesMenu(anchor) {
-  openMenu(anchor, [
-    ...spaceChoices(nav.spaces, nav.waiting).map(({ id, waiting: count, ...space }) =>
-      [spaceLabel(space, t), "", () => open({ mode: "space", spaceId: id }), count && t(count + " waiting", "czeka " + count)]),
-    [t("Manage Spaces", "Zarządzaj Spaces"), "", () => open({ mode: "spaces", section: "spaces" })],
-  ], undefined, "spaces-menu");
 }
 
 function linkMenu(link, url, event) {
@@ -1316,13 +1327,23 @@ function appendThreads(list, rows, { grouped = false, inlineSpace = false, space
       const title = el("span", "truncate grow", row.title || t("Untitled", "Bez tytułu"));
       b.title = title.textContent + (space ? " · " + spaceLabel(space, t) : "") + (row.date ? " · " + new Date(row.timestamp).toLocaleString(locale) : "");
       const source = row.tet && space ? "Tet" : row.issue ? "Kata" : row.integration ? t("Sign in required", "Wymagane logowanie") : originRef?.source === "backup" ? "Nostreka" : originRef ? "ChatGPT" : nav.environments.length > 1 && host?.name;
-      if (!grouped && !inlineSpace && (space || source)) {
-        title.append(el("small", "truncate", space && spaceLabel(space, t), space && source && " · ", source));
-      } else if (source) {
-        title.append(el("small", "truncate", source));
-      }
       const page = row.waiting && (row.page ?? row.notices?.find(notice => notice.page)?.page);
-      if (page) title.append(el("small", "truncate", pageNeed(page, t)));
+      const need = page && pageNeed(page, t), apart = !grouped && !inlineSpace;
+      const place = [apart && space && spaceLabel(space, t), source].filter(Boolean).join(" · ");
+      if (threadId && (place || need)) {
+        // Under a heading the agent's words share the line with the computer. The waiting list keeps a line for them.
+        const said = el("span", "truncate grow"), end = el("span", "truncate");
+        if (apart && place) title.append(el("small", "truncate", place));
+        title.append(el("small", "said", said, end));
+        watchLine(b, row, () => {
+          const text = need || saidLine(lines.get(row), t), computer = apart ? "" : place;
+          said.textContent = text || computer;
+          end.textContent = text ? computer : "";
+        });
+      } else {
+        if (place) title.append(el("small", "truncate", place));
+        if (need) title.append(el("small", "truncate", need));
+      }
       b.append(title);
       if (row.unread) {
         title.classList.add("unread");
@@ -1390,7 +1411,7 @@ function clearSearch() {
   search.abort();
   search = null;
   get("filter").value = "";
-  get("recent").replaceChildren();
+  clearList();
   get("recent").ariaLabel = threads;
 }
 
@@ -1425,7 +1446,7 @@ function showSearch(query) {
   search = { query, scope, abort() { clearTimeout(timer); controller.abort(); } };
   const list = get("recent");
   list.ariaLabel = get("thread-head").querySelector("h2").textContent = t("Search results", "Wyniki wyszukiwania");
-  list.replaceChildren();
+  clearList();
   list.scrollTop = 0;
   const hosts = new Map(nav.environments.map(host => [host.environmentId, host.name]));
   const rows = new Map();
@@ -1601,7 +1622,7 @@ async function sendFromSpace(active, { method, params, operationId }) {
   const call = async id => (await post("call", { id, method, params, operationId }, signal)).value;
   if (method === "send") return call(active.starter);
   const environmentId = (method === "sendOutcome" ? params : params.repeat)?.ref.environmentId ?? active.startOn;
-  const route = { environmentId, spaceId: holder(active.route.spaceId) };
+  const route = { environmentId, spaceId: holder(active.pending?.spaceId ?? active.route.spaceId) };
   portal?.target(route);
   const { value } = await post("open", { ...route, starts: true, ...modes(environmentId) }, signal);
   let kept = false;
@@ -1627,11 +1648,12 @@ function recover(active) {
 }
 
 // Starts a thread with exactly this text. The draft of a new thread in this Space stays as it is.
-async function startThread(environmentId, text) {
+async function startThread(environmentId, text, spaceId) {
   const active = view;
   if (starting.has(active.draft)) throw uncertain();
   starting.add(active.draft);
   active.startOn = environmentId;
+  active.startIn = spaceId;
   showField();
   const earlier = active.pending?.checkpoint ? active.pending : null;
   let sent;
@@ -1653,7 +1675,7 @@ async function startThread(environmentId, text) {
     }
     showField();
   }
-  try { await openStarted(active, { environmentId: sent.environmentId, threadId: sent.threadId, spaceId: holder(active.route.spaceId) }); }
+  try { await openStarted(active, { environmentId: sent.environmentId, threadId: sent.threadId, spaceId: holder(spaceId) }); }
   catch (error) {
     if (error.name !== "AbortError") report(new Error(t("The thread has started. Open it from the list of threads.", "Wątek już działa. Otwórz go z listy wątków.")));
   }
@@ -1927,7 +1949,14 @@ function refreshSelection() {
   const working = nav.threads.filter(t => t.running && !t.waiting).length;
   const actions = get("shortcuts");
   const remote = !!portal?.remoteTabs(), mode = tabsPage.hidden && current.mode;
-  const shortcuts = JSON.stringify([current.mode, mode, remote, nav.home, nav.unread, working]);
+  const waits = Object.values(waitingBySpace(nav.spaces, nav.waiting)).reduce((sum, n) => sum + n, 0);
+  clearTimeout(expiryTimer);
+  expiryTimer = waitingCount(nav.waiting, window, () => {
+    listSignature = undefined;
+    refreshSelection();
+    if (refreshActivity() && opened) publish({ type: "state", state: current });
+  }).timer;
+  const shortcuts = JSON.stringify([current.mode, mode, remote, nav.home, nav.unread, working, waits]);
   if (shortcutSignature === shortcuts && actions.childElementCount) return;
   shortcutSignature = shortcuts;
   actions.replaceChildren();
@@ -1958,9 +1987,15 @@ function refreshSelection() {
     actions.append(tabs);
   }
   if (nav.home) {
-    const library = button("Spaces", () => spacesMenu(library), "", "spaces");
-    library.title = "Spaces";
-    library.ariaHasPopup = "menu";
+    const library = button("Spaces", () => open(pageOf(allSpaces)), "", "spaces");
+    // Before the button's own action, which knows nothing of the keys.
+    library.addEventListener("click", event => {
+      if (!event.metaKey && !event.ctrlKey) return;
+      event.stopImmediatePropagation();
+      window.open(location.pathname + location.search + spaceHash(pageOf(allSpaces)));
+    }, true);
+    library.title = library.ariaLabel = waits ? t(`Spaces · ${waits} waiting for you`, `Spaces · czeka na Ciebie: ${waits}`) : "Spaces";
+    if (waits) library.append(el("span", "badge waits", waits > 99 ? "99+" : waits));
     if (mode === "spaces" || mode === "space") library.ariaCurrent = "page";
     actions.append(library);
   }
@@ -2067,7 +2102,7 @@ async function submit(active, method, params, call, again = false) {
   const earlier = active.pending?.unconfirmed ? active.pending : null;
   // An unconfirmed first message or imported reply goes out again under its own IDs, so the host can only accept it once.
   const previous = active.repeats && active.pending?.method === method && active.pending.checkpoint && !active.pending.edited ? active.pending : null;
-  saveSend(active, previous ?? { operationId, method, grant: active.route.grant });
+  saveSend(active, previous ?? { operationId, method, grant: active.route.grant, spaceId: active.startIn });
   active.sending = true;
   let prepared = false;
   try {
@@ -2149,7 +2184,8 @@ function spaceThreads(state) {
   const waiting = nav.waiting.flatMap(row => row.action ? [{ spaceId: row.spaceId, title: row.title, key: "action/" + row.action.id }] :
     row.integration ? [{ spaceId: row.spaceId, title: row.title, key: "integration/" + row.integration }] :
     row.tet ? [{ spaceId: row.spaceId, title: row.title, page: row.page, key: jobKey({ ...row.job, requestId: row.requestId }) }] : []);
-  return spaceActivity(state.spaceId, nav.spaces, nav.threads, { decisions: nav.decisions, waiting, loading: !!portal?.threadSources().loading });
+  return spaceActivity(state.all ? allSpaces : state.spaceId, nav.spaces, nav.threads, { decisions: nav.decisions, waiting,
+    loading: !!portal?.threadSources().loading, counts: waitingBySpace(nav.spaces, nav.waiting) });
 }
 
 function refreshActivity() {
@@ -2172,10 +2208,9 @@ async function loadedState(value, signal) {
 }
 
 // Work on a thread that is not on screen, through a view of its own.
-async function inThread({ environmentId, threadId }, run) {
+async function inThread({ environmentId, threadId }, run, signal = AbortSignal.any([view.controller.signal, AbortSignal.timeout(20_000)])) {
   const row = nav.threads.find(row => row.environmentId === environmentId && row.threadId === threadId);
   if (!row) throw new Error(t("Thread unavailable", "Wątek niedostępny"));
-  const signal = AbortSignal.any([view.controller.signal, AbortSignal.timeout(20_000)]);
   const route = { environmentId, threadId, spaceId: row.spaceId };
   portal?.target(route);
   const { value } = await post("open", route, signal);
@@ -2265,6 +2300,8 @@ function update(data, opening) {
     current.fileDraftGrant = view.route.grant;
     current.answerDrafts = view.answers;
     current.draftCursor = view.cursor;
+    // Only Nostreka AI at Tet's home can join the Spaces.
+    current.allUnavailable = (view.route.all && !current.all) || undefined;
     if (opening || current.handoff?.state === "departed") current.draft = draft();
   }
   if (data.navigation) renderNav(data.navigation);
@@ -2397,7 +2434,7 @@ async function open({ follow, show, ...route }, { reconnect = false, background 
   const earlier = route.archive && openArchive(route).catch(() => null);
   let value;
   try {
-    ({ value } = await post("open", { ...route, ...(portal && background && { background }), choice: saved.choice, runtimeMode, chatModes, autoTiers, seen: view?.seen }));
+    ({ value } = await post("open", { ...route, ...(route.mode === "space" && show && { show }), ...(portal && background && { background }), choice: saved.choice, runtimeMode, chatModes, autoTiers, seen: view?.seen }));
   } catch (error) {
     if (choice === generation) throw error;
     return;
@@ -2425,7 +2462,7 @@ async function open({ follow, show, ...route }, { reconnect = false, background 
   if (last) publish({ type: "flushDraft" });
   if (last?.route.threadId && !last.fromTet && current.mode === "thread" && !last.route.originRef) lastThread = last.route;
   last?.controller.abort();
-  if (last) post("close", { id: last.id }).catch(() => {});
+  if (last) closeView(last);
   if (value.state.mode === "tet") route.mode = "tet";
   // The home reports a reserved chat under its work host. The chat itself still opens at the home.
   if (!portal || !route.originRef) route.environmentId = value.state.environmentId;
@@ -2433,7 +2470,7 @@ async function open({ follow, show, ...route }, { reconnect = false, background 
   const fromTet = rootThreadId && (current?.mode === "tet" ? current.matters?.some(m =>
     !m.added && !m.adopted && m.thread?.environmentId === route.environmentId && m.thread?.threadId === rootThreadId) :
     last?.fromTet && current.environmentId === route.environmentId && (current.parentThreadId || current.threadId) === rootThreadId);
-  view = { route, id: value.id, controller: new AbortController(), draft: draftKey(route), choice: saved.choice, runtimeMode,
+  view = { route, id: value.id, controller: new AbortController(), leaving: new Set(), draft: draftKey(route), choice: saved.choice, runtimeMode,
     showTab: reconnect ? last?.showTab : showTab, invite: reconnect ? last?.invite : invite,
     fromTet, sealed, repeats: imported || route.mode === "space" ||
       (value.state.mode === "thread" && !route.threadId && !route.originRef),
@@ -2454,7 +2491,7 @@ async function open({ follow, show, ...route }, { reconnect = false, background 
   if (view.pending && !view.pending.checkpoint) saveSend(view, null);
   sessionStorage.setItem(slot + ".route", JSON.stringify(route));
   if (route.mode === "space" || location.hash.startsWith("#space/")) {
-    history.replaceState(null, "", location.pathname + location.search + (route.mode === "space" ? "#space/" + route.spaceId : ""));
+    history.replaceState(null, "", location.pathname + location.search + (route.mode === "space" ? spaceHash(route) : ""));
   }
   get("gate").hidden = true;
   get("desk").hidden = false;
@@ -2481,6 +2518,12 @@ async function open({ follow, show, ...route }, { reconnect = false, background 
   void observe(view);
   if (route.archive) void observeArchive(view);
   return true;
+}
+
+// An answer given on the page can leave together with the person. Its view stays until the answer has arrived.
+function closeView({ id, leaving }) {
+  const close = () => post("close", { id }, undefined, true).catch(() => {});
+  return leaving.size ? Promise.allSettled(leaving).then(close) : close();
 }
 
 async function openArchive({ archive, spaceId }, signal) {
@@ -2757,8 +2800,16 @@ bind(async (method, params) => {
       return;
     case "answerThread": {
       const { threadId, requestId, answers } = params;
-      return inThread(params, call => call("respond", { threadId, requestId, answers, files: [], questionIds: [] }));
+      return inThread(params, call => call("respond", { threadId, requestId, answers, files: [], questionIds: [] }), AbortSignal.timeout(20_000));
     }
+    case "answerTask": {
+      const sent = post("call", { id: active.id, method, params }, undefined, true);
+      active.leaving.add(sent);
+      try { return (await sent).value; }
+      finally { active.leaving.delete(sent); }
+    }
+    // The desktop keeps the answer for a page that closes.
+    case "holdAnswer": return;
     case "closeThread":
       try {
         return await inThread(params, call => call("settleThread", { settled: params.settled }));
@@ -2901,10 +2952,11 @@ bind(async (method, params) => {
     }
     case "newThread": return newConversation(params.spaceId);
     case "startThread": {
-      // An unconfirmed text goes out again to the same computer, which accepts it once.
-      const { checkpoint, edited } = active.pending ?? {};
-      if (checkpoint && !edited) return startThread(checkpoint.ref.environmentId, params.text);
-      await newConversation(params.spaceId, environmentId => startThread(environmentId, params.text));
+      // An unconfirmed text goes out again to the same computer and Space, which accepts it once.
+      const { checkpoint, edited, spaceId } = active.pending ?? {};
+      if (checkpoint && !edited) return startThread(checkpoint.ref.environmentId, params.text, spaceId ?? active.route.spaceId);
+      const chosen = current.all ? params.spaceId : active.route.spaceId;
+      await newConversation(chosen, environmentId => startThread(environmentId, params.text, chosen));
       return;
     }
     case "openHandoff": {
@@ -2931,7 +2983,12 @@ bind(async (method, params) => {
     }
     case "openTet": return open({ mode: "tet", spaceId: params.spaceId });
     case "openSpaces": return open({ mode: "spaces", spaceId: params.spaceId, section: params.section });
-    case "openSpace": return open({ mode: "space", spaceId: params.spaceId, section: params.document });
+    case "openSpace": {
+      const route = pageOf(params.all ? allSpaces : params.spaceId), { show } = params;
+      if (show && !params.document && !active.route.section && active.route.mode === "space" && spaceHash(active.route) === spaceHash(route))
+        return publish({ type: "show", show });
+      return open({ ...route, section: params.document, show });
+    }
     case "switchSpace": {
       if (current.mode === "spaces") return open({ mode: "spaces", spaceId: params.spaceId, section: params.section });
       if (current.mode === "tet") {
@@ -2954,7 +3011,7 @@ bind(async (method, params) => {
 get("filter").oninput = recent;
 get("filter").onfocus = () => { wake(true); recent(); };
 get("filter").onblur = () => { if (!search) wake(false); };
-get("thread-head").append(waitingFilter, spaceFilter, tool(compose, "add", () => newConversation()));
+get("thread-head").append(spaceFilter, tool(compose, "add", () => newConversation()));
 const account = t("Account", "Konto");
 async function openIntegrations(id) {
   const signIns = portal?.signIns();
@@ -3113,7 +3170,7 @@ document.addEventListener("contextmenu", event => {
   event.preventDefault();
   linkMenu(link, url, event);
 });
-document.addEventListener("visibilitychange", () => { if (!document.hidden) void readTabs(false); });
+document.addEventListener("visibilitychange", () => { if (!document.hidden) { lines.refresh(); void readTabs(false); } });
 window.addEventListener("hashchange", () => {
   if (tabLink() && portal?.remoteTabs()) return void showTabs();
   if (!view) return;
@@ -3126,7 +3183,7 @@ window.addEventListener("pagehide", () => {
   if (portal) drafts.clear();
   if (view) {
     view.controller.abort();
-    post("close", { id: view.id }, undefined, true).catch(() => {});
+    closeView(view);
   }
   get("desk").hidden = true;
 });

@@ -129,7 +129,7 @@ Bring these to the person instead of deciding yourself:
 - a new look or behavior that nobody has settled
 - two decisions of theirs that contradict each other
 - anything that deletes data, costs money, touches accounts or access, or writes to other people
-Set \`decide\` in \`nostreka.now\` with one question and your recommendation, and end your turn. The caretaker returns with the answer. Do not ask in this thread, where nobody looks.
+Set \`decide\` in \`nostreka.now\` with one question, your recommendation and the answers as \`options\`, and end your turn. The caretaker returns with the answer. Do not ask in this thread, where nobody looks.
 
 Before you end your turn, every task here is closed, paused at the person's word, held by another thread at work, or its \`nostreka.now\` says \`decide\`, \`accept\`, \`release\` or \`waiting\`${reason === "check" ? ", or has no \`state\` because work is left" : ""}. Use \`waiting\` also when you wait for a check that will wake you.`) + `
 Write everything on the tasks in the language the person talks to their agents in, in plain words. Their rules and earlier threads show it. Older tasks may be in another one. If the person writes in this thread, follow them.`;
@@ -173,8 +173,8 @@ const decided = "The person has answered. Their words are in `nostreka.now` and 
 // A thread the person leads gets their words the way they would have written them there.
 const words = (task, name) => task.text ? `> ${name}#${task.ref}: ${task.title}\n\n${task.text}` : `${name}#${task.ref}: ${decided}`;
 const stuck = tasks => polish(tasks.map(task => task.text))
-  ? { text: "Opiekun próbował doprowadzić to do końca, ale praca za każdym razem stawała.", last: "Ostatni zapis: ", next: "Co z tym zrobić? Napisz, jak podejść do tego inaczej, albo zamknij zadanie." }
-  : { text: "The caretaker tried to see this through, but the work kept stopping.", last: "Last note: ", next: "What should happen with it? Say how to approach it differently, or close the task." };
+  ? { text: "Opiekun próbował doprowadzić to do końca, ale praca za każdym razem stawała.", last: "Ostatni zapis: ", next: "Co z tym zrobić? Napisz, jak podejść do tego inaczej, albo zamknij zadanie.", options: ["Zamknij zadanie"] }
+  : { text: "The caretaker tried to see this through, but the work kept stopping.", last: "Last note: ", next: "What should happen with it? Say how to approach it differently, or close the task.", options: ["Close the task"] };
 
 // What the author's thread hears about its change.
 const faulty = pull => `The review of ${pull.url} at commit ${pull.review.head} found faults:\n\n${pull.review.text}\n\n` +
@@ -284,8 +284,8 @@ export function createCaretaker(db, { kata, handovers, spaces, projectsIn, reade
   }
 
   async function ask(project, task, board) {
-    const { text, last, next } = stuck(board.tasks);
-    await kata.say(project, task.ref, { state: "decide", text: task.text ? `${text} ${last}${task.text}` : text, next, at: new Date(now()).toISOString() }, signal);
+    const { text, last, next, options } = stuck(board.tasks);
+    await kata.say(project, task.ref, { state: "decide", text: task.text ? `${text} ${last}${task.text}` : text, next, options, at: new Date(now()).toISOString() }, signal);
     sql.run`DELETE FROM tet_care_starts WHERE uid=${task.uid}`;
   }
 
@@ -543,9 +543,9 @@ export function createCaretaker(db, { kata, handovers, spaces, projectsIn, reade
       }
       // The author's computer may only be away. A thread that is gone, closed or takes no message leaves it to the person.
       if (!row && !state && !complete) continue;
-      const [text, next] = polish([task.title, task.text]) ? [`Przegląd PR-a znalazł błędy, a wątek autora już ich nie przyjmie.\n\n${pull.review.text}`, `Poprawić to czy odpuścić? Polecam poprawić. PR: ${pull.url}`] :
-        [`The review of the pull request found faults, and its author's thread can't take them any more.\n\n${pull.review.text}`, `Repair it or let it go? I recommend repairing it. Pull request: ${pull.url}`];
-      await kata.say(owner, task.ref, { state: "decide", text, next, at: new Date(now()).toISOString() }, signal);
+      const [text, next, options] = polish([task.title, task.text]) ? [`Przegląd PR-a znalazł błędy, a wątek autora już ich nie przyjmie.\n\n${pull.review.text}`, `Poprawić to czy odpuścić? Polecam poprawić. PR: ${pull.url}`, ["Popraw", "Odpuść"]] :
+        [`The review of the pull request found faults, and its author's thread can't take them any more.\n\n${pull.review.text}`, `Repair it or let it go? I recommend repairing it. Pull request: ${pull.url}`, ["Repair it", "Let it go"]];
+      await kata.say(owner, task.ref, { state: "decide", text, next, options, at: new Date(now()).toISOString() }, signal);
       save({ ...job, message: undefined });
       end(job);
     }
@@ -586,15 +586,17 @@ export function createCaretaker(db, { kata, handovers, spaces, projectsIn, reade
         const urls = group.map(([url]) => url).sort(), { project: owner } = group[0][1];
         const list = urls.map(url => "- " + url).join("\n"), one = urls.length === 1;
         const written = (await kata.board([owner], signal)).tasks.slice(0, 50).flatMap(task => [task.title, task.text]);
-        const [title, text, next] = polish([state.title, ...written]) ? [
+        const [title, text, next, options] = polish([state.title, ...written]) ? [
           `${one ? "Otwarty PR" : "Otwarte PR-y"} po zamkniętym wątku: ${state.title}`,
           `Wątek jest zamknięty, a ${one ? "jego PR został otwarty i nikt go nie oddał" : `${urls.length} jego PR-ów zostało otwartych i nikt ich nie oddał`} do przeglądu.\n\n${list}`,
-          one ? "Oddać go do przeglądu i scalenia czy zamknąć?" : "Które oddać do przeglądu i scalenia, a które zamknąć?"] : [
+          one ? "Oddać go do przeglądu i scalenia czy zamknąć?" : "Które oddać do przeglądu i scalenia, a które zamknąć?",
+          one ? ["Oddaj do przeglądu i scalenia", "Zamknij"] : ["Oddaj wszystkie do przeglądu i scalenia", "Zamknij wszystkie"]] : [
           `Open pull request${one ? "" : "s"} of a closed thread: ${state.title}`,
           `The thread is closed, and ${one ? "its pull request is still open. Nobody handed it" : `${urls.length} of its pull requests are still open. Nobody handed them`} over for a review.\n\n${list}`,
-          one ? "Hand it over to be reviewed and merged, or close it?" : "Which ones should be reviewed and merged, and which closed?"];
+          one ? "Hand it over to be reviewed and merged, or close it?" : "Which ones should be reviewed and merged, and which closed?",
+          one ? ["Hand it over to be reviewed and merged", "Close it"] : ["Hand all of them over", "Close all of them"]];
         await kata.create(owner, { title: title.slice(0, 200), body: list, once: `lost:${thread}:${urls[0]}`, metadata: { "seszat.threads": [thread],
-          "nostreka.now": { state: "decide", text, next, at: new Date(state.ended).toISOString() } } }, signal);
+          "nostreka.now": { state: "decide", text, next, options, at: new Date(state.ended).toISOString() } } }, signal);
         for (const url of urls) sql.run`INSERT OR IGNORE INTO tet_care_lost VALUES (${url},${now()})`;
         changed();
       }

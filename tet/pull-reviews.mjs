@@ -131,7 +131,8 @@ export const judging = (url, review) => ({ issue, metadata, pulls }) => {
   if (!said) return { ...patch, "nostreka.now": { state: "decide", at,
     text: pl ? `Nikt nie przejrzał tego PR-a: ${review.verdict === "skipped" ? "przeglądy są tu wyłączone" : "trzy próby się nie udały"}.` :
       `Nobody has reviewed this pull request: ${review.verdict === "skipped" ? "reviews are off here" : "three tries came to nothing"}.`,
-    next: pl ? `Scalić bez przeglądu czy zlecić przegląd osobno? Polecam zlecić.\n${url}` : `Merge it without a review, or have it reviewed separately? I recommend the review.\n${url}` } };
+    next: pl ? `Scalić bez przeglądu czy zlecić przegląd osobno? Polecam zlecić.\n${url}` : `Merge it without a review, or have it reviewed separately? I recommend the review.\n${url}`,
+    options: pl ? ["Zleć przegląd", "Scal bez przeglądu"] : ["Have it reviewed", "Merge without a review"] } };
   if (pulls.some(pull => pull.url !== url && pull.review?.verdict !== "ok")) return patch;
   return { ...patch, "nostreka.now": { state: "accept", at, text: pl ? "Przejrzane i gotowe do scalenia." : "Reviewed and ready to merge.",
     next: pl ? `Scal, a potem odbierz zadanie:\n${links}` : `Merge, then accept the task:\n${links}` } };

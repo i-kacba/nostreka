@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
-import { groupOpenThreads, isWorkingMoveError, moveByPlan, moveChangesAccess, movedNote, moveReviewLines, pageRequestOf, spaceChoices, spaceFoldSummary, spaceLabel, tetOfflineMoveNote, waitingCount, workingMoveNote } from "../client/view/integration.js";
+import { groupOpenThreads, isWorkingMoveError, moveByPlan, moveChangesAccess, movedNote, moveReviewLines, pageRequestOf, saidLine, spaceFoldSummary, spaceLabel, tetOfflineMoveNote, threadLines, waitingBySpace, waitingCount, workingMoveNote } from "../client/view/integration.js";
 import { threadNavigation } from "../build/seszat/web/host.mjs";
 
 // Catches wrong heading thresholds, project rows shown as Spaces, lost catalog order, unlabelled hidden Spaces, or broken pinned/waiting/unknown placement.
@@ -75,17 +75,13 @@ test("groups open threads by Space with variant 2a rules and counts projects and
   assert.equal(multi.showSingleSpace, true);
 });
 
-// Catches a count on the wrong Space, an expired request that still counts, and projects or archived Spaces among the choices.
-test("lists the Spaces to open with what waits in each", () => {
-  const spaces = [{ id: "studio", name: "Studio" }, { id: "app", name: "App", parentId: "studio" }, { id: "old", name: "Old", archived: true },
-    { id: "personal", name: "Personal" }];
+// Catches a count on the wrong Space, an expired request that still counts, and a project counted apart from its Space.
+test("counts what waits in each Space", () => {
+  const spaces = [{ id: "studio" }, { id: "app", parentId: "studio" }, { id: "old", archived: true }, { id: "personal" }];
   const later = new Date(Date.now() + 60_000).toISOString(), earlier = new Date(Date.now() - 60_000).toISOString();
-  assert.deepEqual(spaceChoices(spaces, [{ spaceId: "studio" }, { spaceId: "app" }, { tet: true },
+  assert.deepEqual(waitingBySpace(spaces, [{ spaceId: "studio" }, { spaceId: "app" }, { tet: true }, { spaceId: "old" },
     { spaceId: "personal", action: { status: "pending", expiresAt: earlier } }, { spaceId: "studio", action: { status: "pending", expiresAt: later } }]),
-  [{ id: "studio", name: "Studio", waiting: 3 }, { id: "personal", name: "Personal", waiting: 0 }]);
-  // An archived Space appears only while something waits there, after the others and marked as archived.
-  assert.deepEqual(spaceChoices(spaces, [{ spaceId: "old" }]).map(({ id, waiting, archived }) => [id, waiting, archived]),
-    [["studio", 0, undefined], ["personal", 0, undefined], ["old", 1, true]]);
+  { studio: 3, old: 1 });
 });
 
 // Catches threadNavigation dropping pinned or settled flags needed to keep pinned threads on top and settled threads out of open Space groups.
@@ -123,7 +119,7 @@ test("dissolving a folded split clears hidden pages and TabSelect skips unnecess
   const src = readFileSync(new URL("../overlay/src/zen/urlbar/NostrekaConversations.sys.mjs", import.meta.url), "utf8")
     .replace(/^import [\s\S]*?;$/gm, "").replace(/^export /gm, "");
   const { installConversations } = runInNewContext(src + "\n({ installConversations })", {
-    pl: false, t: en => en, groupOpenThreads, spaceFoldSummary, spaceLabel, waitingCount, waitingAction() {}, matchesShortcut: () => false, shortcutTooltip() {},
+    pl: false, t: en => en, groupOpenThreads, spaceFoldSummary, spaceLabel, threadLines, waitingBySpace, waitingCount, waitingAction() {}, matchesShortcut: () => false, shortcutTooltip() {},
   });
 
   function mkEl(tag, cls = "") {
@@ -222,6 +218,7 @@ test("dissolving a folded split clears hidden pages and TabSelect skips unnecess
     gBrowser: {
       tabContainer: { addEventListener() {}, _invalidateCachedVisibleTabs() { invalidated++; }, tabDragAndDrop: { clearDragOverVisuals() {} } },
     },
+    IntersectionObserver: class { observe() {} disconnect() {} },
     MutationObserver: class { constructor(cb) { observers.push(cb); } observe() {} disconnect() {} },
     addEventListener(t, fn) { (winListeners.get(t) ?? winListeners.set(t, []).get(t)).push(fn); },
     setTimeout: () => 1, clearTimeout() {},
@@ -230,7 +227,7 @@ test("dissolving a folded split clears hidden pages and TabSelect skips unnecess
   installConversations(win, {
     locale: "en", parentOf: () => null, expand() {},
     canClearThread: () => { clearChecks++; return false; }, clearThread() {},
-    hasHome: () => true, openSpaces() {}, openSpace() {}, space: () => "personal", shortcutSpace: () => null,
+    hasHome: () => true, openSpace() {}, space: () => "personal", shortcutSpace: () => null,
     spaces: () => spaces, groupSpaces: () => { groupLookups++; return spaces; },
     spaceOfTab: tab => tab._space, selectedSpaceMode: () => activeSpace,
     entries: () => [], sources: () => ({}), selected: () => ({}), waitingRows: () => ({ rows: [] }),
@@ -343,8 +340,9 @@ test("web list drags rows on portal through the home, refuses drops when Tet is 
       return node;
     }
     const h2 = mkEl("h2"), desk = mkEl("div"), recentEl = mkEl("div"), filterEl = Object.assign(mkEl("input"), { value: "" });
-    const head = mkEl("div", "", h2), spaceFilter = mkEl("button"), waitingFilter = mkEl("button");
+    const head = mkEl("div", "", h2), spaceFilter = mkEl("button");
     const reported = [], posted = [], homeCalls = [], confirms = [], opened = [], notices = [];
+    const said = {};
     const replies = { preview: previewReply, moved: { undo: "back" } };
     const spaces = [{ id: "nostreka", name: "Nostreka" }, { id: "personal", name: "Personal" }];
     const rows = [
@@ -364,10 +362,11 @@ test("web list drags rows on portal through the home, refuses drops when Tet is 
         },
       } : null,
       get: id => ({ desk, recent: recentEl, filter: filterEl, "thread-head": head }[id]),
-      narrow: { matches: false }, listSignature: undefined, spaceFilter, waitingFilter,
+      narrow: { matches: false }, listSignature: undefined, spaceFilter,
       nav: { home: true, spaces, environments: [{ environmentId: "h1", name: "Studio", ready: true }], threads: rows, waiting: [] },
       waiting: false, selectedActions: new Set(), expiryTimer: null, clearTimeout() {}, window: { setTimeout() { return 1; } },
-      waitingCount, waitingLabel: "Waiting", selectedSpaces: new Set(), search: null, clearSearch() {}, showSearch() {},
+      filterLabel: "Filter", saidLine, lines: { get: row => said[row.threadId] }, watchLine: (_node, _row, fill) => fill(),
+      clearList: () => recentEl.replaceChildren(), selectedSpaces: new Set(), search: null, clearSearch() {}, showSearch() {},
       current: { mode: "thread" }, view: { id: "v1", route: {} }, document: { activeElement: null, documentElement: { lang: "en" } },
       threads: "Threads", included: () => true, groupOpenThreads, lastTopSpaces: spaces,
       foldedSpaces: new Set(), listLimits: new Map(), groupVisibility: new Map(),
@@ -385,7 +384,7 @@ test("web list drags rows on portal through the home, refuses drops when Tet is 
       CSS: { escape: s => s },
     };
     const api = runInNewContext(slice + "\n({ moveRowToSpace, recent, rowMover, showDropReach })", ctx);
-    return { ctx, api, recentEl, reported, posted, homeCalls, confirms, opened, rows, notices, replies };
+    return { ctx, api, recentEl, reported, posted, homeCalls, confirms, opened, rows, notices, replies, said };
   }
 
   // Portal: rows are draggable; no-change move commits through the home without confirmation or opening a work view.
@@ -492,6 +491,10 @@ test("web list drags rows on portal through the home, refuses drops when Tet is 
   const rows = buttons();
   assert.deepEqual(rows.map(b => b.textContent.replace(/\?$/, "")),
     ["OfferClient A", "OfferClient B", "OfferClient B", "Thread unavailableClient A", "ChooseClient A · Kata"]);
+  // What the thread asks has its own line under the Space.
+  h.said["offer-a"] = { question: { questions: [{ question: "Which one?" }] } };
+  h.ctx.listSignature = undefined;
+  assert.equal(buttons()[0].textContent, "OfferClient AWhich one??");
   assert.deepEqual(rows.map(b => !!b.disabled), [false, false, false, true, false]);
 
   // Threads at rest in an archived Space fold away. One that needs the person stays, marked, and so does a waiting decision.
