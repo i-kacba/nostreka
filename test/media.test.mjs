@@ -216,6 +216,81 @@ test("the private Seszat bridge pins the environment and rejects stale input", {
   assert.deepEqual(calls.at(-1).as, { role: "executor", peer: route.device, environment, thread, generation: 2 });
 });
 
+test("a development tab reaches only its executor socket until the route closes", { timeout: 20000 }, async t => {
+  const home = await mkdtemp(join(tmpdir(), "dev-"));
+  const thread = "project", environment = "work", run = "first", operator = random();
+  const socketPath = join(home, "dev.sock");
+  const requests = [];
+  const closed = Promise.withResolvers();
+  const site = http.createServer((req, res) => {
+    requests.push(req.url);
+    assert.equal(req.headers.host, "localhost:52435");
+    assert.equal(req.headers["x-nostreka-preview"], undefined);
+    if (req.url === "/start") return res.writeHead(302, { location: "http://localhost:52435/app" }).end();
+    if (req.url === "/asset") return res.end(image);
+    if (req.url === "/stream") {
+      res.once("close", closed.resolve);
+      return res.write("first");
+    }
+    res.end("OK");
+  });
+  site.listen(socketPath);
+  await once(site, "listening");
+  let listener;
+  const worker = { id: "boot", hello: { devServers: true }, async call(q) {
+    if (q.op === "open") {
+      listener = q.dev;
+      return { meta: { record: { tab: "local", generation: 1 } } };
+    }
+    return { meta: { generation: 1 } };
+  } };
+  const connect = browserBroker(worker);
+  const bridge = executorBridge(home, environment, async () => true);
+  t.after(async () => {
+    bridge.close();
+    site.close();
+    await rm(home, { recursive: true, force: true });
+  });
+  const { route, channel } = await browserRoute(t, connect, operator, "executor");
+  await bridge.open(route, channel, () => channel.active);
+  const socket = createConnection(join(home, "userdata/browser/agent.sock"));
+  t.after(() => socket.destroy());
+  await once(socket, "connect");
+  async function ask(op, input) {
+    const id = randomUUID();
+    socket.write(JSON.stringify({ id, environment, thread, run, op, ...input }) + "\n");
+    const [frame] = await once(socket, "data");
+    const reply = JSON.parse(frame.toString("utf8", 8));
+    assert.equal(reply.id, id);
+    return reply;
+  }
+  assert.equal((await ask("hello")).devServers, true);
+  assert.ok((await ask("run")).ok);
+  const opened = await ask("open", { dev: { port: 52435, path: "/start", socket: socketPath } });
+  assert.equal(opened.refused, undefined);
+  assert.equal(listener.path, "/start");
+  assert.equal(listener.socket, undefined);
+  const { host, port } = new URL(listener.origin);
+  const get = (path, proof) => new Promise((resolve, reject) => {
+    http.get({ host: "127.0.0.1", port, path, headers: { host, "x-nostreka-preview": proof } }, res => {
+      const parts = [];
+      res.on("data", data => parts.push(data));
+      res.on("end", () => resolve({ status: res.statusCode, location: res.headers.location, data: Buffer.concat(parts) }));
+    }).on("error", reject);
+  });
+  assert.equal((await get("/", "invalid")).status, 403);
+  assert.deepEqual(requests, []);
+  assert.equal((await get("/start", listener.proof)).location, listener.origin + "/app");
+  assert.deepEqual((await get("/asset", listener.proof)).data, image);
+  const watching = http.get({ host: "127.0.0.1", port, path: "/stream",
+    headers: { host, "x-nostreka-preview": listener.proof } });
+  const [reply] = await once(watching, "response");
+  assert.equal(String((await once(reply, "data"))[0]), "first");
+  worker.onDevClosed(listener.origin);
+  await closed.promise;
+  await assert.rejects(get("/asset", listener.proof));
+});
+
 // Seszat falls back to Chromium without this directory, so only the end of this device's own grant may remove it.
 test("the Browser directory follows its own device's grant and nothing else", { timeout: 10000 }, async t => {
   const home = await mkdtemp(join(tmpdir(), "browser-")), dir = join(home, "userdata/browser");

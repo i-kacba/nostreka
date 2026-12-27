@@ -325,7 +325,7 @@ The browser reconnects the same tabs to the conversation after an interruption. 
 
 In Fleet, under **This computer**, turn on **Open agent tabs in this Nostreka** to let agents from your paired hosts open isolated tabs here without asking each turn. To exclude a host, open its details in Fleet. Turning off access disconnects the affected agents immediately and leaves their tabs open. Separate permissions for your personal tabs stay in effect.
 
-Public HTTPS sites open in remote Firefox by default when it is connected. Development servers and requests for local tabs use the desktop assigned to the conversation. Without a connected desktop, development servers open in Chromium on the agent’s computer.
+Public HTTPS sites open in remote Firefox by default when it is connected. Development servers and requests for local tabs prefer the authorized desktop assigned to the conversation. Without that desktop, an HTTP development server can open in Remote Tabs when both the agent host and the selected Browser support development servers. Older installations still use Chromium on the agent’s computer. If a browser loses a connection, check the tab before asking the agent to open another one.
 
 With more than one desktop, open the conversation or send a message on the computer where you want new tabs. To choose it explicitly, right-click the conversation and choose **Agent tabs → Open new tabs here**. Existing pages stay in their original browser.
 
@@ -336,6 +336,8 @@ Choose **Follow agent** to keep the current page beside the conversation in Spli
 An agent uses tabs on this computer the same way as [remote pages](#work-on-a-remote-page), including pages inside other pages. Only isolated agent tabs under agent control allow reading page errors and running JavaScript. Files that the agent uploads come from its own computer and are removed here when you close the tab. A file it downloads stays in your downloads folder, and the agent gets a copy.
 
 For a development site, start its HTTP server on the computer running the agent and ask it to open that port. The tab uses a private address for that site. It supports streaming and WebSockets and stays connected between turns. Leaving the site, disconnecting from the host, going private or ending access closes the connection. **Open in my profile** is unavailable for that address. An app with a hardcoded API or hot-reload address may need to use the page’s origin instead.
+
+On the web or phone, take over the remote development tab under its conversation. It uses the thread’s isolated storage even if you keep sign-ins for other remote pages. The tunnel reaches one port and expires on disconnection. To reconnect, ask the agent to open the port again.
 
 Pairing another computer or opening the web app does not give it control of your tabs. Browser permissions are separate from the tools and filesystem access you allow on the host.
 

@@ -7,6 +7,7 @@ export async function connectWorker(path, onLost) {
   const socket = createConnection({ path });
   await once(socket, "connect");
   const pending = new Map();
+  const worker = { call, close: () => socket.destroy() };
   let sequence = 0, watchdog;
   // Firefox runs one operation at a time and a slow page can hold its own tab
   // for 20 seconds. Only a worker that stops replying is lost.
@@ -39,6 +40,10 @@ export async function connectWorker(path, onLost) {
       const end = 4 + frame.readUInt32BE();
       if (end > size) throw new Error("Invalid Browser metadata.");
       const { id, ...meta } = JSON.parse(frame.toString("utf8", 4, end));
+      if (id === undefined && typeof meta.devClosed === "string") {
+        worker.onDevClosed?.(meta.devClosed);
+        continue;
+      }
       const entry = pending.get(id);
       if (!entry) throw new Error("Unknown Browser reply.");
       pending.delete(id);
@@ -75,5 +80,5 @@ export async function connectWorker(path, onLost) {
     throw new Error("Incompatible Browser worker.");
   }
   sequence = meta.lastId + 1;
-  return { id: meta.worker, call, hello: meta, close: () => socket.destroy() };
+  return Object.assign(worker, { id: meta.worker, hello: meta });
 }
