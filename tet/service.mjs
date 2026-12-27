@@ -9,6 +9,7 @@ import { addonState } from "./addon-state.mjs";
 import { available, createCatalog } from "./catalog.mjs";
 import { awaitsPerson } from "./task-board.mjs";
 import { spaceReport } from "./space-report.mjs";
+import { createPullDelivery } from "./pull-delivery.mjs";
 import { createPullHandovers } from "./pull-handovers.mjs";
 import { createSeszatPreferences } from "./seszat-preferences.mjs";
 import { spaceStatus } from "./space-status.mjs";
@@ -40,8 +41,8 @@ import { isQuietTime } from "./watch-guidance.mjs";
 import { workHosts } from "./work-hosts.mjs";
 
 const imported = ref => ["chatgpt", "backup"].includes(ref?.source);
-// What the home does on a pull request by itself once the person agrees. The settings offer only these.
-const automated = [];
+// What the home does on a pull request by itself once the person agrees (pull-delivery.mjs). The settings offer only these.
+const automated = ["merge", "update", "retry"];
 
 // A home serves one person. The database, SDK credentials and schedules never
 // change owners when another browser signs in.
@@ -533,16 +534,24 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
   const handovers = assistant.kata && createPullHandovers(db, {
     kata: assistant.kata, getSpace: lib.space, now: config.now, discoverProjects,
     care: space => caretaker.read(space), findProject: (caller, name) => findAgentSpace(caller, name, row => row.kataProject),
+    automatic: op => grants.automatic(op), enrolled: (...args) => grants.enrolled(...args),
   });
   const grants = handovers && createDeliveryGrants(db, {
-    // Computers can already act, but nothing here asks them to yet, and a consent that changes nothing would mislead.
     handovers, now: config.now, hosts: () => work.deliveryHosts().map(host => ({ ...host, actions: host.actions.filter(action => automated.includes(action)) })),
     perform: (...args) => work.pullAction(...args), targets: (...args) => work.deliveryTargets(...args),
     task: (link, signal) => assistant.kata.pullTask(lib.space(link.project), link.ref, signal),
     active: id => granted(home) && lib.spaces().some(row => row.id === id && !row.archived),
   });
+  const delivery = grants && createPullDelivery(db, {
+    handovers, grants, now: config.now, woke: () => void caretaker.check(),
+    look: (op, { environmentId, accountId }, more, signal) => {
+      const at = op.id.lastIndexOf("#");
+      return work.pullState(environmentId, { repository: op.id.slice(0, at), number: Number(op.id.slice(at + 1)), accountId, ...more }, signal);
+    },
+    task: (link, signal) => assistant.kata.pullTask(lib.space(link.project), link.ref, signal),
+  });
   caretaker = assistant.kata && createCaretaker(db, {
-    handovers,
+    handovers, problems: signal => delivery.problems(signal),
     kata: assistant.kata, readers, projectsIn, changed, result: (s, job, signal) => assistant.jobResult(s, job, signal, { inputsOnly: true }), taskHost: () => work.taskHost(), now: config.now,
     spaces: () => granted(home) ? lib.spaces().filter(row => !row.archived && !row.kataProject) : [],
     start: (s, { environmentId, title, text, commandId, onReserved }, signal) =>
@@ -1007,6 +1016,7 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
         const result = method === "agentRecordReview" ? await handovers.recordReview(caller, p, signal) :
           await handovers.handOverPull(caller, { ...p, merges: method === "agentClaimPull" ? p.merges ?? "" : undefined }, signal);
         if (result.recorded || result.review) void caretaker.check();
+        if (result.recorded || result.task) void delivery.check();
         return modified(result);
       }
       // Tet asks from its own Space. A host's request names the calling conversation, resolved as for its files.
@@ -1363,6 +1373,7 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
         if (p.add) await grants.add(space, p.add, signal);
         else if (p.change) grants.change(space, p.change, excludedHost);
         else if (p.remove) grants.remove(space, p.remove);
+        if (p.add || p.change || p.remove) void delivery.check();
         return grants.read(space, excludedHost);
       }
       case "projectTasks":
@@ -1810,6 +1821,7 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
       presence.sync();
       if (assistant.kata) void discoverProjects();
       void caretaker?.check();
+      void delivery?.check();
       // A home on the same computer as the work sees the repositories itself.
       if (assistant.kata && !home.tetOnly) void watchRepositories(home, (threadId, repositories) =>
         placeThread({ environmentId: homeEnvironmentId, threadId, repositories }, projectSync.signal), { signal: projectSync.signal }).catch(() => {});
@@ -1824,6 +1836,7 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
       projectSync.abort();
       clearTimeout(projectTimer);
       caretaker?.close();
+      delivery?.close();
       work.close();
       await updates.close();
       await watches.close();

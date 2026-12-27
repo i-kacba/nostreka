@@ -96,9 +96,9 @@ export function deliveryOf(metadata) {
   return { pulls: [...pulls.values()], schedule: scheduleOf(delivery.schedule) };
 }
 
-const polish = (...texts) => texts.some(text => /[ąćęłńśźż]/i.test(text ?? ""));
+export const polish = (...texts) => texts.some(text => /[ąćęłńśźż]/i.test(text ?? ""));
 
-const held = issue => ["paused", "decide", "answered"].includes(taskState(issue).stage);
+export const held = issue => ["paused", "decide", "answered"].includes(taskState(issue).stage);
 
 // Hands a version over. The same one again changes nothing, so a repeat after a lost answer starts no second review.
 export const handing = (url, entry) => ({ issue, metadata, pulls }) => {
@@ -113,8 +113,9 @@ export const handedNow = (url, { at }, ...texts) => ({ state: "review", at, ...(
   { text: "The change is ready. A fresh agent reviews the pull request.", next: `After a good review it is ready to merge: ${url}` }) });
 
 // Records a verdict for the version that was handed over, and what it means for the task. A reviewer's word stands: what the
-// home notes on its own, or a late start, never replaces it. A tool that merges keeps the state of the task itself.
-export const judging = (url, review) => ({ issue, metadata, pulls }) => {
+// home notes on its own, or a late start, never replaces it. A tool that merges keeps the state of the task itself. `automatic`
+// says that the person lets the home merge it.
+export const judging = (url, review, automatic) => ({ issue, metadata, pulls }) => {
   const pull = pulls.find(pull => pull.url === url);
   if (!pull) return;
   const said = ["ok", "faults"].includes(review.verdict);
@@ -134,6 +135,7 @@ export const judging = (url, review) => ({ issue, metadata, pulls }) => {
     next: pl ? `Scalić bez przeglądu czy zlecić przegląd osobno? Polecam zlecić.\n${url}` : `Merge it without a review, or have it reviewed separately? I recommend the review.\n${url}`,
     options: pl ? ["Zleć przegląd", "Scal bez przeglądu"] : ["Have it reviewed", "Merge without a review"] } };
   if (pulls.some(pull => pull.url !== url && pull.review?.verdict !== "ok")) return patch;
+  if (automatic) return { ...patch, "nostreka.now": { state: "waiting", at, text: pl ? "Przejrzane. Nostreka scali PR, gdy przejdzie CI." : "Reviewed. Nostreka merges it once the checks pass." } };
   return { ...patch, "nostreka.now": { state: "accept", at, text: pl ? "Przejrzane i gotowe do scalenia." : "Reviewed and ready to merge.",
     next: pl ? `Scal, a potem odbierz zadanie:\n${links}` : `Merge, then accept the task:\n${links}` } };
 };

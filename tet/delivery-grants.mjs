@@ -63,13 +63,37 @@ export function createDeliveryGrants(db, { hosts, targets, handovers, task, acti
   const consent = (op, base) => open(sql.get`SELECT * FROM tet_delivery_grants WHERE spaceId=${op.spaceId}
     AND repository=${op.id.slice(0, op.id.lastIndexOf("#"))} AND base=${base}`);
 
+  const mergers = op => sql.all`SELECT * FROM tet_delivery_grants WHERE spaceId=${op.spaceId} AND repository=${op.id.slice(0, op.id.lastIndexOf("#"))}`
+    .map(open).filter(grant => grant.actions.merge && Date.parse(op.handedAt) >= Date.parse(grant.actions.merge));
+
   const grants = {
     read, add, change,
 
+    // Whether the person lets the home merge this one, as far as that can be told before a computer names its base branch.
+    automatic: op => !op.external && !!op.handedAt && active(op.spaceId) && mergers(op).length > 0,
+    enrolled: (spaceId, repository) => active(spaceId) && sql.all`SELECT * FROM tet_delivery_grants WHERE spaceId=${spaceId} AND repository=${repository}`
+      .some(row => open(row).actions.merge),
+    covers: (op, base) => mergers(op).some(grant => grant.base === base),
+    // The computer and account that read the pull request. An action still needs the consent for its own branch.
+    reader(op) {
+      const found = mergers(op), grant = found.find(row => able(row.environmentId)?.ready) ?? found[0];
+      return grant && { environmentId: grant.environmentId, accountId: grant.accountId };
+    },
+    // What on its tasks keeps a pull request back: one is enough. An answer of the person counts until an agent takes it up.
+    async holds(op, signal) {
+      const tasks = await Promise.all(op.tasks.filter(link => !link.closed).map(link => task(link, signal)));
+      return tasks.length ? tasks.map(row => row.stage).find(stage => ["paused", "decide", "answered"].includes(stage)) : "closed";
+    },
+    // What became of a request, or null when it never left.
+    async outcome(commandId, signal) {
+      const asked = sql.get`SELECT environmentId, request FROM tet_pull_actions WHERE id=${commandId}`;
+      return asked ? perform(asked.environmentId, { ...JSON.parse(asked.request), commandId, lookup: true }, signal) : null;
+    },
+
     // Carries out one action on the computer and account the person chose, never on another one. After a lost answer the
     // same `commandId` says what became of it, also when the consent is gone by then. Whether the change is ready, so its
-    // review and checks, is for the caller to know.
-    async run({ commandId, action, pull, head, base, checkUrl }, signal) {
+    // review and checks, is for the caller to know. `ready` looks at the handover once more, together with the consent.
+    async run({ commandId, action, pull, head, base, checkUrl, ready }, signal) {
       const { repository, number } = pullLink(pull);
       const asked = sql.get`SELECT environmentId, request FROM tet_pull_actions WHERE id=${commandId}`;
       if (asked) {
@@ -83,7 +107,7 @@ export function createDeliveryGrants(db, { hosts, targets, handovers, task, acti
       if (!grant) return { allowed: false, reason: "manual" };
       const { environmentId, accountId } = grant;
       let answer;
-      const agreed = async () => (answer = await grants.permits({ pull, action, environmentId, accountId, base, head }, signal)).allowed;
+      const agreed = async () => (answer = await grants.permits({ pull, action, environmentId, accountId, base, head, ready }, signal)).allowed;
       if (!await agreed()) return answer;
       const request = { action, repository, number, accountId, base, head, checkUrl };
       sql.run`INSERT OR REPLACE INTO tet_pull_actions VALUES (${commandId},${environmentId},${JSON.stringify(request)})`;
@@ -100,18 +124,17 @@ export function createDeliveryGrants(db, { hosts, targets, handovers, task, acti
 
     // Asked right before each action, also a delayed one, with what the computer reads at that moment. A task that cannot
     // be read throws, and that is no permission either. It says only what the person agreed to, not that a change is ready.
-    async permits({ pull, action, environmentId, accountId, base, head }, signal) {
+    async permits({ pull, action, environmentId, accountId, base, head, ready }, signal) {
       const no = reason => ({ allowed: false, reason });
       const before = await handovers.receipt(pull, signal);
       if (!before || before.external || !before.handedAt) return no("manual");
-      const tasks = await Promise.all(before.tasks.filter(link => !link.closed).map(link => task(link, signal)));
+      if (await grants.holds(before, signal)) return no("on-hold");
       signal?.throwIfAborted();
-      if (!tasks.length || tasks.some(row => ["paused", "decide"].includes(row.stage))) return no("on-hold");
       const op = await handovers.receipt(pull, signal);
       signal?.throwIfAborted();
       // Nothing waits from here on, so a consent taken back during the reads counts.
       if (op.external || !op.handedAt) return no("manual");
-      if (op.spaceId !== before.spaceId || op.pull.head !== head) return no("changed");
+      if (op.spaceId !== before.spaceId || op.pull.head !== head || (ready && !ready(op))) return no("changed");
       if (!active(op.spaceId)) return no("on-hold");
       const grant = consent(op, base);
       const since = grant?.actions[action];

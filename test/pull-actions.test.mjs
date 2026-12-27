@@ -20,7 +20,7 @@ const grant = { getState: async () => ({ phase: "connected", environmentId: "hos
 function engine() {
   const pull = { state: "open", isDraft: false, headSha: head, baseBranch: "main" };
   const world = { pull, sent: [], write() { pull.state = "merged"; }, sessions: 0, capable: true };
-  const client = { ...grant, getConfig: async () => ({ environment: { capabilities: { pullRequestGitHubDelivery: world.capable } } }), shell: { getSnapshot: async () => ({ projects: [{ id: "project", workspaceRoot: "/app", repositoryIdentity: { canonicalKey: repository } }] }) },
+  const client = { ...grant, getConfig: async () => ({ environment: { capabilities: { pullRequestGitHubDelivery: true, pullRequestBaseState: world.capable } } }), shell: { getSnapshot: async () => ({ projects: [{ id: "project", workspaceRoot: "/app", repositoryIdentity: { canonicalKey: repository } }] }) },
     async rpc(method, input) {
       if (method === "pullRequests.detail") {
         if (input.expectedAccountId !== "1") throw new Error("Another account.");
