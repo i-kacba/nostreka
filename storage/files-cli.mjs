@@ -5,7 +5,7 @@
 // Resolves Space permissions via the Tet home control plane and streams bytes
 // 1-hop to/from the Space's storage host through the host's private loopback bridge.
 import { randomBytes } from "node:crypto";
-import { createReadStream, createWriteStream, lstatSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
+import { createReadStream, createWriteStream, renameSync, rmSync, statSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -13,6 +13,7 @@ import { pipeline } from "node:stream/promises";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
+import { readPrivateBridgeFile } from "../shared/bridge.mjs";
 
 const HELP = `\
 Usage: nostreka-ai files spaces [--json]
@@ -29,26 +30,6 @@ function defaultNostrekaHome() {
   if (process.env.NOSTREKA_HOME) return resolve(process.env.NOSTREKA_HOME);
   const xdg = process.env.XDG_DATA_HOME || join(homedir(), ".local/share");
   return join(xdg, "nostreka/host");
-}
-
-function readPrivateBridgeFile(filePath) {
-  try {
-    const st = lstatSync(filePath);
-    if (!st.isFile() || st.isSymbolicLink()) return null;
-    if (typeof process.getuid === "function" && st.uid !== process.getuid()) return null;
-    if ((st.mode & 0o077) !== 0) return null;
-    const raw = JSON.parse(readFileSync(filePath, "utf8"));
-    const url = typeof raw.url === "string" ? raw.url : "";
-    const token = typeof raw.token === "string" ? raw.token : "";
-    const pid = typeof raw.pid === "number" && Number.isInteger(raw.pid) && raw.pid > 1 ? raw.pid : 0;
-    if (!/^http:\/\/127\.0\.0\.1:\d{1,5}\/tasks$/.test(url) || !/^[a-zA-Z0-9_-]{32,128}$/.test(token) || !pid) {
-      return null;
-    }
-    process.kill(pid, 0);
-    return { origin: url.slice(0, -"/tasks".length), token };
-  } catch {
-    return null;
-  }
 }
 
 export function resolveFilesBridgeEndpoint(env = process.env) {
