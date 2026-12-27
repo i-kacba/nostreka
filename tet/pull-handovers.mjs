@@ -247,7 +247,7 @@ export function createPullHandovers(db, { kata, getSpace, findProject, discoverP
       op.pull.review = { head, verdict, ...(note && { text: note }), at: at() };
     save(op);
     for (const { task, pull } of mine) if (!matches(pull, op.pull)) await projectToTask(op, task, signal);
-    return { recorded: verdict, next: "End your turn." };
+    return { recorded: verdict, next: "Finish any other reviews assigned to this thread, then end your turn." };
   }
 
   return {

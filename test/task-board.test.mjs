@@ -90,7 +90,8 @@ test("an invisible handover or an external merger cannot be displaced by a compe
   const next = "b".repeat(40);
   assert.deepEqual(await hand("reader", { task, head: next }), conflict);
   assert.deepEqual(await hand("writer", { task, head: next, environmentId: "another" }), conflict);
-  await judge("reader");
+  // Catches a reviewer of several pull requests who stops after the first verdict.
+  assert.deepEqual(await judge("reader"), { recorded: "ok", next: "Finish any other reviews assigned to this thread, then end your turn." });
   const external = "https://forge.example/org/project/~pulls/42", entry = { head, thread: "writer", merges: "tool", at: new Date().toISOString() };
   const read = async () => (await ledger("GET", `${issues}/${ref}`)).data.issue.metadata;
   const earlier = await read();
