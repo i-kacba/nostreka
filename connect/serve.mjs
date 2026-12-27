@@ -18,8 +18,8 @@ try {
   host = { ...peerHost(home, "http://127.0.0.1:" + arg("--port"), file),
     // The bridge gets a new port and token whenever its process starts.
     settingsService() {
-      const { origin: url, token } = bridge && readPrivateBridgeFile(bridge) || {};
-      return url && { url, token };
+      const { origin: url, preferencesToken: token } = bridge && readPrivateBridgeFile(bridge) || {};
+      return url && token && { url, token };
     } };
 } catch {
   console.error("Starting Seszat without Connect links.");

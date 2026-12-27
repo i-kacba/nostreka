@@ -9,7 +9,7 @@ import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { fail } from "../shared/seszat.mjs";
 import { addonRoutes, isAddonRoute } from "../shared/addons.mjs";
-import { createAgentFilesBackend, handleAgentFilesHttp } from "../shared/agent-files.mjs";
+import { createAgentFilesBackend, handleAgentFilesHttp, isPreferencesRoute } from "../shared/agent-files.mjs";
 import { grantDigest, openDevices, readConfig } from "./devices.mjs";
 import { serveDocuments } from "./documents.mjs";
 import { createHome } from "./service.mjs";
@@ -305,10 +305,12 @@ async function main(path) {
 
     // Single-computer local installs expose the same allowlisted /tasks/, /files/, /integrations/ and
     // widened /mcp proxy on an ephemeral loopback port for owner Seszat turns, using a per-run bearer.
-    let localTasksServer, localTasksToken;
+    let localTasksServer, localTasksToken, preferencesToken;
     if (socket && config.tetOnly !== true) {
       localTasksToken = randomBytes(32).toString("base64url");
+      preferencesToken = randomBytes(32).toString("base64url");
       const localTasksGrant = grantDigest(config, "Bearer " + localTasksToken);
+      const preferencesGrant = grantDigest(config, "Bearer " + preferencesToken);
       const callHome = (method, params, signal = new AbortController().signal) =>
         call(method, "personal", { ...params, environmentId: home.homeEnvironmentId }, signal, true);
       const resolveSpace = ({ signal, ...params }) => callHome("spaceFilesResolve", params, signal);
@@ -338,13 +340,13 @@ async function main(path) {
           const rawUrl = req.url ?? "";
           if (isAddonRoute(rawUrl)) return void addons(req, res);
           if (rawUrl.startsWith("/files/") || rawUrl.startsWith("/integrations/") ||
-              rawUrl.startsWith("/spaces/") || rawUrl.startsWith("/pulls/") || rawUrl.startsWith("/models/") || rawUrl.startsWith("/v1/preferences") || rawUrl === "/mcp" ||
+              rawUrl.startsWith("/spaces/") || rawUrl.startsWith("/pulls/") || rawUrl.startsWith("/models/") || isPreferencesRoute(rawUrl) || rawUrl === "/mcp" ||
               rawUrl.startsWith("/mcp?")) {
             const controller = new AbortController();
             res.on("close", () => controller.abort());
             const { authorization } = req.headers;
             if (!authorization || req.headers.origin || req.headers["sec-fetch-site"] ||
-                !timingSafeEqual(grantDigest(config, authorization), localTasksGrant)) {
+                !timingSafeEqual(grantDigest(config, authorization), isPreferencesRoute(rawUrl) ? preferencesGrant : localTasksGrant)) {
               res.writeHead(401, {
                 "Content-Type": "application/json",
                 "Cache-Control": "no-store",
@@ -371,6 +373,7 @@ async function main(path) {
       writePrivateJsonAtomic(localTasksFile, {
         url: `http://127.0.0.1:${addr.port}/tasks`,
         token: localTasksToken,
+        preferencesToken,
         author: "seszat",
         pid: process.pid,
       });

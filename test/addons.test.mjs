@@ -155,8 +155,8 @@ async function startHome(t, threads) {
     catch (error) { return { status: error.status ?? 503, data: { error: error.message } }; }
   });
   const read = path => {
-    const { url, token } = JSON.parse(readFileSync(path, "utf8"));
-    return { origin: url.slice(0, -"/tasks".length), own: token };
+    const { url, token, preferencesToken } = JSON.parse(readFileSync(path, "utf8"));
+    return { origin: url.slice(0, -"/tasks".length), own: token, preferences: preferencesToken };
   };
   return { call, list, stop, bridges: {
     home: { ...read(descriptor), supervisor: supervisor(join(root, "userdata/secrets/addons.json")) },
@@ -167,7 +167,8 @@ async function startHome(t, threads) {
 // The home's own computer and a paired one use different bridges. Both must meet in one record of Seszat preferences.
 test("both bridges share one record of Seszat preferences", { timeout: 60_000 }, async t => {
   const { bridges: { home, paired } } = await startHome(t, { home: [], laptop: [] });
-  const ask = ({ origin, own }, init) => fetch(origin + "/v1/preferences", { ...init, headers: { authorization: "Bearer " + own } });
+  const ask = ({ origin, preferences }, init) => fetch(origin + "/v1/preferences", { ...init, headers: { authorization: "Bearer " + preferences } });
+  for (const { origin, own } of [home, paired]) assert.equal((await ask({ origin, preferences: own })).status, 401);
   const saved = await ask(paired, { method: "POST", body: JSON.stringify({ writerId: "laptop", sequence: 1, at: 1, seen: 0,
     changes: { "server.newWorktreesStartFromOrigin": true } }) });
   assert.equal(saved.status, 200);

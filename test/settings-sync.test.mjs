@@ -75,11 +75,13 @@ test("a paired computer exchanges preferences over its sync grant and stops when
   const guidance = { access: "sync", homeEnvironmentId: "home", spaceId: "personal", environmentId: "laptop" };
   const grant = { guidance, request: guidanceGrant(tet, { device: "laptop", guidance, current: () => true, signal: t.signal }) };
   await bridge.setSyncRoute("sync", grant);
-  const { origin, token } = readPrivateBridgeFile(join(home, "userdata/secrets/tasks-bridge.json"));
+  const { origin, token: agentToken, preferencesToken: token } = readPrivateBridgeFile(join(home, "userdata/secrets/tasks-bridge.json"));
   const ask = (query = "", body, bearer = token) => fetch(origin + "/v1/preferences" + query, {
     headers: { authorization: "Bearer " + bearer }, ...(body && { method: "POST", body: JSON.stringify(body) }) });
 
-  assert.equal((await ask("", undefined, "wrong")).status, 401);
+  // An agent's turn holds the other token. Without full access it must not change preferences this way.
+  for (const bearer of ["wrong", agentToken]) assert.equal((await ask("", undefined, bearer)).status, 401);
+  assert.equal((await fetch(origin + "/models/read", { method: "POST", headers: { authorization: "Bearer " + token } })).status, 401);
   const { record } = await (await ask()).json();
   const saved = await (await ask(`?record=${record}&after=0`, edit("laptop", 1, 5, 0, { [mode]: "worktree" }).write)).json();
   assert.deepEqual(saved, { record, revision: 1, values: { [mode]: "worktree" }, acknowledgedSequence: 1 });

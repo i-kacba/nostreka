@@ -14,7 +14,7 @@ import {
   parseTasksProxyPath,
 } from "../tet/tasks.mjs";
 import { addonRoutes, isAddonRoute } from "../shared/addons.mjs";
-import { createAgentFilesBackend, handleAgentFilesHttp } from "../shared/agent-files.mjs";
+import { createAgentFilesBackend, handleAgentFilesHttp, isPreferencesRoute } from "../shared/agent-files.mjs";
 
 const BRIDGE_REQUEST_TIMEOUT_MS = 35_000;
 // Leave headroom on the shared 16-slot guidance channel for Rules & Skills sync calls.
@@ -62,6 +62,7 @@ export function createTasksBridge({ home, author = "seszat", environmentId = nul
   const authSalt = randomBytes(32);
   let server = null;
   let token = null;
+  let preferencesToken = null;
   let expectedAuth = null;
   let url = null;
   const routes = new Map(); // routeId -> { routeId, guidance, request }
@@ -192,6 +193,7 @@ export function createTasksBridge({ home, author = "seszat", environmentId = nul
     const current = server;
     server = null;
     token = null;
+    preferencesToken = null;
     expectedAuth = null;
     url = null;
     if (!current) return;
@@ -213,11 +215,12 @@ export function createTasksBridge({ home, author = "seszat", environmentId = nul
         return sendJson(response, 401, { error: "Tasks access denied." });
       }
       const provided = digestAuth(authSalt, authorization);
-      if (!timingSafeEqual(provided, expectedAuth)) {
+      const preferences = isPreferencesRoute(request.url);
+      if (!timingSafeEqual(provided, preferences ? digestAuth(authSalt, "Bearer " + preferencesToken) : expectedAuth)) {
         return sendJson(response, 401, { error: "Tasks access denied." });
       }
       const rawUrl = request.url ?? "";
-      if (rawUrl.startsWith("/files/") || rawUrl.startsWith("/integrations/") || rawUrl.startsWith("/spaces/") || rawUrl.startsWith("/pulls/") || rawUrl.startsWith("/models/") || rawUrl.startsWith("/v1/preferences") ||
+      if (rawUrl.startsWith("/files/") || rawUrl.startsWith("/integrations/") || rawUrl.startsWith("/spaces/") || rawUrl.startsWith("/pulls/") || rawUrl.startsWith("/models/") || preferences ||
           rawUrl === "/mcp" || rawUrl.startsWith("/mcp?")) {
         return await handleAgentFilesHttp(request, response, filesBackend, { signal });
       }
@@ -327,6 +330,7 @@ export function createTasksBridge({ home, author = "seszat", environmentId = nul
   async function ensureServer() {
     if (closed || server) return;
     token = randomBytes(32).toString("base64url");
+    preferencesToken = randomBytes(32).toString("base64url");
     expectedAuth = digestAuth(authSalt, "Bearer " + token);
     const srv = createServer(
       { maxHeaderSize: 4096, requestTimeout: 0 },
@@ -345,6 +349,7 @@ export function createTasksBridge({ home, author = "seszat", environmentId = nul
     writePrivateJsonAtomic(descriptorPath, {
       url,
       token,
+      preferencesToken,
       author,
       pid: process.pid,
     });

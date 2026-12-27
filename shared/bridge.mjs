@@ -16,7 +16,7 @@ export function readPrivateBridgeFile(filePath) {
       return null;
     }
     process.kill(pid, 0);
-    return { origin: url.slice(0, -"/tasks".length), token };
+    return { origin: url.slice(0, -"/tasks".length), token, preferencesToken: raw.preferencesToken };
   } catch {
     return null;
   }

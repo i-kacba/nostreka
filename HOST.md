@@ -438,9 +438,9 @@ nostreka-ai settings-sync on
 
 Restart Nostreka AI there when its agents are free. The computer must be paired with your Tet home and share its Rules, Skills and Tasks, or run that home itself. If a setting differs from your other computers, nothing changes until you choose. `nostreka-ai settings-sync status` lists both values. Then run `nostreka-ai settings-sync on --use shared` to take the values from your other computers, or `--use local` to send the ones here.
 
-If this Seszat used `seszat settings-sync connect` with a service of its own, run `nostreka-ai settings-sync off` first and restart once after `on`. The two are never active together, and the current settings stay. Move the computers one after another. Until a computer has moved, edits made there do not reach the others.
+If this Seszat used `seszat settings-sync connect` with a service of its own, run `nostreka-ai settings-sync off` first and restart once after `on`. The two are never active together, and the current settings stay. `off` names edits the old service has not received. They stay in effect on this computer, are compared like any other setting when it joins, and their old record is kept. Move the computers one after another. Until a computer has moved, edits made there do not reach the others.
 
-`nostreka-ai settings-sync off` stops sharing after a restart and keeps the current settings.
+`nostreka-ai settings-sync off` stops sharing after a restart and keeps the current settings. Without a connection, and after `off`, you can change everything as before.
 
 ### Give agents MCP servers
 

@@ -563,6 +563,10 @@ export function createDocumentsMcpServer(backend, { getContext = () => ({}) } = 
   return server;
 }
 
+// Owner turns carry the bridge's token, whatever their permissions. Seszat lets only an agent with full access change
+// preferences, so this route takes a token of its own that no turn receives.
+export const isPreferencesRoute = url => /^\/v1\/preferences(?:\?|$)/.test(url ?? "");
+
 export async function handleAgentFilesHttp(request, response, backend, { signal } = {}) {
   const url = new URL(request.url ?? "/", "http://127.0.0.1");
   const ctx = {
@@ -595,7 +599,7 @@ export async function handleAgentFilesHttp(request, response, backend, { signal 
         threadId: ctx.threadId, parentThreadId: ctx.parentThreadId,
       }, signal));
     }
-    // Seszat's own protocol for shared preferences. Its server calls it, not an agent.
+    // Seszat's own protocol for shared preferences.
     if (url.pathname === "/v1/preferences") {
       if (!["GET", "POST"].includes(request.method)) return sendJson(response, 405, { error: "Method not allowed." });
       if (!backend.callHome) fail(503, "Your Tet home is unavailable here.");
