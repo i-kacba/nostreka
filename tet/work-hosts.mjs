@@ -248,9 +248,9 @@ export function workHosts(file, home, changed, tet, people, onImportGrants, onSt
       const target = targets.get(route.id);
       if (current() && target?.request === request) jobSettled?.(space, liveRef(target.environmentId, threadId));
     });
-    const { environmentId, name, result, adopt, prepare, guidanceSync, gitSources, modelRouting, modelChoices, history, threadStates, settle, machine, delivery } = await request("hello");
+    const { environmentId, name, result, adopt, prepare, guidanceSync, gitSources, modelRouting, modelChoices, history, threadStates, settle, machine, pullActions } = await request("hello");
     // An older computer names nothing it can do on a pull request.
-    const actions = Array.isArray(delivery) ? delivery.filter(action => typeof action === "string") : [];
+    const actions = Array.isArray(pullActions) ? pullActions.filter(action => typeof action === "string") : [];
     if (!current()) return;
     if (!environmentId || environmentId === home.environmentId ||
         [...targets].some(([id, t]) => id !== route.id && t.environmentId === environmentId)) return channel.close();

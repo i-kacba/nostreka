@@ -158,7 +158,7 @@ test("another tool's handover and a moved project stay manual", { timeout: 30000
 
 // Catches an action without a consent, one sent again after a lost answer, and a lost answer nobody can ask about any more.
 test("an action runs on the chosen computer only with a consent, and its outcome stays readable without one", { timeout: 30000 }, async t => {
-  const { hand, run, allow, world, grants, work } = await open(t);
+  const { hand, run, allow, world, grants, work, say } = await open(t);
   await hand();
   assert.deepEqual(await run(), { allowed: false, reason: "manual" });
   await allow();
@@ -167,6 +167,9 @@ test("an action runs on the chosen computer only with a consent, and its outcome
   assert.deepEqual(world.asked, []);
   world.answer = () => { throw Object.assign(new Error("Offline"), { status: 503 }); };
   await assert.rejects(run(), refused(503));
+  const { confirm } = world.asked[0][1];
+  assert.equal(await confirm(), true);
+  delete world.asked[0][1].confirm;
   const request = { action: "merge", repository, number: 7, accountId: "1", base: "main", head };
   assert.deepEqual(world.asked.splice(0), [["host", { ...request, checkUrl: undefined, commandId: "one" }]]);
   grants.remove(work, grants.read(work).grants[0].id);
@@ -177,6 +180,19 @@ test("an action runs on the chosen computer only with a consent, and its outcome
   // It never left, and the consent is gone by now.
   world.answer = async () => null;
   assert.deepEqual(await run(), { allowed: false, reason: "manual" });
+  // Taken back, or put on hold, while the computer reads the pull request.
+  await allow();
+  await hand();
+  const denied = async ({ confirm }) => { assert.equal(await confirm(), false); throw Object.assign(new Error("No."), { status: 403 }); };
+  world.answer = async input => { await say({ "nostreka.paused": true }); return denied(input); };
+  assert.deepEqual(await run({ commandId: "two" }), { allowed: false, reason: "on-hold" });
+  await say({ "nostreka.paused": null });
+  world.answer = async input => {
+    if (input.lookup) return null;
+    grants.remove(work, grants.read(work).grants[0].id);
+    return denied(input);
+  };
+  assert.deepEqual(await run({ commandId: "two" }), { allowed: false, reason: "manual" });
 });
 
 // Catches a home on its own server that refuses its paired devices the setting, which they take for an older home and hide.

@@ -3,7 +3,7 @@
 // account signed in here and refuses another account, commit or base branch. The receipt outlives a restart, so the same
 // request is never sent to GitHub twice.
 import { validId } from "../tet/jobs.mjs";
-import { projectOf } from "../shared/delivery-targets.mjs";
+import { deliveryActions, projectOf } from "../shared/delivery-targets.mjs";
 import { withPullWriter } from "../shared/host-grant.mjs";
 import { fail } from "../shared/seszat.mjs";
 
@@ -18,8 +18,9 @@ export function createPullActions(db, writer) {
     return { state: "done" };
   };
 
-  // `lookup` only says what became of an earlier request: null means that it was never sent.
-  return async ({ commandId: id, lookup, action, repository, number, accountId, base, head, checkUrl }, signal) => {
+  // `lookup` only says what became of an earlier request: null means that it was never sent. `confirm` asks the home once
+  // more whether the person still agrees, right before the request leaves.
+  return async ({ commandId: id, lookup, action, repository, number, accountId, base, head, checkUrl, confirm }, signal) => {
     if (!uuid.test(id ?? "") || !["merge", "update", "retry"].includes(action) || !/^github\.com(\/[\w.-]+){2}$/i.test(repository ?? "") ||
         !Number.isSafeInteger(number) || number < 1 || !validId(accountId) || !validId(base, 250) || !commit.test(head ?? "") ||
         (action === "retry") !== validId(checkUrl, 2048)) fail(400, "Invalid pull request action.");
@@ -41,9 +42,12 @@ export function createPullActions(db, writer) {
       const outcome = async () => action === "merge" && merged(await read(AbortSignal.timeout(30_000)).catch(() => null)) ? finish(id) : { state: "unconfirmed" };
       if (sent) return outcome();
 
+      // The engine may have changed since this computer said what it can do.
+      if (!deliveryActions(await client.getConfig()).includes(action)) fail(426, "Update Nostreka AI on this computer.");
       const before = await read(signal);
       if (before.state !== "open" || before.isDraft || before.headSha !== head || before.baseBranch !== base)
         fail(409, "The pull request changed.");
+      if (await confirm?.() !== true) fail(403, "The person's consent could not be confirmed.");
       signal?.throwIfAborted();
       // Written before the request leaves, so a crash in between can't lead to a second one.
       if (!sql.run`INSERT INTO pull_actions VALUES (${id},${request},'sent') ON CONFLICT DO NOTHING`.changes) return outcome();

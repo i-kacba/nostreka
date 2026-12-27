@@ -82,11 +82,18 @@ export function createDeliveryGrants(db, { hosts, targets, handovers, task, acti
       const grant = op && consent(op, base);
       if (!grant) return { allowed: false, reason: "manual" };
       const { environmentId, accountId } = grant;
-      const answer = await grants.permits({ pull, action, environmentId, accountId, base, head }, signal);
-      if (!answer.allowed) return answer;
+      let answer;
+      const agreed = async () => (answer = await grants.permits({ pull, action, environmentId, accountId, base, head }, signal)).allowed;
+      if (!await agreed()) return answer;
       const request = { action, repository, number, accountId, base, head, checkUrl };
       sql.run`INSERT OR REPLACE INTO tet_pull_actions VALUES (${commandId},${environmentId},${JSON.stringify(request)})`;
-      return { allowed: true, ...await perform(environmentId, { ...request, commandId }, signal) };
+      try {
+        // Reaching the computer and reading the pull request take a while, so it asks again right before it acts.
+        return { allowed: true, ...await perform(environmentId, { ...request, commandId, confirm: agreed }, signal) };
+      } catch (error) {
+        if (!answer.allowed) return answer;
+        throw error;
+      }
     },
 
     remove(space, id) { sql.run`DELETE FROM tet_delivery_grants WHERE id=${id} AND spaceId=${space.id}`; },
