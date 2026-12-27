@@ -29,16 +29,27 @@ test("merged is distinct from released, even for done and stopped handovers", ()
   assert.deepEqual(data.releases, []);
 });
 
-test("a confirmed release groups by version, instant and targets, counting each task once", () => {
+test("a release groups by product and tag across separate confirmations, counting each task once", () => {
   const released = { state: "done", version: "v1", releasedAt, places: ["browser", "web"] };
   const shared = pull(2, { ...released, places: ["web", "browser"] });
   const data = deliveryData([task("one", [pull(1, released), shared]), task("two", [shared,
     pull(3, { ...released, version: "v2" }), pull(4, { ...released, places: ["phone"] }),
     pull(5, { ...released, releasedAt: "2026-03-28T21:00:00Z" })])]);
-  assert.equal(data.releases.length, 4);
-  assert.equal(data.releases[0].pulls[0].url, pull(5).url);
-  const group = data.releases.find(r => r.pulls.length === 2);
+  assert.equal(data.releases.length, 2);
+  const group = data.releases[0];
+  assert.equal(group.releasedAt, "2026-03-28T21:00:00Z");
+  assert.equal(group.pulls.length, 4);
+  assert.deepEqual(group.places, ["browser", "phone", "web"]);
   assert.equal(group.tasks.size, 2);
+});
+
+test("a phone release does not hide another project's trains or get an invented start time", () => {
+  const phone = task("mobile", [pull(1, { at: releasedAt })]), web = task("web", [pull(2)]);
+  phone.delivery.schedule = { zone: "Europe/Warsaw", phone: true };
+  web.delivery.schedule = { zone: "Europe/Warsaw", everyHours: 3, nightlyHour: 4 };
+  assert.deepEqual(plannedStarts(phone.delivery.schedule, Date.now()), []);
+  for (const tasks of [[phone, web], [web, phone]]) assert.deepEqual(deliveryData(tasks).schedule,
+    { ...web.delivery.schedule, phone: true });
 });
 
 test("the train uses the scheduler's wall clock across both Warsaw DST transitions", () => {

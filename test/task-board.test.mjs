@@ -46,6 +46,41 @@ async function openHome(t, titles) {
   return { id, issues, refs, ledger, ask, home, tasks };
 }
 
+test("a Space creates a ticket once in the chosen project and only there", async t => {
+  const { ask, id } = await openHome(t, []);
+  const params = { project: id, title: "Phone layout", body: "Try a narrow screen.", priority: 1, once: randomUUID() };
+  const made = await ask("createTask", params);
+  assert.deepEqual(await ask("createTask", params), made);
+  const { tasks, canCreate } = await ask("taskBoard");
+  assert.equal(canCreate, true);
+  assert.equal(tasks.length, 1);
+  assert.equal(tasks[0].ref, made.ref);
+  assert.equal(tasks[0].priority, 1);
+  assert.equal((await ask("projectTasks", { issue: made.ref }, id)).body, params.body);
+  await assert.rejects(ask("createTask", { ...params, project: "unrelated" }), { status: 404 });
+  await assert.rejects(ask("createTask", { ...params, priority: 5 }), { status: 400 });
+});
+
+test("delivery stays on a task after merge and only the review of that version counts", async t => {
+  const { ask, ledger, issues, refs: [ref] } = await openHome(t, ["Release"]);
+  const head = "b".repeat(40), url = "https://github.com/org/project/pull/42", at = new Date().toISOString();
+  const post = patch => ledger("POST", issues + "/" + ref + "/metadata", { patch });
+  const result = async () => (await ask("taskBoard")).tasks[0].delivery;
+  await post({ "nostreka.pulls": { [url]: { head, at, note: "Agent only" } },
+    "nostreka.reviews": { [url]: { head: "a".repeat(40), verdict: "ok", at } } });
+  assert.equal((await result()).pulls[0].review, undefined);
+  assert.equal((await result()).pulls[0].note, undefined);
+  await post({ "nostreka.pulls": {}, "nostreka.reviews": { [url]: { head, verdict: "ok", at } },
+    "nostreka.delivery": { pulls: [{ url, head, at, state: "done", releasedAt: at, ci: "passed", private: "internal" },
+      { url: "file:///local", state: "queued", at }], schedule: { zone: "Europe/Warsaw", everyHours: 3 } } });
+  const { pulls, schedule } = await result();
+  assert.equal(pulls.length, 1);
+  assert.equal(pulls[0].review, "ok");
+  assert.equal(pulls[0].releasedAt, at);
+  assert.equal(pulls[0].private, undefined);
+  assert.equal(schedule.everyHours, 3);
+});
+
 // Catches tasks past the hundredth missing from the board, an agent's word about the work getting lost, and a
 // task that waits for the person missing from Your turn.
 test("the board has every open task and what its agent says", { timeout: 30000 }, async t => {

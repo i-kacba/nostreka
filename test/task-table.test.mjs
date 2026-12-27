@@ -4,7 +4,8 @@ import test from "node:test";
 import { getReplyDraft, setReplyDraft } from "../client/view/task-drafts.js";
 
 function node(tag) {
-  return { tag, children: [], style: {}, dataset: {},
+  return { tag, children: [], style: {}, dataset: {}, classList: { toggle() {}, add() {} },
+    prepend(...items) { this.children.unshift(...items); },
     setAttribute(name, value) { this[name] = value; },
     addEventListener(type, fn) { this["on" + type] = fn; },
     click() { if (!this.disabled) return this.onclick(); },
@@ -25,6 +26,7 @@ function node(tag) {
 globalThis.document = { documentElement: { dataset: { locale: "en" } }, createElement: node, createElementNS: (_, tag) => node(tag) };
 globalThis.window = new EventTarget();
 globalThis.Option = class { constructor(text, value) { Object.assign(this, { text, value }); } };
+const { spaceQueue } = await import("../client/view/space-queue.js");
 const { taskBoard, taskWork } = await import("../client/view/task-board.js");
 const button = (parent, label) => parent.querySelectorAll("button").find(b => b.children.some(child => child.data === label));
 const projects = [{ id: "p1", name: "One" }, { id: "p2", name: "Two" }];
@@ -60,6 +62,68 @@ test("home filters replace the current search and scope by project ID, stage and
   const change = board.node.querySelectorAll("button").find(b => b.ariaLabel?.startsWith("Sort by Updated"));
   await change.click();
   assert.deepEqual(board.displayed(), ["old", "first", "ask"]);
+});
+
+test("the caretaker shortcut limits closed tasks to the current day until the filter is cleared", async () => {
+  const board = boardFor([task("old", 1, { stage: "done", closedAt: "2001-01-01" }),
+    task("today", 2, { stage: "done", closedAt: new Date().toISOString() })]);
+  board.filter({ tab: "done", today: true });
+  assert.deepEqual(board.displayed(), ["today"]);
+  await button(board.node, "Clear").click();
+  assert.deepEqual(board.displayed(), ["today", "old"]);
+});
+
+test("decisions and acceptance share the editor, without carrying a draft to a new question", async t => {
+  const first = task("queue", 1, { stage: "decide", asked: "original" });
+  const take = task("take", 2, { stage: "accept", asked: "check" });
+  const other = task("next", 2, { stage: "decide", asked: "next" });
+  const bar = node("aside");
+  document.querySelector = () => bar;
+  t.after(() => { delete document.querySelector; });
+  let rows = [first, other, take];
+  const queue = spaceQueue({ changed(result) {
+    rows = rows.map(row => row.ref === result.ref ? result : row);
+    queue.update(rows, projects);
+  } });
+  queue.node.isConnected = true;
+  queue.update(rows, projects);
+  const input = () => queue.node.querySelector("textarea");
+  const tab = label => queue.node.querySelectorAll("button").find(b => b.children[0]?.children?.[0]?.data === label);
+  const type = value => { input().value = value; input().oninput(); };
+  type("My reply");
+  const kept = input();
+  queue.update(structuredClone(rows).reverse(), projects);
+  assert.equal(input(), kept);
+  assert.equal(queue.node.querySelectorAll("button").find(b => b.className === "queue-select").title, first.title);
+  await tab("To accept").click();
+  assert.equal(input().value, "");
+  type("Needs work");
+  assert.equal(button(queue.node, "Accept").disabled, true);
+  await tab("Decisions").click();
+  assert.equal(input().value, "My reply");
+  await button(queue.node, "Later").click();
+  assert.equal(input().value, "");
+  await button(bar, "Undo").click();
+  assert.equal(input().value, "My reply");
+  rows[0] = { ...first, asked: "new" };
+  queue.update(rows, projects);
+  assert.equal(input().value, "");
+  assert.equal(getReplyDraft(first), "My reply");
+  type("New reply");
+  let sent;
+  window.addEventListener("WebChannelMessageToChrome", ({ detail }) => {
+    const { requestId, params } = JSON.parse(detail).message;
+    sent = params;
+    const value = { ...first, stage: "answered", asked: undefined, text: sent.text };
+    window.dispatchEvent(new CustomEvent("WebChannelMessageToContent", { detail: { id: "nostreka", message: { requestId, value } } }));
+  }, { once: true });
+  await button(queue.node, "Save decision").click();
+  assert.deepEqual(sent, { ref: "queue", project: "p1", asked: "new", action: "answer", text: "New reply" });
+  assert.equal(input().value, "");
+  await tab("To accept").click();
+  assert.equal(input().value, "Needs work");
+  queue.update([], []);
+  assert.equal(queue.node.hidden, true);
 });
 
 test("trees sort by the latest change in a branch and search exposes a folded match", async () => {

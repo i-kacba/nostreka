@@ -15,30 +15,36 @@ function newer(a, b) {
 // The same PR can belong to several tasks. Use one snapshot, never a verdict from another head.
 export function deliveryData(tasks) {
   const links = new Map();
-  let schedule, scheduledAt = -Infinity;
+  const schedules = [];
   for (const task of tasks) {
-    schedule ??= task.delivery?.schedule;
+    if (task.delivery?.schedule) schedules.push({ ...task.delivery.schedule, at: Math.max(...task.delivery.pulls.map(latest)) });
     for (const pull of task.delivery?.pulls ?? []) {
       const url = pull.url.replace(/[?#].*$/, "").replace(/\/$/, "");
       const entry = links.get(url) ?? { pull, tasks: new Map() };
       if (newer(pull, entry.pull)) entry.pull = pull;
       entry.tasks.set(taskKey(task), task);
       links.set(url, entry);
-      if (task.delivery.schedule && Date.parse(pull.at) > scheduledAt) {
-        schedule = task.delivery.schedule;
-        scheduledAt = Date.parse(pull.at);
-      }
     }
   }
   const pulls = [...links].map(([url, { pull, tasks }]) => ({ ...pull, url, tasks: [...tasks.values()] }))
     .sort((a, b) => latest(b) - latest(a));
+  // A phone build and the desktop train may be on separate tasks.
+  schedules.sort((a, b) => b.at - a.at);
+  let schedule;
+  for (const { at, ...plan } of schedules) {
+    if (!schedule) schedule = plan;
+    else if (schedule.zone === plan.zone) schedule = { ...plan, ...schedule };
+  }
   const groups = new Map();
   for (const pull of pulls) {
     if (!merged(pull) || !pull.releasedAt) continue;
     const places = [...new Set(pull.places)].sort();
     const { version, releasedAt } = pull;
-    const key = JSON.stringify([releasedAt, version, places]);
+    // Each PR is confirmed separately, even in one version of the same product.
+    const key = JSON.stringify(version ? [pull.url.split("/").slice(0, -2).join("/"), version] : [releasedAt, places]);
     const release = groups.get(key) ?? { key, releasedAt, version, places, pulls: [], tasks: new Map() };
+    if (Date.parse(releasedAt) > Date.parse(release.releasedAt)) release.releasedAt = releasedAt;
+    release.places = [...new Set([...release.places, ...places])].sort();
     release.pulls.push(pull);
     for (const task of pull.tasks) release.tasks.set(taskKey(task), task);
     groups.set(key, release);
@@ -49,7 +55,7 @@ export function deliveryData(tasks) {
 
 // Step through real instants, checking the scheduler's wall clock. Local hours can repeat or disappear.
 export function plannedStarts(schedule, now) {
-  if (!schedule) return [];
+  if (!schedule?.everyHours) return [];
   const { zone, everyHours, nightlyHour } = schedule;
   const clock = new Intl.DateTimeFormat("en-GB", { timeZone: zone, hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
   const starts = [];

@@ -39,6 +39,56 @@ export function pullsOf(metadata) {
       ...(found && { [found.head === head ? "review" : "before"]: found }) }];
   });
 }
+// The handover is removed on merge. Delivery keeps the outcome on the same task.
+// Project only display fields: the review worker's notes and thread IDs stay here.
+const deliveryStates = new Set(["queued", "stopped", "merged", "done", "cancelled"]);
+const short = value => words(value)?.slice(0, 250);
+function validZone(zone) {
+  try { new Intl.DateTimeFormat("en", { timeZone: zone }); return true; } catch { return false; }
+}
+function scheduleOf(value) {
+  const { zone, everyHours, nightlyHour, phone } = record(value);
+  if (typeof zone !== "string" || zone.length > 80 || !validZone(zone)) return;
+  if (everyHours === undefined && phone === true) return { zone, phone };
+  if (!Number.isInteger(everyHours) || everyHours < 1 || everyHours > 24) return;
+  return { zone, everyHours, ...(Number.isInteger(nightlyHour) && nightlyHour >= 0 && nightlyHour < 24 && { nightlyHour }),
+    ...(phone === true && { phone }) };
+}
+
+export function deliveryOf(metadata) {
+  const delivery = record(metadata?.["nostreka.delivery"]);
+  const pulls = new Map();
+  if (Array.isArray(delivery.pulls)) for (const item of delivery.pulls.slice(0, 100)) {
+    const { url, state, head, ci, review, places } = record(item);
+    if (!isPullLink(url) || url.length > 1000 || !deliveryStates.has(state) || !instant(item.at)) continue;
+    const merged = state === "merged" || state === "done" || !!instant(item.mergedAt);
+    pulls.set(url, {
+      url, state, at: instant(item.at), head: commit.test(head) ? head : undefined,
+      ci: ["passed", "pending", "failed"].includes(ci) ? ci : undefined,
+      review: verdicts.has(review) ? review : undefined, reviewedAt: instant(item.reviewedAt),
+      mergedAt: instant(item.mergedAt), reason: short(item.reason),
+      places: Array.isArray(places) ? places.slice(0, 20).map(short).filter(Boolean) : undefined,
+      releasedAt: merged ? instant(item.releasedAt) : undefined, version: short(item.version),
+    });
+  }
+  for (const { url, at, head } of pullsOf(metadata)) {
+    const previous = pulls.get(url);
+    if (!previous || (previous.head !== head && Date.parse(at) > Date.parse(previous.at)))
+      pulls.set(url, { url, head, at, state: "queued" });
+  }
+  if (!pulls.size) return;
+  const reviews = record(metadata?.["nostreka.reviews"]);
+  for (const row of pulls.values()) {
+    const result = reviews[row.url];
+    if (!row.head || row.head !== result?.head || !verdicts.has(result.verdict)) continue;
+    if (Date.parse(result.at) < Date.parse(row.reviewedAt)) continue;
+    row.review = result.verdict;
+    row.reviewText = words(result.text);
+    row.reviewedAt = instant(result.at);
+  }
+  return { pulls: [...pulls.values()], schedule: scheduleOf(delivery.schedule) };
+}
+
 const polish = (...texts) => texts.some(text => /[ąćęłńśźż]/i.test(text ?? ""));
 
 // Hands a version over. The same one again changes nothing, so a repeat after a lost answer starts no second review.

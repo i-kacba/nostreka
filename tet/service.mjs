@@ -1304,6 +1304,21 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
           { ...result, projects: result.projects.filter(row => current.has(row.id)) };
       }
       // The board of a Space or of one project. The person's changes and answers go to the ledger as theirs.
+      case "createTask": {
+        const project = available(!space.archived && (space.kataProject ? [space] : projectsIn(s)).find(row => row.id === p.project && !row.archived));
+        const { title, body = "", priority, once } = p;
+        if (typeof title !== "string" || !title.trim() || title.length > 240 || typeof body !== "string" || body.length > 50_000 ||
+            (priority !== undefined && (!Number.isInteger(priority) || priority < 0 || priority > 4)) ||
+            typeof once !== "string" || !/^[A-Za-z0-9_-]{12,80}$/.test(once)) fail(400, "Invalid task.");
+        const ref = await available(assistant.kata).create(project, { actor: "owner", title: title.trim(), body, priority,
+          once: "owner:" + project.id + ":" + once }, signal);
+        signal.throwIfAborted();
+        available(granted(home) && lib.spaces().some(row => row.id === project.id && (row.id === s || row.parentId === s)));
+        projectEdits++;
+        changed();
+        void discoverProjects();
+        return { project: project.id, ref };
+      }
       case "taskBoard": case "changeTasks": case "answerTask": {
         const kata = available(assistant.kata);
         // The board leaves archived projects out, but a decision that waits in one can be answered from its Space.
@@ -1329,7 +1344,7 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
         if (method === "answerTask") return result;
         // A project may have moved to another Space meanwhile.
         const current = new Set(reach().map(row => row.id));
-        return { ...result, ...(result.projects && { projects: result.projects.filter(row => current.has(row.id)) }),
+        return { ...result, ...(result.projects && { canCreate: !space.archived, projects: result.projects.filter(row => current.has(row.id)) }),
           tasks: result.tasks.filter(row => current.has(row.project)) };
       }
       // Who sees to the tasks of a Space when nobody asks: nobody, or the caretaker, which can also choose what comes next.

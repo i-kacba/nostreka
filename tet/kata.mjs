@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 import { parallel } from "../shared/parallel.mjs";
 import { fail } from "../shared/seszat.mjs";
-import { pullsOf } from "./pull-reviews.mjs";
+import { deliveryOf, pullsOf } from "./pull-reviews.mjs";
 import { askedOf, awaitsPerson, digest, labelsOf, taskChange, taskState } from "./task-board.mjs";
 
 const validRef = ref => typeof ref === "string" && /^[a-z0-9]+$/i.test(ref);
@@ -25,7 +25,7 @@ function boardRow(issue, project) {
   const { ref, title, threadIds } = task(issue);
   const { open, total } = issue.child_counts ?? {};
   const state = taskState(issue);
-  return { project, ref, uid: issue.uid, title, ...state, asked: awaitsPerson(state.stage) ? askedOf(issue) : undefined,
+  return { project, ref, uid: issue.uid, title, ...state, delivery: deliveryOf(issue.metadata), asked: awaitsPerson(state.stage) ? askedOf(issue) : undefined,
     parent: issue.parent?.uid, children: total ? { open, total } : undefined,
     threadIds, createdAt: issue.created_at, updatedAt: issue.updated_at, closedAt: issue.closed_at ?? undefined };
 }
@@ -503,9 +503,9 @@ export function createKata(tasks) {
         if (tries === 9) fail(409, "The task keeps changing. Try again.");
       }
     },
-    async create(space, { title, body, metadata, once }, signal) {
+    async create(space, { title, body, metadata, once, priority, actor = "agent" }, signal) {
       const project = await resolveProject(space, signal);
-      const { data } = await tasks.request("POST", `/api/v1/projects/${project.id}/issues`, { signal, once, body: { title, body, actor: "agent", metadata, force_new: true } });
+      const { data } = await tasks.request("POST", `/api/v1/projects/${project.id}/issues`, { signal, once, body: { title, body, actor, metadata, priority, force_new: true } });
       if (!validRef(data?.issue?.short_id)) fail(502, "Invalid Tasks issue.");
       return data.issue.short_id;
     },

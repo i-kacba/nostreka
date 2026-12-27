@@ -24,6 +24,9 @@ function status(pull) {
   if (merged(pull) && pull.releasedAt) return [t("Released", "Wydano"), "green", "closed"];
   if (pull.state === "stopped") return [t("Stopped", "Wstrzymano"), "red", "pause"];
   if (pull.state === "cancelled") return [t("Cancelled", "Anulowano"), "", "stop"];
+  if (pull.reason === "main_ci_failed") return [t("CI failed on main", "Błąd CI na main"), "red", "failed"];
+  if (pull.reason === "deployment_slow") return [t("Delayed", "Opóźnienie"), "orange", "background"];
+  if (pull.state === "merged") return [t("Merged", "Scalono"), "green", "closed", t("Awaiting release", "Czeka na wydanie")];
   if (merged(pull)) return [t("Merged", "Scalono"), "green", "closed"];
   if (pull.review === "faults") return [t("Needs changes", "Do poprawy"), "red", "failed", t("Author", "Autor")];
   if (pull.ci === "failed") return [t("CI failed", "Błąd CI"), "red", "failed"];
@@ -38,7 +41,7 @@ function badge(pull) {
 }
 
 function pullName(pull) {
-  const parts = pull.url.split("/");
+  const parts = pull.url.replace("/-/merge_requests/", "/merge_requests/").split("/");
   return parts.at(-3) + "#" + parts.at(-1);
 }
 
@@ -72,9 +75,44 @@ function timeline(pull) {
     .map(([at, text, note]) => el("div", "", el("time", "", full.format(new Date(at))), el("span", "", [text, note].filter(Boolean).join(" · ")))));
 }
 
+const places = { web: "Web", browser: t("Browser", "Przeglądarka"), tet: "Tet", phone: "TestFlight",
+  computer: t("Computer", "Komputer"), deployment: t("Deployment", "Wdrożenie") };
+const placeName = key => Object.hasOwn(places, key) ? places[key] : key;
+const reasons = {
+  task_paused: t("The task is paused.", "Zadanie jest wstrzymane."),
+  needs_decision: t("Waiting for your decision.", "Czeka na Twoją decyzję."),
+  awaiting_answer: t("Waiting for your answer.", "Czeka na Twoją odpowiedź."),
+  held_by_other_task: t("Another task is blocking this PR.", "PR czeka na inne zadanie."),
+  tasks_unavailable: t("Tasks is unavailable.", "Brak połączenia z Tasks."),
+  prerequisite_stopped: t("An earlier PR is on hold.", "Wcześniejszy PR jest wstrzymany."),
+  prerequisite_not_live: t("Waiting for an earlier change to go live.", "Czeka na wdrożenie wcześniejszej zmiany."),
+  waiting_for_prerequisite: t("Waiting for an earlier PR.", "Czeka na wcześniejszy PR."),
+  prerequisite_cancelled: t("An earlier PR was cancelled.", "Wcześniejszy PR anulowano."),
+  review_requested_from_author: t("The author arranges a review.", "Autor ma zlecić przegląd."),
+  ci_retrying: t("Retrying checks.", "Ponowne sprawdzanie przez CI."),
+  ci_overdue: t("Checks are taking longer than usual.", "CI trwa dłużej niż zwykle."),
+  ci_failed: t("The author needs to fix the failed checks.", "Autor musi poprawić błędy z CI."),
+  ci_not_started: t("Checks have not started.", "CI nie wystartowało."),
+  ci_timed_out: t("Checks timed out.", "Minął czas na CI."),
+  merge_conflict: t("The author needs to resolve a merge conflict.", "Autor musi rozwiązać konflikt scalania."),
+  review_faults: t("The author needs to address the review.", "Autor musi odnieść się do uwag z przeglądu."),
+  review_timed_out: t("The review timed out.", "Minął czas na przegląd."),
+  wrong_base: t("Check the target branch.", "Sprawdź gałąź docelową."),
+  fork_changed: t("The source repository changed.", "Zmieniło się repozytorium źródłowe."),
+  fork_needs_rebase: t("The author needs to rebase the branch.", "Autor musi zaktualizować gałąź."),
+  closed: t("The PR is closed.", "PR jest zamknięty."),
+  missing_task: t("The linked task is missing.", "Brakuje powiązanego zadania."),
+  forge_error: t("Couldn’t check the PR.", "Nie udało się sprawdzić PR-a."),
+  main_ci_failed: t("Checks failed on main.", "Błąd CI na main."),
+  main_ci_retrying: t("Retrying checks on main.", "Ponowne sprawdzanie main przez CI."),
+  unreviewed_commit_merged: t("The merged commit has no review.", "Scalony commit nie ma przeglądu."),
+  deployment_slow: t("Deployment is taking longer than usual.", "Wdrożenie trwa dłużej niż zwykle."),
+};
+
 function nextStep(pull) {
-  if (merged(pull) && pull.releasedAt) return [t("Released", "Wydano"), pull.version, ...(pull.places ?? [])].filter(Boolean).join(" · ");
-  if (pull.state === "stopped" || pull.state === "cancelled") return pull.reason || status(pull)[0];
+  if (merged(pull) && pull.releasedAt) return [t("Released", "Wydano"), pull.version, ...(pull.places ?? []).map(placeName)].filter(Boolean).join(" · ");
+  if (Object.hasOwn(reasons, pull.reason)) return reasons[pull.reason];
+  if (pull.state === "stopped" || pull.state === "cancelled") return status(pull)[0];
   if (merged(pull)) return t("Merged. No release has been confirmed.", "Scalono. Nie ma jeszcze potwierdzenia wydania.");
   if (pull.review === "faults") return t("The author needs to address the review.", "Autor musi odnieść się do uwag z przeglądu.");
   if (pull.ci === "failed") return t("Check the failed CI run in the pull request.", "Sprawdź błąd CI w pull requeście.");
@@ -82,7 +120,10 @@ function nextStep(pull) {
 }
 
 function releaseName(release) {
-  return [...release.places, release.version].filter(Boolean).join(" · ") || t("Release", "Wydanie");
+  const repo = pullName(release.pulls[0]).split("#")[0];
+  const product = { nostreka: "Nostreka AI", seszat: "Seszat", connect: "Connect" }[repo] ?? repo;
+  const version = release.version && product + " " + release.version.replace(/^ai-v|^v(?=\d)/, "");
+  return [version, ...release.places.map(placeName)].filter(Boolean).join(" · ") || t("Release", "Wydanie");
 }
 
 function scheduleView(schedule, starts) {
@@ -178,8 +219,8 @@ export function spaceDelivery({ openTask, browse }) {
     replace(prs, el("h2", "", t("Review and merge", "Przeglądy i scalanie")), partial && el("p", "muted", incomplete), tabs,
       items.length && el("div", "delivery-fields delivery-head", ...["Pull request", t("Review", "Przegląd"), "CI", t("What’s next", "Co dalej")].map(s => el("span", "", s))),
       ...rows, el("p", "muted delivery-note", items.length ?
-        t("PRs merge automatically after CI and approval of the same revision. Select a PR to see its timeline.",
-          "PR scala się automatycznie po CI i pozytywnym przeglądzie tej samej wersji. Wybierz PR, żeby zobaczyć przebieg.") :
+        t("Select a PR to see its review, checks and timeline.",
+          "Wybierz PR, żeby zobaczyć wynik przeglądu, CI i przebieg scalania.") :
         t("No matching pull requests on these tasks.", "Brak pasujących PR-ów przy tych zadaniach.")));
   }
 
@@ -196,7 +237,10 @@ export function spaceDelivery({ openTask, browse }) {
   }
 
   function releaseRow(release, compact) {
-    const row = action(release.key, stamp(release.releasedAt, true), () => openRelease(release),
+    const time = stamp(release.releasedAt, true);
+    if (!compact && new Date(release.releasedAt).toDateString() !== new Date().toDateString())
+      time.append(el("small", "", hour.format(new Date(release.releasedAt))));
+    const row = action(release.key, time, () => openRelease(release),
       (compact ? "delivery-mini" : "delivery-rail") + " released");
     row.append(el("i"), el("span", "grow", releaseName(release),
       !compact && el("small", "", release.tasks.values().next().value.title)),
@@ -230,19 +274,19 @@ export function spaceDelivery({ openTask, browse }) {
     const further = later.length && action("later", icon("background"), openSchedule, "delivery-later");
     if (further) for (const slot of later) further.append(el("span", "", stamp(slot.at), " ", slot.kind === "train" ? train : nightly));
     replace(plan, heading(scheduleTitle, data.schedule && scheduleLink(t("Full schedule", "Pełny rozkład"))),
-      planned || el("p", "muted", noSchedule), further);
+      planned || el("p", "muted", data.schedule?.phone ? t("TestFlight has no fixed start time.", "TestFlight nie ma stałej godziny startu.") : noSchedule), further);
     const targets = [...new Set(data.releases.flatMap(r => r.places))].sort();
     if (category.dataset.targets !== JSON.stringify(targets)) {
       const chosen = category.value;
       category.dataset.targets = JSON.stringify(targets);
-      category.replaceChildren(new Option(t("All", "Wszystkie"), ""), ...targets.map(target => new Option(target, target)));
+      category.replaceChildren(new Option(t("All", "Wszystkie"), ""), ...targets.map(target => new Option(placeName(target), target)));
       category.value = targets.includes(chosen) ? chosen : "";
       category.hidden = !targets.length;
     }
     showHistory();
-    const stopped = data.pulls.find(p => p.state === "stopped" && merged(p) && !p.releasedAt);
+    const stopped = data.pulls.find(p => (p.state === "stopped" || p.reason === "deployment_slow" || p.reason === "main_ci_failed") && !p.releasedAt);
     const hold = stopped && action(stopped.url, stamp(stopped.at, true), () => openPull(stopped), "delivery-mini held");
-    if (hold) hold.append(el("i"), el("span", "grow", pullName(stopped)), el("span", "delivery-tail", t("Stopped", "Wstrzymano")));
+    if (hold) hold.append(el("i"), el("span", "grow", pullName(stopped)), el("span", "delivery-tail", status(stopped)[0]));
     const nextTrain = starts.find(slot => slot.kind === "train");
     const upcoming = nextTrain && action("next", stamp(nextTrain.at), openSchedule, "delivery-mini soon");
     if (upcoming) upcoming.append(el("i"), el("span", "grow", t("Next train", "Następny pociąg")), el("span", "delivery-tail", wait(nextTrain)));

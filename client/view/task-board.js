@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 // All tasks of a Space or a project: what is going on, what waits for the person and how much they want to take part.
+import { replyEditor } from "./task-reply.js";
 import { getReplyDraft, setReplyDraft } from "./task-drafts.js";
 import { changesFor, common, countTab, involvement, planOf, settings, stageOf, taskKey, visibleTasks } from "./task-list.js";
 import { button, dialog, el, icon, locale, notice, report, request, t, tool } from "./ui.js";
@@ -9,7 +10,7 @@ const stages = {
   working: [t("In progress", "W toku"), "inProgress", "blue"], review: [t("In review", "W recenzji"), "preview", "purple"],
   waiting: [t("Waiting for a result", "Czeka na wynik"), "background", "orange"], check: [t("To verify", "Do sprawdzenia"), "search", "purple"],
   live: [t("Live", "Wdrożone"), "closed", "green"], release: [t("To release", "Do wydania"), "send", "orange"], decide: [t("Your decision", "Do decyzji"), "waiting", "rose"],
-  accept: [t("Ready for you to try", "Do wypróbowania"), "smile", "blue"], answered: [t("Decided", "Ustalono"), "closed", "green"],
+  accept: [t("To accept", "Do odbioru"), "smile", "blue"], answered: [t("Decided", "Ustalono"), "closed", "green"],
   blocked: [t("Blocked", "Zablokowane"), "failed", "red"], paused: [t("Paused", "Wstrzymane"), "pause", "orange"],
   done: [t("Closed", "Zamknięte"), "closed", "green"],
 };
@@ -158,48 +159,9 @@ export function taskWork(task, { changed, start, caretaker, close, reread }) {
     }
     adopt(next);
   };
-  function reply(question) {
-    // adopt() mutates task. Keep the question the person actually saw with its editor.
-    const take = question.stage === "accept";
-    const placeholder = take ? t("What still needs to change?", "Co trzeba poprawić?") : t("What do you decide?", "Jak ma być?");
-    const input = Object.assign(el("textarea"), { rows: 3, placeholder, ariaLabel: placeholder, value: getReplyDraft(question) });
-    input.setAttribute("aria-keyshortcuts", "Control+Enter Meta+Enter");
-    const submit = async action => {
-      if (input.readOnly || askedAt !== question) return;
-      input.readOnly = true;
-      update();
-      try {
-        await enqueue(() => {
-          if (askedAt === question) return answer(question, action, input.value);
-        });
-      } finally { input.readOnly = false; update(); }
-    };
-    const accept = take && button(t("Accept", "Akceptuję"), () => submit("accept"));
-    const send = button(take ? t("Send back", "Oddaj do poprawy") : t("Save decision", "Zapisz decyzję"), () => submit("answer"));
-    const hint = el("small", "grow");
-    function update() {
-      const typed = !!input.value.trim();
-      hint.textContent = typed ? t("Draft", "Szkic") : take ? "" : t("It stays on the task for agents.", "Zostanie przy zadaniu dla agentów.");
-      send.disabled = input.readOnly || !typed;
-      send.className = typed || !take ? "primary" : "secondary";
-      if (take) {
-        accept.disabled = input.readOnly || typed;
-        accept.className = typed ? "secondary" : "primary";
-        accept.title = typed ? t("Clear feedback to accept.", "Usuń uwagi, aby zaakceptować bez poprawek.") : "";
-      }
-    }
-    input.oninput = () => { setReplyDraft(question, input.value); update(); };
-    input.onkeydown = event => {
-      if (event.key === "Enter" && (event.ctrlKey || event.metaKey) && !event.isComposing) {
-        event.preventDefault();
-        send.click();
-      }
-    };
-    update();
-    return el("div", "stack", input, el("div", "row end wrap", hint, accept, send));
-  }
   function asks(question) {
-    if (task.stage === "decide" || task.stage === "accept") return reply(question);
+    if (task.stage === "decide" || task.stage === "accept") return replyEditor(question,
+      (action, text) => enqueue(() => { if (question === askedAt) return answer(question, action, text); }));
     if (task.stage === "answered" && caretaker && task.together === undefined) return el("small", "", t("The caretaker takes this up in a moment.", "Opiekun zaraz się tym zajmie."));
     // Nothing wakes the agent that worked on this, so the next step is right here.
     if (task.stage === "answered" && start) return el("div", "row end", el("small", "grow", caretaker ? t("Your answer is on the task. Go on in the conversation that asked, or hand it to an agent.", "Odpowiedź jest przy zadaniu. Wróć do rozmowy, która pytała, albo przekaż je agentowi.") :
@@ -330,10 +292,14 @@ export function taskBoard({ keyed, openTask, newTask, place }) {
     draw();
     search.focus();
   }, "accent");
-  filters.append(stageFilter, priorityFilter, involveFilter, el("label", "row", watchOnly, t("Watching", "Obserwuję")), clear);
+  const todayOnly = Object.assign(el("input"), { type: "checkbox" });
+  todayOnly.onchange = () => { view.today = todayOnly.checked; draw(); };
+  const todayFilter = el("label", "row", todayOnly, t("Closed today", "Zamknięte dzisiaj"));
+  filters.append(stageFilter, priorityFilter, involveFilter, el("label", "row", watchOnly, t("Watching", "Obserwuję")), todayFilter, clear);
   const find = el("label", "task-find", icon("search"), search);
-  const controls = el("div", "task-controls", find, projectFilter, filterButton,
-    newTask && button(t("New task", "Nowe zadanie"), () => newTask(view.project), "primary", "add"));
+  const create = newTask && button(t("New task", "Nowe zadanie"), () => newTask(view.project, projects), "primary", "add");
+  if (create) create.hidden = true;
+  const controls = el("div", "task-controls", find, projectFilter, filterButton, create);
   const all = Object.assign(el("input"), { type: "checkbox", ariaLabel: t("Select all shown tasks", "Zaznacz wszystkie widoczne zadania") });
   all.onchange = () => {
     last = undefined;
@@ -357,7 +323,7 @@ export function taskBoard({ keyed, openTask, newTask, place }) {
   });
   const resultCount = el("span", "grow");
   const head = el("div", "ticket-grid ticket-heading", el("label", "ticket-check", all),
-    ...headers, el("div", "ticket-mobile row", resultCount, sort));
+    ...headers, el("div", "ticket-mobile", resultCount, sort));
   const watchAll = button("", () => {
     const rows = chosen();
     return changeTasks(changesFor(rows, { watch: !rows.every(task => task.watch) }), adopt);
@@ -480,17 +446,20 @@ export function taskBoard({ keyed, openTask, newTask, place }) {
       const visible = new Set(shown.map(taskKey));
       for (const key of selected) if (!visible.has(key)) selected.delete(key);
       if (!visible.has(last)) last = undefined;
-      const activeFilters = ["project", "stage", "priority", "involve", "watch"].filter(key => view[key]).length;
+      const activeFilters = ["project", "stage", "priority", "involve", "watch", "today"].filter(key => view[key]).length;
       filterButton.lastChild.data = t("Filters", "Filtry") + (activeFilters ? " · " + activeFilters : "");
       filterButton.ariaExpanded = String(!filters.hidden);
       filterButton.ariaPressed = String(!!activeFilters);
       clear.hidden = !activeFilters && !view.query;
       watchOnly.checked = !!view.watch;
+      todayOnly.checked = !!view.today;
+      todayFilter.hidden = view.tab === "open";
       for (const [i, toggle] of [...mode.children].entries()) toggle.ariaPressed = String(!!view.tree === !!i);
       const held = [...tabBar.children].indexOf(document.activeElement);
       tabBar.replaceChildren(...tabs.map(([key, label]) => {
         const choice = button(label, () => {
           view.tab = key;
+          if (key === "open") view.today = false;
           if ((key === "done" && view.stage !== "done") || (key === "open" && view.stage === "done")) view.stage = "";
           draw();
         });
@@ -524,7 +493,7 @@ export function taskBoard({ keyed, openTask, newTask, place }) {
     note.textContent = failure?.status === 403 ? t("Update Nostreka AI on the computer with Tet to see all tasks here.",
       "Zaktualizuj Nostreka AI na komputerze z Tetem, żeby zobaczyć tu wszystkie zadania.") : failure ? t("Couldn’t load the tasks.", "Nie udało się wczytać zadań.") : !loaded ? t("Loading tasks…", "Wczytuję zadania…") :
       [!shown.length && (view.watch && !view.query ? t("Use the bookmark on a task to keep an eye on it here.", "Zaznacz zakładkę przy zadaniu, żeby mieć je tu na oku.") : t("No matching tasks.", "Brak pasujących zadań.")),
-        view.tab !== "open" && t("Closed in the last 7 days.", "Zamknięte w ostatnich 7 dniach."),
+        view.tab !== "open" && !view.today && t("Closed in the last 7 days.", "Zamknięte w ostatnich 7 dniach."),
         partial && t("Some projects couldn’t be loaded.", "Nie udało się wczytać części projektów.")].filter(Boolean).join(" ");
     note.hidden = !note.textContent;
     retry.hidden = !failure || failure.status === 403;
@@ -536,6 +505,7 @@ export function taskBoard({ keyed, openTask, newTask, place }) {
       const answer = await request("taskBoard");
       if (mine !== version) return;
       ({ tasks, projects, partial } = answer);
+      if (create) create.hidden = !answer.canCreate || !projects.length;
       failure = undefined;
     } catch (error) {
       if (error.name === "AbortError" || mine !== version) return;
@@ -546,10 +516,10 @@ export function taskBoard({ keyed, openTask, newTask, place }) {
 
   draw();
   return { node, load,
-    filter({ stage = "", project = "", tab = "open" } = {}) {
-      view = { ...fresh(), tab, project, stage };
+    filter({ stage = "", project = "", tab = "open", today = false } = {}) {
+      view = { ...fresh(), tab, project, stage, today };
       search.value = "";
-      filters.hidden = !stage;
+      filters.hidden = !stage && !today;
       selected.clear();
       folded.clear();
       last = undefined;
