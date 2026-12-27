@@ -111,8 +111,10 @@ function verifyBindings(agent, tet, engineId, contactId) {
 function settings(agent, tet, dest, home) {
   const read = data => stat(join(data, "settings.json")) ? json(join(data, "settings.json")) : {};
   const work = read(agent), privateSettings = read(tet);
-  requireState(!stat(join(tet, "settings-sync.json")) && !stat(join(tet, "settings-sync-state.json")),
+  const syncFiles = ["settings-sync-state.json", "settings-sync-host.json", "settings-sync-host-state.json"];
+  requireState(!["settings-sync.json", ...syncFiles].some(name => stat(join(tet, name))),
     "Resolve shared preferences on the dedicated engine before merging.");
+  for (const name of syncFiles) copyTree(join(agent, name), join(dest, name));
   for (const [name, profile] of Object.entries(privateSettings.providerInstances ?? {})) {
     requireState(profile.applicationOnly === true, "Review the dedicated engine’s non-reserved provider before merging.");
     work.providerInstances ??= {};
@@ -199,7 +201,7 @@ export function migrateBoth({ agent, operator = agent, tet, output, home = outpu
     copyTree(join(agent, "workflows"), join(output, "workflows"));
     requireState(!stat(join(tet, "workflows")) || !readdirSync(directory(join(tet, "workflows"))).length,
       "Review dedicated workflow definitions before enabling them on an agent.");
-    for (const name of ["environment-id", "oidc.json", "keybindings.json", "settings-sync-state.json", "nostreka-account.json", "model-routing.sqlite"]) {
+    for (const name of ["environment-id", "oidc.json", "keybindings.json", "nostreka-account.json", "model-routing.sqlite"]) {
       copyTree(join(work, name), join(dest, name), { databases: true });
     }
     const omit = ["tet", "seszat.json", "connect.json", "connect.json.lock", "connect.json.lock-journal",

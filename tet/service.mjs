@@ -1101,7 +1101,6 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
       }
       // Space placement still belongs to the contact. A move returns a plan, never the thread snapshot.
       const moving = config.mergedEngineId && (method === "move" || method === "previewMove");
-      if (!visibleToContact(p.workPreview)) fail(403, "Only Tet is available on this home.");
       if (home.tetOnly && (p.handoffFrom?.environmentId === homeEnvironmentId ||
           (method === "finishHandoff" && p.environmentId === homeEnvironmentId))) requireWorker();
       for (const ref of [moving ? null : p.ref, p.thread, p.statement, p.origin]) {
@@ -1538,7 +1537,11 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
       // A search that the owner starts in the app covers every Space. Its results go to the list, never to a model.
       case "search": return memory.search(ownerRequest && p.everywhere === true ? OWNER : s, p.query, { thread: p.thread, visibleThreads: p.visibleThreads,
         meaning: p.meaning === true, signal });
-      case "similarThreads": return { refs: (await memory.similar(ownerRequest && p.everywhere === true ? OWNER : s, p.query, signal)).filter(visibleToContact) };
+      case "similarThreads": {
+        const refs = await memory.similar(ownerRequest && p.everywhere === true ? OWNER : s, p.query, signal);
+        // As with assignments, Connect returns IDs. Opening a match still needs the host grant.
+        return { refs: ownerRequest && config.mergedEngineId ? refs : refs.filter(visibleToContact) };
+      }
       case "askMemory": return memoryContext(await memory.ask(s, p.question, { thread: p.thread, visibleThreads: p.visibleThreads, signal }));
       case "library": return catalog.library(s);
       case "openFile": return catalog.file(s, p.ref);
