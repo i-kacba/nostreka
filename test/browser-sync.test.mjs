@@ -1,0 +1,236 @@
+// SPDX-License-Identifier: MPL-2.0
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+import { runInNewContext } from "node:vm";
+import { Connect } from "../overlay/src/zen/urlbar/NostrekaConnect.sys.mjs";
+import * as sharing from "../overlay/src/zen/urlbar/NostrekaSharing.sys.mjs";
+
+const origin = "https://connect.example.org";
+const side = "zen.tabs.vertical.right-side";
+const key = "key:nostreka-tet";
+const binding = { key: "M", modifiers: "accel,shift" };
+const canonicalJSON = JSON.stringify;
+const source = name => readFileSync(new URL("../overlay/src/zen/urlbar/Nostreka" + name + ".sys.mjs", import.meta.url), "utf8")
+  .replace(/^import [^;]*;/gm, "").replaceAll("export ", "");
+
+function directory(t, serve, format = () => 2) {
+  t.mock.method(globalThis, "fetch", async (url, { body }) => {
+    const path = new URL(url).pathname;
+    const data = typeof body === "string" ? JSON.parse(body) : body;
+    if (path === "/v1/link") return Response.json({
+      id: createHash("sha256").update(data.publicKey).digest("base64url"), expires: Date.now() + 60000,
+    });
+    if (path === "/v1/status") return Response.json({
+      status: "first", instance: "test", salt: origin, wire: 2, fleet: 1, sync: { format: format() },
+    });
+    return serve(path, data);
+  });
+  globalThis.ChromeUtils = {
+    base64URLEncode: bytes => Buffer.from(bytes).toString("base64url"),
+    base64URLDecode: value => Buffer.from(value, "base64url"),
+  };
+  t.after(() => delete globalThis.ChromeUtils);
+}
+
+// Run the desktop exchange with separate profile stores and clocks. Connect
+// wraps and opens real collection keys. Only the outer sidebar store is local.
+async function profile(client, devices, store) {
+  const values = new Map(), observers = new Map();
+  const prefs = {
+    prefIsLocked: () => false, prefHasUserValue: name => values.has(name),
+    getBoolPref: name => values.get(name),
+    setBoolPref(name, value) { values.set(name, value); observers.get(name)?.(); },
+    clearUserPref(name) { values.delete(name); observers.get(name)?.(); },
+    addObserver: (name, fn) => observers.set(name, fn), removeObserver: name => observers.delete(name),
+  };
+  let local = { active: true, manager: true, sidebar: true, items: {}, joinPending: true, revision: 1, issued: {} };
+  const credentials = { ...client.credentials(), owner: devices[0].id };
+  client.credentials = () => credentials;
+  client.status = () => ({ status: "connected", manager: true, sidebar: true, devices, instance: "test" });
+  client.read = revision => revision === store.revision ? null : structuredClone(store);
+  client.write = (revision, state) => {
+    assert.equal(revision, store.revision);
+    store.state = structuredClone(state);
+    store.revision++;
+  };
+  let timer;
+  const Services = { appinfo: {}, io: {}, prefs, obs: { addObserver() {}, removeObserver() {}, notifyObservers() {} } };
+  const settings = runInNewContext(source("SettingsSync") +
+    "\n({ settingsCollector, mergeSettings, observeSettings, applySettings })", {
+    canonicalJSON, Services, BrowserWindowTracker: { getTopWindow: () => ({}) },
+    ZenKeyboardShortcuts: { getShortcuts: () => [] }, languageChoice: () => "system",
+  });
+  const sync = runInNewContext(source("Sync") + "\nsync", {
+    ...sharing, ...settings, canonicalJSON, Services, AbortController, URL, managed: true, usingConnect: false,
+    hasProtectedSidebar: () => false, checkSidebar() {}, allHosts: () => [], observePlaces: () => () => {},
+    PathUtils: { join: (_, name) => name }, Connect: { restore: () => client },
+    protectLocal: value => value, readLocal: value => value,
+    IOUtils: {
+      getChildren: () => [], exists: () => true, readJSON: () => ({ value: { credentials, local } }),
+      writeJSON: (_, { value }) => { local = structuredClone(value.local); }, setPermissions() {},
+    },
+    setTimeout: fn => { timer = fn; }, clearTimeout() {},
+  });
+  await sync.init({ addEventListener() {} });
+  async function tick() {
+    await timer();
+    assert.equal(sync.status, "ready");
+  }
+  await tick();
+  return { prefs, sync, tick, async reconnect() {
+    Services.io.offline = false;
+    sync.changed();
+    await tick();
+  }, offline() { Services.io.offline = true; } };
+}
+
+test("a grant is not consent, and changes, pause, offline reset and rejoining do not echo", async t => {
+  directory(t);
+  const clients = await Promise.all(["A", "B"].map(name => Connect.begin(origin, name)));
+  const devices = clients.map(c => ({ id: c.id, publicKey: c.credentials().publicKey, sidebar: true }));
+  const store = { revision: 1, state: { items: {}, devices: Object.fromEntries(devices.map(d => [d.id, "Browser"])) } };
+  const [a, b] = await Promise.all(clients.map(client => profile(client, devices, store)));
+  a.prefs.setBoolPref(side, true);
+  a.prefs.setBoolPref("permissions.default.shortcuts", true);
+  assert.equal(a.sync.chosen, false);
+  assert.equal(store.revision, 1);
+  await a.sync.choose("settings", true);
+  await a.tick();
+  assert.equal(a.sync.tabs, false);
+  assert.equal(JSON.stringify(store.state).includes(side), false);
+  await assert.rejects(sharing.readCollection(clients[1], "settings", store.state.settings));
+  await a.sync.setCollection("settings", devices[1].id, true);
+  await b.tick();
+  assert.equal(b.sync.chosen, false);
+  assert.equal(b.prefs.prefHasUserValue(side), false);
+  b.prefs.setBoolPref(side, false);
+  await b.sync.choose("settings", true);
+  await b.tick();
+  assert.equal(b.prefs.getBoolPref(side), true);
+  assert.equal(b.prefs.prefHasUserValue("permissions.default.shortcuts"), false);
+  const shared = () => sharing.readCollection(clients[0], "settings", store.state.settings).then(record => record.data);
+  assert.deepEqual(await shared(), { [side]: true });
+  const revision = store.revision;
+  await a.tick();
+  await b.tick();
+  assert.equal(store.revision, revision);
+
+  await b.sync.pause();
+  b.prefs.clearUserPref(side);
+  await b.tick();
+  assert.equal(store.revision, revision);
+  await b.sync.resume();
+  await b.tick();
+  await a.tick();
+  assert.equal(a.prefs.prefHasUserValue(side), false);
+  assert.deepEqual(await shared(), { [side]: null });
+  await a.sync.choose("settings", false);
+  a.prefs.setBoolPref(side, true);
+  await a.tick();
+  assert.deepEqual(await shared(), { [side]: null });
+  await a.sync.choose("settings", true);
+  await a.tick();
+  await b.tick();
+  assert.equal(b.prefs.getBoolPref(side), true);
+  assert.equal(store.revision, revision + 2);
+
+  b.offline();
+  b.prefs.clearUserPref(side);
+  a.prefs.setBoolPref("browser.tabs.warnOnClose", true);
+  await a.tick();
+  await b.reconnect();
+  await a.tick();
+  assert.deepEqual(await shared(), { [side]: null, "browser.tabs.warnOnClose": true });
+  assert.equal(b.prefs.getBoolPref("browser.tabs.warnOnClose"), true);
+  assert.equal(a.prefs.prefHasUserValue(side), false);
+  assert.equal(store.revision, revision + 4);
+
+  // An older manager removed B without recognizing the settings grant.
+  // Removing another reader must rotate without wrapping a key for B.
+  const generation = store.state.settings.generation;
+  delete store.state.devices[devices[1].id];
+  await sharing.revokeCollection(clients[0], "settings", store.state, ["another"], [devices[0]]);
+  assert.notEqual(store.state.settings.generation, generation);
+  await assert.rejects(sharing.readCollection(clients[1], "settings", store.state.settings));
+  assert.deepEqual(await shared(), { [side]: null, "browser.tabs.warnOnClose": true });
+});
+
+// The Connect codec is shared with the previous release. An old writer knows
+// only items, bookmarks and history blocks. It must carry settings unchanged.
+test("an older tab writer round-trips the settings box through snapshot and incremental sync", async t => {
+  let head, format = 1, client;
+  const blocks = new Map();
+  directory(t, (path, data) => {
+    switch (path) {
+      case "/v1/start":
+        head = { revision: 1, epoch: 1, box: data.box, key: { sender: client.credentials().publicKey, box: data.key } };
+        break;
+      case "/v1/read":
+      case "/v2/sync/head":
+        return Response.json(head);
+      case "/v1/write":
+        head.box = Buffer.from(data).toString("base64url");
+        head.revision++;
+        break;
+      case "/v2/sync/stage":
+        blocks.set(Buffer.from(data.slice(0, 43)).toString(), data.slice(43));
+        break;
+      case "/v2/sync/block":
+        return new Response(blocks.get(data.id), { headers: { "content-type": "application/octet-stream" } });
+      case "/v2/sync/commit":
+        head.box = data.box;
+        head.revision++;
+        break;
+      default: assert.fail(path);
+    }
+    return new Response(null, { status: 204 });
+  }, () => format);
+  client = await Connect.begin(origin, "Browser");
+  await client.start({});
+  const device = { id: client.id, publicKey: client.credentials().publicKey, sidebar: true };
+  const { state } = await client.read(0);
+  await sharing.grantCollection(client, "settings", state, device);
+  const opened = await sharing.readCollection(client, "settings", state.settings);
+  const settings = { [side]: true, [key]: binding };
+  await sharing.writeCollection(client, "settings", state, [device], opened, settings);
+  await client.write(1, state);
+  for (format of [1, 2]) {
+    const old = await Connect.restore(client.credentials());
+    if (format === 2) {
+      await client.status();
+      await client.write(head.revision, state);
+      assert.equal(blocks.size, 1, "only the sidebar gets a block");
+    }
+    const update = await old.read(0);
+    assert.deepEqual(update.state.settings, state.settings);
+    update.state.items.layout = { kind: "layout", data: { [side]: false } };
+    await old.write(update.revision, update.state);
+    const latest = (await client.read(0)).state;
+    assert.equal(latest.items.layout.data[side], false);
+    assert.deepEqual((await sharing.readCollection(client, "settings", latest.settings)).data, settings);
+  }
+});
+
+test("older layout preferences survive tab edits without reading or applying the local choice", async () => {
+  const id = "{12345678-1234-1234-1234-123456789012}";
+  const layout = { kind: "layout", data: { spaces: [id], essentials: { default: [] } } };
+  const space = { kind: "space", data: { uuid: id, name: "One" } };
+  const { project, merge, apply, checkedItems } = runInNewContext(source("Sidebar") + "\n({ project, merge, apply, checkedItems })", {
+    canonicalJSON, structuredClone, allHosts: () => [], ZenWindowSync: { firstSyncedWindow: { gZenWorkspaces: { getWorkspaces: () => [] } } },
+    ZenSpacesSyncModel: { projectSidebar: () => new Map([["layout", layout], [id, space]]) },
+    ZenSessionStore: { getSidebarData: () => null },
+  });
+  const local = project({ spaces: [space.data] }, {});
+  assert.equal(Object.hasOwn(local.layout.data, side), false);
+  const old = structuredClone(local);
+  old.layout.data[side] = true;
+  const remote = checkedItems(old);
+  const before = structuredClone(local);
+  before[id].data.name = "Two";
+  const updated = merge(before, local, remote);
+  assert.equal(updated.layout.data[side], true);
+  assert.equal(updated[id].data.name, "One");
+  assert.equal(await apply(updated, local), local);
+});

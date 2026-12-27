@@ -6,13 +6,14 @@ import {
 } from "./NostrekaHost.sys.mjs";
 import { Connect, fleetHosts } from "./NostrekaConnect.sys.mjs";
 import {
-  apply, checkedItems, checkSidebar, collect, hasProtectedSidebar, isEmpty, merge, preferences,
+  apply, checkedItems, checkSidebar, collect, hasProtectedSidebar, isEmpty, merge,
 } from "./NostrekaSidebar.sys.mjs";
 import {
   collections, grantCollection, readCollection,
   revokeCollection, writeCollection,
 } from "./NostrekaSharing.sys.mjs";
 import { applyPlaces, collectPlaces, mergePlaces, observePlaces } from "./NostrekaPlaces.sys.mjs";
+import { applySettings, mergeSettings, observeSettings, settingsCollector } from "./NostrekaSettingsSync.sys.mjs";
 import { canonicalJSON } from "resource:///modules/zen/ZenSpacesSyncModel.sys.mjs";
 
 export const statusTopic = "nostreka-connect-changed";
@@ -62,7 +63,8 @@ class SidebarSync {
   #statusKey;
   #refreshing;
   #stopPlaces;
-  #applyingPlaces;
+  #stopSettings;
+  #applyingCollection;
   #watchingNetwork = false;
   #failures = 0;
   #working = false;
@@ -251,6 +253,13 @@ class SidebarSync {
     },
   };
 
+  #collectionChanged = name => {
+    if (this.#applyingCollection === name || !this.choice(name).enabled) return;
+    this.#changes.add(name);
+    this.#dirty = true;
+    this.changed();
+  };
+
   #observe() {
     const active = this.connected && !this.#stopping && this.status !== "denied";
     // Pausing the sidebar leaves device grants active. While offline the
@@ -268,21 +277,20 @@ class SidebarSync {
         else Services.obs.removeObserver(this.#linkChanged, topic);
       }
     }
-    if (active && this.sharing) {
-      if (this.#stopPlaces) return;
-      this.#stopPlaces = observePlaces(name => {
-        if (this.#applyingPlaces === name || !this.choice(name).enabled) return;
-        this.#changes.add(name);
-        this.#dirty = true;
-        this.changed();
-      });
+    const sharing = active && this.sharing;
+    if (sharing && this.choice("settings").enabled) {
+      this.#stopSettings ??= observeSettings(this.#collectionChanged);
+    } else if (this.#stopSettings) {
+      this.#stopSettings();
+      this.#stopSettings = null;
+    }
+    if (sharing && !this.#stopPlaces) {
+      this.#stopPlaces = observePlaces(this.#collectionChanged);
       Services.obs.addObserver(this.#sidebarChanged, "zen-sidebar-data-collected");
-      for (const pref of preferences) Services.prefs.addObserver(pref, this.#sidebarChanged);
-    } else if (this.#stopPlaces) {
+    } else if (!sharing && this.#stopPlaces) {
       this.#stopPlaces();
       this.#stopPlaces = null;
       Services.obs.removeObserver(this.#sidebarChanged, "zen-sidebar-data-collected");
-      for (const pref of preferences) Services.prefs.removeObserver(pref, this.#sidebarChanged);
     }
   }
 
@@ -547,7 +555,7 @@ class SidebarSync {
         this.#local.joinPending = !enabled;
         this.#deferredThreads = [];
       } else if (place) place.paused = !enabled;
-      else if (enabled) await this.#openPlaces(name);
+      else if (enabled) await this.#openCollection(name);
       if (enabled) {
         this.#working = false;
         this.#changes.add(name);
@@ -983,7 +991,7 @@ class SidebarSync {
     });
   }
 
-  async #openPlaces(name) {
+  async #openCollection(name) {
     // Another computer may have given access since the last read.
     const update = await this.#client.read(this.#latest?.revision ?? 0);
     if (update) this.#latest = this.#checkUpdate(update);
@@ -1235,7 +1243,7 @@ class SidebarSync {
     return next;
   }
 
-  // Move the sidebar, bookmarks and history access of the old identity. The
+  // Move the sidebar and collection access of the old identity. The
   // data on this computer stays, so nothing has to merge again.
   async #finishHandOver(fleet) {
     const { places = {}, handingOver } = this.#local;
@@ -1713,7 +1721,7 @@ class SidebarSync {
     return update;
   }
 
-  async #mergePlaces(state, next, places) {
+  async #mergeCollections(state, next, places) {
     const excluded = new Set([this.origin, ...allHosts().map(h => h.origin)]);
     const changes = [];
     for (const name of collections) {
@@ -1729,8 +1737,11 @@ class SidebarSync {
       this.#changes.delete(name);
       const opened = await this.#open(name, field, local);
       checkSidebar();
-      const current = await collectPlaces(name, excluded);
-      const merged = mergePlaces(name, local.base, current, opened.data, excluded);
+      const settings = name === "settings";
+      const collectCurrent = settings ? await settingsCollector() : () => collectPlaces(name, excluded);
+      const current = await collectCurrent();
+      const merged = settings ? mergeSettings(local.base, current, opened.data)
+        : mergePlaces(name, local.base, current, opened.data, excluded);
       if (opened.rotate || !same(merged, opened.data)) {
         next[name] = { ...field };
         await writeCollection(this.#client, name, next, this.#roster, opened, merged);
@@ -1740,20 +1751,26 @@ class SidebarSync {
         sender: updated.keys[this.#client.id].sender,
         epoch: opened.epoch + Number(updated !== field), iv: updated.iv, readers: Object.keys(updated.keys).sort() };
       changes.push(async () => {
+        if (local.paused) return;
         let base = merged;
         if (!same(merged, current)) {
-          // A bookmark edit or a history clear during the write wins on the next pass.
-          if (this.#changes.has(name) || !same(current, await collectPlaces(name, excluded))) {
+          // A local edit during the write wins on the next pass.
+          if (!same(current, await collectCurrent()) || this.#changes.has(name)) {
             this.#changes.add(name);
             this.#dirty = true;
             return;
           }
+          if (local.paused) return;
           checkSidebar();
-          this.#applyingPlaces = name;
+          this.#applyingCollection = name;
           try {
-            base = await applyPlaces(name, current, merged) ?? merged;
+            if (settings) {
+              applySettings(current, merged);
+              // Gecko can normalize explicit defaults. Never echo that as a reset.
+              base = collectCurrent();
+            } else base = await applyPlaces(name, current, merged) ?? merged;
           } finally {
-            this.#applyingPlaces = null;
+            this.#applyingCollection = null;
           }
         }
         places[name] = { ...baseline, base };
@@ -1786,7 +1803,7 @@ class SidebarSync {
     }
     const next = { ...state, version: 1, items };
     const places = { ...this.#local.places };
-    const changes = await this.#mergePlaces(state, next, places);
+    const changes = await this.#mergeCollections(state, next, places);
     // Something was turned off since the read. Start over without it.
     if (tabs !== this.tabs || collections.some(name => next[name] !== state[name] && !this.choice(name).enabled)) {
       this.#dirty = true;

@@ -34,7 +34,9 @@ let waiting = false;
 
 export const languageChoice = () => choice;
 export function chooseLanguage(value) {
+  if (value === choice) return;
   choice = value;
+  Services.obs.notifyObservers(null, "nostreka-language-changed");
   if (waiting) return;
   waiting = true;
   // Firefox translates its own screens as soon as the preference changes. Ours would stay as they were.

@@ -27,3 +27,15 @@ editor.onPaneShown("shortcuts");
 document.addEventListener("paneshown", event => {
   editor.onPaneShown(event.detail.category === "paneShortcuts" ? "shortcuts" : "");
 });
+
+// A shortcut can also change in another window or on another computer.
+let refresh;
+const changed = () => {
+  if (refresh || !document.getElementById("zen-settings-pane-shortcuts").getClientRects().length) return;
+  refresh = window.requestAnimationFrame(() => {
+    refresh = null;
+    editor.onPaneShown("shortcuts");
+  });
+};
+Services.obs.addObserver(changed, "nostreka-shortcuts-changed");
+window.addEventListener("unload", () => Services.obs.removeObserver(changed, "nostreka-shortcuts-changed"), { once: true });
