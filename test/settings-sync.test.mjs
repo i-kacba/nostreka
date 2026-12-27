@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
-import { installation, requireOwnHome } from "../build/seszat/connect/settings-sync.mjs";
+import { hostSettingsSync, installation, requireOwnHome } from "../build/seszat/connect/settings-sync.mjs";
 import { createTasksBridge } from "../build/seszat/connect/tasks-bridge.mjs";
 import { readPrivateBridgeFile } from "../build/seszat/shared/bridge.mjs";
 import { guidanceGrant } from "../build/seszat/shared/guidance.mjs";
@@ -122,4 +122,39 @@ test("only the owner of the engine can share its settings", async t => {
   mkdirSync(join(secrets, "tet"));
   save("tet/config.json", {});
   await requireOwnHome(installation(home));
+});
+
+// The page in Settings shows what this answers. It must not turn sharing on for a computer that cannot share.
+test("a computer's settings turn sharing on, settle differences and explain when they can't", async t => {
+  const home = folder(t), secrets = join(home, "userdata/secrets/tet");
+  mkdirSync(secrets, { recursive: true });
+  writeFileSync(join(home, "userdata/environment-id"), "local");
+  const ran = [];
+  let state = { state: "off" };
+  const ask = (method, input) => hostSettingsSync(home, method, input, { async run(engine, args) {
+    assert.equal(engine, home);
+    if (args[0] !== "status") ran.push(args.join(" "));
+    return JSON.stringify(state);
+  } });
+  assert.deepEqual(await ask("settingsSync.state", {}), { state: "unavailable", reason: "home" });
+  await assert.rejects(ask("settingsSync.set", { on: true }), /Pair this computer/);
+  assert.deepEqual(ran, []);
+  writeFileSync(join(secrets, "config.json"), JSON.stringify({ tetOnly: true }));
+  assert.deepEqual(await ask("settingsSync.state", {}), { state: "unavailable", reason: "tetOnly" });
+
+  writeFileSync(join(secrets, "config.json"), "{}");
+  assert.deepEqual(await ask("settingsSync.state", {}), { state: "off" });
+  const rule = { key: "mod+k", command: "chat.new" };
+  state = { state: "differs", differences: [{ key: mode, shared: "worktree", local: null },
+    { key: "keybindings.rules", shared: [{ command: "chat.new", key: "mod+k" }], local: [rule, { ...rule, key: "mod+j" }] }] };
+  assert.deepEqual((await ask("settingsSync.set", { on: true })).differences,
+    [state.differences[0], { key: "keybindings.rules", shared: 0, local: 1 }]);
+  await ask("settingsSync.set", { on: true, use: "local" });
+  await ask("settingsSync.set", { on: false });
+  assert.deepEqual(ran, ["connect --host", "connect --host --use local", "disconnect"]);
+  for (const input of [{}, { on: 1 }, { on: false, use: "local" }, { on: true, use: "both" }, { on: true, home: "/" }]) {
+    await assert.rejects(ask("settingsSync.set", input), /Invalid/);
+  }
+  await assert.rejects(ask("settingsSync.state", { on: true }), /Invalid/);
+  assert.equal(ran.length, 3);
 });

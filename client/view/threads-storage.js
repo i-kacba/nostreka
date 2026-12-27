@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 import { permissionModes as modes } from "./permission-modes.js";
+import { settingsSync } from "./settings-sync.js";
 import { date, el, locale, size, t } from "./ui.js";
 
 const pl = t(false, true);
@@ -336,12 +337,14 @@ export function threadsStorage(root, { call, methods, signal }) {
     preview.inert = value;
     update();
   } });
+  const shared = settingsSync({ call, methods, signal });
   root.classList.add("threads-storage");
   root.replaceChildren(
     el("section", "", el("h2", "", t("New threads", "Nowe wątki")),
       el("label", "", t("Permissions", "Uprawnienia"), mode), modeHint,
       el("p", "", t("Existing threads keep their permissions.", "Istniejące wątki zachowują swoje uprawnienia.")),
       ...toggles.map(item => item.node), status),
+    shared.section,
     el("section", "", el("h2", "", t("Cleanup", "Czyszczenie")),
       el("p", "", t("Remove after this many days. Leave empty to keep everything.",
         "Usuwaj po tylu dniach. Zostaw puste, żeby niczego nie usuwać.")), safety, custom,
@@ -553,6 +556,7 @@ export function threadsStorage(root, { call, methods, signal }) {
     const fresh = render => value => { if (!signal.aborted && read === latest) render(value); };
     const missing = node => fresh(() => node.replaceChildren(el("p", "", t("Couldn’t read this. Check again.",
       "Nie udało się tego odczytać. Sprawdź ponownie."))));
+    shared.load().catch(() => {});
     call("server.getStorageCleanupReport", {}).then(fresh(renderLast), missing(last));
     call("server.getDatabaseStorage", {}).then(fresh(renderDatabase), missing(database));
     if (canPreview && !working) check(values()).catch(() => {});

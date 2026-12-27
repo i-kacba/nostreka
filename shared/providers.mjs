@@ -210,8 +210,9 @@ export async function openProviders(host, notify, signal, options = {}) {
 // `listProviders`, `setProviderEnabled` and `provider.auth.*` above. A registered host
 // also serves `hostUpdate.status`, `hostUpdate.now` and `hostUpdate.rollback` through
 // `hostUpdate` (connect/updates.mjs), each with an empty input, and `addons.list` and
-// `addons.set` through `hostAddons` (connect/addons.mjs); see HOST.md.
-export async function serveProviders(channel, host, current, release, { hostUpdate, hostAddons, verify, answerLink }) {
+// `addons.set` through `hostAddons` (connect/addons.mjs), and `settingsSync.state` and `settingsSync.set`
+// through `hostSettingsSync` (connect/settings-sync.mjs); see HOST.md.
+export async function serveProviders(channel, host, current, release, { hostUpdate, hostAddons, hostSettingsSync, verify, answerLink }) {
   const stop = new AbortController();
   let manager;
   channel.onclose = () => {
@@ -229,12 +230,14 @@ export async function serveProviders(channel, host, current, release, { hostUpda
     const { id, method, input } = message;
     try {
       const operation = typeof method !== "string" ? undefined
-        : method.startsWith("hostUpdate.") ? hostUpdate : method.startsWith("addons.") ? hostAddons : undefined;
+        : method.startsWith("hostUpdate.") ? hostUpdate : method.startsWith("addons.") ? hostAddons
+        : method.startsWith("settingsSync.") ? hostSettingsSync : undefined;
       const value = operation ? await operation(method, input) : await manager.request(method, input, message.proof);
       if (method === "capabilities" && hostUpdate) {
         value.methods.push("hostUpdate.status", "hostUpdate.now", "hostUpdate.rollback");
       }
       if (method === "capabilities" && hostAddons) value.methods.push("addons.list", "addons.set");
+      if (method === "capabilities" && hostSettingsSync) value.methods.push("settingsSync.state", "settingsSync.set");
       await send({ id, value });
     } catch (error) {
       await send({ id, error: true, ...(error?.code === "passphrase" && { code: "passphrase" }) });
