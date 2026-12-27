@@ -35,7 +35,7 @@ async function openSpace(t, titles) {
   };
   kata.board = async (...args) => world.unread ? { projects: [], tasks: [], partial: true } : board(...args);
   const receipts = () => createPullHandovers(db, { kata, getSpace: id => [studio, space].find(row => row.id === id), now: () => clock.now,
-    findProject: () => studio, reviews: owner => caretaker.read(owner).reviews });
+    findProject: () => studio, care: owner => caretaker.read(owner) });
   handovers = receipts();
   const open = () => createCaretaker(db, {
     handovers,
@@ -120,7 +120,9 @@ async function openSpace(t, titles) {
     async reviews(on) { caretaker.set(space, { reviews: on }); await caretaker.check(); },
     // An agent hands a version of its pull request over, and a reviewer says what it found.
     hand: (ref, url, head, more) => kata.changePulls(studio, ref, handing(url, { head, at: new Date(clock.now).toISOString(), ...more }), t.signal),
-    judge: (pull, head, verdict, text) => handovers.recordReview(space, { pull, head, verdict, text, threadId: "reviewer" }, t.signal),
+    move: id => { studio.parentId = space.id = id; },
+    handed: () => handovers.handed(t.signal),
+    judge: (pull, head, verdict, text, threadId = "reviewer") => handovers.recordReview(space, { pull, head, verdict, text, threadId }, t.signal),
     writeVerdict: (ref, url, head, verdict, text) => kata.changePulls(studio, ref, judging(url, { head, verdict, text, at: new Date(clock.now).toISOString() }), t.signal),
     async verdict(ref, url) { return (await kata.handed(t.signal)).find(row => row.ref === ref).pulls.find(pull => pull.url === url).review?.verdict; },
     bind: repository => tasks.request("POST", "/api/v1/projects", { body: { name: "studio", alias: { identity: repository, kind: "git" }, actor: "agent" } }),
@@ -653,6 +655,103 @@ test("one home review and fault message survive a lost reply, two linked tasks a
   await assert.rejects(submit(second, change), { status: 409 });
   await pass(minute);
   assert.equal(sent.filter(row => !row.nudge && row.text.includes("record_review")).length, 2);
+});
+
+test("a delegated repair keeps the parent and names the new author only for a new commit", async t => {
+  const { refs: [ref], submit, judge, reviews, handed } = await openSpace(t, ["Repair"]);
+  await reviews(true);
+  const change = { pull: pull(1), head: sha("a") };
+  await submit(ref, change);
+  await submit(ref, { ...change, threadId: "sibling" });
+  assert.equal((await handed())[0].pulls[0].by, "child");
+  const repair = { ...change, head: sha("b"), threadId: "sibling" };
+  assert.equal((await submit(ref, repair)).review, true);
+  const [entry] = (await handed())[0].pulls;
+  assert.deepEqual([entry.thread, entry.by], ["author", "sibling"]);
+  for (const id of ["author", "sibling"]) await assert.rejects(judge(repair.pull, repair.head, "ok", undefined, id), { status: 403 });
+});
+
+test("when faults cannot reach the author the task can pass to a new repair thread", async t => {
+  const { refs: [ref, other], submit, judge, join, reviews, restart, pass, sent, stage, answer, mode } = await openSpace(t, ["Repair", "Other"]);
+  await reviews(true);
+  await join(ref, "author", { settledAt: new Date().toISOString() });
+  const change = { pull: pull(1), head: sha("a") };
+  await submit(ref, change);
+  await judge(change.pull, change.head, "faults", "Missing title");
+  const repair = { ...change, head: sha("b"), parentThreadId: undefined, threadId: "other" };
+  assert.equal((await submit(ref, repair)).status, "already-handed-over");
+  await pass();
+  assert.equal((await stage(ref)).stage, "decide");
+  await restart();
+  await answer(ref, "Repair it");
+  await mode("act");
+  assert.equal((await submit(ref, repair)).status, "already-handed-over");
+  repair.threadId = sent.find(row => row.title === "Repair").id;
+  assert.equal((await submit(other, repair)).status, "already-handed-over");
+  assert.equal((await submit(ref, { ...repair, environmentId: "away" })).status, "already-handed-over");
+  assert.equal((await submit(ref, repair)).review, true);
+  await assert.rejects(judge(repair.pull, repair.head, "ok", undefined, repair.threadId), { status: 403 });
+  await judge(repair.pull, repair.head, "faults", "Still missing");
+  await pass(minute);
+  assert.ok(sent.some(row => row.id === repair.threadId && row.nudge && row.text.includes("Still missing")));
+});
+
+test("a merging tool can take over a linked task at the same or a new commit", async t => {
+  const { refs, submit, judge, patch, reviews, handed, verdict, pass, sent } = await openSpace(t, ["Same", "New"]);
+  await reviews(true);
+  for (const [i, ref] of refs.entries()) {
+    const url = pull(i), head = sha(i ? "b" : "a");
+    await submit(ref, { pull: url, head: sha("a") });
+    await judge(url, sha("a"), "ok");
+    const entry = { merges: "ship", head, thread: "writer", note: "Check both.", at: new Date().toISOString() };
+    await patch(ref, { "nostreka.pulls": { [url]: entry }, "nostreka.reviews": {} });
+    const [seen] = (await handed()).find(task => task.ref === ref).pulls;
+    assert.deepEqual([seen.merges, seen.thread, seen.note, seen.head], ["ship", "writer", entry.note, head]);
+    assert.equal(await verdict(ref, url), i ? undefined : "ok");
+    await pass(minute);
+    assert.equal(sent.length, i);
+    if (i) assert.ok(sent[0].text.includes(entry.note) && sent[0].text.includes(head));
+    await assert.rejects(judge(url, head, "ok", undefined, "writer"), { status: 403 });
+    await judge(url, head, "ok");
+    assert.equal(await verdict(ref, url), "ok");
+  }
+});
+
+test("a newer external handover can return to an earlier commit while an older task cannot", async t => {
+  const { refs: [first, second], hand, judge, clock, handed, restart, patch, verdict } = await openSpace(t, ["First", "Second"]);
+  const url = pull(1), entry = { merges: "ship" };
+  await hand(first, url, sha("a"), entry);
+  await judge(url, sha("a"), "ok");
+  clock.now += minute;
+  await hand(second, url, sha("b"), entry);
+  await judge(url, sha("b"), "ok");
+  clock.now += minute;
+  await patch(first, { "nostreka.pulls": { [url]: { ...entry, head: sha("a"), at: new Date(clock.now).toISOString() } } });
+  await restart();
+  const rows = await handed();
+  assert.deepEqual(rows.map(row => row.ref), [first]);
+  assert.equal(await verdict(first, url), undefined);
+  await judge(url, sha("a"), "ok");
+  await patch(first, { "nostreka.pulls": {} });
+  assert.deepEqual(await handed(), []);
+});
+
+test("home and external reviews follow a project to its new Space", async t => {
+  const { refs: [first, second], submit, judge, hand, handed, reviews, move, pass, verdict } = await openSpace(t, ["Home", "External"]);
+  await reviews(true);
+  await submit(first, { pull: pull(1), head: sha("a") });
+  await hand(second, pull(2), sha("a"), { merges: "ship" });
+  assert.equal((await handed()).length, 2);
+  move("new-space");
+  await pass();
+  assert.equal(await verdict(second, pull(2)), "skipped");
+  const repair = { pull: pull(1), head: sha("b") };
+  assert.equal((await submit(first, repair)).review, false);
+  await reviews(true);
+  assert.equal((await submit(first, repair)).review, true);
+  await hand(second, pull(2), sha("b"), { merges: "ship" });
+  await judge(pull(2), sha("b"), "ok");
+  assert.equal(await verdict(second, pull(2)), "ok");
 });
 
 // Catches an author who keeps a place and is asked to go on after the change is out of their hands.

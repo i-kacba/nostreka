@@ -546,6 +546,7 @@ export function createCaretaker(db, { kata, handovers, spaces, projectsIn, reade
       const [text, next, options] = polish([task.title, task.text]) ? [`Przegląd PR-a znalazł błędy, a wątek autora już ich nie przyjmie.\n\n${pull.review.text}`, `Poprawić to czy odpuścić? Polecam poprawić. PR: ${pull.url}`, ["Popraw", "Odpuść"]] :
         [`The review of the pull request found faults, and its author's thread can't take them any more.\n\n${pull.review.text}`, `Repair it or let it go? I recommend repairing it. Pull request: ${pull.url}`, ["Repair it", "Let it go"]];
       await kata.say(owner, task.ref, { state: "decide", text, next, options, at: new Date(now()).toISOString() }, signal);
+      await handovers.undelivered(pull);
       save({ ...job, message: undefined });
       end(job);
     }

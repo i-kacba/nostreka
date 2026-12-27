@@ -13,7 +13,7 @@ const elsewhere = { review: false, status: "already-handed-over", next: "This pu
 const manual = { review: false, next: "Nobody reviews pull requests here by itself. Where the change deserves it " +
   "or the project asks for it, have a fresh subagent review it first. Then go on with this project's own way of delivery." };
 
-export function createPullHandovers(db, { kata, getSpace, findProject, discoverProjects, reviews, now = Date.now }) {
+export function createPullHandovers(db, { kata, getSpace, findProject, discoverProjects, care, now = Date.now }) {
   db.exec("CREATE TABLE IF NOT EXISTS tet_pull_handovers (id TEXT PRIMARY KEY, data TEXT NOT NULL)");
   const sql = db.createTagStore();
   const read = id => JSON.parse(sql.get`SELECT data FROM tet_pull_handovers WHERE id=${id}`?.data ?? "null");
@@ -39,19 +39,40 @@ export function createPullHandovers(db, { kata, getSpace, findProject, discoverP
   // Before the home kept receipts, the task was the only record. Look across all Spaces before filtering by caller.
   // An external tool continues to announce new heads through its own entries. Never write those entries back.
   function observe(id, rows) {
-    let op = read(id);
-    if (op && !op.external) return op;
-    const candidates = rows.filter(({ task, pull }) => space(task.project) && (!op ||
-      (pull.merges === op.external && holder(task.project) === op.spaceId)));
+    const op = read(id);
+    // Follow the project of the owning task, never an unrelated task naming the same pull request.
+    const project = op && space(op.tasks[0].project);
+    if (project && holder(project.id) !== op.spaceId) {
+      op.spaceId = holder(project.id);
+      delete op.caller;
+      save(op);
+    }
+    const candidates = rows.filter(({ task, pull }) => {
+      if (!space(task.project)) return false;
+      if (!op) return true;
+      if (!op.external) return pull.merges && current(op, task);
+      return pull.merges === op.external && holder(task.project) === op.spaceId;
+    });
     if (!candidates.length) return op;
     candidates.sort((a, b) => Number(!!b.pull.merges) - Number(!!a.pull.merges) || Date.parse(b.pull.at) - Date.parse(a.pull.at));
     const { task, pull } = candidates[0];
     const spaceId = holder(task.project);
     const tasks = candidates.filter(row => row.pull.merges === pull.merges && row.pull.head === pull.head && holder(row.task.project) === spaceId)
       .map(row => linkOf(row.task));
-    if (op?.previous.includes(pull.head)) return op;
-    if (!op || op.pull.head !== pull.head) {
-      op = { id, spaceId, tasks, external: pull.merges, pull, previous: op ? [...op.previous, op.pull.head] : [] };
+    if (!op) {
+      const first = { id, spaceId, tasks, external: pull.merges, pull, previous: [] };
+      save(first);
+      return first;
+    }
+    // A force-push can revisit a commit. An older announcement left on a different task cannot undo it.
+    const elapsed = Date.parse(pull.at) - Date.parse(op.pull.at) || 0;
+    const same = op.pull.head === pull.head;
+    if (op.external && !same && (elapsed < 0 || (elapsed === 0 && op.previous.includes(pull.head)))) return op;
+    if (!op.external || !same || elapsed > 0) {
+      if (!same) op.previous.push(op.pull.head);
+      op.pull = { ...pull, review: same ? op.pull.review : undefined };
+      op.external = pull.merges;
+      op.tasks = tasks;
       save(op);
     } else if (!isDeepStrictEqual(tasks, op.tasks)) save(Object.assign(op, { tasks }));
     return op;
@@ -132,11 +153,17 @@ export function createPullHandovers(db, { kata, getSpace, findProject, discoverP
     const rows = (await entries(signal)).get(id) ?? [];
     let op = observe(id, rows);
     if (!op && rows.length) return elsewhere;
+    let repair = false;
     if (op) {
       const first = space(op.tasks[0].project);
       if (op.external || !first || !sees(caller, first) || holder(first.id) !== op.spaceId ||
-          (op.caller && op.caller !== caller.id) || (op.environmentId && op.environmentId !== environmentId) ||
-          ![op.pull.thread, op.pull.by].includes(threadId)) return elsewhere;
+          (op.environmentId && op.environmentId !== environmentId)) return elsewhere;
+      const authors = [op.pull.thread, op.pull.by];
+      repair = !authors.includes(threadId) && (!parentThreadId || !authors.includes(parentThreadId));
+      if (repair) {
+        if (!op.undelivered || op.pull.review?.verdict !== "faults" || op.pull.head === head ||
+            (caller.parentId ?? caller.id) !== op.spaceId) return elsewhere;
+      } else if (op.caller && op.caller !== caller.id) return elsewhere;
     }
     let project, ref;
     if (task !== undefined) {
@@ -160,16 +187,25 @@ export function createPullHandovers(db, { kata, getSpace, findProject, discoverP
     const owner = space(holder(project.id));
     if (op && op.spaceId !== owner?.id) return elsewhere;
     if (op?.previous.includes(head)) fail(409, "A newer commit was handed over. Check the current head before continuing.");
-    if (!owner || owner.archived || !reviews(owner)) return manual;
+    if (!owner || owner.archived) return manual;
+    const { reviews, work } = care(owner);
+    if (!reviews) return manual;
     if (op?.pull.head === head && ["unavailable", "skipped"].includes(op.pull.review?.verdict))
       return { review: false, next: "The automatic review could not run. Have a fresh subagent review this commit and record its verdict before merging." };
     const url = op?.pull.url ?? parsed.url;
-    const entry = { head, thread: op?.pull.thread ?? (parentThreadId || threadId), by: op?.pull.by ?? threadId, at: at() };
+    const entry = { head, thread: parentThreadId || threadId, by: threadId, at: at() };
     if (!ref) ref = await kata.create(project, { title: title.trim().slice(0, 200), body: url, once: "pull:" + url,
       metadata: { "seszat.threads": [entry.thread], "nostreka.pulls": { [url]: entry }, "nostreka.now": handedNow(url, entry, title) } }, signal);
     const target = await kata.pullTask(project, ref, signal);
     if (target.stage === "done") fail(409, "This task is closed. Name an open one, or give a title for a new one.");
     if (target.pulls.some(item => item.merges && keyOf(pullLink(item.url)) === id)) return elsewhere;
+    if (repair) {
+      // The caretaker can start the repair before the new thread appears on the task.
+      const assigned = work.some(job => job.environmentId === environmentId && job.threadId === entry.thread &&
+        !["pull", "review"].includes(job.reason) && job.tasks.some(item => item.project === project.id && item.ref === ref));
+      if (!current(op, target) || !(assigned || target.threadIds?.includes(entry.thread))) return elsewhere;
+      op.caller = caller.id;
+    }
     if (!op) op = { id, spaceId: owner.id, pull: { url, ...entry }, tasks: [], previous: [] };
     // The operator binds the host and the home database binds the person. A forge account needs a separate grant.
     op.caller ??= caller.id;
@@ -178,6 +214,7 @@ export function createPullHandovers(db, { kata, getSpace, findProject, discoverP
     if (op.pull.head !== head) {
       op.previous.push(op.pull.head);
       op.pull = { url, ...entry, before: op.pull.review };
+      delete op.undelivered;
       op.base = base;
     }
     const linked = op.tasks.find(link => link.uid === target.uid);
@@ -216,6 +253,10 @@ export function createPullHandovers(db, { kata, getSpace, findProject, discoverP
     handed: signal => serial(() => handed(signal)),
     handOverPull: (...args) => serial(() => handOverPull(...args)),
     recordReview: (...args) => serial(() => recordReview(...args)),
+    undelivered: pull => serial(() => {
+      const op = read(keyOf(pullLink(pull.url)));
+      if (op && !op.external && matches(op.pull, pull)) save({ ...op, undelivered: true });
+    }),
     note: (pull, review, signal) => serial(async () => {
       const op = read(keyOf(pullLink(pull.url)));
       if (!op || op.pull.head !== review.head || settled(op.pull)) return;

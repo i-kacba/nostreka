@@ -506,7 +506,7 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
 
   const handovers = assistant.kata && createPullHandovers(db, {
     kata: assistant.kata, getSpace: lib.space, now: config.now, discoverProjects,
-    reviews: space => caretaker.read(space).reviews, findProject: (caller, name) => findAgentSpace(caller, name, row => row.kataProject),
+    care: space => caretaker.read(space), findProject: (caller, name) => findAgentSpace(caller, name, row => row.kataProject),
   });
   caretaker = assistant.kata && createCaretaker(db, {
     handovers,
