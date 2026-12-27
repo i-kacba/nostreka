@@ -25,6 +25,7 @@ Usage: nostreka-ai install
        nostreka-ai files spaces | list | stat | get | put | mkdir | mv | rm | mcp
        nostreka-ai onedrive get | put
        nostreka-ai pulls hand-over | status
+       nostreka-ai settings-sync on [--use shared|local] | off | status
        nostreka-ai mcp
        nostreka-ai web [--host-only] [--port PORT]
        nostreka-ai web list | approve ID | revoke ID
@@ -237,6 +238,12 @@ fn main() -> ExitCode {
             return finish(
                 exec_node(&root, "storage/files-cli.mjs", rest),
                 "Nostreka Space files unavailable",
+            );
+        }
+        "settings-sync" => {
+            return finish(
+                exec_node(&root, "connect/settings-sync.mjs", rest),
+                "Nostreka settings sync unavailable",
             );
         }
         "onedrive" => {

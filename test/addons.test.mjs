@@ -155,14 +155,27 @@ async function startHome(t, threads) {
     catch (error) { return { status: error.status ?? 503, data: { error: error.message } }; }
   });
   const read = path => {
-    const { url, token } = JSON.parse(readFileSync(path, "utf8"));
-    return { origin: url.slice(0, -"/tasks".length), own: token };
+    const { url, token, preferencesToken } = JSON.parse(readFileSync(path, "utf8"));
+    return { origin: url.slice(0, -"/tasks".length), own: token, preferences: preferencesToken };
   };
   return { call, list, stop, bridges: {
     home: { ...read(descriptor), supervisor: supervisor(join(root, "userdata/secrets/addons.json")) },
     paired: { ...read(bridge.descriptorPath), supervisor: supervisor(join(paired, "userdata/secrets/addons.json")) },
   } };
 }
+
+// The home's own computer and a paired one use different bridges. Both must meet in one record of Seszat preferences.
+test("both bridges share one record of Seszat preferences", { timeout: 60_000 }, async t => {
+  const { bridges: { home, paired } } = await startHome(t, { home: [], laptop: [] });
+  const ask = ({ origin, preferences }, init) => fetch(origin + "/v1/preferences", { ...init, headers: { authorization: "Bearer " + preferences } });
+  for (const { origin, own } of [home, paired]) assert.equal((await ask({ origin, preferences: own })).status, 401);
+  const saved = await ask(paired, { method: "POST", body: JSON.stringify({ writerId: "laptop", sequence: 1, at: 1, seen: 0,
+    changes: { "server.newWorktreesStartFromOrigin": true } }) });
+  assert.equal(saved.status, 200);
+  const { acknowledgedSequence, ...record } = await saved.json();
+  assert.deepEqual(record.values, { "server.newWorktreesStartFromOrigin": true });
+  assert.deepEqual(await (await ask(home)).json(), record);
+});
 
 // Catches an add-on that reaches more than its access, one that goes on after it was switched off, a hidden Space or
 // another person's thread in the state, and a question that never reaches the other computer or stays after its answer.
@@ -385,6 +398,7 @@ test("no other grant reaches the state", async t => {
     hosts: [{ environmentId: "home", name: "Home", url: "http://127.0.0.1:1", auth: { type: "bearer", token: "synthetic" } }] });
   t.after(() => home.close());
   await assert.rejects(home.call("addonState", "personal", {}, t.signal), { status: 403 });
+  await assert.rejects(home.call("seszatPreferences", "personal", {}, t.signal), { status: 403 });
 });
 
 // Catches a computer reached through Connect whose question arrives late or without its words, and an older or
