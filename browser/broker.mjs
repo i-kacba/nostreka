@@ -148,6 +148,7 @@ export function browserBroker(worker, manage, onePassword) {
         row.owner = null;
         delete row.edited;
         delete row.idle;
+        delete row.canCloseUnused;
       }
       return row;
     }
@@ -172,7 +173,7 @@ export function browserBroker(worker, manage, onePassword) {
       if (!session.ready) return refused("incompatible");
       if (!owner && (!name(environment) || !name(thread))) return refused("request");
       if (op === "catalog") {
-        const { meta } = await worker.call({ op: "catalog" });
+        const { meta } = await worker.call({ op: "catalog", ...(owner && worker.hello.closeUnused && { closeUnused: true }) });
         if (!meta.catalog) return refused(meta.refused ?? "busy");
         const own = t => owner || t.peer === peer && t.thread === thread && t.environment === environment;
         const tabs = meta.catalog.tabs.filter(own).map(describe);
@@ -274,7 +275,7 @@ export function browserBroker(worker, manage, onePassword) {
           if (named && (!returns || body.controller !== "executor" || !name(body.request) || body.request.length > 128)) return refused("request");
           request = { op, tab, as, generation, controller: body.controller, private: body.private === true, ref,
             ...(named && { request: body.request }) };
-        } else if (op === "close" || op === "stay") {
+        } else if (op === "close" || op === "stay" || op === "closeUnused" && worker.hello.closeUnused === true) {
           request = { op, tab, as, generation, ref };
         } else if (op === "command") {
           const command = body.command;
@@ -313,7 +314,7 @@ export function browserBroker(worker, manage, onePassword) {
       }
       // The page opened a tab. Every device of the owner looks for it now.
       if (meta.opened) changed();
-      if (["control", "close", "settings", "open", "personal", "invite", "reopen", "stay", "signout", "signoutall"].includes(op) || op === "command" && !meta.refused &&
+      if (["control", "close", "closeUnused", "settings", "open", "personal", "invite", "reopen", "stay", "signout", "signoutall"].includes(op) || op === "command" && !meta.refused &&
           (["go", "point", "mouseDrag", "key", "insert", "select", "dialog", "login", "passkey"].includes(request.command.op) ||
             request.command.step === "attach" || request.command.op === "grab" && request.command.step === "end")) changed();
       const usable = () => valid() && (!meta.record ||

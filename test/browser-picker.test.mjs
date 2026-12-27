@@ -11,12 +11,12 @@ const chrome = name => readFileSync(new URL("../overlay/src/zen/urlbar/Nostreka"
 // The real one, because an exception in it stops the sidebar while it is being built.
 const { shortcutTooltip } = runInNewContext(chrome("Shortcuts") + "\n({ shortcutTooltip })", { ShortcutUtils: { prettifyShortcut: () => "Alt+Shift+Down" }, pl: false });
 
-function picker(history = []) {
+function picker(history = [], remoteTabs) {
   const nodes = [], sight = {}, peeks = {}, peeked = [];
   function node(ns, tag) {
     const el = { tag, value: "", children: [], dataset: {}, style: { setProperty() {} },
       classList: { add() {}, remove() {}, contains: name => el.className === name },
-      addEventListener(type, fn) { this[type] = fn; }, setAttribute() {}, hasAttribute: () => false, ownerDocument: { getElementById: () => null }, remove() {}, scrollIntoView() {},
+      addEventListener(type, fn) { this[type] = fn; }, setAttribute() {}, toggleAttribute() {}, get lastChild() { return this.children.at(-1); }, hasAttribute: () => false, ownerDocument: { getElementById: () => null }, remove() {}, scrollIntoView() {},
       focus() { win.document.activeElement = this; },
       append(...items) { this.children.push(...items); }, prepend(...items) { this.children.unshift(...items); },
       after(item) { this.append(item); }, replaceChildren(...items) { this.children = items; },
@@ -57,7 +57,7 @@ function picker(history = []) {
   });
   const waitingList = [];
   const install = runInNewContext(chrome("Conversations") + "\ninstallConversations", { pl: true, t: (en, pl) => pl, spaceLabel, saidLine, threadLines, waitingBySpace, waitingCount: () => ({}), matchesShortcut: () => false, shortcutTooltip });
-  const { pickThread, nextWaiting } = install(win, { locale: "pl", space: () => "work", spaces: () => spaces, hasHome: () => true, wake: async () => {}, waitingRows: () => ({ rows: [...waitingList] }), selected: () => ({}),
+  const { pickThread, nextWaiting } = install(win, { locale: "pl", remoteTabs, space: () => "work", spaces: () => spaces, hasHome: () => true, wake: async () => {}, waitingRows: () => ({ rows: [...waitingList] }), selected: () => ({}),
     sources: () => ({ loading: false, offline: ["Hlidskjalf"] }),
     entries: scope => api.conversationRows(win, scope), expired() {},
     async peek(environmentId, threadIds) { peeked.push([environmentId, threadIds]); return threadIds.map(threadId => ({ threadId, ...peeks[threadId] })); }, onError: assert.fail,
@@ -240,4 +240,41 @@ test("the Space filter lets go of a project that moved into a Space", () => {
   p.threads.click();
   p.threads.click();
   assert.equal(p.results().length, 2);
+});
+
+test("Remote tabs closes only explicitly eligible search matches from the latest catalog", async () => {
+  const page = (tab, title, canCloseUnused) => ({ remote: { tab }, title, canCloseUnused });
+  const first = page("a", "Łódź", true), second = page("b", "Łódź", true);
+  let pages = [first, second, page("c", "Łódź", 1), page("d", "Warszawa", true),
+    { ...page("e", "Łódź", true), waiting: true }];
+  const calls = [];
+  const { nodes } = picker([], {
+    routes: () => [{ id: "browser" }], connected: () => true, configured: () => true,
+    load: async () => pages, reconcile() {}, describe: ({ title, waiting }) => ({ title, waiting }),
+    async closeUnused(matches) {
+      calls.push(matches);
+      if (calls.length > 1) throw new Error("Offline");
+      pages = pages.slice(1);
+      return { closed: 1 };
+    },
+  });
+  const panel = nodes.find(n => n.className === "remote-panel");
+  const [search, close, status] = panel.children;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(close.lastChild.textContent, "Zamknij nieużywane karty agentów (3)");
+  search.value = "lodz";
+  search.input();
+  assert.equal(close.lastChild.textContent, "Zamknij nieużywane karty agentów (2)");
+  const pending = close.click();
+  close.click();
+  await pending;
+  assert.equal(calls.length, 1);
+  assert.deepEqual([...calls[0]], [first, second]);
+  assert.equal(status.hidden, false);
+  assert.equal(status.textContent, "Zamknięto 1 z 2 kart.");
+  assert.equal(close.lastChild.textContent, "Zamknij nieużywane karty agentów (1)");
+  pages = [{ ...second, canCloseUnused: false }, ...pages.slice(1)];
+  await close.click();
+  assert.equal(status.textContent, "Nie udało się zamknąć nieużywanych kart.");
+  assert.equal(close.hidden, true);
 });

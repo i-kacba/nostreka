@@ -48,6 +48,20 @@ export async function closeRemoteTab(service, descriptor, environment) {
   if (!meta.closed) fail(409, "Could not close the remote tab.");
 }
 
+// Use the generation the person saw. A changed tab stays open, even if it is idle again.
+export async function closeUnusedRemoteTabs(service, pages) {
+  if (service.info.scope !== "owner") fail(403, "Browser access unavailable.");
+  let closed = 0;
+  for (const { remote: { browser, worker, tab }, generation, canCloseUnused } of pages) {
+    if (!canCloseUnused || browser !== service.info.browser || worker !== service.info.worker) continue;
+    if (service.signal.aborted) break;
+    const reply = await service.client.call({ op: "closeUnused", tab, worker, generation }).catch(() => null);
+    if (!reply) break;
+    if (reply.meta.closed === true) closed++;
+  }
+  return { closed };
+}
+
 // Load a lost tab's address in a new tab. The Browser keeps that address and
 // returns the same new tab when asked again.
 export async function reopenRemoteTab(service, { tab }) {
@@ -85,6 +99,7 @@ function catalogPage(service, row) {
   }
   return { remote: { browser, worker, peer, thread, tab }, environmentId,
     personal: row.personal === true, generation: row.generation,
+    ...(row.canCloseUnused === true && { canCloseUnused: true }),
     title: /^\w[\w+.-]*:\/\//.test(title) ? "" : title, origin, private: hidden,
     controller: pageHolder(service, row).controller,
     edited: !hidden && !!row.edited, idle: row.idle ?? 0 };
