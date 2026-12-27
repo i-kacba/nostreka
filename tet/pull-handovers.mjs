@@ -307,7 +307,11 @@ export function createPullHandovers(db, { kata, getSpace, findProject, discoverP
   }
 
   return {
-    receipt: pull => read(keyOf(pullLink(pull))),
+    // Who takes it further and in which Space as of now, also when a tool or a move changed that since the last round.
+    receipt: (pull, signal) => serial(async () => {
+      const id = keyOf(pullLink(pull));
+      return observe(id, (await entries(signal)).get(id) ?? []);
+    }),
     handed: signal => serial(() => handed(signal)),
     handOverPull: (...args) => serial(() => handOverPull(...args)),
     pullStatus: (...args) => serial(() => pullStatus(...args)),

@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: MPL-2.0
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { once } from "node:events";
 import fs from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createInterface } from "node:readline";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { deliveryTargets } from "../build/seszat/shared/delivery-targets.mjs";
 import { createDeliveryGrants } from "../build/seszat/tet/delivery-grants.mjs";
 import { createKata } from "../build/seszat/tet/kata.mjs";
@@ -133,14 +138,48 @@ test("another tool's handover and a moved project stay manual", { timeout: 30000
   await allow({}, home);
   await hand();
   assert.equal(await may(), true);
+  // Nothing else looks at the pull request between a change and the question.
   app.parentId = "home";
-  await hand({ threadId: "other" });
   assert.equal(await may(), "manual");
   app.parentId = "work";
+  assert.equal(await may(), "manual");
+  await hand();
+  assert.equal(await may(), true);
   clock.now += 1000;
   await say({ "nostreka.pulls": { [url]: { head, at: new Date(clock.now).toISOString(), merges: "ship" } } });
-  await hand();
   assert.equal(await may(), "manual");
+});
+
+// Catches a home on its own server that refuses its paired devices the setting, which they take for an older home and hide.
+test("a paired device reaches the consents of a home that serves it directly", { timeout: 20000 }, async t => {
+  const dir = fs.mkdtempSync(join(tmpdir(), "nostreka-grants-"));
+  const tet = new URL("../build/seszat/tet/", import.meta.url).href;
+  // Asks the way a paired device does, as soon as the home listens.
+  const asks = `import { workHosts as open } from "${tet}work-hosts.mjs?real";
+    export function workHosts(file, home, changed, connect, ...rest) {
+      const ask = async () => {
+        const { status, data } = await connect.request({ method: "delivery", spaceId: "personal", params: {} }, AbortSignal.timeout(5000));
+        console.log("ANSWER " + JSON.stringify([status, data.value ?? data.error]));
+      };
+      setTimeout(ask, 500);
+      return open(file, home, changed, connect, ...rest);
+    }`;
+  const hooks = `import { registerHooks } from "node:module";
+    registerHooks({ resolve: (name, context, next) => name === "./work-hosts.mjs" && context.parentURL.endsWith("/tet/service.mjs")
+      ? { url: "data:text/javascript," + encodeURIComponent(${JSON.stringify(asks)}), shortCircuit: true } : next(name, context) });`;
+  const config = join(dir, "config.json"), secret = () => randomBytes(32).toString("base64url");
+  fs.writeFileSync(config, JSON.stringify({ owner: "local:home", homeEnvironmentId: "home", tetOnly: true, socket: join(dir, "tet.sock"), devices: [secret()],
+    hosts: [{ environmentId: "home", name: "Home", url: "http://127.0.0.1:1", auth: { type: "bearer", token: secret() } }] }), { mode: 0o600 });
+  const child = spawn(process.execPath, ["--import", "data:text/javascript," + encodeURIComponent(hooks), fileURLToPath(tet + "main.mjs"), config],
+    { env: { PATH: process.env.PATH, HOME: dir, NOSTREKA_HOME: dir }, stdio: ["ignore", "pipe", "inherit"] });
+  t.after(async () => {
+    child.kill();
+    if (child.exitCode === null && child.signalCode === null) await once(child, "exit");
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  let answer;
+  for await (const line of createInterface({ input: child.stdout })) if (line.startsWith("ANSWER ")) { answer = JSON.parse(line.slice(7)); break; }
+  assert.deepEqual(answer, [200, { grants: [], hosts: [] }]);
 });
 
 test("a computer names its GitHub repositories, its account and the default branch", async () => {

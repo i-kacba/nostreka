@@ -64,14 +64,16 @@ export function createDeliveryGrants(db, { hosts, targets, handovers, task, acti
     // be read throws, and that is no permission either. It says only what the person agreed to, not that a change is ready.
     async permits({ pull, action, environmentId, accountId, base, head }, signal) {
       const no = reason => ({ allowed: false, reason });
-      const before = handovers.receipt(pull);
+      const before = await handovers.receipt(pull, signal);
       if (!before || before.external || !before.handedAt) return no("manual");
       const tasks = await Promise.all(before.tasks.filter(link => !link.closed).map(link => task(link, signal)));
       signal?.throwIfAborted();
       if (!tasks.length || tasks.some(row => ["paused", "decide"].includes(row.stage))) return no("on-hold");
-      // Nothing waits from here on, so a consent taken back while the tasks were read counts.
-      const op = handovers.receipt(pull);
-      if (op.external || op.spaceId !== before.spaceId || op.pull.head !== head) return no("changed");
+      const op = await handovers.receipt(pull, signal);
+      signal?.throwIfAborted();
+      // Nothing waits from here on, so a consent taken back during the reads counts.
+      if (op.external || !op.handedAt) return no("manual");
+      if (op.spaceId !== before.spaceId || op.pull.head !== head) return no("changed");
       if (!active(op.spaceId)) return no("on-hold");
       const grant = open(sql.get`SELECT * FROM tet_delivery_grants WHERE spaceId=${op.spaceId} AND repository=${op.id.slice(0, op.id.lastIndexOf("#"))} AND base=${base}`);
       const since = grant?.actions[action];
