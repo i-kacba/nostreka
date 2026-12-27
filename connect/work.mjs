@@ -202,6 +202,7 @@ export function serveWork(channel, path, grant, host) {
   // The listener has already verified the tools grant and the local identity.
   // Non-owner people on shared installations cannot change environment routing.
   const routing = !host.person || host.environmentOwnerSubject === host.person.subject;
+  const pullAction = host.pullActions?.(db);
   async function syncRouting({ document, resetRevision }) {
     const current = await routingDocument(client, signal);
     signal.throwIfAborted();
@@ -293,11 +294,14 @@ export function serveWork(channel, path, grant, host) {
     if (signal.aborted) fail(503, "Connection closed.");
     // Result 3 stays compatible with homes that predate thread adoption.
     // History 1: the read-only history actions below for Tet's memory.
-    if (action === "hello") return { name, environmentId, result: 3, adopt: true, prepare: true, guidanceSync: true,
+    if (action === "hello") {
+      const config = await client.getConfig().catch(() => null);
+      return { name, environmentId, result: 3, adopt: true, prepare: true, guidanceSync: true,
       modelRouting: routing, modelChoices: routing, gitSources: typeof host.gitSources === "function", history: 1, threadStates: true, settle: true,
-      ...(routing && { delivery: deliveryActions }),
+      ...(routing && { delivery: pullAction ? deliveryActions(config) : [] }),
       // What kind of computer this is, so the home can prefer one that stays on.
-      machine: (await client.getConfig().catch(() => null))?.environment.platform?.machine };
+      machine: config?.environment.platform?.machine };
+    }
     if (action === "routingCatalog" && routing) {
       const config = await client.getConfig();
       if (!config.environment.capabilities.threadModelRouting) fail(426, "Model routing unavailable.");
@@ -323,6 +327,11 @@ export function serveWork(channel, path, grant, host) {
     }
     if (action === "syncRouting" && routing) return syncRouting(rest);
     if (action === "deliveryTargets" && routing) return deliveryTargets(client, rest, signal);
+    // The home has asked the person's consent for exactly this action. Nothing else of the pull request can be changed here.
+    if (action === "pullAction" && routing && pullAction) {
+      if (await verifyAccess(host, undefined, signal) == null) fail(503, "Reconnect to the work host.");
+      return pullAction({ ...rest, commandId, lookup, action: rest.kind }, signal);
+    }
     if (["backupThreads", "backupMessages", "backupFile"].includes(action)) {
       const value = await readBackup(host, action, { threadId, messageId, fileId }, signal);
       return action === "backupFile" && value !== null ? sendFile(channel, id, value, signal) : value;

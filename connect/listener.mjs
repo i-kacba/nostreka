@@ -13,6 +13,7 @@ import { hostAddons } from "./addons.mjs";
 import { peerStatus } from "./peer.mjs";
 import { serveDevice } from "../web/channel.mjs";
 import { attach } from "../web/host.mjs";
+import { localPullActions } from "./pull-actions.mjs";
 import { serveWork } from "./work.mjs";
 import { guidanceEditor, serveGuidance } from "./guidance.mjs";
 
@@ -94,6 +95,7 @@ export async function serveHost({ home, saved, route, channel, current, host, te
   } else if (route.service === "tools") {
     serveWork(channel, join(home, "userdata/secrets/work.sqlite"), route.id, {
       ...host, client: probe, ready: true,
+      pullActions: db => localPullActions(db, saved.home ?? home, environmentId, host.person?.subject),
       ...(receiver && { guidance: receiver, peer: route.device }),
       ...(gitSources && { gitSources }),
     });

@@ -3,14 +3,17 @@
 // account, and each action has its own. Nothing is allowed without one, and reviews alone never allow anything.
 import { randomUUID } from "node:crypto";
 import { fail } from "../shared/seszat.mjs";
+import { pullLink } from "./pull-reviews.mjs";
 
 const actions = ["merge", "update", "retry", "release"];
 const text = (value, most = 250) => typeof value === "string" && value.trim() && value.length <= most ? value.trim() : fail(400, "Invalid consent.");
 
-// `hosts` lists the work computers with the actions each can carry out, `targets` asks one of them about a repository.
-export function createDeliveryGrants(db, { hosts, targets, handovers, task, active, now = Date.now }) {
+// `hosts` lists the work computers with the actions each can carry out, `targets` asks one of them about a repository and
+// `perform` has one carry out an action.
+export function createDeliveryGrants(db, { hosts, targets, handovers, task, active, perform, now = Date.now }) {
   db.exec(`CREATE TABLE IF NOT EXISTS tet_delivery_grants (id TEXT PRIMARY KEY, spaceId TEXT NOT NULL, repository TEXT NOT NULL,
-    base TEXT NOT NULL, data TEXT NOT NULL, UNIQUE (spaceId,repository,base))`);
+    base TEXT NOT NULL, data TEXT NOT NULL, UNIQUE (spaceId,repository,base));
+    CREATE TABLE IF NOT EXISTS tet_pull_actions (id TEXT PRIMARY KEY, environmentId TEXT NOT NULL, request TEXT NOT NULL)`);
   const sql = db.createTagStore();
   const open = row => row && { id: row.id, repository: row.repository, base: row.base, ...JSON.parse(row.data) };
   const at = () => new Date(now()).toISOString();
@@ -57,8 +60,35 @@ export function createDeliveryGrants(db, { hosts, targets, handovers, task, acti
     sql.run`UPDATE tet_delivery_grants SET data=${JSON.stringify({ environmentId, host, accountId, account, actions: row.actions })} WHERE id=${id}`;
   }
 
-  return {
+  const consent = (op, base) => open(sql.get`SELECT * FROM tet_delivery_grants WHERE spaceId=${op.spaceId}
+    AND repository=${op.id.slice(0, op.id.lastIndexOf("#"))} AND base=${base}`);
+
+  const grants = {
     read, add, change,
+
+    // Carries out one action on the computer and account the person chose, never on another one. After a lost answer the
+    // same `commandId` says what became of it, also when the consent is gone by then. Whether the change is ready, so its
+    // review and checks, is for the caller to know.
+    async run({ commandId, action, pull, head, base, checkUrl }, signal) {
+      const { repository, number } = pullLink(pull);
+      const asked = sql.get`SELECT environmentId, request FROM tet_pull_actions WHERE id=${commandId}`;
+      if (asked) {
+        const saved = JSON.parse(asked.request);
+        if (JSON.stringify({ ...saved, action, repository, number, base, head, checkUrl }) !== asked.request) fail(409, "This request was already used for another action.");
+        const result = await perform(asked.environmentId, { ...saved, commandId, lookup: true }, signal);
+        if (result) return { allowed: true, ...result };
+      }
+      const op = await handovers.receipt(pull, signal);
+      const grant = op && consent(op, base);
+      if (!grant) return { allowed: false, reason: "manual" };
+      const { environmentId, accountId } = grant;
+      const answer = await grants.permits({ pull, action, environmentId, accountId, base, head }, signal);
+      if (!answer.allowed) return answer;
+      const request = { action, repository, number, accountId, base, head, checkUrl };
+      sql.run`INSERT OR REPLACE INTO tet_pull_actions VALUES (${commandId},${environmentId},${JSON.stringify(request)})`;
+      return { allowed: true, ...await perform(environmentId, { ...request, commandId }, signal) };
+    },
+
     remove(space, id) { sql.run`DELETE FROM tet_delivery_grants WHERE id=${id} AND spaceId=${space.id}`; },
 
     // Asked right before each action, also a delayed one, with what the computer reads at that moment. A task that cannot
@@ -76,7 +106,7 @@ export function createDeliveryGrants(db, { hosts, targets, handovers, task, acti
       if (op.external || !op.handedAt) return no("manual");
       if (op.spaceId !== before.spaceId || op.pull.head !== head) return no("changed");
       if (!active(op.spaceId)) return no("on-hold");
-      const grant = open(sql.get`SELECT * FROM tet_delivery_grants WHERE spaceId=${op.spaceId} AND repository=${op.id.slice(0, op.id.lastIndexOf("#"))} AND base=${base}`);
+      const grant = consent(op, base);
       const since = grant?.actions[action];
       if (!since || Date.parse(op.handedAt) < Date.parse(since)) return no("manual");
       if (grant.environmentId !== environmentId) return no("other-computer");
@@ -85,4 +115,5 @@ export function createDeliveryGrants(db, { hosts, targets, handovers, task, acti
       return { allowed: true, grant: grant.id };
     },
   };
+  return grants;
 }
