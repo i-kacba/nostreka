@@ -205,7 +205,7 @@ function tab({ portal, sealed, state }) {
       return submit(active, "send", { text: draft().text, files: [] }, async (method, params, operationId) =>
         (await post("call", { id: active.id, method, params, operationId })).value).then(sent => { edit({ text: "" }); return sent; });
     }
-    ({ show, send, type: text => edit({ text }), text: () => draft().text, start: spaceId => startThread("laptop", draft().text.trim(), spaceId ?? view.route.spaceId),
+    ({ show, send, type: (text, spaceId) => edit({ text, spaceId }), text: () => draft().text, target: () => draft().spaceId, start: spaceId => startThread("laptop", draft().text.trim(), spaceId ?? view.route.spaceId),
       field: () => ({ sending: typeof sending === "function" && sending(), unconfirmed: !!view.pending?.unconfirmed }), settle: () => recoverSend(view) })`, { portal, state, crypto, AbortController, DOMException,
     view: null, current: null, lastThread: null, generation: 0, opened: true, choosingHost: false, drafts: new Map(), slot: "slot", login: "browser",
     opening: state.opening ??= { hidden: true }, noConfirmation: () => "No confirmation received.", notSent: "The message wasn’t sent.", continuationDeleted: exchanges.continuationDeleted, report() {}, publish() {}, browse() {}, observe() {}, observeArchive() {}, get: () => element,
@@ -723,6 +723,24 @@ test("a sent text never looks unsent", { timeout: 20_000 }, async t => {
   assert.deepEqual(texts(work), ["Plan", "Another"]);
 });
 
+// Catches a text written for one Space on the page of all of them that a reload turns into a text for Personal.
+test("a reload keeps the Space chosen for a text", { timeout: 20_000 }, async t => {
+  const { space, portal } = await spacePage(t);
+  const all = async () => {
+    const shown = tab(portal);
+    await shown.show({ mode: "space", spaceId: "personal", all: true });
+    return shown;
+  };
+  const first = await all();
+  first.type("Compare offers", space);
+  await delay(20);
+  const reloaded = await all();
+  assert.deepEqual([reloaded.text(), reloaded.target()], ["Compare offers", space]);
+  // Opening the page seals the draft again, so a second reload must find the same.
+  await delay(20);
+  assert.equal((await all()).target(), space);
+});
+
 // Catches a field that stays locked, or an earlier unconfirmed text that is forgotten, when the computer refuses after
 // the person has left: whether they return before the refusal, after it or with a reload.
 test("a text refused after the person left is free again", { timeout: 20_000 }, async t => {
@@ -879,7 +897,7 @@ async function desktopSpace(t) {
     const win = { setTimeout, clearTimeout, closed: false, gBrowser: { selectedTab: tab } };
     sessions.set(view.id, entry);
     return { text: () => chrome.publicDraft(view).text, state: () => ({ ...chrome.fieldState(view) }), events: entry.events,
-      type: text => chrome.saveDraft(entry, { text }), start: (text, spaceId = space) => chrome.startThread(win, tab, view, text ?? chrome.publicDraft(view).text, spaceId),
+      target: () => chrome.publicDraft(view).spaceId, type: (text, spaceId) => chrome.saveDraft(entry, { text, spaceId }), start: (text, spaceId = space) => chrome.startThread(win, tab, view, text ?? chrome.publicDraft(view).text, spaceId),
       recover: () => chrome.recoverField(win, view), close: () => sessions.delete(view.id) };
   };
   return { work, lose, window, prefs, shown };
@@ -890,8 +908,9 @@ async function desktopSpace(t) {
 test("windows on one Space keep each other's text", { timeout: 20_000 }, async t => {
   const { work, lose, window, prefs } = await desktopSpace(t);
   const first = window(), second = window();
-  first.type("A");
-  assert.equal(second.text(), "A");
+  first.type("A", "other");
+  // The Space chosen on the page of all of them stays with the text.
+  assert.deepEqual([second.text(), second.target()], ["A", "other"]);
   let gate = Promise.withResolvers();
   lose.gate = gate.promise;
   let started = first.start();

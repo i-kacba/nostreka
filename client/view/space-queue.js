@@ -21,7 +21,7 @@ export function spaceQueue({ openTask, changed, refresh, automatic, placeOf = ()
   const split = el("div", "queue-split", list, pane);
   node.append(heading, nav, split);
   pane.tabIndex = -1;
-  // It stands beside the next question, so nothing moves when an answer goes out.
+  // What went out last, with Undo. It stands beside the next question, so nothing moves when an answer goes out.
   const sent = el("div", "queue-sent");
   sent.role = "status";
   const picked = {}, later = new Set(), history = new Map(), gone = new Set();
@@ -194,6 +194,13 @@ export function spaceQueue({ openTask, changed, refresh, automatic, placeOf = ()
     current = item;
     node.hidden = !rows.length && !history.size && !previous;
     drawItem(item, key, group);
+    placeSent();
+  }
+  // An answer can be taken back whatever is on screen by then: the next question with a draft, the list or a folded queue.
+  function placeSent() {
+    const row = !folded && !menu && pane.querySelector(".reply-actions");
+    if (!row) return sent.parentNode === node || node.append(sent);
+    if (row.children[2] !== sent) row.insertBefore(sent, row.children[2] ?? null);
   }
   function drawItem(item, key, group) {
     // Keep an active editor and the caret through refreshes, also when the list changed.
@@ -213,8 +220,7 @@ export function spaceQueue({ openTask, changed, refresh, automatic, placeOf = ()
         })));
     }
     if (!item) {
-      sent.hidden = false;
-      pane.append(el("p", "muted", group.length ? t("The rest is set aside.", "Reszta na później.") : t("Nothing else is waiting.", "Nic więcej nie czeka.")), sent);
+      pane.append(el("p", "muted", group.length ? t("The rest is set aside.", "Reszta na później.") : t("Nothing else is waiting.", "Nic więcej nie czeka.")));
       if (group.length) pane.append(button(t("Return to these tasks", "Wróć do odłożonych"), () => choose(kind, keyOf(group[0])), "secondary"));
       return;
     }
@@ -231,8 +237,7 @@ export function spaceQueue({ openTask, changed, refresh, automatic, placeOf = ()
       // Answered where it waits: a page to take over, an approval, a sign-in.
       if (need) pane.append(el("p", "passage queue-text", need));
       pane.append(el("div", "stack task-reply", el("div", "reply-choices single", button(item.thread ? t("Open thread", "Otwórz wątek") : t("Open", "Otwórz"), () => open(item), "primary", "open")),
-        el("div", "row reply-actions", laterButton, el("span", "grow"), sent)));
-      sent.hidden = false;
+        el("div", "row reply-actions", laterButton, el("span", "grow"))));
       return;
     }
     const asks = questions?.length === 1 ? questions[0].question : next;
@@ -241,7 +246,7 @@ export function spaceQueue({ openTask, changed, refresh, automatic, placeOf = ()
       pane.append(el("p", "passage queue-text", asks));
     }
     if (!text && !asks && !questions) pane.append(button(t("Read task description", "Przeczytaj opis zadania"), () => openTask(item), "accent"));
-    reply = quickReply(item, { answer: (action, value, words) => hold(item, action, value, words), later: laterButton, sent, onDraft: drawList });
+    reply = quickReply(item, { answer: (action, value, words) => hold(item, action, value, words), later: laterButton, onDraft: drawList });
     pane.append(reply);
   }
   node.addEventListener("keydown", event => {

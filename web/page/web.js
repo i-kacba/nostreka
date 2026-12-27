@@ -331,8 +331,8 @@ function draft(key = view.draft) {
   const saved = drafts.get(key);
   if (saved) return saved.content;
   if (portal) return { text: "" };
-  const { files, point, reply, quote, source } = JSON.parse(sessionStorage.getItem(key + ".context") || "{}");
-  return { files, point, reply, quote, source, text: sessionStorage.getItem(key) || "" };
+  const { files, point, reply, quote, source, spaceId } = JSON.parse(sessionStorage.getItem(key + ".context") || "{}");
+  return { files, point, reply, quote, source, spaceId, text: sessionStorage.getItem(key) || "" };
 }
 
 function moveDraft(from, to, route) {
@@ -367,11 +367,11 @@ function storeDraft(next) {
   }
   if (next.text) sessionStorage.setItem(view.draft, next.text);
   else sessionStorage.removeItem(view.draft);
-  if (tetSpaceId || next.point || next.reply || next.quote || next.source || next.files?.length || view.choice || view.runtimeMode) {
+  if (tetSpaceId || (next.text && next.spaceId) || next.point || next.reply || next.quote || next.source || next.files?.length || view.choice || view.runtimeMode) {
     // Keep File objects in this page only. A reload must not silently send without them.
     const files = next.files?.map(({ id, name, mime }) => ({ id, name, mime, missing: true }));
     sessionStorage.setItem(view.draft + ".context", JSON.stringify({
-      tetSpaceId, point: next.point, reply: next.reply, quote: next.quote, source: next.source, files, choice: view.choice, runtimeMode: view.runtimeMode,
+      tetSpaceId, spaceId: next.spaceId, point: next.point, reply: next.reply, quote: next.quote, source: next.source, files, choice: view.choice, runtimeMode: view.runtimeMode,
     }));
   } else sessionStorage.removeItem(view.draft + ".context");
 }
@@ -381,8 +381,8 @@ function storeDraft(next) {
 // Only an answer from the engine that this exact text arrived removes it and its unconfirmed send.
 function sealReply({ sealed, draft, pending }) {
   if (!sealed) return;
-  const text = drafts.get(draft)?.content.text;
-  void replyDraft(draft, text ? { text, pending } : null);
+  const { text, spaceId } = drafts.get(draft)?.content ?? {};
+  void replyDraft(draft, text ? { text, spaceId, pending } : null);
 }
 
 function replyDraft(scope, value) {
@@ -2477,7 +2477,7 @@ async function open({ follow, show, ...route }, { reconnect = false, background 
     binary: value.binary === true, checkpoint: value.checkpoint === true || route.mode === "space", archive };
   if (view.checkpoint) view.pending = JSON.parse(sessionStorage.getItem(sendKey(view)) || "null");
   if (kept) {
-    drafts.set(view.draft, { content: { text: kept.text } });
+    drafts.set(view.draft, { content: { text: kept.text, spaceId: kept.spaceId } });
     // Keep it for the next view of this chat too, not only for this one.
     if (view.checkpoint && !view.pending && kept.pending) saveSend(view, kept.pending);
   }

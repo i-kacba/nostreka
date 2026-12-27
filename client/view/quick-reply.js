@@ -29,8 +29,8 @@ function field(placeholder, value, change) {
   return input;
 }
 
-// `answer` gets the action, what to send and how to call it. `later` and `sent` stand in the last row.
-export function quickReply(item, { answer, later, sent, onDraft = () => {} }) {
+// `answer` gets the action, what to send and how to call it. `later` stands in the last row.
+export function quickReply(item, { answer, later, onDraft = () => {} }) {
   const take = item.stage === "accept", questions = item.questions, choices = offered(item);
   const form = !!questions && (questions.length > 1 || !!questions[0].multiSelect);
   const shown = performance.now();
@@ -106,7 +106,6 @@ export function quickReply(item, { answer, later, sent, onDraft = () => {} }) {
     const full = ready() !== null;
     submit.hidden = !full;
     submit.disabled = busy;
-    if (sent) sent.hidden = full;
     if (take) {
       const accept = body.querySelector("button");
       accept.disabled = busy || full;
@@ -114,7 +113,7 @@ export function quickReply(item, { answer, later, sent, onDraft = () => {} }) {
     }
   }
   update();
-  const node = el("div", "stack task-reply", body, el("div", "row reply-actions", later, el("span", "grow"), sent, submit));
+  const node = el("div", "stack task-reply", body, el("div", "row reply-actions", later, el("span", "grow"), submit));
   // The number in front of an answer chooses it.
   node.choose = n => {
     const rows = body.querySelectorAll(".reply-choice");

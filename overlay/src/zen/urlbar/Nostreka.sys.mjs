@@ -1047,8 +1047,8 @@ function keepStart({ field, text, ...starter }, { action, pending, recovered, cl
 }
 
 function publicDraft(view) {
-  const { text, quote, reply, source, files, point } = draft(view);
-  return { text, quote, reply, source, point, files: files?.map(({ id, name, mime, missing, version, size }) =>
+  const { text, quote, reply, source, files, point, spaceId } = draft(view);
+  return { text, quote, reply, source, point, spaceId, files: files?.map(({ id, name, mime, missing, version, size }) =>
     ({ id, name, mime, missing, version, size })) };
 }
 
@@ -1519,7 +1519,7 @@ async function handle(entry, method, params, current = () => valid(entry)) {
       return;
     }
     if (method === "draft" && view.mode === "space") {
-      saveDraft(entry, { text: String(params.text || "") });
+      saveDraft(entry, { text: String(params.text || ""), spaceId: params.spaceId });
       return showField(view);
     }
     if (method === "startThread" && view.mode === "space") return startThread(win, tab, view, params.text, view.all ? params.spaceId : spaceId);

@@ -282,6 +282,35 @@ test("the field shows what happens to its text", async () => {
   assert.deepEqual(field(), ["", false, true, ""]);
 });
 
+// Catches a text written for one Space going out in Personal after another page, a reload or a change of access.
+test("a text keeps the Space chosen for it", async () => {
+  const own = [{ id: "personal", name: "Personal" }, { id: "other", name: "Other" }], all = { all: true, spaceId: "personal", spaces: own };
+  const pages = openPages({ startThread: () => {} }), page = pages.open(all);
+  const target = page.main.querySelector(".compose-space");
+  assert.equal(target.value, "personal");
+  target.value = "other";
+  target.onchange();
+  page.input.value = "Compare offers";
+  page.input.oninput();
+  page.set({ ...all, accessRevision: 2 });
+  assert.equal(target.value, "other");
+  page.close();
+  const kept = pages.asked.filter(([method]) => method === "draft").at(-1)[1];
+  assert.deepEqual([kept.text, kept.spaceId], ["Compare offers", "other"]);
+  const again = pages.open({ ...all, draft: kept }), place = again.main.querySelector(".compose-space");
+  assert.equal(place.value, "other");
+  // The Space is gone. The person picks again before anything goes out.
+  again.set({ ...all, spaces: own.slice(0, 1) });
+  assert.deepEqual([place.value, again.main.querySelector(".primary").disabled], ["", true]);
+  again.input.onkeydown(Object.assign(new Event("keydown"), { key: "Enter" }));
+  await tick();
+  assert.equal(pages.asked.filter(([method]) => method === "startThread").length, 0);
+  place.value = "personal";
+  place.onchange();
+  await again.main.querySelector(".primary").click();
+  assert.equal(pages.asked.find(([method]) => method === "startThread")[1].spaceId, "personal");
+});
+
 // Catches the ready question replacing what the person typed, asked twice, or lost when no computer takes it.
 test("the question how things stand goes the way of a typed text", async () => {
   const gate = Promise.withResolvers();

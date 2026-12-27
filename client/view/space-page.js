@@ -109,6 +109,23 @@ export function spacePage(main) {
   send.classList.add("primary");
   const target = el("select", "compose-space");
   target.ariaLabel = t("Space of the new thread", "Space nowego wątku");
+  // The Space chosen for a text is kept with it. One that is gone never turns into another by itself.
+  let startIn = "personal";
+  target.onchange = () => {
+    startIn = target.value;
+    input.oninput();
+    flushDraft();
+  };
+  function drawTarget() {
+    const rows = state.spaces.filter(s => !s.parentId && !s.archived), lost = !rows.some(s => s.id === startIn);
+    const options = [...lost ? [[t("Choose a Space", "Wybierz Space"), ""]] : [], ...rows.map(s => [s.name, s.id])];
+    // Rebuilding an open list would close it.
+    if (JSON.stringify(options) !== target.dataset.options) {
+      target.dataset.options = JSON.stringify(options);
+      target.replaceChildren(...options.map(option => new Option(...option)));
+    }
+    target.value = lost ? "" : startIn;
+  }
   const compose = el("form", "space-compose", input, target, send);
   compose.onsubmit = event => { event.preventDefault(); void run(send, start); };
   // The shell keeps the text with the Space, like any other draft, until it is sent or deleted.
@@ -116,7 +133,7 @@ export function spacePage(main) {
   function flushDraft() {
     if (!saving) return;
     saving = clearTimeout(saving);
-    request("draft", { text: input.value }).catch(report);
+    request("draft", { text: input.value, spaceId: all ? startIn : undefined }).catch(report);
   }
   // `starting` while this page waits for an answer, `sending` as long as the shell says that the text is on its way.
   let starting = false, sending = false;
@@ -133,9 +150,10 @@ export function spacePage(main) {
   let tellable = false;
   function drawField() {
     const busy = starting || sending;
-    ask.hidden = !tellable || busy || !!input.value;
+    const nowhere = all && !target.value;
+    ask.hidden = !tellable || busy || nowhere || !!input.value;
     input.readOnly = busy;
-    send.disabled = busy || !input.value.trim();
+    send.disabled = busy || nowhere || !input.value.trim();
     fieldNote.textContent = busy ? t("Sending…", "Wysyłam…") : state?.unconfirmed && input.value ? noConfirmation(false) : "";
   }
   function write(text) {
@@ -155,7 +173,7 @@ export function spacePage(main) {
   };
   async function start() {
     const text = input.value.trim();
-    if (!text || starting || sending) return;
+    if (!text || starting || sending || (all && !target.value)) return;
     flushDraft();
     starting = true;
     drawField();
@@ -762,6 +780,10 @@ export function spacePage(main) {
     draft(next) {
       if (saving) return;
       if (!next.text) sending = false;
+      if (next.spaceId && all) {
+        startIn = next.spaceId;
+        drawTarget();
+      }
       write(next.text ?? "");
     },
     dispose() {
@@ -818,9 +840,9 @@ export function spacePage(main) {
         compose.hidden = !!space.parentId;
         manage.hidden = false;
         target.hidden = !all;
-        if (all) target.replaceChildren(...state.spaces.filter(s => !s.parentId && !s.archived).map(s => new Option(s.name, s.id)));
         if (state.folder !== undefined && first) showing = "files";
         if (first) {
+          if (state.draft?.spaceId) startIn = state.draft.spaceId;
           if (state.draft?.text) write(state.draft.text);
           place = places.get(all ? allSpaces : space.id);
           if (place) ({ tab, filter } = place);
@@ -842,6 +864,7 @@ export function spacePage(main) {
       lead.textContent = all ? "" : [space.archived && t("Archived.", "W archiwum."), space.description || (space.parentId &&
         t("A project where agents keep the tasks and documents of this repository.", "Projekt, w którym agenci trzymają zadania i dokumenty tego repo."))].filter(Boolean).join(" ");
       sending = !!state.sending;
+      if (all) drawTarget();
       drawField();
       browse(showing, false);
       if (first && state.show?.stage) board?.filter({ stage: state.show.stage });
