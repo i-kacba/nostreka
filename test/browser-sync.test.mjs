@@ -15,6 +15,47 @@ const canonicalJSON = JSON.stringify;
 const source = name => readFileSync(new URL("../overlay/src/zen/urlbar/Nostreka" + name + ".sys.mjs", import.meta.url), "utf8")
   .replace(/^import [^;]*;/gm, "").replaceAll("export ", "");
 
+// Restart the modules from the last persisted preferences, without firing the
+// shutdown observer. The sync baseline lives separately in the profile store.
+for (const language of ["pl", null]) {
+  test(`an interrupted shutdown keeps the shared language ${language ?? "reset"}`, () => {
+    const requested = "intl.locale.requested";
+    let disk = new Map([[requested, "en-US"]]);
+    function start() {
+      const prefs = new Map(disk), observers = new Map();
+      const Services = {
+        locale: { get appLocaleAsBCP47() { return prefs.get(requested) || "en-US"; } },
+        prefs: {
+          getStringPref: (name, fallback) => prefs.get(name) ?? fallback,
+          setStringPref: (name, value) => prefs.set(name, value),
+          clearUserPref: name => prefs.delete(name),
+          prefIsLocked: () => false, prefHasUserValue: name => prefs.has(name),
+          savePrefFile: () => { disk = new Map(prefs); },
+        },
+        obs: { addObserver: (fn, topic) => observers.set(topic, fn), notifyObservers() {} },
+      };
+      const app = runInNewContext(source("Language") + "\n({ languageChoice, chooseLanguage, polish })", { Services });
+      const sync = runInNewContext(source("SettingsSync") + "\n({ collectSettings, applySettings, mergeSettings })",
+        { Services, canonicalJSON, ...app });
+      return { ...app, ...sync, prefs, quit: () => observers.get("quit-application-granted")?.() };
+    }
+    const first = start();
+    const shared = { language };
+    first.applySettings(first.collectSettings([]), shared);
+    const base = first.collectSettings([]);
+    assert.equal(base.language, language);
+    assert.equal(first.prefs.get(requested), "en-US", "the running UI keeps one language");
+    const next = start();
+    const merged = next.mergeSettings(base, next.collectSettings([]), shared);
+    assert.equal(merged.language, language, "the old choice must not become a local edit");
+    assert.equal(next.languageChoice(), language ?? "system");
+    assert.equal(next.polish, language === "pl");
+    next.chooseLanguage("en");
+    next.quit();
+    assert.equal(next.prefs.get(requested), "en-US");
+  });
+}
+
 function directory(t, serve, format = () => 2) {
   t.mock.method(globalThis, "fetch", async (url, { body }) => {
     const path = new URL(url).pathname;
@@ -86,12 +127,17 @@ async function profile(client, devices, store) {
   }, offline() { Services.io.offline = true; } };
 }
 
-test("a grant is not consent, and changes, pause, offline reset and rejoining do not echo", async t => {
+async function pair(t) {
   directory(t);
   const clients = await Promise.all(["A", "B"].map(name => Connect.begin(origin, name)));
   const devices = clients.map(c => ({ id: c.id, publicKey: c.credentials().publicKey, sidebar: true }));
   const store = { revision: 1, state: { items: {}, devices: Object.fromEntries(devices.map(d => [d.id, "Browser"])) } };
   const [a, b] = await Promise.all(clients.map(client => profile(client, devices, store)));
+  return { clients, devices, store, a, b };
+}
+
+test("a grant is not consent, and changes, pause, offline reset and rejoining do not echo", async t => {
+  const { clients, devices, store, a, b } = await pair(t);
   a.prefs.setBoolPref(side, true);
   a.prefs.setBoolPref("permissions.default.shortcuts", true);
   assert.equal(a.sync.chosen, false);
@@ -155,6 +201,34 @@ test("a grant is not consent, and changes, pause, offline reset and rejoining do
   assert.notEqual(store.state.settings.generation, generation);
   await assert.rejects(sharing.readCollection(clients[1], "settings", store.state.settings));
   assert.deepEqual(await shared(), { [side]: null, "browser.tabs.warnOnClose": true });
+});
+
+test("a joining profile takes the entire shared toolbar layout including defaults", async t => {
+  const { clients, devices, store, a, b } = await pair(t);
+  const single = "zen.view.use-single-toolbar", expanded = "zen.view.sidebar-expanded";
+  a.prefs.setBoolPref(single, true);
+  b.prefs.setBoolPref(expanded, false);
+  await a.sync.choose("settings", true);
+  await a.tick();
+  const shared = async () => (await sharing.readCollection(clients[0], "settings", store.state.settings)).data;
+  assert.deepEqual(await shared(), { [single]: true, [expanded]: null });
+  await a.sync.setCollection("settings", devices[1].id, true);
+  await b.tick();
+  await b.sync.choose("settings", true);
+  await b.tick();
+  await a.tick();
+  for (const { prefs } of [a, b]) {
+    assert.equal(prefs.prefHasUserValue(expanded), false, "B must not collapse either sidebar");
+    assert.equal(prefs.getBoolPref(single), true);
+  }
+  // B changes the layout while A resets the toolbar. The last writer owns both parts.
+  b.prefs.setBoolPref(expanded, false);
+  a.prefs.clearUserPref(single);
+  await b.tick();
+  await a.tick();
+  await b.tick();
+  assert.deepEqual(await shared(), { [single]: null, [expanded]: null });
+  assert.equal(b.prefs.prefHasUserValue(expanded), false);
 });
 
 // The Connect codec is shared with the previous release. An old writer knows

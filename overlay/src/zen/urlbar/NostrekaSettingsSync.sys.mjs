@@ -7,8 +7,9 @@ import { chooseLanguage, languageChoice } from "./NostrekaLanguage.sys.mjs";
 
 // No preference branches or arbitrary strings. Both directions use the same
 // list. A default is null, distinct from false and from an unassigned key ({}).
+const layout = ["zen.view.use-single-toolbar", "zen.view.sidebar-expanded"];
 const booleans = [
-  "zen.view.use-single-toolbar", "zen.view.sidebar-expanded", "zen.tabs.vertical.right-side",
+  ...layout, "zen.tabs.vertical.right-side",
   "zen.tabs.show-newtab-vertical", "zen.view.show-newtab-button-top", "zen.browser-toolbar.tint-from-page",
   "zen.view.compact.toolbar-flash-popup", "zen.workspaces.continue-where-left-off",
   "zen.tabs.ctrl-tab.ignore-pending-tabs", "zen.tabs.ctrl-tab.ignore-essential-tabs",
@@ -64,6 +65,9 @@ function collectSettings(ids) {
   for (const name of booleans) {
     if (!prefs.prefIsLocked(name)) current[name] = prefs.prefHasUserValue(name) ? prefs.getBoolPref(name) : null;
   }
+  if (layout.some(name => !Object.hasOwn(current, name))) {
+    for (const name of layout) delete current[name];
+  }
   if (!prefs.prefIsLocked(appearance)) {
     const value = prefs.prefHasUserValue(appearance) ? prefs.getIntPref(appearance) : null;
     if ([null, 0, 1, 2].includes(value)) current[appearance] = value;
@@ -77,7 +81,18 @@ function collectSettings(ids) {
 // leave newer clients' fields alone, including shortcuts absent on this OS.
 export function mergeSettings(base, current, shared) {
   const merged = { ...shared };
+  // The layout picker writes two prefs. A default is part of the choice, even on first sync.
+  if (layout.every(name => Object.hasOwn(current, name))) {
+    const known = layout.some(name => Object.hasOwn(shared, name));
+    const changed = layout.every(name => Object.hasOwn(base, name))
+      ? layout.some(name => current[name] !== base[name])
+      : !known && layout.some(name => current[name] !== null);
+    if (changed || known) {
+      for (const name of layout) merged[name] = changed ? current[name] : shared[name] ?? null;
+    }
+  }
   for (const [name, value] of Object.entries(current)) {
+    if (layout.includes(name)) continue;
     if (Object.hasOwn(base, name) ? !same(base[name], value) : value !== null && !Object.hasOwn(shared, name)) {
       merged[name] = value;
     }
