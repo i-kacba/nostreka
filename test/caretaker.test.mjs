@@ -131,6 +131,7 @@ async function openSpace(t, titles) {
     async pass(time = 0) { clock.now += time; await caretaker.check(); },
     async restart() { caretaker.close(); db.close(); db = new DatabaseSync(database); handovers = receipts(); caretaker = open(); },
     submit: (ref, args) => handovers.handOverPull(space, { task: "studio#" + ref, environmentId: "host", threadId: "child", parentThreadId: "author", ...args }, t.signal),
+    status: (pull, threadId = "child") => handovers.pullStatus(space, { pull, threadId }, t.signal),
     patch: (ref, patch) => tasks.request("POST", `${issues}/${ref}/metadata`, { body: { actor: "agent", patch } }),
     hidden(id) {
       const item = { ref: { environmentId: "host", threadId: id } };
@@ -715,6 +716,53 @@ test("a merging tool can take over a linked task at the same or a new commit", a
     await judge(url, head, "ok");
     assert.equal(await verdict(ref, url), "ok");
   }
+});
+
+// Catches a tool that merges beside the home: a second review or fault message, an author who may review the change, a task
+// left behind, or a claim by somebody who neither wrote it nor names its task.
+test("a merging tool takes over what its author handed over and keeps one review", { timeout: 30000 }, async t => {
+  const { refs: [ref, other], reviews, join, submit, handed, judge, pass, sent, stop, restart, status, patch, stage, verdict } =
+    await openSpace(t, ["Start faster", "Other"]);
+  await reviews(true);
+  await join(ref, "author");
+  const change = { pull: pull(1), head: sha("a") }, tool = { ...change, merges: "ship" };
+  assert.deepEqual(await status(change.pull), { status: "not-handed-over" });
+  await submit(ref, change);
+  await pass();
+  assert.deepEqual(await status(change.pull, "stranger"),
+    { status: "handed-over", owner: "nostreka", head: change.head, tasks: ["studio#" + ref], verdict: "started", yours: false });
+  const refused = await submit(other, { ...tool, threadId: "stranger", parentThreadId: undefined });
+  assert.deepEqual([refused.status, refused.owner, refused.tasks], ["already-handed-over", "nostreka", ["studio#" + ref]]);
+  // The author ships the same version for another task as well. Twice, because the answer got lost.
+  for (let i = 0; i < 2; i++) assert.deepEqual((await submit(other, tool)).owner, "ship");
+  await restart();
+  assert.equal((await status(change.pull)).owner, "ship");
+  assert.deepEqual([(await submit(ref, change)).status, (await submit(ref, change)).owner], ["already-handed-over", "ship"]);
+  assert.equal((await submit(ref, { ...change, merges: "another" })).owner, "ship");
+  // The entry of the home now names the tool, so nobody else acts on it before the tool writes its own.
+  assert.equal((await handed()).find(task => task.ref === ref).pulls[0].merges, "ship");
+  assert.equal((await stage(other)).delivery, undefined);
+  await patch(ref, { "nostreka.pulls": {} });
+  await patch(other, { "nostreka.pulls": { [change.pull]: { head: change.head, thread: "child", merges: "ship", at: new Date(Date.now() + 1000).toISOString() } } });
+  await pass(minute);
+  for (const id of ["author", "child"]) await assert.rejects(judge(change.pull, change.head, "ok", undefined, id), { status: 403 });
+  await judge(change.pull, change.head, "faults", "It starts twice.");
+  assert.equal(await verdict(other, change.pull), "faults");
+  stop(sent[0].id, "completed");
+  await pass(minute);
+  assert.equal(sent.length, 1);
+});
+
+test("a tool that merges first keeps the pull request, with reviews off and before it has written on the task", async t => {
+  const { refs: [ref], reviews, submit, status, stage, handed } = await openSpace(t, ["Start faster"]);
+  const change = { pull: pull(1), head: sha("a") };
+  await assert.rejects(submit(ref, { ...change, merges: "nostreka" }), { status: 400 });
+  assert.equal((await submit(ref, { ...change, merges: "ship" })).status, "handed-over");
+  assert.equal((await stage(ref)).delivery, undefined);
+  await reviews(true);
+  assert.equal((await submit(ref, change)).status, "already-handed-over");
+  assert.deepEqual(await handed(), []);
+  assert.deepEqual(await status(change.pull), { status: "handed-over", owner: "ship", head: change.head, tasks: ["studio#" + ref], yours: true });
 });
 
 test("a newer external handover can return to an earlier commit while an older task cannot", async t => {

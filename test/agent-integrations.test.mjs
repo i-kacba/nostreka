@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import fs from "node:fs";
@@ -7,6 +8,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { promisify } from "node:util";
 import { Client } from "../build/seszat/node_modules/@modelcontextprotocol/sdk/dist/esm/client/index.js";
 import { StdioClientTransport } from "../build/seszat/node_modules/@modelcontextprotocol/sdk/dist/esm/client/stdio.js";
 import { McpServer } from "../build/seszat/node_modules/@modelcontextprotocol/sdk/dist/esm/server/mcp.js";
@@ -18,6 +20,7 @@ import { createHome } from "../build/seszat/tet/service.mjs";
 import { createTasksClient, startTasksDaemon } from "../build/seszat/tet/tasks.mjs";
 
 const CLI_SCRIPT = new URL("../build/seszat/storage/files-cli.mjs", import.meta.url).pathname;
+const PULLS_SCRIPT = new URL("../build/seszat/storage/pulls-cli.mjs", import.meta.url).pathname;
 const TOKEN_ENV = "NOSTREKA_TEST_INTEGRATION_TOKEN";
 const json = value => ({ content: [{ type: "text", text: JSON.stringify(value) }] });
 
@@ -202,6 +205,12 @@ test("an agent hands its pull request over and another one records the verdict",
   assert.match(handed.task, /^app#/);
   const task = async () => (await tasks.request("GET", "/api/v1/issues")).data.issues.find(issue => handed.task.endsWith("#" + issue.short_id));
   assert.equal((await task()).metadata["nostreka.now"].state, "review");
+  // The command reaches the same record as the tool.
+  const pulls = async (...args) => JSON.parse((await promisify(execFile)(process.execPath, [PULLS_SCRIPT, ...args],
+    { env: { ...env, SESZAT_THREAD_ID: "thread-owner" } })).stdout);
+  assert.deepEqual(await pulls("hand-over", pull, "--head", head, "--task", handed.task), handed);
+  assert.deepEqual(await pulls("status", pull), { status: "handed-over", owner: "nostreka", head, tasks: [handed.task], yours: true });
+  assert.equal((await tasks.request("GET", "/api/v1/issues")).data.issues.length, 1);
   assert.equal((await author("record_review", { pull, head, verdict: "ok" })).isError, true);
   assert.equal((await reviewer("record_review", { pull, head: "c".repeat(40), verdict: "ok" })).isError, true);
   assert.equal((await reviewer("record_review", { pull, head, verdict: "faults" })).isError, true);
