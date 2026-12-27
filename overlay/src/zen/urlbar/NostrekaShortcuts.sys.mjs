@@ -60,10 +60,10 @@ export function matchesShortcut(event, id) {
     (/^[a-z]$/i.test(key) && !/^[a-z]$/i.test(event.key) && event.keyCode === key.toUpperCase().charCodeAt(0));
 }
 
-// The combination can change at any time, so read it when the pointer arrives.
+// The combination can change at any time, so read it when the pointer arrives. Without an ID the text stands alone.
 export function shortcutTooltip(button, id, text) {
   button.onmouseenter = () => {
-    const node = button.ownerDocument.getElementById(id);
+    const node = id && button.ownerDocument.getElementById(id);
     const shortcut = (node?.hasAttribute("key") || node?.hasAttribute("keycode")) && ShortcutUtils.prettifyShortcut(node);
     button.setAttribute("tooltiptext", shortcut ? `${text} (${shortcut})` : text);
   };

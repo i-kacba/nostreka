@@ -40,7 +40,7 @@ import { installScreenshots } from "./NostrekaScreenshots.sys.mjs";
 import { locale, polish as pl, t } from "./NostrekaLanguage.sys.mjs";
 import { installShortcuts } from "./NostrekaShortcuts.sys.mjs";
 import { installMenu, menuAction } from "./NostrekaMenu.sys.mjs";
-import { jobKey, jobRequest, pageBackText, pageNeed, pageRequestOf, sees, spaceActivity, spaceLabel } from "./NostrekaIntegration.sys.mjs";
+import { allSpaces, jobKey, jobRequest, pageBackText, pageNeed, pageRequestOf, sees, spaceActivity, spaceLabel, waitingBySpace } from "./NostrekaIntegration.sys.mjs";
 import { updateNotifications } from "./NostrekaNotifications.sys.mjs";
 import { guidanceRevokedTopic, statusTopic, sync } from "./NostrekaSync.sys.mjs";
 import { guidanceAccess } from "./NostrekaGuidance.sys.mjs";
@@ -188,6 +188,7 @@ function saveView(tab, view) {
       screen: view.screen,
       routeId: view.routeId,
       spaceId: view.spaceId,
+      all: view.all,
       originRef: view.originRef,
       item: view.item,
       fileRef: view.fileRef,
@@ -747,7 +748,7 @@ function mark(tab) {
     const source = view.originRef;
     const archive = source && catalog?.history.find(row => row.ref.source === source.source &&
       row.ref.threadId === source.threadId && row.ref.environmentId === source.environmentId);
-    let title = thread?.title || (view.mode === "space" ? view.pathTitle || view.title || listedSpace(view.spaceId)?.name || "Space" : view.mode === "spaces" ? view.pathTitle || "Spaces" :
+    let title = thread?.title || (view.mode === "space" ? view.pathTitle || view.title || spaceName(view) : view.mode === "spaces" ? view.pathTitle || "Spaces" :
       source ? archive?.title || t("History", "Historia") : t("New thread", "Nowy wątek"));
     if (view.mode === "tet") title = "Tet";
     else if (view.threadId && !thread?.title && view.offlineLabel) title = view.offlineLabel;
@@ -798,7 +799,7 @@ export function hostLabel(browser, uri) {
   if (view.threadTab?.kind === "tasks") return spaceAddress(view.threadTab.spaceId);
   if (view.mode === "browser") return remoteTabLabel(view);
   if (view.path?.length) return view.path.join(" › ");
-  if (view.mode === "space") return listedSpace(view.spaceId)?.name ?? "Space";
+  if (view.mode === "space") return spaceName(view);
   return view.attachmentId ? t("Files · ", "Pliki · ") + owner.name : view.mode === "spaces" ? "Spaces" : owner?.name;
 }
 
@@ -818,6 +819,10 @@ function release(view) {
   if (view.helperBrowser) closeHelper(view);
   view.draftCheck?.reject(new Error("View closed"));
   view.management?.close();
+  // The page can no longer send the answer it offers to take back.
+  const { heldAnswer } = view, entry = sessions.get(view.id);
+  delete view.heldAnswer;
+  if (entry && heldAnswer) handle(entry, heldAnswer.method, heldAnswer.params).catch(unavailable);
   if (sessions.delete(view.id)) broker("close", { id: view.id }).catch(() => {});
 }
 
@@ -1290,7 +1295,7 @@ function ready(entry) {
   const { view } = entry;
   const owner = ownerOf(view);
   if (!owner || owner.denied) throw new Error("Host unavailable");
-  const { id, threadId, mode, projectId, originRef, focusId, section, query, item } = view;
+  const { id, threadId, mode, projectId, originRef, focusId, section, query, item, all, show } = view;
   if (mode === "browser") {
     return broker("open", { id, mode, routeId: owner.id, page: pageOf(view) }).then(state => {
       if (!valid(entry)) throw new Error("This view changed");
@@ -1345,9 +1350,10 @@ function ready(entry) {
     parentThreadId: view.parentThreadId, mode, spaceId, projectId,
     chatModes: JSON.parse(Services.prefs.getStringPref(modelPref(view, "chatModes"), "{}")),
     autoTiers: JSON.parse(Services.prefs.getStringPref(modelPref(view, "autoTiers"), "{}")),
-    pending: mode === "space" ? undefined : pending, choice: draft(view).choice ?? null, runtimeMode: draft(view).runtimeMode, originRef, focusId, section: position || section, query }).then(state => {
+    pending: mode === "space" ? undefined : pending, choice: draft(view).choice ?? null, runtimeMode: draft(view).runtimeMode, originRef, focusId, section: position || section, query, all, show }).then(state => {
     if (!valid(entry) || (threadTab && !threadTabDescriptor(view))) throw new Error("This view changed");
     delete view.focusId;
+    if (view.show === show) delete view.show;
     decorateState(entry, state);
     if (mode === "space" && pending) void recoverField(entry.win, view);
     return { ...state, draft: publicDraft(view) };
@@ -1462,12 +1468,13 @@ async function handle(entry, method, params, current = () => valid(entry)) {
   }
   if (view.mode === "space" || view.threadTab?.kind === "tasks") {
     const spaceId = view.threadTab?.spaceId ?? view.spaceId;
+    if (method === "answerTask" || method === "answerThread") delete view.heldAnswer;
     if (view.threadTab && !threadTabDescriptor(view)) throw new Error("Task unavailable");
     if (method === "openSpaces") return openSpaces(win, spaceId, params.section, undefined, separate);
     if (method === "spaceStorageStatus" || method === "recreateSpaceFolder") return call(method, params);
-    if (method === "taskThreads") return taskThreads(spaceId, params.ids);
+    if (method === "taskThreads") return taskThreads(view.all ? allSpaces : spaceId, params.ids);
     if (method === "openTaskThread") {
-      const match = taskThreads(spaceId, [params.threadId]).find(t => t.environmentId === params.environmentId);
+      const match = taskThreads(view.all ? allSpaces : spaceId, [params.threadId]).find(t => t.environmentId === params.environmentId);
       if (!match) throw new Error("Thread unavailable");
       return openLinkedThread(win, hostFor(match.environmentId), match.threadId, match.parentThreadId);
     }
@@ -1505,21 +1512,27 @@ async function handle(entry, method, params, current = () => valid(entry)) {
     if (method.startsWith("spaceFiles") || ["spaceTasks", "spaceDocuments", "projectTasks", "projectDocuments", "resolveTaskProposal", "taskBoard", "createTask", "changeTasks", "answerTask", "caretaker"].includes(method))
       return call(method, params);
     // The page of a Space links to its projects.
-    if (method === "openSpace") return openSpace(win, view.threadTab ? spaceId : params.spaceId, params.document, separate);
+    if (method === "openSpace") return openSpace(win, view.threadTab ? spaceId : params.all ? allSpaces : params.spaceId, params.document, separate, params.show);
+    if (method === "holdAnswer") {
+      const { answer } = params;
+      view.heldAnswer = ["answerTask", "answerThread"].includes(answer?.method) ? answer : undefined;
+      return;
+    }
     if (method === "draft" && view.mode === "space") {
       saveDraft(entry, { text: String(params.text || "") });
       return showField(view);
     }
-    if (method === "startThread" && view.mode === "space") return startThread(win, tab, view, params.text);
+    if (method === "startThread" && view.mode === "space") return startThread(win, tab, view, params.text, view.all ? params.spaceId : spaceId);
     if (method === "peekThreads" && view.mode === "space") {
       const { environmentId, threadIds } = params;
       const shown = new Set(activity(entry).threads.filter(row => row.environmentId === environmentId).map(row => row.threadId));
       return broker("peekThreads", { environmentId, threadIds: threadIds.filter(id => shown.has(id)) });
     }
     if (method === "openWaiting" && view.mode === "space") {
-      const row = otherWaiting(win).find(row => row.key === params.key && row.spaceId === spaceId);
+      const asked = view.all ? params.spaceId : spaceId;
+      const row = otherWaiting(waitingInSpaces(win)).find(row => row.key === params.key && holder(row.spaceId) === asked);
       // The question can be gone or another one by now. The conversation says so.
-      if (!row && params.key?.startsWith("tet/")) return openTetRequest(win, spaceId, jobRequest(params.key), true);
+      if (!row && listedSpace(asked) && params.key?.startsWith("tet/")) return openTetRequest(win, asked, jobRequest(params.key), true);
       if (!row?.open) throw new Error("Thread unavailable");
       return void await row.open();
     }
@@ -1527,7 +1540,7 @@ async function handle(entry, method, params, current = () => valid(entry)) {
       const { environmentId, threadId } = params;
       const listed = listedThreads().find(row => row.environmentId === environmentId && row.threadId === threadId);
       const target = hostFor(environmentId);
-      if (!listed || holder(listed.spaceId) !== spaceId || !target) throw new Error("Thread unavailable");
+      if (!listedSpace(listed?.spaceId) || (!view.all && holder(listed.spaceId) !== spaceId) || !target) throw new Error("Thread unavailable");
       return listedThread(win, target, threadId, listed.spaceId, method, params);
     }
     if (method !== "openLink" && method !== "openTask") throw new Error("Unavailable in project view");
@@ -2036,6 +2049,12 @@ function catalogChanged() {
         push(entry, { type: "state", state: entry.browserState });
     }
     if (entry.ready && entry.view.mode === "space" && entry.view.sealedPending) void recoverField(entry.win, entry.view);
+  }
+  refreshActivity();
+}
+
+function refreshActivity() {
+  for (const entry of sessions.values()) {
     if (!entry.ready || !entry.activity) continue;
     const next = activity(entry);
     if (JSON.stringify(next) === JSON.stringify(entry.activity)) continue;
@@ -2061,15 +2080,19 @@ function listedThreads() {
   }));
 }
 
+// Tet's own question belongs to the conversation with Tet, not to a Space.
+const waitingInSpaces = win => conversationRows(win, undefined, "personal", true).filter(row => !row.tet);
+
 // What waits for the person besides threads and tasks: an integration's request, a sign-in, a job Tet passes on.
-function otherWaiting(win) {
-  return conversationRows(win, undefined, "personal", true).filter(row => !row.issue && !row.tet && !row.refs.length).map(row =>
+function otherWaiting(rows) {
+  return rows.filter(row => !row.issue && !row.refs.length).map(row =>
     ({ ...row, key: row.action ? "action/" + row.action.id : row.integration ? "integration/" + row.integration : row.job }));
 }
 
 function activity({ win, view }) {
-  return spaceActivity(view.spaceId, catalog?.spaces ?? [], listedThreads(), {
-    decisions: catalog?.decisions, waiting: catalog ? otherWaiting(win) : [], loading: threadSources().loading });
+  const spaces = catalog?.spaces ?? [], waiting = catalog && !catalogPending ? waitingInSpaces(win) : [];
+  return spaceActivity(view.all ? allSpaces : view.spaceId, spaces, listedThreads(), {
+    decisions: catalog?.decisions, waiting: otherWaiting(waiting), loading: threadSources().loading, counts: waitingBySpace(spaces, waiting) });
 }
 
 async function offScreen(win, spec, run, starter = {}) {
@@ -2119,11 +2142,12 @@ async function listedThread(win, owner, threadId, spaceId, method, params) {
 
 // Starts a thread with exactly this text. The Space keeps the text and its pending message until the computer has it,
 // and no other draft changes.
-async function startThread(win, tab, view, text) {
+async function startThread(win, tab, view, text, spaceId) {
+  if (!listedSpace(spaceId)) throw new Error("Space unavailable");
   const field = spaceField(view), id = key(field);
   if (sendingFields.has(id)) throw Object.assign(new Error("This view cannot send now."), { userSafe: true, status: 409 });
   const earlier = fieldPending(field);
-  // An unconfirmed text goes out again under its own IDs to the same computer, which accepts it once.
+  // An unconfirmed text goes out again under its own IDs to the same computer and Space, which accepts it once.
   const again = earlier && !earlier.edited ? earlier : undefined;
   const owner = again ? hostFor(again.ref.environmentId) : newThreadHost(win);
   if (!owner && !again) return;
@@ -2135,7 +2159,7 @@ async function startThread(win, tab, view, text) {
   sendingFields.set(id, text);
   showField(field);
   try {
-    ref = await offScreen(win, { environmentId, projectId: again ? again.projectId : projectFor(owner)?.id ?? null, spaceId: holder(view.spaceId),
+    ref = await offScreen(win, { environmentId, projectId: again ? again.projectId : projectFor(owner)?.id ?? null, spaceId: again?.spaceId ?? holder(spaceId),
       choice: again?.choice ?? null, chatModes: choices("chatModes"), autoTiers: choices("autoTiers"), pending: again }, async id => {
       // It may have arrived although the reply was lost.
       const arrived = again && await broker("call", { id, method: "sendOutcome", params: again });
@@ -2686,6 +2710,7 @@ const spaceAddress = id => "nostreka://space/" + id;
 // A host that just dropped keeps its last known state for a moment. See deferOffline.
 const away = owner => !owner?.ready && !owner?.offlineTimer;
 const listedSpace = id => catalog?.spaces.find(s => s.id === id);
+const spaceName = ({ all, spaceId }) => all ? t("All Spaces", "Wszystkie Spaces") : listedSpace(spaceId)?.name ?? "Space";
 // Threads belong to Spaces, so one started from a project goes to the Space that holds it.
 const holder = id => listedSpace(id)?.parentId ?? id;
 
@@ -2779,21 +2804,25 @@ async function moveTabToSpace(win, tab, targetSpaceId, notify, seen, undo) {
   }
 }
 
-function openSpace(win, spaceId, position, separate = false) {
-  const owner = homeHost();
+// `id` can be `allSpaces`. That page belongs to Personal, but is a screen of its own.
+function openSpace(win, id, position, separate = false, show) {
+  const owner = homeHost(), all = id === allSpaces || undefined, spaceId = all ? "personal" : id;
   if (!owner || !listedSpace(spaceId)) throw new Error("Space unavailable");
   const place = position ? JSON.stringify(position) : undefined;
   // Back to the page the person left, with its place in it. A task opens over its page, so it needs a fresh one.
   const tab = !separate && !position?.issue && tabs(win).find(other => {
     const view = viewFor(other);
-    return view?.mode === "space" && view.screen && view.spaceId === spaceId && view.place === place &&
+    return view?.mode === "space" && view.screen && view.spaceId === spaceId && view.all === all && view.place === place &&
       !!view.sealedDocument === !!position && ownerOf(view) === owner;
   });
   if (tab) {
+    const view = viewFor(tab), entry = sessions.get(view.id);
+    if (show && entry?.ready && valid(entry)) push(entry, { type: "show", show });
+    else if (show) view.show = show;
     screens.get(win).enter(tab);
     return void focusTab(win, tab);
   }
-  openScreen(win, { environmentId: owner.environmentId, account: owner.account, mode: "space", spaceId, place,
+  openScreen(win, { environmentId: owner.environmentId, account: owner.account, mode: "space", spaceId, all, show, place,
     title: position?.name, sealedDocument: position && protectLocal(position) }, separate);
 }
 
@@ -2855,8 +2884,8 @@ function threadTabKey(tab) {
 }
 
 function taskThreads(spaceId, ids) {
-  const reader = listedSpace(spaceId);
-  if (!reader || catalogPending) return [];
+  const all = spaceId === allSpaces, reader = listedSpace(spaceId);
+  if ((!all && !reader) || catalogPending) return [];
   return allHosts().flatMap(owner => {
     if (!owner.ready || owner.denied) return [];
     const { environmentId, threads } = owner;
@@ -2867,7 +2896,7 @@ function taskThreads(spaceId, ids) {
       if (!threads.has(root) || threads.get(root).nested || isContactThread(owner, root)) return [];
       const id = catalog.threadSpaces[JSON.stringify([environmentId, root])];
       const space = catalog.spaces.find(s => s.id === id);
-      if (!space || !sees(reader, space)) return [];
+      if (!space || !(all || sees(reader, space))) return [];
       return [{ environmentId, threadId, parentThreadId: row.parentId, title: row.title }];
     });
   });
@@ -3340,9 +3369,10 @@ function conversationRows(win, scope, contactSpace = scope, waiting = false, sel
       if (!spaceId || (scope && spaceId !== scope)) continue;
       const saved = local.get(key);
       rows.push({ spaceId, hiddenHelper, title: past?.title || thread.title, source: owner.name, refs: past ? [ref, past.ref] : [ref],
-        time: Date.parse(thread.lastMessageAt) || 0, preview: needOf(thread) ?? (thread.handedBack ? pageBackText(t) : thread.preview), draft: saved?.draft,
+        time: Date.parse(thread.lastMessageAt) || 0, need: needOf(thread), preview: thread.handedBack ? pageBackText(t) : thread.preview, draft: saved?.draft,
         shareUnavailable: !!(thread.archivedAt || thread.settledAt),
         closedId: saved?.closedId,
+        ask: thread.notices?.find(notice => ["question", "approval"].includes(notice.kind))?.id,
         status: away(owner) ? "offline" : shownStatus(thread), unread: thread.unread,
         prAttention: thread.pullRequests?.some(pr => pr.attention),
         background: thread.workState === "background" &&
@@ -5305,7 +5335,6 @@ export function initWindow(win) {
       canClearThread,
       clearThread: tab => clearThread(win, tab),
       hasHome: () => !!homeHost(),
-      openSpaces: separate => openSpaces(win, "personal", "spaces", undefined, separate),
       openSpace: (id, separate) => openSpace(win, id, undefined, separate),
       space: () => holder(spaceOf(viewFor(win.gBrowser.selectedTab) || {})),
       shortcutSpace(browser) {
@@ -5320,8 +5349,9 @@ export function initWindow(win) {
       moveTabToSpace: (tab, spaceId, notify, seen) => moveTabToSpace(win, tab, spaceId, notify, seen),
       selectedSpaceMode: () => {
         const view = viewFor(win.gBrowser.selectedTab);
-        // An empty name is the list of all Spaces.
-        return view?.mode === "space" ? holder(view.spaceId) : view?.mode === "spaces" ? "" : null;
+        // An empty name is every Space, on their page or in the list to manage them.
+        if (view?.all || view?.mode === "spaces") return "";
+        return view?.mode === "space" ? holder(view.spaceId) : null;
       },
       syncTooltip: syncTabTooltip,
       decide: params => broker("resolveIntegrationAction", params),
@@ -5332,6 +5362,8 @@ export function initWindow(win) {
         return catalogPending ? [] : conversationRows(win, scope, contactSpace);
       },
       sources: threadSources,
+      peek: (environmentId, threadIds) => broker("peekThreads", { environmentId, threadIds }),
+      expired: refreshActivity,
       selected: () => viewFor(win.gBrowser.selectedTab) || {},
       wake: () => broker("wakeHosts"),
       search: (spaceId, query, wait) => broker("searchConversations", { spaceId, query, wait }),
@@ -5418,7 +5450,7 @@ function addDraftShortcuts(win) {
         event.stopPropagation();
         closeBar(win);
         const id = text.slice(spaceAddress("").length);
-        if (listedSpace(id)) openSpace(win, id);
+        if (id === allSpaces || listedSpace(id)) openSpace(win, id);
         else unavailable();
         return;
       }

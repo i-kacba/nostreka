@@ -189,7 +189,8 @@ test("a contact is answered only from what Personal can see", { timeout: 10_000 
   assert.equal((await next(events)).text, "Alice\n" + answer.split("\n").slice(1).join("\n"));
 
   lib.updateSpace("personal", { seesOthers: false });
-  assert.doesNotMatch(await ask("Which deposit is due now?"), /Project|Tool|90[012]/);
+  // The first line names the message by a random ID, which can hold these digits too.
+  assert.doesNotMatch((await ask("Which deposit is due now?")).split("\n").slice(1).join("\n"), /Project|Tool|90[012]/);
   await next(events);
 
   // A request to act stops at the owner. The contact hears nothing until the owner replies.

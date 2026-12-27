@@ -69,7 +69,7 @@ Useful shortcuts:
 
 - <kbd>Ctrl</kbd>+<kbd>K</kbd> / <kbd>⌘</kbd>+<kbd>K</kbd> — search conversation titles and messages.
 - <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>↓</kbd> / <kbd>⌥</kbd>+<kbd>⇧</kbd>+<kbd>↓</kbd> — open the next thread that waits for you. Press it again for the one after.
-- **Threads** (or `?` beside it) — jump to **Waiting for you** for pending approvals, questions and tasks across Spaces.
+- **Spaces** — everything that waits for you in all Spaces, on one page. The number on the button says how much.
 - **☰ → Tools** (or <kbd>Ctrl</kbd>+<kbd>L</kbd> / <kbd>⌘</kbd>+<kbd>L</kbd> → `tools`) — open browser developer tools.
 - **Preview** — inspect versioned HTML results or images beside the thread and mark changes inline.
 

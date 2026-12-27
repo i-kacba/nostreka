@@ -242,7 +242,8 @@ export function storageView(open) {
   }
 
   async function refresh() {
-    if (document.hidden || state.offline) return;
+    // The page of all Spaces has no storage of its own to ask about.
+    if (document.hidden || !state || state.offline) return;
     const current = ++generation;
     try {
       const next = await request("spaceStorageStatus");

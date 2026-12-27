@@ -31,8 +31,7 @@
 .space-link { display: block; padding: 0; min-height: 0; border-radius: 5px; font-size: 15px; text-align: start; }
 .space-link:hover:enabled { background: none; color: var(--blue); }
 .space-item.unread .space-link { font-weight: 680; }
-.space-line { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
-.space-answers { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 9px; }
+.space-line-text { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
 .thread-mark { flex: none; width: 17px; height: 23px; display: grid; place-items: center; color: var(--muted); }
 .thread-mark.waiting { color: var(--waiting); }
 .thread-mark.running, .thread-mark.background, .thread-mark.unread { color: var(--blue); }
@@ -66,10 +65,10 @@
 .care-settings .muted { font-size: 13px; }
 .space-caretaker.needs-attention h2 small { color: var(--warning); }
 .space-caretaker h2 { margin: 0; }
-.space-caretaker .role-switch { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-top: 10px; font-size: 14.5px; }
-.space-caretaker .role-switch strong { font-weight: 520; }
-.space-caretaker .role-switch small { display: block; margin-top: 2px; }
-.space-caretaker .role-switch input { flex: none; }
+.care-settings .role-switch { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-top: 10px; font-size: 14.5px; }
+.care-settings .role-switch strong { font-weight: 520; }
+.care-settings .role-switch small { display: block; margin-top: 2px; }
+.care-settings .role-switch input { flex: none; }
 .space-most { display: flex; align-items: center; gap: 8px; width: fit-content; margin-top: 4px; color: var(--muted); font-size: 14px; }
 .space-most select { width: auto; padding: 5px 8px; font-size: 14px; color: var(--ink); }
 .space-pair { display: grid; column-gap: 34px; align-items: start; }
@@ -78,7 +77,7 @@
   .space-pair:has(> section:not([hidden])) { grid-template-columns: 1fr 1fr; }
 }
 @media (pointer: coarse) {
-  .space-ask, .space-answers button, .space-tabs button, .space-row, .space-more, .space-item > .tool { min-height: 44px; }
+  .space-ask, .space-tabs button, .space-row, .space-more, .space-item > .tool { min-height: 44px; }
   .space-most select { min-height: 44px; }
   .space-item > .tool { width: 44px; margin: -11px -10px 0 0; }
 }

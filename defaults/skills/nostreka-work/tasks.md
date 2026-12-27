@@ -63,9 +63,20 @@ ntsk --project <project> meta set <ref> nostreka.now --json-value \
   Keep `at` as the time of the update. The caretaker reads `wakeAt` from
   the task, never from the prose. Remove or replace it when the wait changes.
   Leave it out for a release that will report back on its own.
-- For `decide` write one question with your recommendation. If the wish is old,
-  first remind the person when and what they asked for. Before you call it
-  outdated, check what does that job now.
+- For `decide` write one question in `next` with your recommendation, and give
+  the answers in `options`, the one you recommend first. The person picks one
+  with a single tap and can add a note or answer in their own words. Give two
+  to four answers that really differ, also for a yes or no, and never one like
+  "other". `label` is a complete short answer in the person's words, `hint`
+  says what happens then:
+
+  ```json
+  {"state":"decide","text":"What this is about and why now.","next":"The question? What I recommend and why.",
+   "options":[{"label":"Yes, replace it now","hint":"The tab closes, sign-ins stay."},{"label":"I will close the tab myself","hint":"Nothing is lost, the update waits."}],"at":"<UTC time>"}
+  ```
+
+  If the wish is old, first remind the person when and what they asked for.
+  Before you call it outdated, check what does that job now.
 - For `accept` list every step only the person can do and what should happen.
   Accepting closes the ticket, so a step missing here is lost.
 - The person reads this without opening anything else. Say what a finding or
@@ -73,7 +84,7 @@ ntsk --project <project> meta set <ref> nostreka.now --json-value \
 - A result from CI or an app store is a fact to wait for. A planned release
   is an arrangement. Verify every required part before calling the task ready.
 - `answered` means the person has decided. Their words are in `text` and in
-  the last comment. Follow them and set `working` when you take it up.
+  the last comment: the `label` they picked, with a note on the lines below it. Follow them and set `working` when you take it up.
 - When reviewed or delivered work has to be done again, add `"back"` to the
   update that takes it up: `review` for what a review found (a recorded
   verdict counts by itself), `assumption`

@@ -193,8 +193,8 @@ test("an agent’s move over Connect uses the home and the work host", async t =
 // One browser tab running the page's own code for opening, drafts and sending. A reload keeps only what was sealed.
 function tab({ portal, sealed, state }) {
   const web = readFileSync(new URL("../build/seszat/web/page/web.js", import.meta.url), "utf8");
-  const names = "draftKey|draft|edit|storeDraft|moveDraft|replyScope|sealReply|sendKey|saveSend|recoverSend|submit|settle|modes|chatModesKey|autoTiersKey|openArchive|open|post|recover|sending|showField|sendFromSpace|startThread|forgetSent|openStarted|loadedState|refreshActivity|clearDraft";
-  const code = [...web.matchAll(new RegExp(`^(?:async )?function (?:${names})\\([\\s\\S]*?^}|^const (?:uncertain|continuing|importedChat|filled|holder) = [\\s\\S]*?;$`, "gm"))].join("\n");
+  const names = "draftKey|draft|edit|storeDraft|moveDraft|replyScope|sealReply|sendKey|saveSend|recoverSend|submit|settle|modes|chatModesKey|autoTiersKey|openArchive|open|post|recover|sending|showField|sendFromSpace|startThread|closeView|forgetSent|openStarted|loadedState|refreshActivity|clearDraft";
+  const code = [...web.matchAll(new RegExp(`^(?:async )?function (?:${names})\\([\\s\\S]*?^}|^const (?:uncertain|continuing|importedChat|filled|holder|spaceHash) = [\\s\\S]*?;$`, "gm"))].join("\n");
   const memory = {}, element = {};
   const storage = { getItem: k => memory[k] ?? null, setItem: (k, v) => { memory[k] = v; }, removeItem: k => delete memory[k] };
   return runInNewContext(code + `
@@ -205,12 +205,12 @@ function tab({ portal, sealed, state }) {
       return submit(active, "send", { text: draft().text, files: [] }, async (method, params, operationId) =>
         (await post("call", { id: active.id, method, params, operationId })).value).then(sent => { edit({ text: "" }); return sent; });
     }
-    ({ show, send, type: text => edit({ text }), text: () => draft().text, start: () => startThread("laptop", draft().text.trim()),
+    ({ show, send, type: text => edit({ text }), text: () => draft().text, start: spaceId => startThread("laptop", draft().text.trim(), spaceId ?? view.route.spaceId),
       field: () => ({ sending: typeof sending === "function" && sending(), unconfirmed: !!view.pending?.unconfirmed }), settle: () => recoverSend(view) })`, { portal, state, crypto, AbortController, DOMException,
     view: null, current: null, lastThread: null, generation: 0, opened: true, choosingHost: false, drafts: new Map(), slot: "slot", login: "browser",
     opening: state.opening ??= { hidden: true }, noConfirmation: () => "No confirmation received.", notSent: "The message wasn’t sent.", continuationDeleted: exchanges.continuationDeleted, report() {}, publish() {}, browse() {}, observe() {}, observeArchive() {}, get: () => element,
     pause: ms => new Promise(resolve => setTimeout(resolve, ms)), location: { hash: "", pathname: "", search: "" }, history: { replaceState() {} },
-    sessionStorage: storage, localStorage: storage, choices: storage, nav: { spaces: [] }, starting: new Set(), spaceThreads: () => ({}), t: en => en, AbortSignal, setTimeout,
+    sessionStorage: storage, localStorage: storage, choices: storage, nav: { spaces: [] }, allSpaces: "all", starting: new Set(), spaceThreads: () => ({}), t: en => en, AbortSignal, setTimeout,
     async replyDraft(scope, value) {
       if (value === undefined) return sealed.has(scope) ? JSON.parse(sealed.get(scope)) : null;
       if (value) sealed.set(scope, JSON.stringify(value)); else sealed.delete(scope);
@@ -853,7 +853,7 @@ async function desktopSpace(t) {
   const chrome = runInNewContext(code + "; ({ native, startThread, saveDraft, recoverField, fieldState, loadTetDraft, publicDraft })", {
     sessions, offScreenViews: new Map(), tempMoveViews: new Map(), sendingFields: new Map(), checkedFields: new Map(), protectLocal: JSON.stringify, readLocal: JSON.parse,
     Services: { prefs: { getStringPref: (name, value) => prefs.get(name) ?? value, setStringPref: (name, value) => prefs.set(name, value), clearUserPref: name => prefs.delete(name) } },
-    valid: entry => sessions.has(entry?.view.id), push: (entry, event) => entry.events.push(event), remember() {}, discardFiles() {}, uuid: randomUUID, holder: id => id, unavailable() {},
+    valid: entry => sessions.has(entry?.view.id), push: (entry, event) => entry.events.push(event), remember() {}, discardFiles() {}, uuid: randomUUID, holder: id => id, listedSpace: id => ({ id }), unavailable() {},
     newThreadHost: () => owner, hostFor: () => owner, canDraft: host => host?.ready, projectFor() {}, modelPref: () => "", t: en => en,
     openThread: async (_, __, id) => { shown.push(id); if (lose.open) throw new Error("Cannot open"); },
     async broker(action, data) {
@@ -879,7 +879,7 @@ async function desktopSpace(t) {
     const win = { setTimeout, clearTimeout, closed: false, gBrowser: { selectedTab: tab } };
     sessions.set(view.id, entry);
     return { text: () => chrome.publicDraft(view).text, state: () => ({ ...chrome.fieldState(view) }), events: entry.events,
-      type: text => chrome.saveDraft(entry, { text }), start: text => chrome.startThread(win, tab, view, text ?? chrome.publicDraft(view).text),
+      type: text => chrome.saveDraft(entry, { text }), start: (text, spaceId = space) => chrome.startThread(win, tab, view, text ?? chrome.publicDraft(view).text, spaceId),
       recover: () => chrome.recoverField(win, view), close: () => sessions.delete(view.id) };
   };
   return { work, lose, window, prefs, shown };
@@ -932,7 +932,10 @@ test("the desktop starts one thread for one text", { timeout: 20_000 }, async t 
   assert.deepEqual([page.text(), page.state()], ["Plan", { sending: false, unconfirmed: true }]);
   Object.assign(lose, { reply: false, outcome: false });
   work.list();
-  await page.start();
+  // The page of all Spaces can offer another Space by now. The text still goes where it was sent first.
+  const { spaceId } = JSON.parse(JSON.parse([...prefs.values()][0]).sealedPending);
+  await page.start(undefined, "personal");
+  assert.notEqual(spaceId, "personal");
   assert.deepEqual(texts(work), ["Plan"]);
   assert.deepEqual([page.text(), prefs.size], ["", 0]);
 

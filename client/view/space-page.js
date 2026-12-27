@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
-import { buildPendingUserInputAnswers, togglePendingUserInputOptionSelection } from "../t3/pendingUserInput";
 import { submitOnEnter } from "./composer.jsx";
 import { place as tellPlace } from "./bridge.js";
 import { caretaker } from "./caretaker.js";
-import { heldSpaces, pageLost, pageNeed, pageSite } from "./integration.js";
+import { allSpaces, heldSpaces, pageLost, pageNeed, pageSite, threadKey, threadLines } from "./integration.js";
 import { details } from "./project.js";
 import { spaceFiles } from "./space-files.js";
 import { currentSpace } from "./spaces.js";
@@ -13,7 +12,7 @@ import { createTask } from "./task-create.js";
 import { clearReplyDrafts } from "./task-drafts.js";
 import { spaceQueue } from "./space-queue.js";
 import { spaceDelivery } from "./space-delivery.js";
-import { threadKey, threadLines } from "./thread-lines.js";
+import { spaceLines } from "./space-lines.js";
 import { button, el, icon, locale, noConfirmation, notice, report, request, reset, run, t, tool } from "./ui.js";
 
 const tabs = [
@@ -29,8 +28,8 @@ const plural = new Intl.PluralRules(locale);
 const openCount = n => t(n + " open", n + (["one", "few"].includes(plural.select(n)) ? " otwarte" : " otwartych"));
 const updateHome = t("Update Nostreka AI on the computer with Tet to see tasks and recent documents here.",
   "Zaktualizuj Nostreka AI na komputerze z Tetem, żeby zobaczyć tu zadania i ostatnie dokumenty.");
-// Only one choice among ready answers fits here. Everything else is answered in the thread.
-const quick = ({ kind, questions, id }) => kind === "question" && !pageLost({ id, questions }) && questions.length === 1 && !questions[0].multiSelect && questions[0].options?.length > 0;
+// A page to take over and an approval are answered in the thread.
+const answerable = question => question?.kind === "question" && !question.page && !pageLost(question);
 
 // Where the person left each Space: the tab and filter, and with unchanged access also what was on the page, the scroll
 // position and the row they left from. A reload starts fresh.
@@ -91,7 +90,8 @@ function mark({ status, unread }) {
 
 export function spacePage(main) {
   // `isProject` has a ledger of its own. Usually a Space holds it and `parentId` names that Space.
-  let state, space, revision, isProject, selection = 0, generation = 0, refreshing = false;
+  // `all` is the page of every Space at once. It keeps the place and the draft of Personal.
+  let state, space, all, revision, isProject, selection = 0, generation = 0, refreshing = false;
   // The empty place is Start.
   let tab = "inProgress", filter = "", limit = 5, tasks, taskError, documents, files, board, boardPlace, showing = "", entered = "";
   // `left` is the row the person used last, `back` the place to return to, `closed` the thread whose Undo is on offer.
@@ -107,7 +107,9 @@ export function spacePage(main) {
   input.placeholder = input.ariaLabel = t("Ask, decide or hand something over", "Zapytaj, zdecyduj albo zleć coś");
   const send = tool(t("Start thread", "Zacznij wątek"), "send", start);
   send.classList.add("primary");
-  const compose = el("form", "space-compose", input, send);
+  const target = el("select", "compose-space");
+  target.ariaLabel = t("Space of the new thread", "Space nowego wątku");
+  const compose = el("form", "space-compose", input, target, send);
   compose.onsubmit = event => { event.preventDefault(); void run(send, start); };
   // The shell keeps the text with the Space, like any other draft, until it is sent or deleted.
   let saving;
@@ -123,7 +125,8 @@ export function spacePage(main) {
   // The question asked most, for a Space with work to tell about. It goes the way of a typed text.
   const ask = button(t("How do things stand?", "Jak stoimy?"), () => {
     // An agent that starts with nothing else has to know what this is about.
-    input.value = t(`How do things stand in the Space ${space.name}?`, `Jak stoimy w Space ${space.name}?`);
+    input.value = all ? t("How do things stand in all my Spaces?", "Jak stoimy we wszystkich Spaces?") :
+      t(`How do things stand in the Space ${space.name}?`, `Jak stoimy w Space ${space.name}?`);
     input.oninput();
     return start();
   }, "secondary space-ask");
@@ -157,7 +160,7 @@ export function spacePage(main) {
     starting = true;
     drawField();
     // The shell clears the draft once the computer has the text. A lost reply is told by the note.
-    try { await request("startThread", { spaceId: space.id, text }); }
+    try { await request("startThread", { spaceId: all ? target.value : space.id, text }); }
     catch (error) { if (!state.unconfirmed) throw error; }
     finally {
       starting = false;
@@ -168,7 +171,33 @@ export function spacePage(main) {
   const crumbs = el("nav", "row space-crumbs");
   crumbs.ariaLabel = t("Path", "Ścieżka");
   const title = el("h1", "grow");
-  const manage = tool(t("Edit in Spaces", "Edytuj w Spaces"), "more", () => request("openSpaces", { spaceId: space.parentId ?? space.id, section: "spaces" }));
+  // The Spaces stand where the name of the one on screen would. Another one opens at the same part of the page.
+  const switcher = el("div", "space-switch");
+  switcher.role = "group";
+  switcher.ariaLabel = "Spaces";
+  const go = (id, show = { tab: showing }) => request("openSpace", { ...(id === allSpaces ? { all: true } : { spaceId: id }), show });
+  let switched;
+  function drawSwitcher() {
+    const counts = state.activity?.counts ?? {}, sum = Object.values(counts).reduce((a, b) => a + b, 0);
+    const open = all ? allSpaces : space.id;
+    const rows = [[allSpaces, t("All", "Wszystkie"), sum], ...state.spaces.filter(s => !s.parentId && (!s.archived || counts[s.id] || s.id === open))
+      .sort((a, b) => !!a.archived - !!b.archived).map(s => [s.id, s.name, counts[s.id] ?? 0])];
+    switcher.hidden = !!space.parentId;
+    title.classList.toggle("spoken", !switcher.hidden);
+    const next = JSON.stringify([open, rows]);
+    if (switched === next) return;
+    switched = next;
+    const at = [...switcher.children].indexOf(document.activeElement);
+    switcher.replaceChildren(...rows.map(([id, name, n]) => {
+      const choice = button(name, () => id === open ? browse("") : go(id));
+      if (n) choice.append(el("span", "space-count", n > 99 ? "99+" : String(n)));
+      choice.ariaLabel = n ? name + " · " + t(n + " waiting for you", "czeka na Ciebie: " + n) : name;
+      choice.ariaPressed = String(id === open);
+      return choice;
+    }));
+    if (at >= 0) switcher.children[at]?.focus({ preventScroll: true });
+  }
+  const manage = tool(t("Manage Spaces", "Zarządzaj Spaces"), "more", () => request("openSpaces", { spaceId: space.parentId ?? space.id, section: "spaces" }));
   const lead = el("p", "muted");
   const storage = storageView();
   const refresh = tool(t("Refresh files", "Odśwież pliki"), "refresh", () => { void storage.refresh(); return files(); });
@@ -181,6 +210,8 @@ export function spacePage(main) {
   const recent = section(t("Recent documents", "Ostatnie dokumenty"));
   const projects = section(t("Projects", "Projekty"));
   const update = el("p", "muted");
+  const outdated = el("p", "warning", t("Update Nostreka AI on the computer with Tet to see all Spaces on one page. This is the page of Personal.",
+    "Zaktualizuj Nostreka AI na komputerze z Tetem, żeby zobaczyć wszystkie Spaces na jednej stronie. To jest strona Personal."));
   const allFiles = button(t("All files", "Wszystkie pliki"), () => browse("files"), "space-more", "folder");
   const pair = el("div", "space-pair", el("div", "", recent.node, allFiles), projects.node);
   const areas = { "": t("Home", "Start"), tasks: t("Tasks", "Zadania"), prs: t("PRs", "PR-y"),
@@ -194,14 +225,18 @@ export function spacePage(main) {
     return [key, link];
   });
   const taskLink = task => openTask(isProject ? { ref: task.ref } : task);
-  const queue = spaceQueue({ openTask: taskLink, changed: answered, refresh: () => load(true), automatic: () => care.on });
+  const holderOf = id => state.spaces.find(s => s.id === id)?.parentId ?? id;
+  const cared = task => all ? across.on(holderOf(task.project)) : care.on;
+  const queue = spaceQueue({ openTask: taskLink, changed: answered, refresh: () => load(true), automatic: cared,
+    placeOf: item => all ? state.spaces.find(s => s.id === (item.spaceId ?? holderOf(item.project))) : undefined });
+  const across = spaceLines((id, show) => go(id, show ?? { tab: "" }));
   const delivery = spaceDelivery({ openTask: taskLink, browse });
   const summary = el("div", "space-totals");
   care.node.append(summary);
-  const columns = el("div", "space-columns", care.node, delivery.summary);
+  const columns = el("div", "space-columns", care.node, across.node, delivery.summary);
   const quickFilters = el("section", "space-filters");
   const overview = el("div", "space-overview", el("div", "space-start", compose, ask), fieldNote,
-    queue.node, columns, quickFilters, turn.node, work.node, status, taskSection.node, update, pair);
+    queue.node, status, work.node, turn.node, columns, quickFilters, taskSection.node, update, pair);
   const extraAreas = { prs: delivery.prs, releases: delivery.releases };
   let newBox, taskVersion = 0, lastTotals;
   function showTasks(criteria) {
@@ -227,9 +262,10 @@ export function spacePage(main) {
     newBox?.close();
     queue.reset();
     delivery.reset();
+    across.reset();
     summary.replaceChildren();
     lastTotals = undefined;
-    nav.hidden = quickFilters.hidden = delivery.summary.hidden = queue.node.hidden = true;
+    nav.hidden = quickFilters.hidden = delivery.summary.hidden = across.node.hidden = true;
     delivery.prs.hidden = delivery.releases.hidden = true;
   }
   function totals(rows, partial) {
@@ -256,7 +292,7 @@ export function spacePage(main) {
   resetOverview();
   const fileArea = el("div", "project-documents");
   const boardArea = el("div", "");
-  const page = el("div", "space-page", crumbs, el("header", "row", title, nav, refresh, manage), lead, storage.bar, overview, fileArea, boardArea, delivery.prs, delivery.releases);
+  const page = el("div", "space-page", crumbs, el("header", "row", title, switcher, nav, refresh, manage), outdated, lead, storage.bar, overview, fileArea, boardArea, delivery.prs, delivery.releases);
   const scroller = el("div", "scroll", page);
   main.append(scroller);
   page.addEventListener("click", event => {
@@ -278,69 +314,51 @@ export function spacePage(main) {
     return true;
   }
 
-  const turnRows = keyed(row => row.issue ? decisionRow(row) : row.title !== undefined && row.waiting ? waitingRow(row) : threadRow(row));
+  const turnRows = keyed(threadRow);
   const workRows = keyed(threadRow);
   turn.node.append(turnRows.list);
   work.node.append(workRows.list);
 
   // Threads
-  function threadRow({ thread, line, question, busy }) {
+  function threadRow({ thread, line, place }) {
     const { environmentId, threadId, status } = thread;
     const ref = { environmentId, threadId };
     const name = thread.title || t("Untitled", "Bez tytułu");
-    const first = question?.questions?.[0];
-    // A subagent's question is not in what was read, but the list knows what it is about.
-    const page = question?.page ? { step: question.page.step, site: pageSite(question.page.origin) } : thread.page;
-    const text = page ? pageNeed(page, t) : question?.kind === "approval" ? question.prompt : first?.question;
-    const link = button(text || name, () => request("openListedThread", { ...ref, requestId: thread.requestId }), "space-link");
     // How it ended comes first in the person's language, then the message as the agent gave it.
-    const note = text ? name : status === "waiting" ? statuses.waiting :
-      ["failed", "limit"].includes(status) ? [statuses[status], line].filter(Boolean).join(" · ") : line || statuses[status];
-    const body = el("div", "grow", link, note && el("p", text ? "muted" : "muted space-line", note));
-    if (text && question && !page && quick(question)) {
-      const options = el("div", "space-answers", ...first.options.map((option, index) => {
-        const choice = button(option.label, () => answer(ref, question, first, option), index ? "secondary" : "primary");
-        if (option.description) choice.title = choice.ariaDescription = option.description;
-        choice.disabled = !!busy;
-        return choice;
-      }));
-      options.role = "group";
-      options.ariaLabel = first.question;
-      body.append(options);
-    }
+    const note = ["failed", "limit"].includes(status) ? [statuses[status], line].filter(Boolean).join(" · ") : line || statuses[status];
+    const body = el("div", "grow", button(name, () => request("openListedThread", { ...ref, requestId: thread.requestId }), "space-link"),
+      note && el("p", "muted space-line-text", note));
+    const where = place && el("span", "space-tag", place.name);
+    if (where) where.style.setProperty("--hue", place.hue ?? 215);
     const close = thread.closable && tool(t("Done, close thread", "Gotowe, zamknij wątek") + " · " + name, "done", () => closeThread(ref, name));
-    return el("div", "space-item" + (thread.unread ? " unread" : ""), mark(thread), body, close);
+    return el("div", "space-item" + (thread.unread ? " unread" : ""), mark(thread), body, where, close);
   }
 
-  function waitingRow({ waiting, title, page }) {
-    return el("div", "space-item", mark({ status: "waiting" }), el("div", "grow",
-      button(title || t("Open thread", "Otwórz wątek"), () => request("openWaiting", { key: waiting, spaceId: space.id }), "space-link"),
-      el("p", "muted", page ? pageNeed(page, t) : statuses.waiting)));
-  }
-
-  function decisionRow({ issue, project, name, title, accept, archived }) {
-    const entry = button(title || t("Task", "Zadanie") + " #" + issue, () => openTask({ ref: issue, project }), "space-link");
-    return el("div", "space-item", mark({ status: "waiting" }), el("div", "grow", entry,
-      el("p", "muted", (archived && !space.archived ? t("Archived.", "W archiwum.") + " " : "") + (accept ? t(`A task in the project ${name} is ready for you to try.`, `Zadanie w projekcie ${name} jest gotowe do wypróbowania.`) :
-        t(`A task in the project ${name} is waiting for your decision.`, `Zadanie w projekcie ${name} czeka na Twoją decyzję.`)))));
-  }
-
-  async function answer(ref, question, first, option) {
-    const answers = buildPendingUserInputAnswers([first], { [first.id]: togglePendingUserInputOptionSelection(first, {}, option.value ?? option.label) });
-    if (!answers) return request("openListedThread", ref);
-    const entry = lines.get(ref);
-    entry.busy = true;
-    threads();
-    try {
-      await request("answerThread", { ...ref, requestId: question.id, answers });
-      notice(t("Answer sent: ", "Odpowiedź wysłana: ") + option.label);
-    } catch (error) {
+  // What a thread asks, for the queue. What cannot be answered here opens there.
+  function asking(thread) {
+    const { environmentId, threadId } = thread;
+    const { line, said, question } = lines.get(thread) ?? {};
+    const page = question?.page ? { step: question.page.step, site: pageSite(question.page.origin) } : thread.page;
+    const item = { uid: threadKey(thread), ref: threadId, thread: true, spaceId: thread.spaceId, stage: "decide", title: thread.title || t("Untitled", "Bez tytułu"),
+      asked: thread.ask ?? question?.id ?? "", at: thread.time ? new Date(thread.time).toISOString() : undefined };
+    const open = () => request("openListedThread", { environmentId, threadId, requestId: thread.requestId });
+    if (page || !answerable(question)) return Object.assign(item, { open,
+      need: page ? pageNeed(page, t) : question?.kind === "approval" ? question.prompt : question?.questions?.[0]?.question ?? "" });
+    return Object.assign(item, { open, text: line === question.questions[0].question ? undefined : line, said, questions: question.questions,
+      message: answers => ({ method: "answerThread", params: { environmentId, threadId, requestId: question.id, answers } }),
       // The question may have changed or been answered elsewhere. Read it again.
-      if (lines.get(ref) === entry) lines.forget(ref);
-      threads();
-      throw error;
-    }
+      refused() {
+        lines.forget(thread);
+        threads();
+      } });
   }
+  // An integration, a sign-in or a helper of Tet, and a task that the board cannot answer.
+  const elsewhere = ({ key, title, page, spaceId }) => ({ uid: key, spaceId, stage: "decide", title: title || t("Open thread", "Otwórz wątek"), asked: key,
+    need: page ? pageNeed(page, t) : "", open: () => request("openWaiting", { key, spaceId }) });
+  const offBoard = ({ project, spaceId, issue, name, title, accept, archived }) => ({ uid: project + "#" + issue, spaceId, stage: accept ? "accept" : "decide",
+    title: title || t("Task", "Zadanie") + " #" + issue, asked: issue, open: () => openTask({ ref: issue, project }),
+    need: (archived && !space.archived ? t("Archived.", "W archiwum.") + " " : "") + (accept ? t(`A task in the project ${name} is ready for you to try.`, `Zadanie w projekcie ${name} jest gotowe do wypróbowania.`) :
+      t(`A task in the project ${name} is waiting for your decision.`, `Zadanie w projekcie ${name} czeka na Twoją decyzję.`)) });
 
   // The row that took the place of a closed one, or the first section that is left.
   function focusNext(index) {
@@ -378,6 +396,7 @@ export function spacePage(main) {
 
   function threads() {
     const { threads: rows = [], decisions = [], waiting = [], loading } = (!space.parentId && state.activity) || {};
+    drawSwitcher();
     const listed = new Set(rows.map(threadKey));
     // Closed here a moment ago. The list may still name it until the computer reports back.
     for (const key of done) if (!listed.has(key)) done.delete(key);
@@ -395,18 +414,20 @@ export function spacePage(main) {
       closed = undefined;
     }
     lines.sync(shown);
-    const describe = ({ time: _time, line, ...thread }) => {
-      const entry = lines.get(thread);
-      return { key: threadKey(thread), thread, line: line ?? entry?.line, question: thread.status === "waiting" ? entry?.question : undefined, busy: entry?.busy };
-    };
+    const describe = ({ time: _time, line, ...thread }) => ({ key: threadKey(thread), thread, line: line ?? lines.get(thread)?.line,
+      place: all ? state.spaces.find(s => s.id === thread.spaceId) : undefined });
     const busy = shown.filter(row => row.status === "running" || row.status === "background");
     const mine = shown.filter(row => !busy.includes(row));
-    const questions = mine.filter(row => row.status === "waiting");
-    const items = [...questions.map(describe), ...waiting.map(row => ({ key: row.key, waiting: row.key, title: row.title ?? "", page: row.page })),
-      ...decisions.filter(row => !tasks?.tasks || !held().has(row.project) || !tasks.projects.some(project => project.id === row.project)).map(row => ({ key: row.project + "#" + row.issue, ...row })), ...mine.filter(row => !questions.includes(row)).map(describe)];
+    // The board has what it can answer. The rest is a task it leaves out or one that an agent proposes to close.
+    const stages = new Map(tasks?.tasks?.map(task => [task.project + "#" + task.ref, task.stage]));
+    const known = tasks || taskError ? decisions.filter(row => !["decide", "accept", "answered", "done"].includes(stages.get(row.project + "#" + row.issue))) : [];
+    const asked = [...mine.filter(row => row.status === "waiting").sort((a, b) => a.time - b.time).map(asking), ...waiting.map(elsewhere), ...known.map(offBoard)];
+    queue.update(tasks?.tasks ?? [], tasks?.tasks ? tasks.projects : [], asked);
+    // Among all Spaces only what the person has not seen yet is news. A Space lists every thread that is still open.
+    const items = mine.filter(row => row.status !== "waiting" && (!all || row.unread)).map(describe);
     turnRows.sync(items);
     workRows.sync(busy.map(describe));
-    turn.node.querySelector("h2").firstChild.data = tasks?.tasks ? t("Threads and requests", "Wątki i prośby") : t("Your turn", "Twoja kolej");
+    turn.node.querySelector("h2").firstChild.data = all ? t("Finished, not read yet", "Skończone, nieprzeczytane") : t("Open threads", "Otwarte wątki");
     turn.count(items.length);
     work.count(busy.length);
     turn.node.hidden = !items.length;
@@ -421,16 +442,16 @@ export function spacePage(main) {
   }
 
   // Tasks
-  const held = () => heldSpaces(state.spaces, space);
+  const held = () => all ? new Set(state.spaces.filter(s => !s.archived).map(s => s.id)) : heldSpaces(state.spaces, space);
   // A decision can also wait in a project that is folded away in the archive.
-  const inside = id => state.spaces.some(s => s.id === id && s.parentId === space.id);
+  const inside = id => state.spaces.some(s => s.id === id && s.parentId && (all || s.parentId === space.id));
   async function openTask(task, direct = false) {
     // An older home shows a project's task only on the page of that project.
     if (task.project && taskError === "update") return request("openSpace", { spaceId: task.project, document: { issue: task.ref } });
     const id = ++selection;
     const current = () => id === selection && page.isConnected && (!task.project || inside(task.project));
     try {
-      const box = await details(task, current, () => Promise.all([load(), showing === "tasks" && board.load()]), canStart() ? handOver : undefined, care.on);
+      const box = await details(task, current, () => Promise.all([load(), showing === "tasks" && board.load()]), canStart() ? handOver : undefined, cared(task));
       if (!box) return;
       opened = { box, project: task.project, title: box.ariaLabel, direct };
       drawPath();
@@ -444,7 +465,7 @@ export function spacePage(main) {
 
   // An unconfirmed text in the field keeps the thread it is meant for, so nothing else may start from here.
   const canStart = () => !space.parentId && !starting && !sending && !state.unconfirmed;
-  const handOver = ({ project, ref, title }) => request("startThread", { spaceId: space.id,
+  const handOver = ({ project, ref, title }) => request("startThread", { spaceId: holderOf(project ?? space.id),
     text: t("Take on the task ", "Zajmij się zadaniem ") + `${state.spaces.find(s => s.id === project)?.kataProject}#${ref}: ${title}` });
 
   const segments = tabs.map(([key, label]) => {
@@ -480,10 +501,10 @@ export function spacePage(main) {
     const rows = (tasks?.projects ?? []).filter(row => shown.has(row.id));
     if (opened?.project && !inside(opened.project)) opened.box.close();
     board?.keep(shown);
-    const all = !tasks?.tasks && rows.some(row => tabs.some(([key]) => row[key].length));
+    const listed = !tasks?.tasks && rows.some(row => tabs.some(([key]) => row[key].length));
     const any = isProject || shown.size > 1;
     // The caretaker rests while the Space is archived.
-    care.show(any && !isProject && !space.archived);
+    care.show(any && !isProject && !space.archived && !all);
     tellable = any && !isProject;
     drawField();
     if (tasks?.tasks) {
@@ -494,20 +515,23 @@ export function spacePage(main) {
       if (newBox?.open && [...newBox.querySelectorAll("option[data-project]")].some(option => !shown.has(option.value))) newBox.close();
       if (nav.hidden === any) {
         nav.hidden = !any;
-        title.textContent = nav.hidden && placeName() || space.name;
+        title.textContent = nav.hidden && placeName() || pageName();
         drawPath();
       }
       taskSection.node.hidden = true;
-      quickFilters.hidden = delivery.summary.hidden = !any;
+      delivery.summary.hidden = !any;
+      quickFilters.hidden = !any || all;
+      across.node.hidden = !all;
+      if (all) across.update(state.spaces, current, state.activity?.threads ?? []);
       update.hidden = !taskError;
       update.textContent = taskError ?? "";
       totals(current, tasks.partial);
-      queue.update(current, rows);
       delivery.update(current, rows, tasks.partial);
+      threads();
       drawProjects();
       return;
     }
-    taskSection.node.hidden = !any || taskError === "update" || (!!tasks && !all && !tasks.partial && !rows.some(row => row.open));
+    taskSection.node.hidden = !any || taskError === "update" || (!!tasks && !listed && !tasks.partial && !rows.some(row => row.open));
     if (filter && tasks && !rows.some(row => row.id === filter)) filter = "";
     const chosen = filter ? rows.filter(row => row.id === filter) : rows;
     const open = chosen.map(row => row.open).filter(Number.isSafeInteger);
@@ -555,7 +579,8 @@ export function spacePage(main) {
   const quiet = el("details", "", quietLabel, quietRows.list);
   projects.node.append(projectRows.list, quiet);
   function drawProjects() {
-    const inside = isProject ? [] : state.spaces.filter(s => s.parentId === space.id);
+    // On the page of all Spaces the line of each one leads to its projects.
+    const inside = isProject || all ? [] : state.spaces.filter(s => s.parentId === space.id);
     projects.node.hidden = !inside.length;
     const counts = new Map(tasks?.projects.map(row => [row.id, row.open]));
     const active = new Set(state.activeProjects);
@@ -630,9 +655,9 @@ export function spacePage(main) {
         taskError = !failure ? undefined : failure.status === 403 && !isProject ? "update" :
           t("Couldn’t load the tasks.", "Nie udało się wczytać zadań.");
         drawTasks();
-        threads();
+        if (!tasks?.tasks) threads();
       }),
-      !isProject && !space.archived && care.load(),
+      all ? across.load() : !isProject && !space.archived && care.load(),
       settle(readDocuments, value => { if (value) { documents = value; drawDocuments(); } }),
     ]);
     if (current === generation && version === taskVersion) refreshing = false;
@@ -648,16 +673,17 @@ export function spacePage(main) {
   }
 
   const placeName = () => showing && areas[showing];
+  const pageName = () => all ? "Spaces" : space.name;
   // The way to this place: the Space, its project and the part of the page. A task opens on top of it.
   function drawPath() {
     const holder = space.parentId && state.spaces.find(s => s.id === space.parentId);
-    const steps = [holder && [holder.name, () => request("openSpace", { spaceId: holder.id })], showing && nav.hidden && [space.name, () => browse("")]].filter(Boolean);
+    const steps = [holder && [holder.name, () => request("openSpace", { spaceId: holder.id })], showing && nav.hidden && [pageName(), () => browse("")]].filter(Boolean);
     if (JSON.stringify(steps.map(([name]) => name)) !== JSON.stringify([...crumbs.children].map(step => step.textContent)))
       crumbs.replaceChildren(...steps.map(([name, go]) => button(name, go, "space-crumb")));
     crumbs.hidden = !steps.length;
     const task = opened?.title;
-    tellPlace([holder?.name, space.name, placeName(), task].filter(Boolean),
-      task ?? [placeName(), space.name, holder?.name].filter(Boolean).join(" · "), showing !== entered || !!opened && !opened.direct);
+    tellPlace([holder?.name, pageName(), placeName(), task].filter(Boolean),
+      task ?? [placeName(), pageName(), holder?.name].filter(Boolean).join(" · "), showing !== entered || !!opened && !opened.direct);
   }
 
   // Keep the Space navigation in place while changing tabs.
@@ -666,7 +692,11 @@ export function spacePage(main) {
     showing = place;
     const isFiles = place === "files", isBoard = place === "tasks";
     const created = isFiles && !files;
-    if (created) files = spaceFiles(fileArea, space, state.folder, state.fileList, storage.refresh);
+    if (created && all) {
+      // Files belong to one Space, so here it is chosen first.
+      files = () => {};
+      fileArea.replaceChildren(...state.spaces.filter(s => !s.parentId && !s.archived).map(s => button(el("span", "grow", s.name), () => go(s.id), "space-row", "folder")));
+    } else if (created) files = spaceFiles(fileArea, space, state.folder, state.fileList, storage.refresh);
     const newBoard = isBoard && !board;
     if (newBoard) {
       board = taskBoard({ keyed, openTask: taskLink, newTask: state.readOnly ? undefined : newTask, place: boardPlace });
@@ -679,11 +709,10 @@ export function spacePage(main) {
     boardArea.hidden = !isBoard;
     overview.hidden = lead.hidden = !!place;
     lead.hidden ||= !lead.textContent;
-    refresh.hidden = !isFiles;
-    manage.hidden = !!place;
+    refresh.hidden = !isFiles || all;
     page.classList.toggle("files", isFiles);
     page.classList.toggle("board", isBoard);
-    title.textContent = nav.hidden && placeName() || space.name;
+    title.textContent = nav.hidden && placeName() || pageName();
     drawPath();
     if (focus && place) {
       if (!from) back = { scroll: scroller.scrollTop };
@@ -699,7 +728,7 @@ export function spacePage(main) {
   }
 
   const resume = () => {
-    if (document.hidden) return;
+    if (document.hidden) return void queue.flush();
     // On the desktop the page waits in its own tab. A click does not focus a button everywhere.
     if (document.activeElement === document.body) focusLeft();
     lines.refresh();
@@ -707,14 +736,23 @@ export function spacePage(main) {
     if (showing === "tasks") void board.load();
   };
   document.addEventListener("visibilitychange", resume);
-  window.addEventListener("pagehide", flushDraft, true);
+  // Whatever still waits to be sent or saved goes out before the page does.
+  function flushAll() {
+    flushDraft();
+    void queue.flush();
+  }
+  window.addEventListener("pagehide", flushAll, true);
   const timers = [
     setInterval(() => { if (!document.hidden && !document.querySelector("dialog[open]")) { void load(); if (showing === "tasks") void board.load(); } }, 60_000),
     setInterval(() => { lines.refresh(); }, 15_000),
   ];
 
   return {
-    flushDraft,
+    flushDraft: flushAll,
+    show({ tab, stage } = {}) {
+      if (tab !== undefined && areas[tab] !== undefined && tab !== showing) browse(tab, false);
+      if (stage) board?.filter({ stage });
+    },
     // The browser's Back, before it leaves the page. A task the page was opened for goes with it.
     back() {
       if (opened && !opened.direct) opened.box.close();
@@ -727,11 +765,11 @@ export function spacePage(main) {
       write(next.text ?? "");
     },
     dispose() {
+      flushAll();
       generation++;
-      clearTimeout(saving);
-      window.removeEventListener("pagehide", flushDraft, true);
+      window.removeEventListener("pagehide", flushAll, true);
       const known = lines.stop();
-      if (space) places.set(space.id, { access: revision, tab, filter, limit, tasks, taskError, documents, known, care: care.place(),
+      if (space) places.set(all ? allSpaces : space.id, { access: revision, tab, filter, limit, tasks, taskError, documents, known, care: care.place(),
         board: showing === "tasks" ? { ...board.place(), scroll: scroller.scrollTop } : undefined, back: showing ? back : left && { scroll: scroller.scrollTop, left } });
       resetOverview();
       timers.forEach(clearInterval);
@@ -741,10 +779,11 @@ export function spacePage(main) {
     update(next) {
       state = next;
       const previous = space;
-      let place;
+      let place, first = false;
+      all = !!state.all;
       space = currentSpace(state);
       const available = !!space && !state.offline;
-      const access = JSON.stringify([state.accessRevision, space?.id, available, space?.archived, space?.kataProject, space?.parentId, space?.visibleToOthers]);
+      const access = JSON.stringify([state.accessRevision, all, space?.id, available, space?.archived, space?.kataProject, space?.parentId, space?.visibleToOthers]);
       if (!available) {
         space = previous;
         if (revision !== access) {
@@ -754,15 +793,16 @@ export function spacePage(main) {
           reset();
           title.textContent = space?.name || "Space";
           resetOverview();
-          overview.hidden = fileArea.hidden = boardArea.hidden = crumbs.hidden = manage.hidden = refresh.hidden = true;
+          overview.hidden = fileArea.hidden = boardArea.hidden = crumbs.hidden = switcher.hidden = manage.hidden = refresh.hidden = true;
+          title.classList.remove("spoken");
           lead.hidden = false;
           lead.textContent = t("Space unavailable.", "Space jest niedostępny.");
         }
-        return storage.update(state);
+        return all ? undefined : storage.update(state);
       }
       isProject = !!space.kataProject;
       if (revision !== access) {
-        const first = revision === undefined;
+        first = revision === undefined;
         revision = access;
         generation++;
         selection++;
@@ -776,10 +816,13 @@ export function spacePage(main) {
         boardArea.replaceChildren();
         reset();
         compose.hidden = !!space.parentId;
+        manage.hidden = false;
+        target.hidden = !all;
+        if (all) target.replaceChildren(...state.spaces.filter(s => !s.parentId && !s.archived).map(s => new Option(s.name, s.id)));
         if (state.folder !== undefined && first) showing = "files";
         if (first) {
           if (state.draft?.text) write(state.draft.text);
-          place = places.get(space.id);
+          place = places.get(all ? allSpaces : space.id);
           if (place) ({ tab, filter } = place);
           // With other access it may name what the person can no longer see.
           if (place?.access !== access) place = undefined;
@@ -789,20 +832,23 @@ export function spacePage(main) {
             care.reset(place.care);
             lines.restart(place.known);
           }
+          if (state.show?.tab !== undefined) showing = state.show.tab;
           entered = showing;
         }
         void load();
         if (isProject && state.issue) openTask({ ref: state.issue }, true).catch(report);
       }
-      lead.textContent = [space.archived && t("Archived.", "W archiwum."), space.description || (space.parentId &&
+      outdated.hidden = !state.allUnavailable;
+      lead.textContent = all ? "" : [space.archived && t("Archived.", "W archiwum."), space.description || (space.parentId &&
         t("A project where agents keep the tasks and documents of this repository.", "Projekt, w którym agenci trzymają zadania i dokumenty tego repo."))].filter(Boolean).join(" ");
       sending = !!state.sending;
       drawField();
       browse(showing, false);
-      threads();
+      if (first && state.show?.stage) board?.filter({ stage: state.show.stage });
+      if (!tasks?.tasks) threads();
       drawTasks();
       drawDocuments();
-      storage.update(state);
+      if (!all) storage.update(state);
       if (showing === "tasks" && place?.board) scroller.scrollTop = place.board.scroll;
       else if (place?.back && !showing) goBack();
     },
