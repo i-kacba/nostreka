@@ -1144,7 +1144,7 @@ export class Connect {
         check();
         await manager.#request("grant", route);
       }
-      // Replace pre-attestation installed desktop host routes in place (grant before revoke).
+      // Replace pre-attestation installed desktop host routes. Connect swaps the route in one step.
       if (desktop && status.routes.some(r => !r.pending && r.device === target.id && r.service === "host")) {
         const own = await this.routes(await this.status());
         check();
@@ -1158,7 +1158,13 @@ export class Connect {
           if (!attested.has(prior.host) && !selected.some(s => s.host === prior.host && s.service === "host")) {
             const route = await manager.#route(status.devices, target, { host: prior.host, service: "host", desktop: true });
             check();
-            await manager.#request("grant", route);
+            try {
+              await manager.#request("grant", route);
+            } catch (error) {
+              // An older Connect server keeps the current route. It still works, so it must not stop the unlock.
+              if (error.status !== 409) throw error;
+              continue;
+            }
             attested.add(prior.host);
           }
           check();
