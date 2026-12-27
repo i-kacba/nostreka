@@ -59,6 +59,16 @@ const COPIED = [
 const CLUSTER = ["cluster_migrations", "cluster_messages", "cluster_replies"];
 // Process locks that Seszat kept in the database before 1.2.25. Nothing reads them now.
 const LOCKS = ["cluster_locks", "cluster_runners", "cluster_runner_migrations"];
+// Upgraded agents can still have private tables from before the public schema.
+// The agent database is copied intact. Never discard such a table from the incoming engine.
+const AGENT_HISTORY = new Set([
+  "auth_connect_devices", "maintenance_work_requests", "orchestration_v2_command_receipts",
+  "orchestration_v2_events", "orchestration_v2_legacy_imports", "orchestration_v2_projection_work_entities",
+  "orchestration_v2_projection_work_routing_records", "private_auth_pairing_link_connect", "private_effect_outbox",
+  "private_legacy_sql_migrations", "private_project_managed_forge", "private_sql_migrations", "private_thread_work_context",
+  "projection_thread_messages", "projection_thread_sessions", "projection_threads", "scheduled_task_webhook_relay_deliveries",
+  "tetra_messages", "tetra_replies", "tetra_work_outcomes", "tetra_work_requests",
+]);
 const METADATA = "orchestration_v2_projection_metadata";
 const PRUNED = "event-log-pruned-through";
 
@@ -225,14 +235,25 @@ function checkSchemas(db) {
         + "Start both engines once with the supported Seszat release.");
     }
     history[schema] = JSON.stringify(migrations);
-    const entries = db.prepare(`SELECT type, name, sql FROM ${schema}.sqlite_schema
+    const entries = db.prepare(`SELECT type, name, tbl_name, sql FROM ${schema}.sqlite_schema
       WHERE type IN ('table', 'trigger') AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY type, name`).all();
     const known = new Set([...COPIED, ...GRANTS, ...DERIVED, ...CLUSTER, ...LOCKS, METADATA, "effect_sql_migrations"]);
-    const unknown = entries.find(entry => entry.type === "table" && !known.has(entry.name));
+    const current = entries.filter(entry => {
+      if (schema !== "main") return true;
+      if (entry.type === "table") return !AGENT_HISTORY.has(entry.name);
+      // This old cleanup hook only runs on deletion. An insert hook could change imported data.
+      return !(entry.name === "private_thread_deleted" && entry.tbl_name === "orchestration_v2_projection_threads" &&
+        /^CREATE TRIGGER private_thread_deleted AFTER UPDATE OF deleted_at ON orchestration_v2_projection_threads /i.test(entry.sql.replace(/\s+/g, " ")));
+    });
+    const unknown = current.find(entry => entry.type === "table" && !known.has(entry.name));
     if (unknown) throw new Error(`The ${label} database has an unsupported table ${unknown.name}.`);
-    const text = own => JSON.stringify(entries
+    const text = own => JSON.stringify(current
       .filter(entry => !LOCKS.includes(entry.name) && CLUSTER.includes(entry.name) === own)
-      .map(entry => [entry.name, entry.sql.replace(/\s+/g, " ")]));
+      .map(entry => {
+        // ALTER TABLE put a space before the comma introducing the owner columns.
+        const sql = entry.sql.replace(/\s+/g, " ");
+        return [entry.name, entry.name === "tetra_personal_work" ? sql.replace(/ +([,)])/g, "$1") : sql];
+      }));
     shape[schema] = text(false);
     workflows[schema] = text(true);
   }
@@ -240,6 +261,7 @@ function checkSchemas(db) {
     throw new Error("The two databases have different schemas.");
   }
   const metadata = db.prepare(`SELECT projection_name, schema_version FROM main.${METADATA}
+    WHERE projection_name != 'legacy-receipts-through'
     UNION SELECT projection_name, schema_version FROM tet.${METADATA}`).all();
   const projections = metadata.filter(row => row.projection_name === "thread-projections");
   const names = ["thread-projections", "event-log-prune-mark", PRUNED];

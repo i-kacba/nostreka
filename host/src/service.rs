@@ -568,9 +568,28 @@ fn merged_home(data: &Path, agent: &Map<String, Value>) -> AppResult<bool> {
         crate::connect::binding::require_binding(&Value::Object(binding.clone()))
             .map_err(|_| AppError::msg("Invalid Connect binding in the merged home."))?;
         require(
-            ["storageOnly", "browserOnly", "person"].iter().all(|key| !crate::connect::truthy(binding.get(*key))),
+            ["storageOnly", "browserOnly"].iter().all(|key| !crate::connect::truthy(binding.get(*key))),
             "Only personal agent and Tet bindings can be combined.",
         )?;
+    }
+    require(!crate::connect::truthy(tet.get("person")), "Expected a dedicated Tet contact.")?;
+    // An individually paired agent keeps its OIDC identity. The contact must belong
+    // to the sole admitted owner, including after a change to the offline copy.
+    let oidc_path = data.join("oidc.json");
+    if let Some(person) = agent.get("person").filter(|p| crate::connect::truthy(Some(p))) {
+        sys::private(&oidc_path, FileKind::Regular)?;
+        let oidc = read_json_map(&oidc_path)?;
+        let subject = person["subject"].as_str().unwrap_or_default();
+        require(
+            !subject.trim().is_empty() && subject.trim() == subject
+                && config.get("mergedOwnerSubject").and_then(Value::as_str) == Some(subject)
+                && oidc.get("ownerSubjects") == Some(&serde_json::json!([subject]))
+                && oidc.get("environmentOwnerSubject").is_none_or(|id| id == subject)
+                && person["prefix"] == oidc.get("sessionSubjectPrefix").cloned().unwrap_or_else(|| Value::from("oidc:")),
+            "The agent must be paired with its only OIDC owner.",
+        )?;
+    } else {
+        require(!oidc_path.exists() && !config.contains_key("mergedOwnerSubject"), "Missing OIDC owner binding.")?;
     }
     let contact = config.get("homeEnvironmentId").and_then(Value::as_str).unwrap_or_default();
     let same = |key| agent.get(key).and_then(Value::as_str).is_some_and(|id| !id.is_empty())
@@ -760,7 +779,7 @@ fn select_home(args: &SetupArgs, base: &Path) -> AppResult<ManagedConfig> {
     }
     if data.join("oidc.json").exists() {
         require(
-            role == "agent" && external,
+            (role == "agent" && external) || merged,
             "A shared installation requires individual grants.",
         )?;
     }
@@ -1855,6 +1874,22 @@ mod tests {
         assert!(check(&other).is_err());
         db.execute_batch("UPDATE tet_merged_engine SET environmentId='another'").unwrap();
         assert!(check(&tet).is_err());
+        db.execute_batch("UPDATE tet_merged_engine SET environmentId='work'").unwrap();
+        let mut individual = agent.clone();
+        individual["person"] = json!({"subject": "one", "prefix": "oidc:", "accountId": "b".repeat(43)});
+        let paired = || merged_home(data, individual.as_object().unwrap());
+        let oidc = data.join("oidc.json");
+        sys::write_state_atomic(&oidc, &json!({"ownerSubjects":["one"]})).unwrap();
+        assert!(check(&tet).is_err());
+        assert!(paired().is_err());
+        sys::write_state_atomic(&folder.join("config.json"), &json!({"tetOnly":false,
+            "owner":"local:contact", "mergedEngineId":"work", "mergedOwnerSubject":"one",
+            "homeEnvironmentId":"contact"})).unwrap();
+        assert!(paired().unwrap());
+        for users in [json!(["another"]), json!(["one","another"])] {
+            sys::write_state_atomic(&oidc, &json!({"ownerSubjects":users})).unwrap();
+            assert!(paired().is_err());
+        }
     }
 
     #[test]

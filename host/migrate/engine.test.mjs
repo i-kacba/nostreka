@@ -43,6 +43,11 @@ CREATE VIRTUAL TABLE orchestration_v2_message_search USING fts5(text, content = 
 CREATE TRIGGER orchestration_v2_message_search_insert AFTER INSERT ON orchestration_v2_projection_messages
   WHEN new.streaming = 0 AND EXISTS (SELECT 1 FROM orchestration_v2_projection_threads WHERE thread_id = new.thread_id AND deleted_at IS NULL)
   BEGIN INSERT INTO orchestration_v2_message_search (rowid, text) VALUES (new.rowid, json_extract(new.payload_json, '$.text')); END;
+CREATE TABLE tetra_personal_work (
+    assignment_id TEXT PRIMARY KEY, body_json TEXT NOT NULL,
+    issue_uid TEXT, created_at TEXT NOT NULL,
+    owner_subject TEXT, owner_account TEXT
+  );
 CREATE TABLE scheduled_tasks (task_id TEXT PRIMARY KEY, thread_id TEXT);
 CREATE TABLE source_locations (location_id TEXT PRIMARY KEY, environment_id TEXT NOT NULL, cwd TEXT NOT NULL);
 CREATE TABLE source_baselines (baseline_id TEXT PRIMARY KEY, location_id TEXT NOT NULL REFERENCES source_locations(location_id), thread_id TEXT NOT NULL, payload_json TEXT NOT NULL);
@@ -259,6 +264,31 @@ test("refuses rows that both engines hold differently", () => {
   refuses(agentEngine(), agentEngine(), /Both engines have events of thread agent/);
 });
 
+test("the agent retains pre-upgrade tables and receipts without importing obsolete state from Tet", () => {
+  const old = (_, db) => db.exec(`
+    CREATE TABLE private_thread_work_context(thread_id TEXT PRIMARY KEY);
+    INSERT INTO private_thread_work_context VALUES('agent');
+    CREATE TRIGGER private_thread_deleted AFTER UPDATE OF deleted_at ON orchestration_v2_projection_threads
+      WHEN new.deleted_at IS NOT NULL BEGIN DELETE FROM private_thread_work_context WHERE thread_id=new.thread_id; END;
+    INSERT INTO orchestration_v2_projection_metadata VALUES ('legacy-receipts-through',6,2,'now');
+    DROP TABLE tetra_personal_work;
+    CREATE TABLE tetra_personal_work (
+      assignment_id TEXT PRIMARY KEY, body_json TEXT NOT NULL,
+      issue_uid TEXT, created_at TEXT NOT NULL
+    );
+    ALTER TABLE tetra_personal_work ADD COLUMN owner_subject TEXT;
+    ALTER TABLE tetra_personal_work ADD COLUMN owner_account TEXT;`);
+  const { output } = merge(agentEngine(old), tetEngine(add => add("tetra_personal_work", { assignment_id: "job", owner_subject: "owner" })));
+  using db = new DatabaseSync(output);
+  assert.equal(db.prepare("SELECT thread_id FROM private_thread_work_context").get().thread_id, "agent");
+  assert.equal(db.prepare("SELECT owner_subject FROM tetra_personal_work WHERE assignment_id='job'").get().owner_subject, "owner");
+  assert.equal(db.prepare("SELECT last_sequence FROM orchestration_v2_projection_metadata WHERE projection_name='legacy-receipts-through'").get().last_sequence, 2);
+  refuses(agentEngine(), tetEngine(old), /unsupported table private_thread_work_context/);
+  refuses(agentEngine((_, db) => db.exec("CREATE TABLE invented(id TEXT)")), tetEngine(), /unsupported table invented/);
+  refuses(agentEngine((_, db) => db.exec("CREATE TRIGGER private_thread_deleted AFTER INSERT ON orchestration_v2_projection_threads BEGIN SELECT 1; END")),
+    tetEngine(), /different schemas/);
+});
+
 test("refuses unknown schemas, other files and changes left in a WAL", () => {
   const agent = agentEngine(), tet = tetEngine();
   refuses(agent, tetEngine((_, db) => db.exec("CREATE TABLE invented (id TEXT)")), /unsupported table invented/);
@@ -289,6 +319,8 @@ function pairOfHomes(t) {
   for (const dir of [a, join(b, "tasks"), join(work, "attachments"), join(personal, "attachments")]) {
     mkdirSync(dir, { recursive: true });
   }
+  mkdirSync(join(work, "secrets"));
+  writeFileSync(join(work, "secrets/server-signing-key.bin"), Buffer.alloc(32, 1));
   const save = (path, data) => writeFileSync(path, JSON.stringify(data));
   const grant = { managerId: "m".repeat(43), accountId: "a".repeat(43),
     credentials: { origin: "https://example.org", pinnedOrigin: "https://example.org", instance: "test", salt: "test" } };
@@ -329,6 +361,53 @@ function pairOfHomes(t) {
   ledger.exec("CREATE TABLE fixture(id INTEGER PRIMARY KEY); INSERT INTO fixture VALUES(1)");
   return { agent, tet, operator, output: join(root, "combined") };
 }
+
+test("the sole OIDC owner keeps the individual pairing and a retired person's closed history stays separate", t => {
+  const homes = pairOfHomes(t);
+  const source = join(homes.agent, "userdata"), data = join(homes.output, "userdata");
+  const oidc = join(source, "oidc.json"), file = join(homes.operator, "userdata/secrets/seszat.json");
+  const binding = JSON.parse(readFileSync(file));
+  const person = { accountId: binding.accountId, subject: "owner", prefix: "test:" };
+  const settings = { ownerSubjects: ["owner"], sessionSubjectPrefix: "test:" };
+  const save = (path, value) => writeFileSync(path, JSON.stringify(value));
+  save(oidc, settings);
+  assert.throws(() => migrateBoth(homes), /individually paired/);
+  save(file, { ...binding, person });
+  for (const change of [{ ownerSubjects: ["other"] }, { ownerSubjects: ["owner", "other"] },
+    { environmentOwnerSubject: "other" }, { sessionSubjectPrefix: "another:" }]) {
+    save(oidc, { ...settings, ...change });
+    assert.throws(() => migrateBoth(homes), /only OIDC owner/);
+  }
+  save(oidc, settings);
+  function setThread(fields) {
+    using db = new DatabaseSync(join(source, "state.sqlite"));
+    db.prepare("UPDATE orchestration_v2_projection_threads SET payload_json=? WHERE thread_id='agent'").run(JSON.stringify(fields));
+  }
+  setThread({ ownerSubject: "former" });
+  assert.throws(() => migrateBoth(homes), /separate owner/);
+  assert.ok(!existsSync(homes.output));
+  setThread({ ownerSubject: "former", settledAt: at });
+  migrateBoth(homes);
+  assert.equal(digest(join(data, "oidc.json")), digest(oidc));
+  assert.deepEqual(JSON.parse(readFileSync(join(data, "secrets/seszat.json"))).person, person);
+  assert.equal(JSON.parse(readFileSync(join(data, "secrets/tet/config.json"))).mergedOwnerSubject, "owner");
+  using db = new DatabaseSync(join(data, "state.sqlite"));
+  const rows = db.prepare("SELECT thread_id, payload_json->>'$.ownerSubject' AS owner FROM orchestration_v2_projection_threads ORDER BY thread_id").all();
+  assert.deepEqual(rows.map(row => [row.thread_id, row.owner]), [["agent", "former"], ["tet", null]]);
+});
+
+test("the inactive operator installation cannot supply or replace the engine signing key", t => {
+  const homes = pairOfHomes(t);
+  const key = "userdata/secrets/server-signing-key.bin";
+  writeFileSync(join(homes.operator, key), Buffer.alloc(32, 2));
+  const agentKey = join(homes.agent, key);
+  rmSync(agentKey);
+  assert.throws(() => migrateBoth(homes), /original agent session signing key/);
+  assert.ok(!existsSync(homes.output));
+  writeFileSync(agentKey, Buffer.alloc(32, 1));
+  migrateBoth(homes);
+  assert.equal(digest(join(homes.output, key)), digest(agentKey));
+});
 
 test("offline merge preserves independent grants, the Work ledger and both histories", t => {
   const homes = pairOfHomes(t);
