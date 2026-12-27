@@ -53,11 +53,32 @@ fn require(ok: bool, message: &str) -> AppResult<()> {
     }
 }
 
-fn lock(dir: &Path, name: &str) -> AppResult<File> {
+struct BrowserLock(File);
+
+impl Drop for BrowserLock {
+    fn drop(&mut self) {
+        // A concurrent fork can hold a copy of the descriptor until exec.
+        // Release the flock now so the next operation can acquire it immediately.
+        let _ = self.0.unlock();
+    }
+}
+
+fn lock(dir: &Path, name: &str) -> AppResult<BrowserLock> {
     let file = sys::open_no_follow(&dir.join(name), libc::O_CREAT | libc::O_RDWR, 0o600)?;
     sys::flock_ex_nb(file.as_raw_fd())
         .map_err(|_| AppError::msg("Browser operation already in progress."))?;
-    Ok(file)
+    Ok(BrowserLock(file))
+}
+
+#[test]
+fn browser_lock_ends_even_if_a_child_still_has_the_descriptor() {
+    let tmp = sys::create_temp_dir(&std::env::temp_dir(), "browser-lock-").unwrap();
+    let acquire = || lock(tmp.path(), "maintenance.lock");
+    let held = acquire().unwrap();
+    let _inherited = held.0.try_clone().unwrap();
+    assert!(acquire().is_err());
+    drop(held);
+    assert!(acquire().is_ok());
 }
 
 fn check_home(home: &Path, requested: Option<&Path>) -> AppResult<()> {

@@ -17,7 +17,7 @@ import { onePassword } from "../build/seszat/browser/onepassword.mjs";
 import { browserClient } from "../build/seszat/shared/browser-protocol.mjs";
 
 const minute = 60_000, hour = 60 * minute, day = 24 * hour;
-const secret = "correct horse", user = "ada@example.org", code = "123456";
+const secret = "correct horse", user = "fixture-user@example.org", code = "123456";
 // Like the real one, it can retry and its errors can name anything.
 const library = `export async function createClient({ auth }) {
   if (!auth.startsWith("http:")) throw new Error("Bad token " + auth);
@@ -49,7 +49,7 @@ const settle = async () => { for (let i = 0; i < 20; i++) await setImmediate(); 
 const website = (url, autofillBehavior = "AnywhereOnWebsite") => ({ url, label: "website", autofillBehavior });
 const login = (id, ...websites) => ({ id, title: `Login ${id}`, category: "Login", state: "active", websites });
 
-async function account(t, items = [login("shop", website("https://shop.example/account?name=ada"))]) {
+async function account(t, items = [login("shop", website("https://shop.example/account?name=fixture-user"))]) {
   const home = mkdtempSync(join(tmpdir(), "onepassword-"));
   const secrets = join(home, "userdata/secrets"), log = join(secrets, "onepassword-requests.json");
   const file = join(secrets, "onepassword.json"), sdk = join(home, "library.mjs");
@@ -108,6 +108,7 @@ function browser(vault, steps = {}) {
     return { meta: { record: record(), url: page.url, ...(read && q.as.role === "executor" && page.form && { signIn: page.form }) },
       bytes: q.command.op === "snapshot" ? Buffer.from("png") : undefined };
   } };
+  if (steps.legacy) delete worker.hello.fill;
   const connect = browserBroker(worker, undefined, vault);
   const replies = [];
   async function attach(t, scope, device = randomUUID()) {
@@ -135,7 +136,7 @@ function browser(vault, steps = {}) {
 const said = meta => meta.errors?.map(entry => entry.text) ?? [];
 
 test("the owner connects a vault and sees sites, never a key, a user name or an address", async t => {
-  const world = await account(t, [login("shop", website("https://ada:pw@shop.example/account?name=ada"), website("pay.example:8443/x")),
+  const world = await account(t, [login("shop", website("https://fixture-user:pw@shop.example/account?name=fixture-user"), website("pay.example:8443/x")),
     login("plain", website("http://old.example")), login("never", website("https://never.example", "Never")),
     { ...login("card", website("https://card.example")), category: "CreditCard" }, { ...login("old", website("https://a.example")), state: "archived" }]);
   const { attach, replies } = browser(world.open());
@@ -154,8 +155,8 @@ test("the owner connects a vault and sees sites, never a key, a user name or an 
   assert.deepEqual(state.sites, [{ site: "shop.example", title: "Login shop" }, { site: "pay.example", title: "Login shop" }]);
   assert.deepEqual(world.seen, ["/start", "/vaults", "/vaults/v"].map((path, i) => ({ path, recorded: i + 1 })));
   // The first message is the owner's own request with the key.
-  assert.doesNotMatch(replies.slice(sent + 1).join(), /127\.0\.0\.1|ada|account/);
-  assert.doesNotMatch(readFileSync(world.file, "utf8"), /ada|account/);
+  assert.doesNotMatch(replies.slice(sent + 1).join(), /127\.0\.0\.1|fixture-user|account/);
+  assert.doesNotMatch(readFileSync(world.file, "utf8"), /fixture-user|account/);
   for (const path of [world.file, world.log]) assert.equal(statSync(path).mode & 0o777, 0o600);
 
   // Neither a restart nor any screen reads from 1Password again. The count outlives the key.
@@ -167,8 +168,10 @@ test("the owner connects a vault and sees sites, never a key, a user name or an 
   assert.equal(world.recorded(), 3);
   assert.equal(world.seen.length, 3);
 
-  const old = browserBroker({ id: "boot", hello: {}, call() {} }, undefined, world.open());
-  assert.equal(typeof old, "function");
+  const old = await browser(world.open(), { legacy: true }).attach(t, "owner");
+  assert.equal(old.info.onePassword, undefined);
+  assert.equal((await old.vault("status")).refused, "request");
+  assert.equal(world.seen.length, 3);
 });
 
 test("a key that fails leaves the working one in place and explains itself without the library's words", async t => {

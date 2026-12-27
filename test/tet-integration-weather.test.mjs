@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { Client } from "../build/seszat/node_modules/@modelcontextprotocol/sdk/dist/esm/client/index.js";
 import { InMemoryTransport } from "../build/seszat/node_modules/@modelcontextprotocol/sdk/dist/esm/inMemory.js";
-import { createServer, kind, settings } from "../build/seszat/tet/integration-weather.mjs";
+import { createServer, settings } from "../build/seszat/tet/integration-weather.mjs";
 
 const CONFIG = {
   latitude: 52.56,
@@ -66,9 +66,8 @@ function jsonResponse(body, status = 200) {
   });
 }
 
-// Catches regressions in module export kind, settings validation, tool registration, or read-only annotations.
+// Catches regressions in settings validation, tool registration, or read-only annotations.
 test("lists read-only weather tools and validates settings", async t => {
-  assert.equal(kind, "weather");
   assert.deepEqual(
     settings({ latitude: 52.56, longitude: 16.58, place: "  Jasionna  ", imgw: { teryt: "3024" } }),
     CONFIG,

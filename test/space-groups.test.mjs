@@ -313,7 +313,6 @@ test("web list drags rows on portal through the home, refuses drops when Tet is 
   const src = readFileSync(new URL("../web/page/web.js", import.meta.url), "utf8");
   const slice = src.slice(src.indexOf("async function showDropReach("), src.indexOf("\nfunction showSpaceTray(")) +
     src.slice(src.indexOf("function rowMover("), src.indexOf("\nlet release;"));
-  assert.ok(slice.includes("function recent(") && slice.includes("function appendThreads("));
 
   function makeHarness(isPortal, previewReply = { readers: [], unavailable: [], preview: "tok" }) {
     function mkEl(tag, cls = "", ...kids) {

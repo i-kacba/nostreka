@@ -114,11 +114,9 @@ test("browser storage resumes a >50 MiB upload, verifies a Range and isolates st
     const closed = assert.rejects(reader.closed, { status: 503, message: "Storage reader stalled." });
     await firstFrame.promise;
     link.channel.onbinary = write;
-    const began = performance.now();
-    assert.equal((await exchange.hello()).hostId, space.storageHostId);
-    const elapsed = performance.now() - began;
-    t.diagnostic(`hello() during a stalled download took ${elapsed.toFixed(1)} ms`);
-    assert.ok(elapsed < 50);
+    // Lane 0 must respond before the stalled reader releases its credit.
+    const hello = await Promise.race([exchange.hello(), closed]);
+    assert.equal(hello?.hostId, space.storageHostId);
     const slowSize = 2 * 1024 * 1024;
     const slow = await exchange.readStream(space, path, { offset: 71, length: slowSize });
     const digest = createHash("sha256");

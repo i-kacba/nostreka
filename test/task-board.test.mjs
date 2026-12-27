@@ -7,6 +7,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { createHome } from "../build/seszat/tet/service.mjs";
 import { spaceStatus } from "../build/seszat/tet/space-status.mjs";
+import { createKata } from "../build/seszat/tet/kata.mjs";
 import { createTasksClient, proxyTasksRpc, startTasksDaemon } from "../build/seszat/tet/tasks.mjs";
 import { homeGrant } from "../build/seszat/shared/remote.mjs";
 import { changesFor, common, visibleTasks } from "../client/view/task-list.js";
@@ -44,6 +45,41 @@ async function openHome(t, titles) {
   const ask = async (method, params, spaceId = "personal") => (await grant.request({ method, spaceId, params }, t.signal)).data.value;
   return { id, issues, refs, ledger, ask, home, tasks };
 }
+
+test("a Space creates a ticket once in the chosen project and only there", async t => {
+  const { ask, id } = await openHome(t, []);
+  const params = { project: id, title: "Phone layout", body: "Try a narrow screen.", priority: 1, once: randomUUID() };
+  const made = await ask("createTask", params);
+  assert.deepEqual(await ask("createTask", params), made);
+  const { tasks, canCreate } = await ask("taskBoard");
+  assert.equal(canCreate, true);
+  assert.equal(tasks.length, 1);
+  assert.equal(tasks[0].ref, made.ref);
+  assert.equal(tasks[0].priority, 1);
+  assert.equal((await ask("projectTasks", { issue: made.ref }, id)).body, params.body);
+  await assert.rejects(ask("createTask", { ...params, project: "unrelated" }), { status: 404 });
+  await assert.rejects(ask("createTask", { ...params, priority: 5 }), { status: 400 });
+});
+
+test("delivery stays on a task after merge and only the review of that version counts", async t => {
+  const { ask, ledger, issues, refs: [ref] } = await openHome(t, ["Release"]);
+  const head = "b".repeat(40), url = "https://github.com/org/project/pull/42", at = new Date().toISOString();
+  const post = patch => ledger("POST", issues + "/" + ref + "/metadata", { patch });
+  const result = async () => (await ask("taskBoard")).tasks[0].delivery;
+  await post({ "nostreka.pulls": { [url]: { head, at, note: "Agent only" } },
+    "nostreka.reviews": { [url]: { head: "a".repeat(40), verdict: "ok", at } } });
+  assert.equal((await result()).pulls[0].review, undefined);
+  assert.equal((await result()).pulls[0].note, undefined);
+  await post({ "nostreka.pulls": {}, "nostreka.reviews": { [url]: { head, verdict: "ok", at } },
+    "nostreka.delivery": { pulls: [{ url, head, at, state: "done", releasedAt: at, ci: "passed", private: "internal" },
+      { url: "file:///local", state: "queued", at }], schedule: { zone: "Europe/Warsaw", everyHours: 3 } } });
+  const { pulls, schedule } = await result();
+  assert.equal(pulls.length, 1);
+  assert.equal(pulls[0].review, "ok");
+  assert.equal(pulls[0].releasedAt, at);
+  assert.equal(pulls[0].private, undefined);
+  assert.equal(schedule.everyHours, 3);
+});
 
 // Catches tasks past the hundredth missing from the board, an agent's word about the work getting lost, and a
 // task that waits for the person missing from Your turn.
@@ -85,6 +121,41 @@ test("settings change together, name what failed and can be taken back", { timeo
   await assert.rejects(ask("changeTasks", { changes: [{ project: id, ref: refs[0], set: { title: "Mine" } }] }), { status: 400 });
 });
 
+// Catches a plan the person leads whose subtasks look free to take: deeper down, added later, or below a part that is long closed.
+test("a plan worked on only with the person covers everything under it", { timeout: 30000 }, async t => {
+  const { id, issues, refs: [plan, other], ledger, ask, tasks } = await openHome(t, ["Move the servers", "Unrelated"]);
+  const under = async (parent, title) => (await ledger("POST", issues, { title, links: [{ type: "parent", to_ref: parent }] })).data.issue.short_id;
+  const part = await under(plan, "Install"), step = await under(part, "Format the disks");
+  const together = async () => Object.fromEntries((await ask("taskBoard")).tasks.map(task => [task.ref, task.together]));
+  const [row] = (await ask("taskBoard")).tasks.filter(task => task.ref === plan);
+  const { changes, undo } = changesFor([row], { involve: "together" });
+  assert.equal((await ask("changeTasks", { changes })).tasks[0].together, true);
+  const late = await under(part, "Added later");
+  const title = "Move the servers";
+  assert.deepEqual(await together(), { [plan]: true, [other]: undefined, [part]: title, [step]: title, [late]: title });
+  assert.equal((await ask("projectTasks", { issue: step }, id)).together, title);
+  // It is changed on the plan, not on a subtask.
+  const steps = (await ask("taskBoard")).tasks.filter(task => task.ref === step);
+  assert.deepEqual([common(steps, "involve"), changesFor(steps, { involve: "accept" }).changes], ["together", []]);
+  const now = Date.now(), board = await ask("taskBoard");
+  const { notStarted } = spaceStatus({ projects: [{ id, kataProject: "studio" }], board, threads: [], now });
+  assert.equal(notStarted, 5);
+  // A task elsewhere belongs to it too, but not everybody who sees that project may see this one.
+  const { project } = (await tasks.request("POST", "/api/v1/projects", { body: { name: "garden", actor: "agent" } })).data;
+  const far = (await ledger("POST", `/api/v1/projects/${project.id}/issues`, { title: "Elsewhere", links: [{ type: "parent", to_ref: "studio#" + step }] })).data.issue;
+  const garden = { id: "kata-" + project.uid.toLowerCase(), kataProject: "garden" };
+  assert.deepEqual((await createKata(tasks).board([garden], t.signal)).tasks.map(task => [task.ref, task.together]), [[far.short_id, ""]]);
+  // A closed plan still covers what is opened again under it.
+  const close = ref => ledger("POST", `${issues}/${ref}/actions/close`, { reason: "done", message: "Everything works and was checked on production.",
+    evidence: [{ type: "external", account: "Checked by hand on production." }] });
+  await ledger("POST", `/api/v1/projects/${project.id}/issues/${far.short_id}/actions/close`, { reason: "wontfix", message: "Nobody needs this any more, because the garden is sold and the servers moved." });
+  for (const ref of [step, late, part, plan]) assert.equal((await close(ref)).status, 200);
+  await ledger("POST", `${issues}/${step}/actions/reopen`, {});
+  assert.equal((await together())[step], title);
+  await ask("changeTasks", { changes: undo });
+  assert.deepEqual(Object.values(await together()).filter(value => value !== undefined), []);
+});
+
 // Catches an agent closing what the person wanted to accept, a stale screen accepting it, a repeat, and words of the person that no agent will find.
 test("a task to accept closes only with the person", { timeout: 30000 }, async t => {
   const { id, issues, refs, ledger, ask } = await openHome(t, ["Drag with the mouse"]);
@@ -109,6 +180,120 @@ test("a task to accept closes only with the person", { timeout: 30000 }, async t
   await ledger("POST", path + "/actions/reopen", {});
   await ask("changeTasks", { changes: [{ project: id, ref, set: { involve: "report" } }] });
   assert.equal((await close()).status, 200);
+});
+
+// Catches words meant for an old question landing on a new one, from a stale screen, a second device, a change just before the
+// write or a repeat after a lost reply.
+test("an answer reaches only the question the person saw", { timeout: 30000 }, async t => {
+  const { id, issues, refs, ledger, ask, tasks } = await openHome(t, ["Pick a color"]);
+  const [ref] = refs, path = `${issues}/${ref}`;
+  const say = now => ledger("POST", path + "/metadata", { patch: { "nostreka.now": now } });
+  const read = () => ask("projectTasks", { issue: ref }, id);
+  const send = (asked, text) => ask("answerTask", { project: id, ref, action: "answer", text, asked });
+  const said = async () => (await read()).comments.map(row => row.body);
+  await say({ state: "decide", next: "Blue?", at: "2026-12-24T10:00:00Z" });
+  const { asked } = await read();
+  assert.equal((await ask("taskBoard")).tasks[0].asked, asked);
+  // Nothing the question is about.
+  await ledger("POST", path + "/actions/priority", { priority: 1 });
+  await ledger("POST", path + "/labels", { label: "needs-decision" });
+  await say({ state: "decide", next: "Blue?", at: "2026-12-24T11:00:00Z" });
+  assert.equal((await read()).asked, asked);
+  await say({ state: "decide", next: "Delete the old ones?" });
+  await assert.rejects(send(asked, "Yes"), { status: 409 });
+  assert.deepEqual([(await read()).stage, await said()], ["decide", []]);
+
+  // An agent asks something else between the check and the write.
+  const { request } = tasks;
+  const before = (matches, act) => {
+    tasks.request = async (method, pathname, options) => {
+      if (matches(method, pathname)) {
+        tasks.request = request;
+        await act();
+      }
+      return request(method, pathname, options);
+    };
+  };
+  const writes = (method, pathname) => method === "POST" && pathname.endsWith("/metadata");
+  const second = (await read()).asked;
+  before(writes, () => say({ state: "decide", next: "Blue?" }));
+  await assert.rejects(send(second, "Yes"), { status: 409 });
+  assert.deepEqual([(await read()).next, await said()], ["Blue?", []]);
+  // A change that has nothing to do with the question does not cost the person their answer.
+  before(writes, () => ledger("POST", path + "/metadata", { patch: { "seszat.threads": ["one"] } }));
+  const answers = await Promise.allSettled([send(asked, "Yes"), send(asked, "No")]);
+  assert.deepEqual(answers.map(row => row.status).sort(), ["fulfilled", "rejected"]);
+  const won = answers[0].status === "fulfilled" ? "Yes" : "No";
+  assert.deepEqual([(await read()).text, await said(), (await read()).stage], [won, [won], "answered"]);
+
+  // The same question again is a new one. A repeat of the first answer changes nothing.
+  await say({ state: "decide", next: "Blue?" });
+  const again = await read();
+  assert.notEqual(again.asked, asked);
+  assert.equal((await send(asked, won)).asked, again.asked);
+  await assert.rejects(send(asked, "Maybe"), { status: 409 });
+  assert.deepEqual([(await read()).stage, await said()], ["decide", [won]]);
+
+  // The home stops halfway. The repeat finishes what is missing.
+  before((method, pathname) => pathname.endsWith("/comments"), () => { throw new Error("Lost"); });
+  await assert.rejects(send(again.asked, "Green"));
+  assert.equal((await send(again.asked, "Green")).stage, "answered");
+  await send(again.asked, "Green");
+  assert.deepEqual(await said(), [won, "Green"]);
+
+  // An older client says only which task it means, and cannot start work that nobody asked about.
+  await say({ state: "working" });
+  await assert.rejects(send(undefined, "Yes"), { status: 409 });
+  await say({ state: "decide", next: "Blue?" });
+  assert.equal((await send(undefined, "Yes")).stage, "answered");
+});
+
+// Catches accepting a result the person has not seen, and an acceptance that fails only because its reply got lost.
+test("only the result the person saw is accepted", { timeout: 30000 }, async t => {
+  const { id, issues, refs, ledger, ask, tasks } = await openHome(t, ["Drag with the mouse"]);
+  const [ref] = refs, path = `${issues}/${ref}`;
+  const say = text => ledger("POST", path + "/metadata", { patch: { "nostreka.now": { state: "accept", text } } });
+  const read = () => ask("projectTasks", { issue: ref }, id);
+  const accept = asked => ask("answerTask", { project: id, ref, action: "accept", asked });
+  await say("Works on the phone.");
+  const { asked } = await read();
+  await say("Works everywhere, without undo.");
+  await assert.rejects(accept(asked), { status: 409 });
+  const { request } = tasks;
+  tasks.request = async (method, pathname, options) => {
+    if (pathname.endsWith("/actions/close")) {
+      tasks.request = request;
+      await say("Works on the phone.");
+    }
+    return request(method, pathname, options);
+  };
+  await assert.rejects(accept((await read()).asked), { status: 409 });
+  assert.deepEqual([(await read()).stage, (await read()).text], ["accept", "Works on the phone."]);
+  assert.equal((await accept(asked)).stage, "done");
+  assert.equal((await accept(asked)).stage, "done");
+  await assert.rejects(accept("another"), { status: 409 });
+
+  // Two devices disagree. Whichever comes first counts, and a refusal keeps its words.
+  await ledger("POST", path + "/actions/reopen", {});
+  await Promise.allSettled([ask("answerTask", { project: id, ref, action: "answer", text: "Not yet.", asked }), accept(asked)])
+    .then(rows => assert.deepEqual(rows.map(row => row.status), ["fulfilled", "rejected"]));
+  assert.deepEqual([(await read()).stage, (await read()).comments.at(-1).body], ["answered", "Not yet."]);
+
+  // Somebody else closes the task with another result just before. It stays closed.
+  await say("Works on the phone.");
+  const last = (await read()).asked;
+  tasks.request = async (method, pathname, options) => {
+    if (pathname.endsWith("/actions/close")) {
+      tasks.request = request;
+      await say("Not needed any more.");
+      const closed = await ledger("POST", path + "/actions/close", { reason: "wontfix",
+        message: "The person no longer needs this, as they said in today's conversation about the board." });
+      assert.equal(closed.status, 200);
+    }
+    return request(method, pathname, options);
+  };
+  await assert.rejects(accept(last), { status: 409 });
+  assert.equal((await read()).stage, "done");
 });
 
 // Catches a decided task that stays in Your turn until every project was read again, and a slow read that brings it back.
@@ -168,6 +353,16 @@ test("the status of a Space says what waits, goes on and is missing", { timeout:
   const { working, threads } = spaceStatus({ projects: [{ id: "p", kataProject: "plan" }], board: { tasks: [task("a", ["one"]), task("b", ["two"])] },
     threads: [{ threadId: "one", title: "One", status: "running" }, { threadId: "two", title: "Two", status: "ended its turn" }], now: Date.now() });
   assert.deepEqual([working.tasks.map(row => row.threadAtWork), threads.total], [[true, false], 2]);
+});
+
+test("quiet threads stay visible beyond the latest thirty, even without a task", () => {
+  const quietSince = "2026-12-24T10:00:00Z";
+  const threads = Array.from({ length: 30 }, (_, i) => ({ threadId: String(i), status: "ended its turn" }));
+  for (const threadId of ["worker", "conversation"]) threads.push({ threadId, title: threadId, status: "running", quietSince });
+  const result = spaceStatus({ projects: [], threads, now: Date.now(),
+    board: { tasks: [{ stage: "working", threadIds: ["worker"] }] } });
+  assert.equal(result.working.tasks[0].noVisibleProgress, true);
+  assert.deepEqual(result.threads.noVisibleProgress.map(row => row.link), ["t3-thread://v1/worker", "t3-thread://v1/conversation"]);
 });
 
 // Catches a link in a message that shows an old state, or a pause from there that does not reach the ledger.

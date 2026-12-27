@@ -89,6 +89,7 @@ function render(state) {
   if (previous && state.accessRevision !== previous.accessRevision) {
     clearAnswers();
     clearFileTabs();
+    forgetSpacePages();
   }
   const changed = !previous || previous.mode !== state.mode || (state.mode === "space" &&
     (previous.issue !== state.issue || JSON.stringify(previous.document) !== JSON.stringify(state.document))) ||

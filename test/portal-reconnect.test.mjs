@@ -512,6 +512,20 @@ test("a thread started off screen is reserved in its own Space", { timeout: 10_0
   assert.deepEqual(sent.filter(([method]) => method === "send").map(([, , excluded]) => excluded), [false, false]);
 });
 
+// A retry after losing the first response must use the same reservation, even in the visible composer.
+test("a split portal reuses the first reservation in the selected Space", { timeout: 10_000 }, async t => {
+  const { page, portal, known } = await placedPage(t);
+  await known(true);
+  const route = { environmentId: "env", spaceId: "closed" };
+  portal.target(route);
+  const { value: { id } } = await portal.post("open", route);
+  page.view = { route, id };
+  const prepare = repeat => portal.post("call", { id, method: "prepareSend", params: { repeat } });
+  await prepare();
+  await prepare({ create: true, ref: { environmentId: "env", threadId: "reserved" } });
+  assert.deepEqual(page.reserved, ["closed"]);
+});
+
 // Catches private text that starts a thread in Personal once the grant to Tet ends.
 // The composer and the page of a Space share this path.
 test("a new thread for another Space needs that Space until its message leaves", { timeout: 10_000 }, async t => {
@@ -629,6 +643,20 @@ test("a page that never had Tet sends and forks", { timeout: 10_000 }, async t =
     { id: "view", version: 1, state: { environmentId: "env", threadId: data.threadId } } });
   await page.start();
   for (const method of ["prepareSend", "send", "forkThread"]) await page.portal.post("call", { id: page.view.id, method, params: {} });
+});
+
+// A page reads a computer it does not show only once, so a partial first list would hide old threads for good.
+test("a partial first list is followed by the whole one", { timeout: 10_000 }, async t => {
+  const asked = [];
+  const current = { environmentId: "env", threadId: "current" }, old = { environmentId: "env", threadId: "old" };
+  const page = portalPage(t, { routes: [hostRoute("mac")], reply(_, action, data) {
+    if (action !== "navigation") return { id: "view", version: 1, state: { environmentId: "env", threadId: data.threadId } };
+    asked.push(data.partial);
+    return { environments: [{ environmentId: "env", ready: true }], ...(data.partial ? { threads: [current], partial: true } : { threads: [current, old] }) };
+  } });
+  await page.start();
+  while (page.portal.navigation().threads.length < 2) await delay(5);
+  assert.deepEqual(asked, [true, false]);
 });
 
 // Catches an uncertain move (lost reply / 5xx) or a closed view aborting move and keeping the old placement.

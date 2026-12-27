@@ -5,7 +5,7 @@ import { PROVIDER_SEND_TURN_MAX_FILE_BYTES as maxFile } from "@seszat/contracts"
 import { publishRouting, routingCatalog, routingDocument, routingSnapshot } from "../client/model-routing.mjs";
 import { outgoing, pendingRequests } from "../client/transcript.mjs";
 import { receiveFiles, sendFile } from "../shared/remote.mjs";
-import { busy, fail, granted, liveRef, send } from "../shared/seszat.mjs";
+import { busy, fail, granted, liveRef, modelChoices, routingTiers, send } from "../shared/seszat.mjs";
 import { readBackup } from "../tet/backup-read.mjs";
 import { listed, listThreads, ownsThread } from "../tet/lineage.mjs";
 import { followed } from "../shared/followed.mjs";
@@ -85,7 +85,7 @@ function normalizeResult(value, threadId) {
 // a message with its neighbours, and a bounded snapshot with older pages for the index.
 // Only the person's own messages, agent replies and pending requests cross the channel.
 // Other items and messages keep only their kind and streaming state.
-const HISTORY_ACTIONS = new Set(["historyThreads", "historySearch", "historyContext", "historySnapshot", "historyPage"]);
+const HISTORY_ACTIONS = new Set(["historyThreads", "historySearch", "historyContext", "historySnapshot", "historyPage", "historyUsage"]);
 const MESSAGE_ITEMS = new Set(["user_message", "assistant_message"]);
 const MESSAGE_ROLES = new Set(["user", "assistant"]);
 function historyWindow(rows, messages, threadId) {
@@ -107,7 +107,7 @@ const contextRow = ({ messageId, runId, turnItemId, role, text, author, createdA
     attachments: (attachments ?? []).map(({ id, name, mimeType }) => ({ id, name, mimeType })) });
 const historyThread = ({ id, title, deletedAt }) => ({ id, title, deletedAt: deletedAt ?? null });
 
-async function readHistory(host, action, { threadId, messageId, query, threadIds, before, after, cursor, includeQuestionAnswers }, signal) {
+async function readHistory(host, action, { threadId, messageId, query, threadIds, before, after, cursor, since, until, includeQuestionAnswers }, signal) {
   const generation = await verifyAccess(host, undefined, signal);
   if (generation == null) fail(503, "Reconnect to the work host.");
   const { client } = host;
@@ -125,17 +125,25 @@ async function readHistory(host, action, { threadId, messageId, query, threadIds
   let result;
   if (action === "historyThreads") {
     result = (await listThreads(host)).map(({ id, title, createdAt, updatedAt, archivedAt, itemCount, lineage, delegatedFrom,
-      applicationAgent, activeRunId, status, pendingRuntimeRequest, pendingBackgroundTasks, handoff, linkOrigin, settledAt, latestUserAuthoredMessageAt }) => ({
+      applicationAgent, activeRunId, status, pendingRuntimeRequest, pendingBackgroundTasks, handoff, linkOrigin, settledAt, latestUserAuthoredMessageAt,
+      latestRunStartedAt, latestRunStopRequested, activityRunStartedAt, activityRunStatus, blockedOnThreadWait, runningSubagentCount, pullRequests }) => ({
       // Tet can settle a reserved move from its regular owner history read. Never send the continuation prompt.
       handoff: handoff ? { state: handoff.state, environmentId: handoff.environmentId, handoffId: handoff.handoffId, threadId: handoff.threadId } : null,
       ...(linkOrigin && id.startsWith("thread:import:") && { arrived: true }),
       id, title, createdAt, updatedAt, archivedAt, settledAt, latestUserAuthoredMessageAt, itemCount, applicationAgent: !!applicationAgent,
-      activeRunId, status, pendingRuntimeRequest: !!pendingRuntimeRequest,
+      activeRunId, status, latestRunStartedAt, latestRunStopRequested, pendingRuntimeRequest: !!pendingRuntimeRequest,
+      activityRunStartedAt, activityRunStatus, blockedOnThreadWait, runningSubagentCount, hasBackgroundTasks: !!pendingBackgroundTasks?.length,
       busy: busy({ activeRunId, pendingRuntimeRequest, pendingBackgroundTasks }),
       lineage: lineage && { relationshipToParent: lineage.relationshipToParent, parentThreadId: lineage.parentThreadId,
         sideChat: !!lineage.sideChat, workflowStep: !!lineage.workflowStep },
       delegatedFrom: delegatedFrom && { environmentId: delegatedFrom.environmentId, threadId: delegatedFrom.threadId },
+      ...(pullRequests?.length && { pullRequests: pullRequests.map(({ host, repository, number, source, snapshot }) => ({ host, repository, number, source,
+        snapshot: snapshot && { state: snapshot.state, mergedAt: snapshot.mergedAt, closedAt: snapshot.closedAt, syncedAt: snapshot.syncedAt } })) }),
     }));
+  } else if (action === "historyUsage") {
+    // Times and token counts of turns, no words.
+    if (!Array.isArray(threadIds) || threadIds.length > 100 || Number.isNaN(Date.parse(since)) || Number.isNaN(Date.parse(until))) fail(400, "Invalid period.");
+    result = await client.threads.getTurnUsage({ threadIds: await owned(threadIds), since, until });
   } else if (action === "historySearch") {
     if (typeof query !== "string" || query.length < 2 || query.length > 200 || query.includes("\0") ||
         !Array.isArray(threadIds) || threadIds.length > 10_000 ||
@@ -285,7 +293,7 @@ export function serveWork(channel, path, grant, host) {
     // Result 3 stays compatible with homes that predate thread adoption.
     // History 1: the read-only history actions below for Tet's memory.
     if (action === "hello") return { name, environmentId, result: 3, adopt: true, prepare: true, guidanceSync: true,
-      modelRouting: routing, gitSources: typeof host.gitSources === "function", history: 1, threadStates: true, settle: true,
+      modelRouting: routing, modelChoices: routing, gitSources: typeof host.gitSources === "function", history: 1, threadStates: true, settle: true,
       // What kind of computer this is, so the home can prefer one that stays on.
       machine: (await client.getConfig().catch(() => null))?.environment.platform?.machine };
     if (action === "routingCatalog" && routing) {
@@ -336,6 +344,10 @@ export function serveWork(channel, path, grant, host) {
     if (typeof space !== "string" || !space.trim() || space.length > 200 || space.includes("\0")) {
       fail(400, "Invalid Space.");
     }
+    if (action === "modelChoices" && routing) {
+      if (!routingTiers.includes(rest.complexity)) fail(400, "Invalid model choice.");
+      return modelChoices(host, rest.complexity, signal);
+    }
     if (action === "adopt") {
       if (!validCommandId(commandId) || !validId(threadId)) fail(400, "Invalid work.");
       const agent = await adoptWork(host, threadId, signal);
@@ -348,6 +360,10 @@ export function serveWork(channel, path, grant, host) {
     if (action === "start" || action === "prepare") {
       if (!validCommandId(commandId) || (action === "start" && (typeof text !== "string" || !text.trim()))) {
         fail(400, "Invalid work.");
+      }
+      const { model } = rest;
+      if (model !== undefined && (!routingTiers.includes(model?.complexity) || !validId(model.pin?.instanceId) || !validId(model.pin.model))) {
+        fail(400, "Invalid model choice.");
       }
       const row = db.prepare("SELECT * FROM jobs WHERE grantId=? AND commandId=?").get(grant, commandId);
       if (row && row.messageId === null) fail(409, "This command already adopted a thread.");
@@ -362,7 +378,8 @@ export function serveWork(channel, path, grant, host) {
         const report = requireResult && { outputSchema: reportSchema };
         if (requireResult) text = workBrief(text, initialMessageId, files, rest.consultation);
         const attachments = await outgoing(files, host, signal);
-        await send(host, ref, { text, attachments, ...report }, { create: true, automatic: true, title: rest.title, commandId, messageId: initialMessageId, signal });
+        await send(host, ref, { text, attachments, ...report }, { create: true, automatic: !model, title: rest.title,
+          ...(model && { modelSelection: model.pin, routedComplexity: model.complexity }), commandId, messageId: initialMessageId, signal });
         if (guided) return { ref, messageId: initialMessageId, guided: true };
       }
       return { ref, messageId: initialMessageId };
@@ -445,12 +462,12 @@ export function serveWork(channel, path, grant, host) {
       return;
     }
     if (action === "settle") {
-      const { known = [], settled } = rest;
+      const { known = [], settled, discard, expected } = rest;
       if (!validId(threadId) || !Array.isArray(known) || known.length > 10_000 || !known.every(id => validId(id, 1024))) fail(400, "Invalid work.");
       if (!db.prepare("SELECT 1 FROM jobs WHERE grantId=? AND space=? AND threadId=?").get(grant, space, threadId)) {
         fail(403, "Work unavailable.");
       }
-      return settleWork(host, threadId, { known, settled }, signal);
+      return settleWork(host, threadId, { known, settled, discard, expected }, signal);
     }
     // An older home still steers. Writes replaced it, and the home is updated first.
     if (action === "steer") fail(426, "Update Tet's home to write to this work.");
