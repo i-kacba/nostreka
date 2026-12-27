@@ -8,7 +8,7 @@ import { splitFilePathPosition } from "../t3/fileLinks";
 import { Markdown } from "./markdown.jsx";
 import { Counts, Diff, Output, Plan } from "./work.jsx";
 import { permissionModes as modes } from "./permission-modes.js";
-import { hostError, locale, request, t } from "./ui.js";
+import { date, hostError, locale, request, t } from "./ui.js";
 import { DevicePicker, PanelTabs, ThreadTabs, changesLabel as changes, tabTitle, tabsLabel } from "./thread-tabs.jsx";
 import { ThreadMedia } from "./thread-media.jsx";
 import { HostPreview } from "./artifacts.jsx";
@@ -274,6 +274,31 @@ function OpenPath({ state, openFile }) {
   </form>;
 }
 
+const relative = new Intl.RelativeTimeFormat(locale, { numeric: "auto", style: "short" });
+function age(iso) {
+  const minutes = Math.max(0, Math.floor((Date.now() - Date.parse(iso)) / 60_000));
+  if (!minutes) return t("just now", "przed chwilą");
+  if (minutes < 60) return relative.format(-minutes, "minute");
+  return minutes < 1440 ? relative.format(-Math.floor(minutes / 60), "hour") :
+    relative.format(-Math.floor(minutes / 1440), "day");
+}
+
+function Location({ path, repository, role, branch, managedReference: managed }) {
+  const expired = managed?.expired;
+  return <div className={expired ? "location expired" : "location"}>
+    <bdi>{path || t("Private path", "Prywatna ścieżka")}</bdi>
+    <small>{[expired ? t("Expired", "Wygasła") : role === "working" ? t("Working", "Robocza") : t("Read only", "Tylko odczyt"),
+      managed && repository, managed?.branch ?? branch].filter(Boolean).join(" · ")}
+      {managed && <> · <code title={managed.commitSha}>{managed.commitSha.slice(0, 8)}</code> · <time
+        dateTime={managed.checkedAt} title={date(managed.checkedAt)}>{t("checked ", "sprawdzono ") + age(managed.checkedAt)}</time>
+        {managed.offline && " · offline"}</>}</small>
+    {!expired && managed?.incomplete && <small className="warning">
+      {t("Submodules or LFS files are missing.", "Brakuje submodułów lub plików LFS.")}</small>}
+    {!expired && managed?.extraFiles && <small className="warning">
+      {t("Contains files that aren’t in this commit.", "Zawiera pliki spoza tego commita.")}</small>}
+  </div>;
+}
+
 function LocationList({ items, expired = [], operations = [], canPrepare = false, threadId, offline = false, onChanged, openChanges }) {
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
@@ -293,10 +318,7 @@ function LocationList({ items, expired = [], operations = [], canPrepare = false
   return <>
     {!hasAny && <small>{items ? t("No locations attached.", "Brak dodanych lokalizacji.") :
       t("Location list unavailable.", "Lista lokalizacji jest niedostępna.")}</small>}
-    {items?.map(({ id, path, role, branch }, i) => <div key={id || i} className="location">
-      <bdi>{path || t("Private path", "Prywatna ścieżka")}</bdi><small>
-        {[role === "working" ? t("Working", "Robocza") : t("Read only", "Tylko odczyt"), branch].filter(Boolean).join(" · ")}</small>
-    </div>)}
+    {items?.map((item, i) => <Location key={item.id || i} {...item} />)}
     {expired.map((entry, i) => {
       const preparing = operations.some(op => op.sourceLocationId === entry.sourceLocationId &&
         op.status !== "ready" && op.status !== "failed");
