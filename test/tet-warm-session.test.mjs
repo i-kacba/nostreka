@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { hash, randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { createAssistant } from "../build/seszat/tet/assistant.mjs";
@@ -571,6 +571,31 @@ test("memory preserves the selected claim through an outage and an unchanged pas
   h.lib.updateSpace(space.id, { visibleToOthers: false });
   await pages.prune();
   assert.deepEqual(visit().claims, []);
+});
+
+test("a merged home skips contact messages it already read under its original identity", async t => {
+  using db = new DatabaseSync(":memory:");
+  const threadMessages = [], createdAt = "2026-12-18T14:25:42.000Z";
+  const h = makeHarness(db, { threadMessages, config: { mergedEngineId: "home", homeEnvironmentId: "old", allowBackgroundInference: true } });
+  const agent = h.makeAgent();
+  t.after(() => agent.close());
+  const records = [];
+  h.home.client.rpc = async (_, { prompt }) => {
+    records.push(...JSON.parse(prompt.split("\n").at(-1)).records.map(r => r.data));
+    return { output: { remove: [], add: [] } };
+  };
+  await agent.pages.sync();
+  for (const text of ["I like tea.", "I like coffee."]) {
+    const { ref, messageId } = await h.conversation.submit("personal", "tet", { commandId: randomUUID(), text }, t.signal, agent);
+    threadMessages.push({ id: messageId, threadId: ref.threadId, role: "user", createdBy: "user", text, createdAt });
+    if (threadMessages.length === 1) {
+      const original = { source: "seszat", environmentId: "old", threadId: ref.threadId, messageId };
+      db.prepare("INSERT INTO tet_memory_seen VALUES (?)").run(hash("sha256", JSON.stringify([original, "personal", createdAt, text])));
+    }
+  }
+  agent.pages.afterMessage("Remember this.");
+  await agent.pages.sync();
+  assert.deepEqual(records, ["I like coffee."]);
 });
 
 // Common Polish requests ("zanotuj", "miej na uwadze", "od teraz pamiętaj") waited for the nightly pass, and Tet confirmed

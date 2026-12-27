@@ -551,6 +551,56 @@ fn setup_notices(config: &ManagedConfig) -> Vec<&'static str> {
     notices
 }
 
+fn merged_home(data: &Path, agent: &Map<String, Value>) -> AppResult<bool> {
+    let folder = data.join("secrets/tet");
+    let config = read_json_map(&folder.join("config.json"))?;
+    let Some(engine) = config.get("mergedEngineId").and_then(Value::as_str) else {
+        return Ok(false);
+    };
+    sys::private(&data.join("secrets"), FileKind::Dir)?;
+    sys::private(&folder, FileKind::Dir)?;
+    for file in ["config.json", "tet.sqlite", "connect.json"] {
+        sys::private(&folder.join(file), FileKind::Regular)?;
+    }
+    sys::private(&data.join("secrets/seszat.json"), FileKind::Regular)?;
+    let tet = read_json_map(&folder.join("connect.json"))?;
+    for binding in [agent, &tet] {
+        crate::connect::binding::require_binding(&Value::Object(binding.clone()))
+            .map_err(|_| AppError::msg("Invalid Connect binding in the merged home."))?;
+        require(
+            ["storageOnly", "browserOnly", "person"].iter().all(|key| !crate::connect::truthy(binding.get(*key))),
+            "Only personal agent and Tet bindings can be combined.",
+        )?;
+    }
+    let contact = config.get("homeEnvironmentId").and_then(Value::as_str).unwrap_or_default();
+    let same = |key| agent.get(key).and_then(Value::as_str).is_some_and(|id| !id.is_empty())
+        && agent.get(key) == tet.get(key);
+    require(
+        !contact.is_empty() && engine != contact && !engine.is_empty()
+            && agent.get("environmentId").and_then(Value::as_str) == Some(engine)
+            && agent.get("hostOnly") == Some(&Value::Bool(true))
+            && !agent.contains_key("owner")
+            && !tet.contains_key("home") && !crate::connect::truthy(tet.get("hostOnly"))
+            && ["origin", "instance", "salt"].iter().all(|key| {
+                agent["credentials"].get(*key) == tet["credentials"].get(*key)
+            })
+            && config.get("tetOnly") == Some(&Value::Bool(false))
+            && tet.get("environmentId").and_then(Value::as_str) == Some(contact)
+            && tet.get("owner") == config.get("owner")
+            && tet.get("owner").and_then(Value::as_str) == Some(format!("local:{contact}").as_str())
+            && same("accountId") && same("managerId"),
+        "The two Connect bindings must belong to the same personal installation.",
+    )?;
+    let db = open_sqlite_ro(&folder.join("tet.sqlite"), true)?;
+    let matches: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tet_owner o JOIN tet_merged_engine m ON m.id=o.id
+          WHERE o.id=1 AND o.home=?1 AND o.owner='local:' || o.home AND m.environmentId=?2)",
+        [contact, engine], |row| row.get(0),
+    )?;
+    require(matches, "The merged Tet database belongs to another installation.")?;
+    Ok(true)
+}
+
 fn select_home(args: &SetupArgs, base: &Path) -> AppResult<ManagedConfig> {
     let operator = match std::env::var_os("NOSTREKA_HOME") {
         Some(v) if !v.is_empty() => session::resolve_path(Path::new(&v))?,
@@ -639,7 +689,12 @@ fn select_home(args: &SetupArgs, base: &Path) -> AppResult<ManagedConfig> {
         )?;
     }
 
-    let mut prior: Option<&str> = if external { Some("agent") } else { None };
+    // Only the explicit offline merger can produce a new, unstarted home with
+    // both original bindings. Existing setups must still retain their role.
+    let merged = external && !saved.is_empty() && previous.is_empty()
+        && args.role.as_deref() == Some("both") && home == operator
+        && merged_home(&data, &saved)?;
+    let mut prior: Option<&str> = if merged { Some("both") } else if external { Some("agent") } else { None };
     if !previous.is_empty() {
         prior = if previous.get("role").and_then(Value::as_str) == Some("storage")
             || previous.get("storageOnly").and_then(Value::as_bool).unwrap_or(false)
@@ -676,7 +731,7 @@ fn select_home(args: &SetupArgs, base: &Path) -> AppResult<ManagedConfig> {
         )?;
     }
     require(
-        !external || role == "agent",
+        !external || role == "agent" || merged,
         "Keep the original agent role for an existing operator.",
     )?;
 
@@ -1762,6 +1817,45 @@ pub fn run_setup_or_pair(root: &Path, raw_args: &[String]) -> AppResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_merged_home_requires_the_same_connect_owner_and_the_matching_engine() {
+        use serde_json::json;
+        let tmp = sys::create_temp_dir(&std::env::temp_dir(), "merged-setup-").unwrap();
+        let data = tmp.path();
+        let folder = data.join("secrets/tet");
+        sys::mkdir_p_private(&folder).unwrap();
+        let agent = json!({"environmentId":"work", "hostOnly":true, "managerId":"a".repeat(43),
+            "accountId":"b".repeat(43), "credentials":{"origin":"https://example.org",
+                "pinnedOrigin":"https://example.org", "instance":"test", "salt":"test"}});
+        let mut tet = agent.clone();
+        tet["hostOnly"] = json!(false);
+        tet["environmentId"] = json!("contact");
+        tet["owner"] = json!("local:contact");
+        sys::write_state_atomic(&data.join("secrets/seszat.json"), &agent).unwrap();
+        sys::write_state_atomic(&folder.join("config.json"), &json!({"tetOnly":false,
+            "owner":"local:contact", "mergedEngineId":"work", "homeEnvironmentId":"contact"})).unwrap();
+        let path = folder.join("tet.sqlite");
+        fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(&path).unwrap();
+        let db = Connection::open(path).unwrap();
+        db.execute_batch("CREATE TABLE tet_owner(id, owner, home);
+            INSERT INTO tet_owner VALUES(1, 'local:contact', 'contact');
+            CREATE TABLE tet_merged_engine(id, environmentId);
+            INSERT INTO tet_merged_engine VALUES(1, 'work');").unwrap();
+        let check = |binding: &Value| {
+            sys::write_state_atomic(&folder.join("connect.json"), binding).unwrap();
+            merged_home(data, agent.as_object().unwrap())
+        };
+        assert!(check(&tet).unwrap());
+        let mut other = tet.clone();
+        other["accountId"] = json!("c".repeat(43));
+        assert!(check(&other).is_err());
+        other = tet.clone();
+        other["credentials"]["instance"] = json!("different");
+        assert!(check(&other).is_err());
+        db.execute_batch("UPDATE tet_merged_engine SET environmentId='another'").unwrap();
+        assert!(check(&tet).is_err());
+    }
 
     #[test]
     fn validates_https_origin() {

@@ -16,8 +16,8 @@ export function createDeliveryGrants(db, { hosts, targets, handovers, task, acti
   const at = () => new Date(now()).toISOString();
   const able = id => hosts().find(host => host.environmentId === id);
 
-  function read(space) {
-    const computers = hosts();
+  function read(space, excludedHost) {
+    const computers = hosts().filter(host => host.environmentId !== excludedHost);
     return {
       grants: sql.all`SELECT * FROM tet_delivery_grants WHERE spaceId=${space.id} ORDER BY repository,base`.map(open).map(grant => {
         const host = computers.find(row => row.environmentId === grant.environmentId);
@@ -44,9 +44,10 @@ export function createDeliveryGrants(db, { hosts, targets, handovers, task, acti
     if (!changes) fail(409, "This repository and branch are already on the list.");
   }
 
-  function change(space, { id, action, on }) {
+  function change(space, { id, action, on }, excludedHost) {
     const row = open(sql.get`SELECT * FROM tet_delivery_grants WHERE id=${id} AND spaceId=${space.id}`) ?? fail(404, "This consent is gone.");
     if (!actions.includes(action) || typeof on !== "boolean") fail(400, "Invalid consent.");
+    if (on && row.environmentId === excludedHost) fail(403, "Choose a remote work host.");
     if (on === !!row.actions[action]) return;
     if (on && !able(row.environmentId)?.actions.includes(action)) fail(409, "This computer can’t do that yet.");
     // Switched on again, it is a new consent. What was handed over before it stays with the person.

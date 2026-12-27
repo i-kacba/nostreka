@@ -160,6 +160,14 @@ fn is_engine_setting(key: &str) -> bool {
     key.starts_with("T3CODE_") || key.starts_with("SESZAT_") || key == "VITE_DEV_SERVER_URL"
 }
 
+// Only the Tet supervisor passes its Work credentials on to the home.
+fn without_tet_access(cmd: &mut Command) -> &mut Command {
+    cmd.env_remove("NOSTREKA_TET_OPENAI_KEY")
+        .env_remove("NOSTREKA_TASKS_TOKEN")
+        .env_remove("NOSTREKA_DOCUMENTS_MCP_TOKEN")
+        .env_remove("NOSTREKA_TET_LISTEN")
+}
+
 fn apply_agent_env(cmd: &mut Command, path: &Path) -> io::Result<()> {
     // Follow operator-managed symlinks and check the same file we read.
     let mut file = match File::options()
@@ -352,7 +360,7 @@ impl LocalHost {
         cmd.env_remove("NTSK_AUTHOR");
         apply_host_agent_env(&mut cmd, config_path)?;
 
-        cmd.args([
+        without_tet_access(&mut cmd).args([
             "serve",
             "--mode",
             "web",
@@ -365,7 +373,6 @@ impl LocalHost {
         .arg(&self.home)
         .args(["--bootstrap-fd", "0"])
         .arg(&self.project)
-        .env_remove("NOSTREKA_TET_OPENAI_KEY")
         .env_remove("NTSK_SERVER")
         .env_remove("NTSK_AUTH_TOKEN")
         .env_remove("NOSTREKA_LOCAL_TASKS_FILE")
@@ -634,8 +641,7 @@ impl LocalHost {
     }
 
     fn auth_cli(&self, args: &[&str]) -> AppResult<Value> {
-        let mut child = Command::new(&self.binary)
-            .env_remove("NOSTREKA_TET_OPENAI_KEY")
+        let mut child = without_tet_access(&mut Command::new(&self.binary))
             .arg("auth")
             .args(args)
             .arg("--base-dir")
@@ -1014,6 +1020,7 @@ pub struct LocalTet<'a> {
     folder: PathBuf,
     config: PathBuf,
     owner: String,
+    contact_id: String,
 }
 
 impl<'a> LocalTet<'a> {
@@ -1032,7 +1039,31 @@ impl<'a> LocalTet<'a> {
         }
         sys::private(&folder, FileKind::Dir)?;
         let config = folder.join("config.json");
-        let owner = format!("local:{}", host.environment_id);
+        // An offline merge keeps the original Tet device grants bound to the contact.
+        // Only the engine that received that home's threads may serve it.
+        let contact_id = if config.exists() {
+            sys::private(&config, FileKind::Regular)?;
+            let saved = read_json_file(&config)?;
+            if let Some(engine) = saved.get("mergedEngineId") {
+                if service.tet_only || engine.as_str() != Some(&host.environment_id)
+                    || saved.get("tetOnly") != Some(&Value::Bool(false))
+                    || saved.get("connectFile").is_some()
+                {
+                    return Err(AppError::msg("Unexpected merged Tet engine"));
+                }
+                json_string_field(&saved, "homeEnvironmentId")?.to_string()
+            } else {
+                host.environment_id.clone()
+            }
+        } else {
+            host.environment_id.clone()
+        };
+        if service.managed.as_ref().is_some_and(|m| m.external && m.role == "both")
+            && contact_id == host.environment_id
+        {
+            return Err(AppError::msg("Missing the merged Tet configuration"));
+        }
+        let owner = format!("local:{contact_id}");
         Ok(Self {
             service,
             host,
@@ -1040,6 +1071,7 @@ impl<'a> LocalTet<'a> {
             folder,
             config,
             owner,
+            contact_id,
         })
     }
 
@@ -1051,12 +1083,13 @@ impl<'a> LocalTet<'a> {
         let devices = config.get("devices").and_then(Value::as_array);
         let valid = config.get("owner").and_then(Value::as_str) == Some(self.owner.as_str())
             && config.get("homeEnvironmentId").and_then(Value::as_str)
-                == Some(environment.as_str())
-            && hosts.is_some_and(|h| {
+                == Some(self.contact_id.as_str())
+            && (hosts.is_some_and(|h| {
                 h.len() == 1
                     && h[0].get("environmentId").and_then(Value::as_str)
                         == Some(environment.as_str())
-            })
+            }) || (config.get("mergedEngineId").and_then(Value::as_str) == Some(environment.as_str())
+                && !config.as_object().is_some_and(|m| m.contains_key("hosts") || m.contains_key("sessionId"))))
             && devices.is_some_and(|d| d.len() == 1);
         if !valid {
             return Err(AppError::msg("Unexpected local Tet home"));
@@ -1163,7 +1196,7 @@ impl<'a> LocalTet<'a> {
                                             socket,
                                             token,
                                             owner: self.owner.clone(),
-                                            home_environment_id: self.host.environment_id.clone(),
+                                            home_environment_id: self.contact_id.clone(),
                                         },
                                         pid,
                                     ));
@@ -1349,7 +1382,7 @@ impl<'a> LocalTet<'a> {
             let val = Value::Object(config.clone());
             self.service.check_tet_grant(&val)?;
             // A private engine pairs only the contact, like a standalone home.
-            if !self.service.tet_only
+            if !self.service.tet_only && !config.contains_key("mergedEngineId")
                 && let Some(parent) = self.folder.parent()
             {
                 config.insert(
@@ -1546,7 +1579,7 @@ fn serve_headless(
                     let mut cmd = Command::new(root.join("nostreka-ai"));
                     // Git sources fetched by the Connect worker use the same credentials.
                     apply_host_agent_env(&mut cmd, config_path)?;
-                    cmd.env_remove("NOSTREKA_TET_OPENAI_KEY")
+                    without_tet_access(&mut cmd)
                         .arg("listen")
                         .arg(operator);
                     if *external {
@@ -1565,7 +1598,7 @@ fn serve_headless(
                     if lib_dead {
                         let mut cmd = Command::new(root.join("node"));
                         apply_host_agent_env(&mut cmd, config_path)?;
-                        cmd.env_remove("NOSTREKA_TET_OPENAI_KEY")
+                        without_tet_access(&mut cmd)
                             .arg(root.join("tet/library-main.mjs"))
                             .arg(operator)
                             .arg(&host.environment_id)
@@ -1908,7 +1941,7 @@ pub fn run_session(
     {
         let mut cmd = Command::new(root.join("nostreka-ai"));
         apply_host_agent_env(&mut cmd, config_path)?;
-        cmd.env_remove("NOSTREKA_TET_OPENAI_KEY")
+        without_tet_access(&mut cmd)
             .arg("listen")
             .arg(&home)
             .stdin(Stdio::null())
@@ -2022,6 +2055,30 @@ pub fn resolve_path(path: &Path) -> io::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merged_contact_uses_the_work_engine_without_reusing_its_old_local_grant() {
+        let tmp = sys::create_temp_dir(&std::env::temp_dir(), "merged-home-").unwrap();
+        let service = LocalHost::new(tmp.path().into(), "engine".into(), tmp.path().into());
+        sys::mkdir_p_private(&service.tet_folder).unwrap();
+        let config = service.tet_folder.join("config.json");
+        let mut saved = json!({"owner":"local:contact", "homeEnvironmentId":"contact",
+            "mergedEngineId":"work", "tetOnly":false, "devices":["test"]});
+        sys::write_state_atomic(&config, &saved).unwrap();
+        let host = HostDescriptor { origin: "http://127.0.0.1".into(), environment_id: "work".into() };
+        let tet = LocalTet::new(&service, &host, false).unwrap();
+        assert_eq!(tet.contact_id, "contact");
+        assert!(tet.read().is_ok());
+        saved["hosts"] = json!([{"environmentId":"contact"}]);
+        sys::write_state_atomic(&config, &saved).unwrap();
+        assert!(tet.read().is_err());
+        saved["hosts"] = json!([{"environmentId":"work"}]);
+        sys::write_state_atomic(&config, &saved).unwrap();
+        assert!(tet.read().is_ok());
+        saved["mergedEngineId"] = json!("another");
+        sys::write_state_atomic(&config, &saved).unwrap();
+        assert!(LocalTet::new(&service, &host, false).is_err());
+    }
 
     #[test]
     fn startup_waits_for_migration_writes_but_expires_after_silence() {

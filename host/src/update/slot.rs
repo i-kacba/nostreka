@@ -28,7 +28,15 @@ fn binding(config: &ManagedConfig) -> PathBuf {
 /// refresh since `since` and within the last two minutes. A connected process
 /// records one every minute. A host that is not paired needs none.
 pub fn connected_since(config: &ManagedConfig, since: SystemTime) -> bool {
-    let binding = binding(config);
+    if config.external && config.role == "both"
+        && !binding_connected(Path::new(&config.home).join("userdata/secrets/tet/connect.json"), since)
+    {
+        return false;
+    }
+    binding_connected(binding(config), since)
+}
+
+fn binding_connected(binding: PathBuf, since: SystemTime) -> bool {
     if !binding.exists() {
         return true;
     }
