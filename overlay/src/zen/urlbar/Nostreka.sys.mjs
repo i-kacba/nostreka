@@ -3587,6 +3587,15 @@ function remoteTabsFor(win) {
     setup: () => openSettings(win, "fleet-browser"),
     create: () => newRemoteTab(win),
     load: route => sync.browserAdmin(sync.fleet, route.host, "catalog"),
+    async closeUnused(pages) {
+      const fleet = sync.fleet;
+      let closed = 0;
+      for (const [host, group] of Map.groupBy(pages, page => page.remote.browser)) {
+        const result = await sync.browserAdmin(fleet, host, "closeUnused", { pages: group }).catch(() => null);
+        closed += result?.closed ?? 0;
+      }
+      return { closed };
+    },
     // Another device can change a personal tab’s invitation. Follow only the same live document.
     reconcile(pages) {
       for (const tab of tabs(win)) {

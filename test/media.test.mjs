@@ -189,8 +189,9 @@ test("the private Seszat bridge pins the environment and rejects stale input", {
   const home = await mkdtemp(join(tmpdir(), "browser-"));
   const environment = "work", thread = "one", operator = random();
   const calls = [];
-  const connect = browserBroker({ id: "boot", hello: {}, async call(q) {
+  const connect = browserBroker({ id: "boot", hello: { closeUnused: true }, async call(q) {
     calls.push(q);
+    if (q.op === "closeUnused") return { meta: { closed: true, tab: q.tab } };
     return { meta: { generation: calls.length } };
   } });
   const bridge = executorBridge(home, environment, async () => true);
@@ -215,6 +216,11 @@ test("the private Seszat bridge pins the environment and rejects stale input", {
   await request({ op: "open", run: "next", url: "https://example.org/" });
   assert.equal(calls.length, 3);
   assert.deepEqual(calls.at(-1).as, { role: "executor", peer: route.device, environment, thread, generation: 2 });
+  const cleanup = { op: "closeUnused", browser: operator, worker: "boot", tab: "old", generation: 5 };
+  assert.equal((await request({ ...cleanup, run: "first" })).refused, "revoked");
+  assert.equal((await request({ ...cleanup, run: "next" })).closed, true);
+  assert.equal(calls.at(-1).op, "closeUnused");
+  assert.equal(calls.at(-1).generation, 5);
 });
 
 test("a stalled development stream fails the browser request", async t => {
