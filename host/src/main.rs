@@ -24,6 +24,7 @@ Usage: nostreka-ai install
        nostreka-ai restore-threads BACKUP_ROOT [TET_DIR]
        nostreka-ai files spaces | list | stat | get | put | mkdir | mv | rm | mcp
        nostreka-ai onedrive get | put
+       nostreka-ai pulls hand-over | status
        nostreka-ai mcp
        nostreka-ai web [--host-only] [--port PORT]
        nostreka-ai web list | approve ID | revoke ID
@@ -242,6 +243,12 @@ fn main() -> ExitCode {
             return finish(
                 exec_node(&root, "storage/onedrive-cli.mjs", rest),
                 "Nostreka OneDrive transfers unavailable",
+            );
+        }
+        "pulls" => {
+            return finish(
+                exec_node(&root, "storage/pulls-cli.mjs", rest),
+                "Nostreka pull requests unavailable",
             );
         }
         "mcp" if rest.is_empty() => {

@@ -918,7 +918,7 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
     }
     if ([
       "getGuidance", "editGuidance", "syncSnapshot", "agentEditGuidance", "tasksProxy", "spaceFilesResolve", "spaceFilesHomeOp",
-      "integrationsFind", "integrationsCall", "integrationsTransfer", "agentListSpaces", "agentSpaceStatus", "agentSpaceReport", "agentEditSpace", "agentMoveToSpace", "agentHandOverPull", "agentRecordReview", "agentReadModelPolicy", "agentEditModelPolicy", "placeThread", "addonState", "undoGuidance", "resolveGuidanceProposal",
+      "integrationsFind", "integrationsCall", "integrationsTransfer", "agentListSpaces", "agentSpaceStatus", "agentSpaceReport", "agentEditSpace", "agentMoveToSpace", "agentHandOverPull", "agentClaimPull", "agentPullStatus", "agentRecordReview", "agentReadModelPolicy", "agentEditModelPolicy", "placeThread", "addonState", "undoGuidance", "resolveGuidanceProposal",
       "importRepoSource", "removeRepoSource", "listGitSources", "attachGitSource", "updateGitSourceScope", "refreshGitSource", "detachGitSource",
     ].includes(method)) {
       if (!ownerRequest) fail(403, "Guidance access unavailable.");
@@ -961,12 +961,14 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
         if (!home.ready) fail(503, "Tet is offline.");
         return method === "agentReadModelPolicy" ? assistant.modelPolicy(signal) : assistant.updateModelRouting(p, signal);
       }
-      if (method === "agentHandOverPull" || method === "agentRecordReview") {
+      if (["agentHandOverPull", "agentClaimPull", "agentPullStatus", "agentRecordReview"].includes(method)) {
         if (s !== "personal") fail(403, "Reviews require the Personal sync scope.");
         if (!handovers) fail(404, "This home has no tasks.");
         await meetThread(p);
         const caller = agentSpace(p.environmentId, p.threadId, p.parentThreadId);
-        const result = await (method === "agentHandOverPull" ? handovers.handOverPull : handovers.recordReview)(caller, p, signal);
+        if (method === "agentPullStatus") return handovers.pullStatus(caller, p, signal);
+        const result = method === "agentRecordReview" ? await handovers.recordReview(caller, p, signal) :
+          await handovers.handOverPull(caller, { ...p, merges: method === "agentClaimPull" ? p.merges ?? "" : undefined }, signal);
         if (result.recorded || result.review) void caretaker.check();
         return modified(result);
       }
