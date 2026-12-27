@@ -31,3 +31,40 @@ test("managed previews count only omitted sizes and mark incomplete totals", () 
   assert.equal(removalSummary(entries).bytesComplete, false);
   assert.equal(removalSummary(entries).bytes, summary.bytes - 950);
 });
+
+// Two sides that read the same leave the person choosing blind.
+test("every difference between computers reads differently on both sides", async () => {
+  const { differenceRows } = await import("../client/view/settings-sync.js");
+  const provider = { driver: "codex", displayName: "Work", enabled: true, accentColor: null, customModels: [] };
+  const rows = differenceRows([
+    { key: "providers.codex_work", shared: { ...provider, customModels: ["a", { slug: "b" }] }, local: provider },
+    { key: "providers.codex_work", shared: { ...provider, later: 1 }, local: provider },
+    { key: "providers.old", shared: provider, local: null },
+    { key: "server.defaultThreadEnvMode", shared: "worktree", local: null },
+    { key: "server.textGenerationModelSelection", shared: { instanceId: "one", model: "m" }, local: { instanceId: "two", model: "m" } },
+    { key: "keybindings.rules", shared: 0, local: 2 },
+  ]);
+  for (const row of rows) assert.ok(row.shared === "different" || row.shared !== row.local, JSON.stringify(row));
+  assert.deepEqual(rows[0], { name: "Provider Work", shared: "Work · on · models: a, b", local: "Work · on" });
+});
+
+// A lost connection must not leave the switch disabled on a choice the computer never got.
+test("a failed save brings the shared settings switch back", async t => {
+  const element = () => ({ children: [], listeners: {}, append(...items) { this.children.push(...items); },
+    replaceChildren(...items) { this.children = items; }, setAttribute() {},
+    addEventListener(type, run) { this.listeners[type] = run; } });
+  const { document } = globalThis;
+  globalThis.document = { ...document, createElement: element };
+  t.after(() => { globalThis.document = document; });
+  const { settingsSync } = await import("../client/view/settings-sync.js");
+  let online = true;
+  const view = settingsSync({ methods: ["settingsSync.set"], signal: new AbortController().signal,
+    async call() { if (!online) throw new Error("Lost"); return { state: "off" }; } });
+  await view.load();
+  const find = node => node.listeners?.change ? node : node.children?.map(find).find(Boolean);
+  const input = find(view.section);
+  online = false;
+  input.checked = true;
+  await input.listeners.change();
+  assert.deepEqual([input.checked, input.disabled], [false, false]);
+});

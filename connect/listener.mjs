@@ -10,6 +10,7 @@ import { answerLinkRequest } from "../shared/host-grant.mjs";
 import { serveProviders } from "../shared/providers.mjs";
 import { hostUpdate } from "./updates.mjs";
 import { hostAddons } from "./addons.mjs";
+import { hostSettingsSync } from "./settings-sync.mjs";
 import { peerStatus } from "./peer.mjs";
 import { serveDevice } from "../web/channel.mjs";
 import { attach } from "../web/host.mjs";
@@ -69,7 +70,8 @@ export async function serveHost({ home, saved, route, channel, current, host, te
       return until;
     });
     return serveProviders(channel, host, current, release, {
-      hostUpdate, hostAddons: (method, input) => hostAddons(home, method, input), verify,
+      hostUpdate, hostAddons: (method, input) => hostAddons(home, method, input),
+      hostSettingsSync: (method, input) => hostSettingsSync(home, method, input), verify,
       answerLink: sessionManager ? undefined : (input, signal) => answerLinkRequest(saved.home ?? home, host, input, signal),
     });
   }

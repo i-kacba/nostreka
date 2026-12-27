@@ -61,7 +61,7 @@ const providerMethods = ["listProviders", "provider.auth.subscribe", "provider.a
 
 // A manager owns one sign-in at a time. The raw settings and engine session stay on the host.
 export function providerManager(client, notify, options = {}) {
-  const { local, legacy, verify } = options;
+  const { local, legacy, verify, hostSettingsSync } = options;
   const lifetime = new AbortController();
   const { signal } = lifetime;
   const challenge = verify && crypto.randomUUID();
@@ -119,11 +119,13 @@ export function providerManager(client, notify, options = {}) {
         until = Math.min(deadline, now + 30 * 60_000);
         timer = setTimeout(expire, until - now);
       }
-      return { methods: ["capabilities", ...providerMethods, ...(legacy ? ["setProviderEnabled"] : await management.available())],
+      return { methods: ["capabilities", ...providerMethods, ...(legacy ? ["setProviderEnabled"] : await management.available()),
+        ...(hostSettingsSync && !legacy ? ["settingsSync.state", "settingsSync.set"] : [])],
         ...(verify && (until ? { criticalUntil: until } : { challenge })),
         settingsKeys: legacy ? [] : management.settingsKeys };
     }
     if (verify && critical(method)) requireWindow();
+    if (hostSettingsSync && !legacy && typeof method === "string" && method.startsWith("settingsSync.")) return hostSettingsSync(method, input);
     if (!providerMethods.includes(method)) {
       check(!legacy || method === "setProviderEnabled");
       return management.request(method, input);
@@ -210,8 +212,9 @@ export async function openProviders(host, notify, signal, options = {}) {
 // `listProviders`, `setProviderEnabled` and `provider.auth.*` above. A registered host
 // also serves `hostUpdate.status`, `hostUpdate.now` and `hostUpdate.rollback` through
 // `hostUpdate` (connect/updates.mjs), each with an empty input, and `addons.list` and
-// `addons.set` through `hostAddons` (connect/addons.mjs); see HOST.md.
-export async function serveProviders(channel, host, current, release, { hostUpdate, hostAddons, verify, answerLink }) {
+// `addons.set` through `hostAddons` (connect/addons.mjs); see HOST.md. `settingsSync.state` and
+// `settingsSync.set` (connect/settings-sync.mjs) also work for this computer without a route.
+export async function serveProviders(channel, host, current, release, { hostUpdate, hostAddons, hostSettingsSync, verify, answerLink }) {
   const stop = new AbortController();
   let manager;
   channel.onclose = () => {
@@ -222,7 +225,7 @@ export async function serveProviders(channel, host, current, release, { hostUpda
     if (!current()) return channel.close();
     await channel.send(value).catch(() => channel.close());
   }
-  manager = await openProviders(host, state => send({ state }), stop.signal, { verify, answerLink });
+  manager = await openProviders(host, state => send({ state }), stop.signal, { verify, answerLink, hostSettingsSync });
   if (!current()) return channel.close();
   channel.onmessage = async message => {
     if (!current() || !Number.isSafeInteger(message?.id)) return channel.close();
