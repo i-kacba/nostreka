@@ -69,11 +69,14 @@ function copyTree(from, to, { omit = [], databases = false } = {}) {
   chmodSync(to, 0o600);
 }
 
-function identity(data, operator) {
+function identity(data, operator, localOwner = false) {
   const id = readFileSync(regular(join(data, "environment-id")), "utf8").trim();
   requireState(id, "Missing environment ID.");
   const person = operator?.person;
   const oidc = join(data, "oidc.json");
+  requireState(!stat(join(data, "local-owner.json")), "Expected an original, unconverted home.");
+  requireState(!localOwner || person, "A local owner requires the individually paired agent.");
+  let owner;
   if (person) {
     const settings = json(oidc);
     const { subject, accountId, prefix } = person;
@@ -82,6 +85,16 @@ function identity(data, operator) {
       (settings.environmentOwnerSubject === undefined || settings.environmentOwnerSubject === subject) &&
       typeof prefix === "string" && prefix === (settings.sessionSubjectPrefix ?? "oidc:"),
       "The agent must be paired with its only OIDC owner.");
+    if (localOwner) {
+      const { ownerNames, ownerProfiles, ownerUsers } = settings;
+      const valid = (map, check) => map === undefined || (map && typeof map === "object" && !Array.isArray(map) &&
+        Object.entries(map).every(([key, value]) => key === subject && typeof value === "string" && check(value)));
+      requireState(/^[a-z][a-z0-9_-]*:$/.test(prefix) && !["peer:", "mcp-approval:"].includes(prefix) &&
+        valid(ownerNames, value => value && value === value.trim()) &&
+        valid(ownerProfiles, value => /^[a-z][a-z0-9-]*$/.test(value)) &&
+        valid(ownerUsers, () => false), "Review the agent's owner profile or Linux user mapping.");
+      owner = { environmentId: id, ownerSubjects: [subject], sessionSubjectPrefix: prefix, ownerNames, ownerProfiles };
+    }
   } else requireState(!stat(oidc), "Only an individually paired agent may retain OIDC settings.");
   // A retired person's closed threads stay in the original agent with their owner unchanged.
   // Never import a second person's history from the other engine or resume their work.
@@ -92,7 +105,7 @@ function identity(data, operator) {
         (deleted_at IS NULL AND payload_json->>'$.settledAt' IS NULL AND payload_json->>'$.archivedAt' IS NULL)) LIMIT 1`)
     .get(person?.subject ?? null, person?.subject ?? null);
   requireState(!other, "The engine contains threads with a separate owner that cannot be merged.");
-  return id;
+  return { id, owner };
 }
 
 // The two devices retain their original roles, manager pins and revocation records.
@@ -133,7 +146,7 @@ function settings(agent, tet, dest, home) {
   }
 }
 
-export function migrateBoth({ agent, operator = agent, tet, output, home = output }) {
+export function migrateBoth({ agent, operator = agent, tet, output, home = output, localOwner = false }) {
   requireState([agent, tet, operator, output, home].every(path => typeof path === "string" && isAbsolute(path)),
     "Use absolute paths for --agent, --tet and --output, and optionally --operator and --home.");
   const work = directory(join(directory(agent), "userdata"));
@@ -147,7 +160,8 @@ export function migrateBoth({ agent, operator = agent, tet, output, home = outpu
   const external = stat(join(op, "seszat.json"));
   const bindingName = external ? "seszat.json" : "connect.json";
   const binding = json(join(op, bindingName));
-  const engineId = identity(work, external ? binding : null), contactId = identity(personal);
+  const { id: engineId, owner } = identity(work, external ? binding : null, localOwner);
+  const { id: contactId } = identity(personal);
   // Only the engine that owns state.sqlite can supply the signing key for its sessions.
   const signingKey = "server-signing-key.bin";
   const key = stat(join(work, "secrets", signingKey));
@@ -201,7 +215,11 @@ export function migrateBoth({ agent, operator = agent, tet, output, home = outpu
     copyTree(join(agent, "workflows"), join(output, "workflows"));
     requireState(!stat(join(tet, "workflows")) || !readdirSync(directory(join(tet, "workflows"))).length,
       "Review dedicated workflow definitions before enabling them on an agent.");
-    for (const name of ["environment-id", "oidc.json", "keybindings.json", "nostreka-account.json", "model-routing.sqlite"]) {
+    if (owner) save(join(dest, "local-owner.json"), owner);
+    else {
+      for (const name of ["oidc.json", "nostreka-account.json"]) copyTree(join(work, name), join(dest, name));
+    }
+    for (const name of ["environment-id", "keybindings.json", "model-routing.sqlite"]) {
       copyTree(join(work, name), join(dest, name), { databases: true });
     }
     const omit = ["tet", "seszat.json", "connect.json", "connect.json.lock", "connect.json.lock-journal",
@@ -249,9 +267,11 @@ export function migrateBoth({ agent, operator = agent, tet, output, home = outpu
 if (import.meta.main) {
   try {
     process.umask(0o077);
-    const { values } = parseArgs({ options: Object.fromEntries(["agent", "operator", "tet", "output", "home"]
-      .map(key => [key, { type: "string" }])) });
-    const result = migrateBoth(values);
+    const { values } = parseArgs({ options: {
+      ...Object.fromEntries(["agent", "operator", "tet", "output", "home"].map(key => [key, { type: "string" }])),
+      "local-owner": { type: "boolean" },
+    } });
+    const result = migrateBoth({ ...values, localOwner: values["local-owner"] });
     console.log(JSON.stringify({ imported: result.imported, skipped: result.skipped,
       references: result.references, jobs: result.jobs, locationEnvironmentsToReattach: result.locationEnvironments.length }));
   } catch (error) {

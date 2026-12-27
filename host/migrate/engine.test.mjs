@@ -396,6 +396,39 @@ test("the sole OIDC owner keeps the individual pairing and a retired person's cl
   assert.deepEqual(rows.map(row => [row.thread_id, row.owner]), [["agent", "former"], ["tet", null]]);
 });
 
+test("local owner conversion drops issuer settings but preserves the operator and the agent's sessions", t => {
+  const homes = pairOfHomes(t);
+  const source = join(homes.agent, "userdata"), data = join(homes.output, "userdata");
+  const oidc = join(source, "oidc.json"), file = join(homes.operator, "userdata/secrets/seszat.json");
+  const binding = JSON.parse(readFileSync(file));
+  const person = { accountId: binding.accountId, subject: "owner", prefix: "previous:" };
+  const profile = { ownerSubjects: ["owner"], sessionSubjectPrefix: person.prefix,
+    ownerNames: { owner: "Alex" }, ownerProfiles: { owner: "alex" } };
+  const settings = { ...profile, issuer: "https://id.example", clientIds: ["test"], audience: "test" };
+  const convert = () => migrateBoth({ ...homes, localOwner: true });
+  assert.throws(convert, /individually paired/);
+  writeFileSync(file, JSON.stringify({ ...binding, person }));
+  for (const change of [{ ownerSubjects: ["other"] }, { ownerSubjects: ["owner", "former"] },
+    { ownerUsers: { owner: "other" } }, { ownerProfiles: { former: "other" } }]) {
+    writeFileSync(oidc, JSON.stringify({ ...settings, ...change }));
+    assert.throws(convert, /only OIDC owner|Linux user mapping/);
+    assert.ok(!existsSync(homes.output));
+  }
+  writeFileSync(oidc, JSON.stringify(settings));
+  copyFileSync(oidc, join(source, "nostreka-account.json"));
+  const original = digest(oidc);
+  convert();
+  assert.equal(digest(oidc), original);
+  assert.equal(digest(join(source, "nostreka-account.json")), original);
+  for (const name of ["oidc.json", "nostreka-account.json"]) assert.ok(!existsSync(join(data, name)));
+  assert.deepEqual(JSON.parse(readFileSync(join(data, "local-owner.json"))), { environmentId: "work", ...profile });
+  assert.deepEqual(JSON.parse(readFileSync(join(data, "secrets/seszat.json"))).person, person);
+  assert.equal(JSON.parse(readFileSync(join(data, "secrets/tet/config.json"))).mergedOwnerSubject, "owner");
+  using before = new DatabaseSync(join(source, "state.sqlite"), { readOnly: true });
+  using after = new DatabaseSync(join(data, "state.sqlite"), { readOnly: true });
+  assert.deepEqual(rows(after, "SELECT * FROM auth_sessions"), rows(before, "SELECT * FROM auth_sessions"));
+});
+
 test("the inactive operator installation cannot supply or replace the engine signing key", t => {
   const homes = pairOfHomes(t);
   const key = "userdata/secrets/server-signing-key.bin";

@@ -174,7 +174,10 @@ async function seszatTarget(file) {
     people.forEach((p, index) => console.log(index + 1, JSON.stringify(p.name), JSON.stringify(p.subject)));
     const person = people[Number(await prompt.question("Person number: ")) - 1];
     if (!person) throw new Error("No person selected.");
-    let prefix = process.env.SESZAT_OIDC_SESSION_SUBJECT_PREFIX;
+    const local = join(home, "userdata/local-owner.json");
+    let prefix = lstatSync(local, { throwIfNoEntry: false })
+      ? JSON.parse(readFileSync(local, "utf8")).sessionSubjectPrefix
+      : process.env.SESZAT_OIDC_SESSION_SUBJECT_PREFIX;
     if (!prefix) {
       const path = join(home, "userdata/oidc.json");
       if (lstatSync(path, { throwIfNoEntry: false })) prefix = JSON.parse(readFileSync(path, "utf8")).sessionSubjectPrefix;
