@@ -6,7 +6,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { AuthOrchestrationOperateScope, managedCapabilityDenial, PROVIDER_SEND_TURN_MAX_FILE_BYTES, RuntimeMode, sessionGrantsScope, WS_METHODS } from "@seszat/contracts";
 import { isEnvironmentAuthorizationError, isRpcClientError, isSeszatConnectionError, isSeszatHttpError } from "@seszat/sdk";
 import { readHosts, storageRoute, reconcileHandoffs } from "../shared/transport.mjs";
-import { busy, checkReplyModel, contextMessage, fail, granted, liveRef, online, refreshLimits, refreshModelRoutingPreview, routingPreviewKey, send } from "../shared/seszat.mjs";
+import { busy, checkReplyModel, contextMessage, continuationDeleted, fail, granted, liveRef, online, refreshLimits, refreshModelRoutingPreview, refuseTaken, routingPreviewKey, send } from "../shared/seszat.mjs";
 import { findFile, forkableRuns, rewindTargets, readAsset, readAttachment, outgoing, pendingRequests, replySelection, validPoint } from "./transcript.mjs";
 import { answerError } from "../shared/answer.mjs";
 import { maxRecording } from "../shared/dictation.mjs";
@@ -1874,15 +1874,10 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
     await host.client.threads.react(v.ref.threadId, message.itemId, reaction);
   }
 
-  // A deleted thread leaves the list like one that never started, but its ID can't start again. Only its computer can tell.
-  const isDeleted = (host, threadId) => host.client.threads.getSnapshot(threadId, { bounded: true })
-    .then(({ projection }) => projection.thread.id === threadId && projection.thread.deletedAt != null, () => false);
-  async function deletedContinuation(v, host) {
-    if (imported(v) && v.ref && host?.ready && !host.threads.has(v.ref.threadId) && await isDeleted(host, v.ref.threadId)) return v.ref;
-  }
+  // `gone` is the deleted thread that the imported chat still points at. The next reservation replaces it.
   function continueIn(v, ref, spaceId) {
     ensure(v);
-    Object.assign(v, { ref, spaceId, asked: undefined, live: empty() });
+    Object.assign(v, { ref, spaceId, asked: undefined, gone: undefined, live: empty() });
     // Another window may have started this thread already.
     subscribe(v);
     push(v);
@@ -1891,14 +1886,14 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
   async function reserveThread(v, spaceId, signal, { fork = false, reservedThreadId, repeat, continues } = {}) {
     const host = online(hosts, v.environmentId);
     const { environmentId } = host;
-    const replaces = !fork && await deletedContinuation(v, host);
+    const replaces = !fork && v.gone;
     if (!fork && v.ref && !replaces) return { ref: v.ref, create: pairedArchive(v) && !host.threads.has(v.ref.threadId) };
     // A split portal reserves on its Tet channel before preparing the host's create.
     if (reservedThreadId !== undefined) {
-      if (continues && !repeat && typeof reservedThreadId === "string" && !host.threads.has(reservedThreadId) &&
-          await isDeleted(host, reservedThreadId)) fail(409, "The thread that continued this conversation was deleted.");
       if (native || home || standaloneLibrary || typeof reservedThreadId !== "string" ||
-          !/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(reservedThreadId) || (!repeat && host.threads.has(reservedThreadId)))
+          !(/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(reservedThreadId) ||
+            // An imported chat can still point at a thread that moved here and was deleted.
+            (continues && /^thread:import:[\da-f]{32}$/.test(reservedThreadId))) || (!repeat && host.threads.has(reservedThreadId)))
         fail(409, "Invalid thread reservation.");
       return { ref: liveRef(environmentId, reservedThreadId), create: true };
     }
@@ -1938,7 +1933,7 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
     const spaceId = currentSpace(v);
     const kind = method === "startWork" ? "work" : v.mode === "tet" ? "tet" : v.originRef && !pairedArchive(v) ? "archive" : "thread";
     const { signal } = v.cancel;
-    const replaces = kind === "archive" ? await deletedContinuation(v, hosts.get(v.environmentId)) : undefined;
+    const replaces = kind === "archive" ? v.gone : undefined;
     const { ref, messageId, create } = kind === "thread" ?
       { ...await reserveThread(v, spaceId, signal, { reservedThreadId, repeat, continues }), messageId: repeat?.messageId ?? randomUUID() } :
       await library("preparePost", spaceId, { kind, commandId, origin: v.originRef, targetEnvironmentId, ...(replaces && { replaces }) }, signal);
@@ -2166,7 +2161,7 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
             delivery: steering ? "steer" : queue ? "queue" : "auto", targetRunId, signal, projection: pending.create ? undefined : liveThread(ref),
             posting() { signal.throwIfAborted(); posted = true; } }));
         } catch (error) {
-          if (error?.threadIdTaken) fail(409, "This conversation already continues in another window.");
+          if (error?.threadIdTaken) await refuseTaken(host, ref.threadId);
           if (routedComplexity) loadRoutingPreview(v, host, true);
           ref = await settle(error);
         }
@@ -2184,6 +2179,15 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
       subscribe(v);
       scheduleRefresh();
     } catch (error) {
+      if (error.message === continuationDeleted && active(v) && !v.gone) {
+        v.gone = pending.ref;
+        v.outbox.pending = null;
+        // The web page prepares again by itself, so that it knows the new IDs before the message leaves.
+        if (prepared) throw error;
+        clearTimeout(timer);
+        v.outbox.sending = false;
+        return await deliver(v, input, asking, cancel);
+      }
       // The message is written, so a lost connection only delays it. Under its own IDs it can't arrive twice.
       if (message && active(v) && error.name !== "AbortError" && (posted ? pending.unconfirmed : !refuses(error))) {
         // An attempt that has not left yet must not leave beside the waiting one.

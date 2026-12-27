@@ -58,7 +58,8 @@ function workHost(t, native) {
           engine.set(input.threadId, { id: input.threadId, title: input.title });
         },
         getSnapshot: async id => {
-          if (!engine.has(id)) throw Object.assign(new Error(), { status: 404 });
+          // The real engine answers the same for a deleted thread and for one that never started.
+          if (!engine.has(id) || engine.get(id).deletedAt) throw Object.assign(new Error(), { status: 404 });
           return { projection: { thread: engine.get(id) } };
         },
         get: async id => ({ thread: { id, runtimeMode: "auto", modelSelection: { instanceId: "codex", model: "example" } }, runs: [] }),
@@ -202,7 +203,7 @@ function tab({ portal, sealed, state }) {
     ({ show, send, type: text => edit({ text }), text: () => draft().text, start: () => startThread("laptop", draft().text.trim()),
       field: () => ({ sending: typeof sending === "function" && sending(), unconfirmed: !!view.pending?.unconfirmed }), settle: () => recoverSend(view) })`, { portal, state, crypto, AbortController, DOMException,
     view: null, current: null, lastThread: null, generation: 0, opened: true, choosingHost: false, drafts: new Map(), slot: "slot", login: "browser",
-    opening: state.opening ??= { hidden: true }, noConfirmation: () => "No confirmation received.", notSent: "The message wasn’t sent.", report() {}, publish() {}, browse() {}, observe() {}, observeArchive() {}, get: () => element,
+    opening: state.opening ??= { hidden: true }, noConfirmation: () => "No confirmation received.", notSent: "The message wasn’t sent.", continuationDeleted: exchanges.continuationDeleted, report() {}, publish() {}, browse() {}, observe() {}, observeArchive() {}, get: () => element,
     pause: ms => new Promise(resolve => setTimeout(resolve, ms)), location: { hash: "", pathname: "", search: "" }, history: { replaceState() {} },
     sessionStorage: storage, localStorage: storage, choices: storage, nav: { spaces: [] }, starting: new Set(), spaceThreads: () => ({}), t: en => en, AbortSignal, setTimeout,
     async replyDraft(scope, value) {

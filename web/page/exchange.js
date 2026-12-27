@@ -3,6 +3,9 @@ const piece = 48 * 1024;
 const maxFile = 50 * 1024 * 1024;
 const failure = (status, message) => Object.assign(new Error(message), { status });
 
+// What a computer answers when it still knows a thread only as deleted, as in shared/seszat.mjs.
+export const continuationDeleted = "The thread that continued this conversation was deleted.";
+
 // One request covers the metadata and the ordered bodies of all attachments.
 // Only the final RPC result confirms dispatch. A file acknowledgement never does.
 export function binaryExchange(channel) {
