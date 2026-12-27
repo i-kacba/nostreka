@@ -81,10 +81,10 @@ export function settingsSync({ call, methods, signal }) {
       : el("p", "", t("Update Nostreka AI on this computer to share its settings with your other computers.",
         "Zaktualizuj Nostreka AI na tym komputerze, żeby jego ustawienia były wspólne z pozostałymi.")),
     status, choice);
-  let timer, latest = 0;
+  let timer, shown, latest = 0;
 
   function show(value) {
-    const { state, differences } = value;
+    const { state, differences } = shown = value;
     section.hidden = state === "unavailable" && value.reason === "tetOnly";
     input.checked = !["off", "unavailable", "service"].includes(state);
     input.disabled = ["unavailable", "service"].includes(state);
@@ -133,7 +133,8 @@ export function settingsSync({ call, methods, signal }) {
       if (!signal.aborted && read === latest) show(value);
     } catch {
       if (signal.aborted) return;
-      await load().catch(() => {});
+      // Without an answer the last known state comes back, so the person can try again.
+      await load().catch(() => { if (!signal.aborted) show(shown); });
       if (signal.aborted) return;
       status.className = "error";
       status.textContent = t("Couldn’t save. Check the connection and try again.", "Nie udało się zapisać. Sprawdź połączenie i spróbuj ponownie.");

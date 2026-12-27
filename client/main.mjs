@@ -172,9 +172,13 @@ async function openPanel({ panel, routeId }) {
         entry.link.close();
         throw new Error();
       }
+      // The installed Nostreka AI can be older than this browser.
+      const { hostSettingsSync } = await import(pathToFileURL(join(root, "connect/settings-sync.mjs"))).catch(() => ({}));
+      signal.throwIfAborted();
       entry.manager = await openProviders({ url: origin, environmentId: host.environmentId,
         auth: { type: "bearer", token: access } }, notify, signal, {
         local: true, legacy: !entry.link.manageSettings,
+        hostSettingsSync: hostSettingsSync && ((method, input) => hostSettingsSync(home, method, input)),
         async answerLink(input, signal) {
           const { answerLinkRequest } = await import(pathToFileURL(join(root, "shared/host-grant.mjs")));
           return answerLinkRequest(home, host, input, signal);

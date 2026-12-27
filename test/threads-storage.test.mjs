@@ -47,3 +47,24 @@ test("every difference between computers reads differently on both sides", async
   for (const row of rows) assert.ok(row.shared === "different" || row.shared !== row.local, JSON.stringify(row));
   assert.deepEqual(rows[0], { name: "Provider Work", shared: "Work · on · models: a, b", local: "Work · on" });
 });
+
+// A lost connection must not leave the switch disabled on a choice the computer never got.
+test("a failed save brings the shared settings switch back", async t => {
+  const element = () => ({ children: [], listeners: {}, append(...items) { this.children.push(...items); },
+    replaceChildren(...items) { this.children = items; }, setAttribute() {},
+    addEventListener(type, run) { this.listeners[type] = run; } });
+  const { document } = globalThis;
+  globalThis.document = { ...document, createElement: element };
+  t.after(() => { globalThis.document = document; });
+  const { settingsSync } = await import("../client/view/settings-sync.js");
+  let online = true;
+  const view = settingsSync({ methods: ["settingsSync.set"], signal: new AbortController().signal,
+    async call() { if (!online) throw new Error("Lost"); return { state: "off" }; } });
+  await view.load();
+  const find = node => node.listeners?.change ? node : node.children?.map(find).find(Boolean);
+  const input = find(view.section);
+  online = false;
+  input.checked = true;
+  await input.listeners.change();
+  assert.deepEqual([input.checked, input.disabled], [false, false]);
+});

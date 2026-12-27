@@ -54,6 +54,17 @@ test("web sign-in renews a spent channel only when another critical change is re
   assert.deepEqual([opened, prompts, proofs], [2, 2, 2]);
 });
 
+// The desktop manages its own computer without a route, so nothing around the manager can add these for it.
+test("this computer offers shared settings without a route, unless its Nostreka AI is older", async () => {
+  const client = { async rpc() { return { environment: {} }; }, async close() {} };
+  const current = providerManager(client, null, { local: true, hostSettingsSync: async (method, input) => ({ method, input }) });
+  assert.ok((await current.request("capabilities")).methods.includes("settingsSync.set"));
+  assert.deepEqual(await current.request("settingsSync.set", { on: true }), { method: "settingsSync.set", input: { on: true } });
+  const older = providerManager(client, null, { local: true });
+  assert.ok(!(await older.request("capabilities")).methods.includes("settingsSync.set"));
+  await assert.rejects(older.request("settingsSync.set", { on: true }));
+});
+
 // A valid conversation bearer or a shared host's non-owner must never satisfy the management boundary.
 test("management checks both effective scope lists and the environment owner", async t => {
   assert.deepEqual(MANAGE_SCOPES, ["orchestration:read", "providers:manage", "settings:write", "diagnostics:read"]);
