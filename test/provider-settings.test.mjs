@@ -295,6 +295,17 @@ test("another host changing cannot restart sign-in or clear the redirect field",
   assert.equal(field.children[0].value, "partial");
 });
 
+test("a failed sign-in in a previous client session still offers a new attempt", async () => {
+  const ui = await providers();
+  await ui.button("Sign in").click();
+  ui.notify({ phase: "failed", flowId: null, authorizationUrl: null, expiresAt: null, message: "Previous attempt" });
+  assert.ok(ui.button("Continue"));
+  await ui.button("Continue").click();
+  ui.notify({ phase: "failed", flowId: "new" });
+  assert.match(ui.get("managementStatus").textContent, /failed/);
+  assert.equal(ui.button("Sign in").disabled, false);
+});
+
 // Losing the stream before or during a login must allow an immediate retry, including keyboard-only terminal auth.
 test("stream failure resets sign-in, and a retried PTY accepts raw keys", async () => {
   const ui = await providers();

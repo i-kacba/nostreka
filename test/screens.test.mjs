@@ -22,6 +22,7 @@ function openWindow() {
       tab.lastAccessed = ++clock;
       if (tab.hidden) { tab.attributes.delete("hidden"); emit("TabShow", tab); }
     },
+    showTab(tab) { tab.removeAttribute("hidden"); emit("TabShow", tab); },
     setSuccessor(tab, next) { tab.successor = next; },
     removeTab(tab) {
       tab.closing = true;
@@ -31,18 +32,19 @@ function openWindow() {
     } };
   win.gBrowser = gBrowser;
   const { installScreens, hideScreen } = runInNewContext(source + "\n({ installScreens, hideScreen })", {
-    SessionStore: { getCustomTabValue: tab => saved.get(tab) ?? "", setCustomTabValue: (tab, key, value) => saved.set(tab, value) },
+    SessionStore: { getCustomTabValue: tab => saved.get(tab) ?? "", setCustomTabValue: (tab, key, value) => saved.set(tab, value),
+      deleteCustomTabValue: tab => saved.delete(tab) },
     Services: { wm: { getEnumerator: () => [win] } } });
   const add = name => {
     const attributes = new Map();
     const tab = { name, attributes, isConnected: true, closing: false, lastAccessed: ++clock, ownerDocument: { defaultView: win },
       get hidden() { return attributes.has("hidden"); }, get selected() { return selected === tab; },
-      hasAttribute: key => attributes.has(key), setAttribute: (key, value) => attributes.set(key, value) };
+      removeAttribute: key => attributes.delete(key), hasAttribute: key => attributes.has(key), setAttribute: (key, value) => attributes.set(key, value) };
     gBrowser.tabs.push(tab);
     return tab;
   };
   const screens = installScreens(win, { inner: tab => inner.has(tab), back: tab => { inner.delete(tab); asked.push("page"); } });
-  return { win, gBrowser, add, emit, saved, inner, asked,
+  return { win, gBrowser, add, emit, saved, inner, asked, screens,
     open(name) {
       const tab = add(name);
       hideScreen(tab);
@@ -53,6 +55,28 @@ function openWindow() {
     back() { win.BrowserCommands.back(); return selected.name; },
     listed: () => gBrowser.visibleTabs.map(tab => tab.name) };
 }
+
+test("provider sign-in leaves the original settings form in a visible tab", async () => {
+  const { win, gBrowser, add, screens, saved, listed, emit } = openWindow();
+  const from = gBrowser.selectedTab = add("page");
+  const settings = add("Settings");
+  settings.linkedBrowser = { currentURI: { specIgnoringRef: "about:preferences" } };
+  screens.showSettings(settings, from);
+  gBrowser.selectedTab = settings;
+  assert.deepEqual(listed(), ["page"]);
+  gBrowser.addTab = () => add("Sign in");
+  const open = runInNewContext(shell("openProviderSignIn") + "\nopenProviderSignIn", {
+    URL, windows: new Set([win]), screens: new Map([[win, screens]]),
+    Services: { scriptSecurityManager: { createNullPrincipal() {} } },
+    setBrowserHistory() {}, focusTab: (_, tab) => { gBrowser.selectedTab = tab; },
+  });
+  await open(win, "https://example.org/sign-in");
+  assert.deepEqual(listed(), ["page", "Settings", "Sign in"]);
+  assert.equal(saved.has(settings), false);
+  emit("SSTabRestoring", settings);
+  gBrowser.selectedTab = settings;
+  assert.equal(settings.hidden, false);
+});
 
 // Catches screens that turn up among the tabs, and Back that ends somewhere else than where the person came from.
 test("screens stay out of the tabs and Back walks through them to where the person was", () => {
@@ -96,7 +120,7 @@ test("only the latest screens stay loaded", () => {
 });
 
 const shell = names => [...readFileSync(new URL("../overlay/src/zen/urlbar/Nostreka.sys.mjs", import.meta.url), "utf8")
-  .matchAll(new RegExp(`^(?:async )?function (?:${names})\\([\\s\\S]*?^}`, "gm"))].join("\n");
+  .matchAll(new RegExp(`^(?:export )?(?:async )?function (?:${names})\\([\\s\\S]*?^}`, "gm"))].join("\n").replace(/^export /gm, "");
 
 // Catches the page of every Space and the page of Personal standing in for each other, and a page that stays where it was.
 test("the page of all Spaces and the page of Personal are two screens", () => {

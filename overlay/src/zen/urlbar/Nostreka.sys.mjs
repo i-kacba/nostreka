@@ -4627,6 +4627,7 @@ export async function openProviderSignIn(win, address) {
   const url = URL.parse(address);
   if (!windows.has(win) || win.closed || !url || url.username || url.password ||
       !["https:", "http:"].includes(url.protocol)) return;
+  screens.get(win).keepSettingsTab(win.gBrowser.selectedTab);
   const tab = win.gBrowser.addTab(url.href, {
     triggeringPrincipal: Services.scriptSecurityManager.createNullPrincipal({}),
     inBackground: false, skipAnimation: true,
