@@ -114,8 +114,12 @@ export async function peekThread(client, threadId) {
   // An agent that has not said anything in this run yet is best described by its last command.
   const command = items.findLast(item => item.type === "command_execution" && item.input?.trim())?.input;
   const line = failure || (answered || !command ? said && answerText(said.id, said.text) : commandDisplayText(command));
-  return { line: line && notificationText(line.replace(/\*\*|`|^\s*(?:#+|>|[-*])\s+/gm, "").replace(/\s+/g, " "), 300),
-    question: pendingRequests(projection)[0] };
+  const plain = text => text.replace(/\*\*|`|^\s*(?:#+|>|[-*])\s+/gm, "");
+  const short = line && notificationText(plain(line).replace(/\s+/g, " "), 300);
+  const [question] = pendingRequests(projection);
+  // A question often stands on a report that came just before it.
+  const whole = question && answered && plain(answerText(said.id, said.text)).trim();
+  return { line: short, question, ...(whole && whole.replace(/\s+/g, " ") !== short && { said: whole.slice(0, 8000) }) };
 }
 
 // The browser starts a moment before this process does, and starts it again after a crash.

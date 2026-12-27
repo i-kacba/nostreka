@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: MPL-2.0
-import { button, dialog, el, flash, icon, locale, notice, request, t, tool } from "./ui.js";
-import { getReplyDraft, setReplyDraft } from "./task-drafts.js";
-import { replyEditor } from "./task-reply.js";
+import { button, dialog, el, icon, locale, notice, report, request, t, tool } from "./ui.js";
+import { quickReply } from "./quick-reply.js";
+import { forgetPicks, getReplyDraft, onReplyDrafts, setReplyDraft } from "./task-drafts.js";
 import { taskKey } from "./task-list.js";
 
 const kinds = { decide: t("Decisions", "Do decyzji"), accept: t("To accept", "Do odbioru") };
 const stamp = new Intl.DateTimeFormat(locale, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
-const keyOf = task => JSON.stringify([task.uid, taskKey(task), task.stage, task.asked ?? task.updatedAt]);
-const nextKind = kind => kind === "decide" ? "accept" : "decide";
+const keyOf = item => JSON.stringify([item.uid, taskKey(item), item.stage, item.asked ?? item.updatedAt]);
+// An answer waits this long before it goes out, so a slip can be taken back.
+const HOLD = 8000;
 
-export function spaceQueue({ openTask, changed, refresh, automatic }) {
+// What waits for the person: tasks, questions of threads and whatever else is answered where it is, which has `open`.
+// `placeOf` names the Space of an item where the page shows several.
+export function spaceQueue({ openTask, changed, refresh, automatic, placeOf = () => undefined }) {
   const node = el("section", "space-queue");
   const heading = el("div", "queue-heading row");
   const nav = el("div", "queue-nav");
@@ -17,13 +20,26 @@ export function spaceQueue({ openTask, changed, refresh, automatic }) {
   const pane = el("div", "queue-question");
   const split = el("div", "queue-split", list, pane);
   node.append(heading, nav, split);
-  const picked = {}, later = new Set(), history = new Map(), pending = new Set();
-  let kind = "decide", rows = [], names, folded = false, menu = false, current, previous, log;
+  pane.tabIndex = -1;
+  // It stands beside the next question, so nothing moves when an answer goes out.
+  const sent = el("div", "queue-sent");
+  sent.role = "status";
+  const picked = {}, later = new Set(), history = new Map(), gone = new Set();
+  let kind = "decide", rows = [], names = new Map(), folded = false, menu = false, current, previous, log, held, reply;
   let revision = 0, signature;
-  const items = stage => rows.filter(task => task.stage === stage);
-  const label = task => (names.get(task.project) ?? "") + "#" + task.ref;
-  const active = () => rows.find(task => keyOf(task) === picked[kind] && task.stage === kind);
-  const other = () => nextKind(kind);
+  const items = stage => rows.filter(item => item.stage === stage && !gone.has(keyOf(item)));
+  const label = item => item.thread ? t("Thread", "Wątek") : item.ref && names.has(item.project) ? names.get(item.project) + "#" + item.ref : "";
+  const active = () => items(kind).find(item => keyOf(item) === picked[kind]);
+  const other = () => kind === "decide" ? "accept" : "decide";
+  const open = item => item.open ? item.open() : openTask(item);
+  function tag(item, short) {
+    const place = placeOf(item);
+    if (!place) return false;
+    const mark = el("span", "space-tag" + (short ? " short" : ""), short ? "" : place.name);
+    mark.style.setProperty("--hue", place.hue ?? 215);
+    mark.title = place.name;
+    return mark;
+  }
 
   function choose(stage, key) {
     kind = stage;
@@ -37,73 +53,107 @@ export function spaceQueue({ openTask, changed, refresh, automatic }) {
     const i = group.indexOf(active());
     choose(kind, keyOf(group[(i + step + group.length) % group.length]));
   }
-  function advance(task) {
-    if (kind !== task.stage || picked[kind] !== keyOf(task)) return;
-    const group = items(kind), index = group.findIndex(row => keyOf(row) === keyOf(task));
+  function advance(item) {
+    if (kind !== item.stage || picked[kind] !== keyOf(item)) return;
+    const group = rows.filter(row => row.stage === kind), index = group.findIndex(row => keyOf(row) === keyOf(item));
     const next = [...group.slice(index + 1), ...group.slice(0, index)].find(row =>
-      keyOf(row) !== keyOf(task) && !later.has(keyOf(row)));
+      keyOf(row) !== keyOf(item) && !later.has(keyOf(row)) && !gone.has(keyOf(row)));
     picked[kind] = next && keyOf(next);
     menu = false;
   }
-  function postpone(task) {
-    const key = keyOf(task);
+  function postpone(item) {
+    const key = keyOf(item);
     later.add(key);
-    advance(task);
+    advance(item);
     draw();
-    notice(t("Set aside in this view", "Odłożono w tym widoku") + " · " + label(task),
+    notice(t("Set aside in this view", "Odłożono w tym widoku") + " · " + item.title,
       button(t("Undo", "Cofnij"), () => {
         if (!rows.some(row => keyOf(row) === key)) return;
         later.delete(key);
-        choose(task.stage, key);
+        choose(item.stage, key);
         notice();
       }, "accent"));
   }
   function showHistory() {
     const entries = [...history.values()].reverse();
-    log = dialog(t("Your replies", "Twoje odpowiedzi"), ...entries.map(({ task, text }) =>
-      el("section", "queue-answer", button(task.title, () => { log.close(); return openTask(task); }, "space-link"),
-        el("small", "", label(task)), el("p", "passage", text))));
+    log = dialog(t("Your replies", "Twoje odpowiedzi"), ...entries.map(({ item, text }) =>
+      el("section", "queue-answer", button(item.title, () => { log.close(); return open(item); }, "space-link"),
+        el("small", "", label(item)), el("p", "passage", text))));
   }
-  async function submit(task, action, draft) {
-    const key = keyOf(task);
-    if (pending.has(key) || picked[kind] !== key || !active()) return;
-    const mine = revision;
-    pending.add(key);
+
+  // Shows the item again, as if nothing had been answered.
+  function bring(item, draft) {
+    const key = keyOf(item);
+    gone.delete(key);
+    history.delete(key);
+    if (draft) setReplyDraft(item, draft);
+    if (rows.some(row => keyOf(row) === key)) choose(item.stage, key);
+    else draw();
+    pane.focus({ preventScroll: true });
+  }
+  function hold(item, action, value, text) {
+    const key = keyOf(item), writing = document.activeElement?.localName === "textarea" && pane.contains(document.activeElement);
+    void flush();
+    const answer = item.message ? item.message(value) :
+      { method: "answerTask", params: { project: item.project, ref: item.ref, asked: item.asked, action, text: action === "answer" ? value : undefined } };
+    held = { item, action, answer, draft: getReplyDraft(item), timer: setTimeout(flush, HOLD) };
+    // The shell sends it should this page be closed meanwhile.
+    void request("holdAnswer", { answer }).catch(() => {});
+    gone.add(key);
+    history.set(key, { item, text: action === "accept" || item.thread ? text : value });
+    const line = el("span", "truncate", text.split("\n")[0]);
+    line.title = text + " · " + item.title;
+    sent.replaceChildren(icon("done"), line, button(t("Undo", "Cofnij"), () => {
+      clearTimeout(held?.timer);
+      held = undefined;
+      void request("holdAnswer", { answer: null }).catch(() => {});
+      sent.replaceChildren();
+      bring(item);
+    }, "accent"));
+    advance(item);
+    draw();
+    // Whoever types goes on typing. Otherwise the numbers keep working.
+    (writing ? pane.querySelector("textarea") ?? pane : pane).focus({ preventScroll: true });
+  }
+  // Sends the answer that still waits. The next one, another page and a hidden one don't wait for it.
+  async function flush() {
+    if (!held) return;
+    const { item, action, answer, draft, timer } = held, mine = revision;
+    clearTimeout(timer);
+    held = undefined;
+    sent.replaceChildren();
     try {
-      const result = await request("answerTask", { project: task.project, ref: task.ref, asked: task.asked, action,
-        text: action === "answer" ? draft.trim() : undefined });
-      if (mine !== revision || !node.isConnected) return;
-      if (getReplyDraft(task) === draft) setReplyDraft(task, "");
-      history.set(key, { task, text: action === "accept" ? t("Accepted", "Zaakceptowano") : draft });
-      const writing = document.activeElement === pane.querySelector("textarea") && picked[kind] === key;
-      advance(task);
+      const result = await request(answer.method, answer.params);
+      if (getReplyDraft(item) === draft) setReplyDraft(item, "");
+      forgetPicks(item);
+      if (mine !== revision || item.message) return;
       changed(result);
-      if (writing) pane.querySelector("textarea")?.focus({ preventScroll: true });
-      const message = (action === "accept" ? t("Accepted", "Zaakceptowano") : task.stage === "accept" ?
-        t("Sent back", "Oddano do poprawy") : t("Reply saved", "Zapisano odpowiedź")) + " · " + label(task);
-      if (result.stage === "answered" && (!automatic?.() || result.together !== undefined))
-        notice(message, button(t("Open task", "Otwórz zadanie"), () => { notice(); return openTask(result); }, "accent"));
-      else flash(message);
+      // Without a caretaker nobody takes the answer up by itself.
+      if (result.stage === "answered" && (!automatic?.(item) || result.together !== undefined))
+        notice(t("Reply saved", "Zapisano odpowiedź") + " · " + item.title, button(t("Open task", "Otwórz zadanie"), () => { notice(); return openTask(result); }, "accent"));
     } catch (error) {
       if (mine !== revision || error.name === "AbortError") return;
-      if (error.status !== 409) throw error;
-      await refresh();
-      notice(task.children?.open && action === "accept" ? t("There are open subtasks.", "Zadanie ma otwarte podzadania.") :
-        t("The task changed. Check it before replying.", "Zadanie się zmieniło. Sprawdź je przed odpowiedzią."));
-    } finally { pending.delete(key); }
+      item.refused?.();
+      if (error.status === 409) await refresh();
+      bring(item, draft);
+      if (error.status !== 409) return report(error);
+      notice(item.children?.open && action === "accept" ? t("There are open subtasks.", "Zadanie ma otwarte podzadania.") :
+        t("The question changed. Check it before you answer.", "Pytanie się zmieniło. Sprawdź je przed odpowiedzią."));
+    }
   }
-  function marker(task, i) {
-    const drafted = getReplyDraft(task).trim();
-    return el("span", "queue-index", drafted ? icon("file") : later.has(keyOf(task)) ? icon("background") : String(i + 1));
+
+  function marker(item, i) {
+    return el("span", "queue-index", getReplyDraft(item).trim() ? icon("file") : later.has(keyOf(item)) ? icon("background") : String(i + 1));
   }
   function drawList() {
-    const group = items(kind);
-    list.replaceChildren(...group.map((task, i) => {
-      const row = button(el("span", "truncate grow", task.title), () => choose(kind, keyOf(task)), "queue-select");
-      row.prepend(marker(task, i));
-      row.title = task.title;
-      row.ariaLabel = [getReplyDraft(task).trim() ? t("Draft", "Szkic") : later.has(keyOf(task)) && t("Later", "Później"), task.title].filter(Boolean).join(" · ");
-      row.ariaPressed = String(picked[kind] === keyOf(task));
+    list.replaceChildren(...items(kind).map((item, i) => {
+      const row = button(el("span", "truncate grow", item.title), () => choose(kind, keyOf(item)), "queue-select");
+      row.prepend(marker(item, i));
+      const place = tag(item, true);
+      if (place) row.append(place);
+      row.title = item.title;
+      row.ariaLabel = [getReplyDraft(item).trim() ? t("Draft", "Szkic") : later.has(keyOf(item)) && t("Later", "Później"), item.title, placeOf(item)?.name].filter(Boolean).join(" · ");
+      row.ariaPressed = String(picked[kind] === keyOf(item));
       return row;
     }));
   }
@@ -126,86 +176,112 @@ export function spaceQueue({ openTask, changed, refresh, automatic }) {
     split.classList.toggle("show-list", menu);
     const group = items(kind);
     if (!active()) {
-      const first = group.find(task => !later.has(keyOf(task)));
+      const first = group.find(item => !later.has(keyOf(item)));
       picked[kind] = first && keyOf(first);
     }
-    const task = active();
+    const item = active();
     const toggle = button(menu ? t("Back to task", "Wróć do zadania") : t("Task list", "Lista zadań"),
       () => { menu = !menu; draw(); }, "accent", "list");
     const forward = tool(t("Next task", "Następne zadanie"), "back", () => move(1));
     forward.classList.add("queue-forward");
     nav.replaceChildren(toggle, el("span", "grow"));
-    if (!menu && task && group.length > 1) nav.append(el("small", "", (group.indexOf(task) + 1) + t(" of ", " z ") + group.length),
+    if (!menu && item && group.length > 1) nav.append(el("small", "", (group.indexOf(item) + 1) + t(" of ", " z ") + group.length),
       tool(t("Previous task", "Poprzednie zadanie"), "back", () => move(-1)), forward);
     if (!group.length) nav.hidden = true;
     drawList();
-    const key = task && keyOf(task);
-    if (current && !rows.some(row => keyOf(row) === keyOf(current)) && getReplyDraft(current)) previous = current;
-    current = task;
+    const key = item && keyOf(item);
+    if (current && !gone.has(keyOf(current)) && !rows.some(row => keyOf(row) === keyOf(current)) && getReplyDraft(current)) previous = current;
+    current = item;
     node.hidden = !rows.length && !history.size && !previous;
+    drawItem(item, key, group);
+  }
+  function drawItem(item, key, group) {
     // Keep an active editor and the caret through refreshes, also when the list changed.
-    const value = task && getReplyDraft(task);
-    const caption = task && JSON.stringify([task.title, label(task), task.text, task.next, later.has(key), previous && keyOf(previous)]);
-    if (task && pane.dataset.question === key && pane.querySelector("textarea")?.value === value &&
-        pane.dataset.caption === caption) return;
+    const { title, text, said, next, need, questions, options } = item ?? {};
+    const caption = item && JSON.stringify([title, label(item), text, said, next, need, questions, options, later.has(key), previous && keyOf(previous)]);
+    const typed = pane.querySelector(".reply-own textarea");
+    if (item && pane.dataset.question === key && pane.dataset.caption === caption &&
+        (!typed || typed.value === (getReplyDraft(item) || (questions?.[0].initialAnswer ?? "")))) return;
     pane.dataset.question = key ?? "";
     pane.replaceChildren();
+    reply = undefined;
     if (previous) {
       const stale = previous;
-      pane.append(el("details", "previous-reply", el("summary", "", t("Previous draft", "Poprzedni szkic") + " · " + label(stale)),
+      pane.append(el("details", "previous-reply", el("summary", "", t("Previous draft", "Poprzedni szkic") + " · " + stale.title),
         el("p", "passage", getReplyDraft(stale)), button(t("Discard draft", "Usuń szkic"), () => {
           setReplyDraft(stale, ""); previous = undefined; pane.dataset.question = ""; draw();
         })));
     }
-    if (!task) {
-      pane.append(el("p", "muted", group.length ? t("The rest is set aside.", "Reszta na później.") : t("Nothing else is waiting.", "Nic więcej nie czeka.")));
+    if (!item) {
+      sent.hidden = false;
+      pane.append(el("p", "muted", group.length ? t("The rest is set aside.", "Reszta na później.") : t("Nothing else is waiting.", "Nic więcej nie czeka.")), sent);
       if (group.length) pane.append(button(t("Return to these tasks", "Wróć do odłożonych"), () => choose(kind, keyOf(group[0])), "secondary"));
       return;
     }
     pane.dataset.caption = caption;
-    const title = button(el("span", "grow", task.title), () => openTask(task), "queue-title");
-    title.append(icon("back"));
-    const at = Date.parse(task.at ?? task.updatedAt);
-    pane.append(title, el("small", "", label(task), Number.isFinite(at) && " · " + stamp.format(at),
-      later.has(key) && t(" · Later", " · Odłożone")));
-    if (task.text) pane.append(el("p", "passage queue-context", task.text));
-    if (task.next) {
-      if (kind === "accept") pane.append(el("h3", "", t("What to check", "Co sprawdzić")));
-      pane.append(el("p", "passage queue-text", task.next));
+    const head = button(el("span", "grow", title), () => open(item), "queue-title");
+    head.append(icon("back"));
+    const at = Date.parse(item.at ?? item.updatedAt);
+    const facts = [label(item), Number.isFinite(at) && at > 0 && stamp.format(at), later.has(key) && t("Later", "Odłożone")].filter(Boolean).join(" · ");
+    pane.append(head, el("small", "queue-where", tag(item), facts));
+    if (text) pane.append(el("p", "passage queue-context", text));
+    if (said) pane.append(el("details", "queue-said", el("summary", "", t("Whole message", "Cała wiadomość")), el("p", "passage queue-context", said)));
+    const laterButton = button(t("Later", "Później"), () => postpone(item), "reply-later", "background");
+    if (need !== undefined) {
+      // Answered where it waits: a page to take over, an approval, a sign-in.
+      if (need) pane.append(el("p", "passage queue-text", need));
+      pane.append(el("div", "stack task-reply", el("div", "reply-choices single", button(item.thread ? t("Open thread", "Otwórz wątek") : t("Open", "Otwórz"), () => open(item), "primary", "open")),
+        el("div", "row reply-actions", laterButton, el("span", "grow"), sent)));
+      sent.hidden = false;
+      return;
     }
-    if (!task.text && !task.next) pane.append(button(t("Read task description", "Przeczytaj opis zadania"), () => openTask(task), "accent"));
-    const laterButton = button(t("Later", "Później"), () => postpone(task), "reply-later", "background");
-    pane.append(replyEditor(task, (action, text) => submit(task, action, text), laterButton, drawList));
+    const asks = questions?.length === 1 ? questions[0].question : next;
+    if (asks) {
+      if (kind === "accept") pane.append(el("h3", "", t("What to check", "Co sprawdzić")));
+      pane.append(el("p", "passage queue-text", asks));
+    }
+    if (!text && !asks && !questions) pane.append(button(t("Read task description", "Przeczytaj opis zadania"), () => openTask(item), "accent"));
+    reply = quickReply(item, { answer: (action, value, words) => hold(item, action, value, words), later: laterButton, sent, onDraft: drawList });
+    pane.append(reply);
   }
-  return { node,
-    update(tasks, projects) {
+  node.addEventListener("keydown", event => {
+    if (event.target.matches?.("textarea, input[type=text]") || event.metaKey || event.ctrlKey || event.altKey || !/^[1-9]$/.test(event.key)) return;
+    reply?.choose(Number(event.key));
+  });
+  onReplyDrafts(() => { if (node.isConnected && document.activeElement?.localName !== "textarea") draw(); });
+  return { node, flush,
+    update(tasks, projects, asked = []) {
       names = new Map(projects.map(p => [p.id, p.name]));
-      if (previous && !names.has(previous.project)) previous = undefined;
-      if (current && !names.has(current.project)) current = undefined;
-      for (const [k, item] of history) if (!names.has(item.task.project)) { history.delete(k); log?.close(); }
+      const lost = item => item && item.project !== undefined && !names.has(item.project);
+      if (lost(previous)) previous = undefined;
+      if (lost(current)) current = undefined;
+      for (const [k, { item }] of history) if (lost(item)) { history.delete(k); log?.close(); }
       for (const task of tasks) if (task.stage === "answered" && task.text && ![...history.values()].some(entry =>
-        taskKey(entry.task) === taskKey(task) && entry.text.trim().slice(0, 2000) === task.text))
-        history.set(keyOf(task), { task, text: task.text });
-      // New arrivals join the end of the queue, as on the phone.
-      const next = tasks.filter(task => Object.hasOwn(kinds, task.stage)).sort((a, b) =>
-        Date.parse(a.at ?? a.updatedAt) - Date.parse(b.at ?? b.updatedAt) || taskKey(a).localeCompare(taskKey(b)));
+        taskKey(entry.item) === taskKey(task) && entry.text.trim().slice(0, 2000) === task.text))
+        history.set(keyOf(task), { item: task, text: task.text });
+      // An agent stands still while a thread waits, so threads come first. New arrivals join the end, as on the phone.
+      const next = [...asked, ...tasks.filter(task => Object.hasOwn(kinds, task.stage)).sort((a, b) =>
+        Date.parse(a.at ?? a.updatedAt) - Date.parse(b.at ?? b.updatedAt) || taskKey(a).localeCompare(taskKey(b)))];
       const serial = JSON.stringify([next, projects, history.size, next.map(getReplyDraft)]);
-      if (serial === signature && (!current || pane.querySelector("textarea")?.value === getReplyDraft(current))) return;
+      if (serial === signature) return;
       signature = serial;
       rows = next;
       draw();
     },
     reset() {
+      void flush();
       revision++;
       log?.close();
       rows = [];
       later.clear();
       history.clear();
-      pending.clear();
-      previous = current = signature = picked.decide = picked.accept = undefined;
+      gone.clear();
+      sent.replaceChildren();
+      previous = current = signature = reply = picked.decide = picked.accept = undefined;
       folded = menu = false;
       kind = "decide";
       pane.replaceChildren();
+      pane.dataset.question = "";
       list.replaceChildren();
       node.hidden = true;
     } };

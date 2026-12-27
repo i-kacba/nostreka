@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 // All tasks of a Space or a project: what is going on, what waits for the person and how much they want to take part.
-import { replyEditor } from "./task-reply.js";
+import { quickReply } from "./quick-reply.js";
 import { getReplyDraft, setReplyDraft } from "./task-drafts.js";
 import { changesFor, common, countTab, involvement, planOf, settings, stageOf, taskKey, visibleTasks } from "./task-list.js";
 import { button, dialog, el, icon, locale, notice, report, request, t, tool } from "./ui.js";
@@ -113,7 +113,7 @@ const valuesOf = tasks => Object.fromEntries(settings.map(key => [key, common(ta
 export function taskWork(task, { changed, start, caretaker, close, reread }) {
   const node = el("div", "stack task-work");
   const adopt = next => {
-    Object.assign(task, { text: undefined, next: undefined, at: undefined, asked: undefined, children: undefined, priority: undefined, watch: undefined, deep: undefined,
+    Object.assign(task, { text: undefined, next: undefined, options: undefined, at: undefined, asked: undefined, children: undefined, priority: undefined, watch: undefined, deep: undefined,
       paused: undefined, involve: undefined, together: undefined }, next);
     draw();
     changed();
@@ -133,16 +133,17 @@ export function taskWork(task, { changed, start, caretaker, close, reread }) {
   });
   const set = (key, value) => enqueue(() => change({ [key]: value }));
   let refused, previousDraft;
-  const answer = async (question, action, draft) => {
+  const answer = async (question, action, text) => {
     refused = undefined;
     // A failure of the last try would stay beside an answer that got through.
     const failure = node.closest("dialog")?.querySelector(":scope > [role=alert]");
     if (failure) failure.textContent = "";
+    const draft = getReplyDraft(question);
     let next;
     try {
       // `asked` names what is on the screen, so the answer cannot land on anything newer.
       next = await request("answerTask", { project: question.project, ref: question.ref, action,
-        text: action === "answer" ? draft.trim() : undefined, asked: question.asked });
+        text: action === "answer" ? text : undefined, asked: question.asked });
     } catch (error) {
       if (error.status !== 409) throw error;
       const now = await reread();
@@ -160,8 +161,8 @@ export function taskWork(task, { changed, start, caretaker, close, reread }) {
     adopt(next);
   };
   function asks(question) {
-    if (task.stage === "decide" || task.stage === "accept") return replyEditor(question,
-      (action, text) => enqueue(() => { if (question === askedAt) return answer(question, action, text); }));
+    if (task.stage === "decide" || task.stage === "accept") return quickReply(question, {
+      answer: (action, text) => enqueue(() => { if (question === askedAt) return answer(question, action, text); }) });
     if (task.stage === "answered" && caretaker && task.together === undefined) return el("small", "", t("The caretaker takes this up in a moment.", "Opiekun zaraz się tym zajmie."));
     // Nothing wakes the agent that worked on this, so the next step is right here.
     if (task.stage === "answered" && start) return el("div", "row end", el("small", "grow", caretaker ? t("Your answer is on the task. Go on in the conversation that asked, or hand it to an agent.", "Odpowiedź jest przy zadaniu. Wróć do rozmowy, która pytała, albo przekaż je agentowi.") :

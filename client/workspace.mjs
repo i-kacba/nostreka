@@ -856,7 +856,7 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
     if (v.mode === "space") return {
       mode: v.mode, folder: v.section?.folder, fileList: v.section?.fileList, document: v.section?.name ? v.section : undefined, issue: v.section?.issue,
       threadTasks: Array.isArray(v.section?.threads) ? threadTasks(spaceId, v.section.threads) : undefined,
-      environmentId: v.environmentId, spaceId, spaces: catalog?.spaces ?? [], activeProjects: activeProjects(),
+      all: v.all, show: v.show, environmentId: v.environmentId, spaceId, spaces: catalog?.spaces ?? [], activeProjects: activeProjects(),
       accessRevision, offline: !catalog || homeOffline, readOnly: readOnly(v), messages: [],
       canManageStorage: canManageStorage(v), storageTransport: homeOffline ? home?.transport() : undefined,
       localFiles: !!homeConfig?.socket && localOwner(hosts.get(catalog?.homeEnvironmentId), true) &&
@@ -1755,7 +1755,7 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
       outbox: peer?.outbox ?? { pending },
       ...(isCard(focusId) ? { focusCard: focusId } : { focusId }), mode: spec.mode || "thread", ref: threadId && !originRef ? liveRef(environmentId, threadId) : null,
       asked: threadId && originRef ? liveRef(environmentId, threadId) : undefined,
-      query: spec.query, section: spec.section, threadTab: native ? spec.threadTab : undefined,
+      query: spec.query, section: spec.section, all: (spec.mode === "space" && spec.all === true) || undefined, show: spec.show, threadTab: native ? spec.threadTab : undefined,
       cancel: new AbortController(), live: empty(),
       panel: { watches: [], notifications: [], jobs: [], helpers: [] } };
     if (parentThreadId) {
@@ -2736,6 +2736,88 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
       ...(always !== undefined && { always }) }, signal);
   }
 
+  async function spaceCall(v, spaceId, method, params, transfer) {
+    const space = catalog?.spaces.find(s => s.id === spaceId);
+    if (!space || homeOffline) fail(403, "Space unavailable.");
+    if (method === "localSpaceFile" && homeConfig?.socket && localOwner(hosts.get(catalog.homeEnvironmentId), true) &&
+        v.section?.name && !v.section.revisionId) {
+      return library(method, v.spaceId, { path: v.section.name }, v.cancel.signal);
+    }
+    if (spaceFileMethods.includes(method) || method === "spaceFilesReadStream" || method === "spaceFilesUploadBuffer") {
+      if (readOnly(v) && !spaceFileReads.includes(method) && method !== "spaceFilesReadStream") fail(403, "Read-only Space.");
+      const signal = transfer?.signal ? AbortSignal.any([v.cancel.signal, transfer.signal]) : v.cancel.signal;
+      if (method === "spaceFilesUploadChunk" && typeof params.base64 === "string") {
+        // The native WebChannel and the standalone web listener carry JSON only.
+        if (Buffer.byteLength(params.base64, "base64") > chunkSize) fail(413, "Oversized upload chunk.");
+        const blob = new Blob([Buffer.from(params.base64, "base64")]);
+        params = { offset: params.offset, uploadId: params.uploadId, files: [{ size: blob.size, stream: blob.stream() }] };
+      }
+      const value = await callSpaceFiles(v, method, params, signal);
+      if (method === "spaceFilesUploadCommit" || method === "spaceFilesUploadAbort") v.uploads?.delete(params.uploadId);
+      if (method !== "spaceFilesDownloadChunk" || !transfer?.write) return value;
+      const { bytes, ...metadata } = value;
+      await transfer.write(bytes);
+      return metadata;
+    }
+    if (method === "resolveTask") return library(method, spaceId, { uid: params.uid, paused: params.paused }, v.cancel.signal);
+    if (method === "spaceStorageBindings") return library(method, spaceId, {}, v.cancel.signal);
+    if (method === "spaceStorageStatus" || method === "recreateSpaceFolder") return storageCall(v, method, {});
+    if (method === "taskBoard") return library(method, spaceId, {}, v.cancel.signal);
+    // What the person just did shows without waiting for word from the home.
+    if (method === "createTask") {
+      if (readOnly(v)) fail(403, "Read-only Space.");
+      const { project, title, body, priority, once } = params;
+      return library(method, spaceId, { project, title, body, priority, once }, v.cancel.signal).finally(scheduleRefresh);
+    }
+    if (method === "changeTasks") return library(method, spaceId, { changes: params.changes }, v.cancel.signal).finally(scheduleRefresh);
+    if (method === "caretaker") return library(method, spaceId, { mode: params.mode, threads: params.threads, reviews: params.reviews }, v.cancel.signal);
+    if (method === "answerTask") {
+      const { project, ref, action, text, asked } = params;
+      // An answer goes out as the person leaves the page, so it outlives the view.
+      return library(method, spaceId, { project, ref, action, text, asked }, access.signal).finally(scheduleRefresh);
+    }
+    if (["spaceTasks", "spaceDocuments"].includes(method) && !space.kataProject) return library(method, spaceId, {}, v.cancel.signal);
+    // The page of a Space opens the tasks of its projects in place.
+    const project = params.project === undefined ? space :
+      catalog.spaces.find(s => s.id === params.project && s.parentId === spaceId);
+    if (!["projectTasks", "projectDocuments", "resolveTaskProposal"].includes(method) || !project?.kataProject)
+      fail(403, "Project unavailable.");
+    if (method === "resolveTaskProposal")
+      return library(method, project.id, { id: params.id, action: params.action }, v.cancel.signal);
+    const { issue, name, revisionId } = params;
+    return library(method, project.id, method === "projectTasks" ? { issue } : { name, revisionId }, v.cancel.signal);
+  }
+
+  // The page of all Spaces. Each Space answers as it does to its own page, so an older home knows every request, and one
+  // that fails hides no other.
+  async function allSpacesCall(v, method, params) {
+    if (!catalog || homeOffline) fail(403, "Space unavailable.");
+    const { spaces } = catalog;
+    const holder = id => spaces.find(s => s.id === id && s.kataProject)?.parentId ?? fail(403, "Project unavailable.");
+    const ask = (spaceId, input = {}) => spaceCall(v, spaceId, method, input);
+    if (method === "taskBoard" || method === "spaceDocuments") {
+      const asked = spaces.filter(s => !s.parentId && !s.archived && (method !== "taskBoard" || spaces.some(p => p.parentId === s.id)));
+      const answers = await Promise.allSettled(asked.map(s => ask(s.id)));
+      const found = answers.flatMap(answer => answer.status === "fulfilled" ? [answer.value] : []);
+      if (asked.length && !found.length) throw answers[0].reason;
+      const partial = found.length < asked.length || found.some(row => row.partial);
+      if (method === "spaceDocuments") return { partial,
+        documents: found.flatMap(row => row.documents).sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt)).slice(0, 20) };
+      return { partial, canCreate: found.some(row => row.canCreate), projects: found.flatMap(row => row.projects),
+        // First in line on top, then what changed last, as in one Space.
+        tasks: found.flatMap(row => row.tasks).sort((a, b) => (b.priority === 0) - (a.priority === 0) || Date.parse(b.updatedAt) - Date.parse(a.updatedAt)) };
+    }
+    if (method === "changeTasks") {
+      const groups = [...Map.groupBy(params.changes, change => holder(change.project))];
+      const answers = await Promise.allSettled(groups.map(([id, changes]) => ask(id, { changes })));
+      if (answers.every(answer => answer.status === "rejected")) throw answers[0].reason;
+      return { tasks: answers.flatMap(answer => answer.value?.tasks ?? []), failed: answers.flatMap((answer, i) => answer.value?.failed ?? groups[i][1]) };
+    }
+    if (method === "caretaker") return ask(params.spaceId, params);
+    if (["createTask", "answerTask", "projectTasks", "resolveTaskProposal"].includes(method)) return ask(holder(params.project), params);
+    fail(403, "Choose a Space first.");
+  }
+
   async function call(id, method, params = {}, transfer) {
     const browser = browserViews.get(id);
     if (browser) {
@@ -2755,56 +2837,7 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
       if (transfer?.signal) signals.push(transfer.signal);
       return resolveIntegrationAction(params, AbortSignal.any(signals));
     }
-    if (v.mode === "space") {
-      const space = catalog?.spaces.find(s => s.id === v.spaceId);
-      if (!space || homeOffline) fail(403, "Space unavailable.");
-      if (method === "localSpaceFile" && homeConfig?.socket && localOwner(hosts.get(catalog.homeEnvironmentId), true) &&
-          v.section?.name && !v.section.revisionId) {
-        return library(method, v.spaceId, { path: v.section.name }, v.cancel.signal);
-      }
-      if (spaceFileMethods.includes(method) || method === "spaceFilesReadStream" || method === "spaceFilesUploadBuffer") {
-        if (readOnly(v) && !spaceFileReads.includes(method) && method !== "spaceFilesReadStream") fail(403, "Read-only Space.");
-        const signal = transfer?.signal ? AbortSignal.any([v.cancel.signal, transfer.signal]) : v.cancel.signal;
-        if (method === "spaceFilesUploadChunk" && typeof params.base64 === "string") {
-          // The native WebChannel and the standalone web listener carry JSON only.
-          if (Buffer.byteLength(params.base64, "base64") > chunkSize) fail(413, "Oversized upload chunk.");
-          const blob = new Blob([Buffer.from(params.base64, "base64")]);
-          params = { offset: params.offset, uploadId: params.uploadId, files: [{ size: blob.size, stream: blob.stream() }] };
-        }
-        const value = await callSpaceFiles(v, method, params, signal);
-        if (method === "spaceFilesUploadCommit" || method === "spaceFilesUploadAbort") v.uploads?.delete(params.uploadId);
-        if (method !== "spaceFilesDownloadChunk" || !transfer?.write) return value;
-        const { bytes, ...metadata } = value;
-        await transfer.write(bytes);
-        return metadata;
-      }
-      if (method === "resolveTask") return library(method, v.spaceId, { uid: params.uid, paused: params.paused }, v.cancel.signal);
-      if (method === "spaceStorageBindings") return library(method, v.spaceId, {}, v.cancel.signal);
-      if (method === "spaceStorageStatus" || method === "recreateSpaceFolder") return storageCall(v, method, {});
-      if (method === "taskBoard") return library(method, v.spaceId, {}, v.cancel.signal);
-      // What the person just did shows without waiting for word from the home.
-      if (method === "createTask") {
-        if (readOnly(v)) fail(403, "Read-only Space.");
-        const { project, title, body, priority, once } = params;
-        return library(method, v.spaceId, { project, title, body, priority, once }, v.cancel.signal).finally(scheduleRefresh);
-      }
-      if (method === "changeTasks") return library(method, v.spaceId, { changes: params.changes }, v.cancel.signal).finally(scheduleRefresh);
-      if (method === "caretaker") return library(method, v.spaceId, { mode: params.mode, threads: params.threads, reviews: params.reviews }, v.cancel.signal);
-      if (method === "answerTask") {
-        const { project, ref, action, text, asked } = params;
-        return library(method, v.spaceId, { project, ref, action, text, asked }, v.cancel.signal).finally(scheduleRefresh);
-      }
-      if (["spaceTasks", "spaceDocuments"].includes(method) && !space.kataProject) return library(method, v.spaceId, {}, v.cancel.signal);
-      // The page of a Space opens the tasks of its projects in place.
-      const project = params.project === undefined ? space :
-        catalog.spaces.find(s => s.id === params.project && s.parentId === v.spaceId);
-      if (!["projectTasks", "projectDocuments", "resolveTaskProposal"].includes(method) || !project?.kataProject)
-        fail(403, "Project unavailable.");
-      if (method === "resolveTaskProposal")
-        return library(method, project.id, { id: params.id, action: params.action }, v.cancel.signal);
-      const { issue, name, revisionId } = params;
-      return library(method, project.id, method === "projectTasks" ? { issue } : { name, revisionId }, v.cancel.signal);
-    }
+    if (v.mode === "space") return v.all ? allSpacesCall(v, method, params) : spaceCall(v, v.spaceId, method, params, transfer);
     if (v.parentThreadId && method !== "sendOutcome" && (!v.live.modelSelection || !v.stream?.projection()))
       fail(409, "Wait for the thread to load.");
     if (v.threadTab && method === "reference" && params.ref?.fileId)

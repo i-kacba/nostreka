@@ -2,14 +2,14 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { spaceLabel } from "../client/view/integration.js";
+import { saidLine, spaceLabel, threadLines, waitingBySpace } from "../client/view/integration.js";
 import { runInNewContext } from "node:vm";
 
 const chrome = name => readFileSync(new URL("../overlay/src/zen/urlbar/Nostreka" + name + ".sys.mjs", import.meta.url), "utf8")
   .replace(/^import [\s\S]*?;$/gm, "").replace(/^export \{.*$/gm, "").replace(/^export /gm, "");
 
 function picker(history = []) {
-  const nodes = [];
+  const nodes = [], sight = {}, peeks = {}, peeked = [];
   function node(ns, tag) {
     const el = { tag, value: "", children: [], dataset: {}, style: { setProperty() {} },
       classList: { add() {}, remove() {}, contains: name => el.className === name },
@@ -30,6 +30,10 @@ function picker(history = []) {
   const source = { isConnected: true };
   const win = { document: { createElementNS: node, createXULElement: node, getElementById: node, createDocumentFragment: node },
     gZenWorkspaces: { addChangeListeners() {} }, gBrowser: { selectedTab: source, tabContainer: node(null, "tabs") }, MutationObserver: class { disconnect() {} },
+    IntersectionObserver: class {
+      constructor(run) { sight.see = target => run([{ target, isIntersecting: true }]); }
+      observe() {} disconnect() {}
+    },
     addEventListener() {}, setTimeout() {}, clearTimeout() {} };
   const spaces = [{ id: "personal", name: "Personal" }, { id: "work", name: "Warsztat" }];
   const owner = { ready: true, account: "a", name: "Draugr", environmentId: "remote",
@@ -48,11 +52,12 @@ function picker(history = []) {
     openView(window, view, background) { assert.equal(window, win); assert.equal(background, true); view.account = owner.account; open.push(view); return view; },
     browserNotice(_, message) { errors.push(message); return { remove() {} }; },
   });
-  const pending = { count: 0 }, waitingList = [];
-  const install = runInNewContext(chrome("Conversations") + "\ninstallConversations", { pl: true, t: (en, pl) => pl, spaceLabel, waitingCount: () => pending, matchesShortcut: () => false, shortcutTooltip() {} });
+  const waitingList = [];
+  const install = runInNewContext(chrome("Conversations") + "\ninstallConversations", { pl: true, t: (en, pl) => pl, spaceLabel, saidLine, threadLines, waitingBySpace, waitingCount: () => ({}), matchesShortcut: () => false, shortcutTooltip() {} });
   const { pickThread, nextWaiting } = install(win, { locale: "pl", space: () => "work", spaces: () => spaces, hasHome: () => true, wake: async () => {}, waitingRows: () => ({ rows: [...waitingList] }), selected: () => ({}),
     sources: () => ({ loading: false, offline: ["Hlidskjalf"] }),
-    entries: scope => api.conversationRows(win, scope), onError: assert.fail,
+    entries: scope => api.conversationRows(win, scope), expired() {},
+    async peek(environmentId, threadIds) { peeked.push([environmentId, threadIds]); return threadIds.map(threadId => ({ threadId, ...peeks[threadId] })); }, onError: assert.fail,
     search: async (...args) => { asked.push(args); return { hits: found }; } });
   const access = api.installBrowserAccess(win, pickThread);
   const input = nodes.find(n => n.className === "sheet-query").children.find(n => n.type === "search");
@@ -60,8 +65,8 @@ function picker(history = []) {
   const draft = node(null, "browser");
   draft.isConnected = true;
   draft.focus();
-  const waiting = nodes.find(n => n.className === "sheet-header").children.find(n => n.className === "waiting-filter");
-  return { win, threadSpaces, asked, went, found, nodes, spaces, nextWaiting, waitingList, owner, open, picked, errors, waiting, pending, threads: nodes.find(n => n.className === "threads"),
+  const count = nodes.find(n => n.className === "spaces").children.at(-1), filter = nodes.find(n => n.className === "sheet-header").children[2];
+  return { win, threadSpaces, asked, went, found, nodes, spaces, nextWaiting, waitingList, owner, open, picked, errors, count, filter, sight, peeks, peeked, threads: nodes.find(n => n.className === "threads"),
     draftFocused: () => win.document.activeElement === draft,
     show: () => access(source, tab => picked.push(tab)),
     results: () => list.querySelectorAll(".sheet-row"), key: key => input.keydown({ key, preventDefault() {} }),
@@ -147,25 +152,52 @@ test("sharing returns focus to the draft after either Enter or a click", async (
   }
 });
 
-// An empty counter should disappear unless it is the way out of the active filter.
-test("the last waiting item can disappear without trapping the user in the filter", () => {
+// Catches a button that counts Tet's own question or an unknown Space, and a filter for what waits that outlives the list.
+test("the Spaces button counts what waits and the list can show just that", () => {
   const p = picker();
+  const row = (title, spaceId, more) => ({ time: 1, title, spaceId, refs: [], status: "waiting", ...more });
+  p.waitingList.push(row("Sign in", "work"), row("Decide", "personal"), row("Tet", "personal", { tet: true }), row("Gone", "left"));
   p.threads.click();
-  assert.equal(p.waiting.hidden, true);
+  assert.deepEqual([p.count.hidden, p.count.textContent], [false, "2"]);
+  const all = p.results().length;
+  p.filter.click();
+  const boxes = p.nodes.filter(n => n.type === "checkbox").slice(-3);
+  boxes[0].checked = true;
+  boxes[0].onchange();
+  assert.equal(p.results().length, 4);
+  boxes[2].checked = true;
+  boxes[2].onchange();
+  assert.equal(p.results().length, 1);
+  boxes[2].checked = false;
+  boxes[2].onchange();
   p.threads.click();
-  p.pending.count = 1;
+  p.waitingList.length = 0;
   p.threads.click();
-  assert.equal(p.waiting.hidden, false);
-  p.pending.count = 0;
-  p.waiting.click();
-  assert.equal(p.waiting.hidden, false);
-  p.waiting.click();
-  assert.equal(p.waiting.hidden, true);
-  // Closing the list turns the filter off, so the next search covers every thread.
-  p.waiting.click();
+  assert.equal(p.results().length, all);
+  assert.equal(p.count.hidden, true);
+});
+
+// Catches a list that reads threads nobody looks at, reads them again without a change, or never shows what it read.
+test("the list tells what the threads on screen said", async () => {
+  const p = picker();
+  p.peeks.idle = { line: "Gotowe do odbioru" };
+  p.peeks.old = { question: { questions: [{ question: "Który termin?" }] } };
+  p.threads.click();
+  const text = node => typeof node === "string" ? node : [node.textContent, ...node.children.map(text)].filter(Boolean).join(" ");
+  const see = i => p.sight.see(p.results()[i]);
+  const at = name => p.results().findIndex(row => text(row).includes(name));
+  see(at("Draugr"));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(JSON.parse(JSON.stringify(p.peeked)), [["remote", ["idle"]]]);
+  assert.match(text(p.results()[at("Draugr")]), /Gotowe do odbioru Draugr/);
+  assert.doesNotMatch(p.results().map(text).join(), /Który/);
   p.threads.click();
   p.threads.click();
-  assert.equal(p.waiting.hidden, true);
+  see(at("Draugr"));
+  see(at("Other"));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(JSON.parse(JSON.stringify(p.peeked.slice(1))), [["other", ["old"]]]);
+  assert.match(text(p.results()[at("Other")]), /Który termin\? Other/);
 });
 
 // A repeated press must walk the whole list, also when the person answers a thread on the way.
@@ -196,7 +228,7 @@ test("a stale host account cannot receive the source tab", async () => {
 test("the Space filter lets go of a project that moved into a Space", () => {
   const p = picker();
   p.threads.click();
-  p.nodes.find(n => n.className === "sheet-header").children[3].click();
+  p.nodes.find(n => n.className === "sheet-header").children[2].click();
   const check = p.nodes.filter(n => n.type === "checkbox").at(-1);
   check.checked = true;
   check.onchange();

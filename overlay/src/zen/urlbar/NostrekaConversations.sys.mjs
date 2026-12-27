@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import { groupOpenThreads, spaceChoices, spaceFoldSummary, spaceLabel, waitingAction, waitingCount } from "./NostrekaIntegration.sys.mjs";
+import { allSpaces, groupOpenThreads, saidLine, spaceFoldSummary, spaceLabel, threadLines, waitingAction, waitingBySpace, waitingCount } from "./NostrekaIntegration.sys.mjs";
 import { matchesShortcut, shortcutTooltip } from "./NostrekaShortcuts.sys.mjs";
 import { polish as pl, t } from "./NostrekaLanguage.sys.mjs";
 
@@ -205,7 +205,7 @@ export function showUndo(win, undo) {
 }
 
 
-export function installConversations(win, { locale, remoteTabs, parentOf, expand, canClearThread, clearThread, hasHome, openSpaces, openSpace, space, shortcutSpace, spaces, groupSpaces, spaceOfTab, previewTabMove, moveTabToSpace, selectedSpaceMode, syncTooltip, entries, sources, selected: selectedView, waitingRows, decide, wake, search, similar, create, onError }) {
+export function installConversations(win, { locale, remoteTabs, parentOf, expand, canClearThread, clearThread, hasHome, openSpace, space, shortcutSpace, spaces, groupSpaces, spaceOfTab, previewTabMove, moveTabToSpace, selectedSpaceMode, syncTooltip, entries, sources, peek, expired, selected: selectedView, waitingRows, decide, wake, search, similar, create, onError }) {
   const doc = win.document;
   const workspaces = win.gZenWorkspaces;
   const area = doc.getElementById("zen-tabbox-wrapper");
@@ -258,17 +258,7 @@ export function installConversations(win, { locale, remoteTabs, parentOf, expand
   const selected = new Set();
   const selectedActions = new Set();
   let waiting = false;
-  const waitingLabel = pl ? "Czeka na Ciebie · Wszystkie Spaces" : "Waiting for you · All Spaces";
-  function toggleWaiting() {
-    if (picking) hide(false);
-    waiting = !waiting;
-    input.value = "";
-    showChoices(false);
-    if (shade.hidden) show();
-    else refresh();
-  }
-  const waitingButton = button("waiting-filter", "waiting", waitingLabel, toggleWaiting);
-  const filterLabel = pl ? "Filtruj wątki według Space" : "Filter threads by Space";
+  const filterLabel = pl ? "Filtruj wątki" : "Filter threads";
   const find = button("find", "search", pl ? "Szukaj wątków" : "Search threads", () => {
     if (picking) hide(false);
     if (shade.hidden) show();
@@ -278,28 +268,11 @@ export function installConversations(win, { locale, remoteTabs, parentOf, expand
     }
   });
   const spacesButton = button("spaces", "spaces", "Spaces", event => {
-    const popup = doc.createXULElement("menupopup");
-    const add = (label, action) => {
-      const item = doc.createXULElement("menuitem");
-      item.setAttribute("label", label);
-      item.addEventListener("command", event => { try { action(event); } catch { onError(); } });
-      popup.append(item);
-      return item;
-    };
-    // Tet's own question belongs to the conversation with Tet, not to a Space.
-    const pending = waitingRows(new Set()).rows.filter(row => !row.tet || row.action);
-    const separate = event => event.metaKey || event.ctrlKey;
-    for (const { id, waiting: count, ...choice } of spaceChoices(spaces(), pending)) {
-      const item = add(spaceLabel(choice, t), event => openSpace(id, separate(event)));
-      if (count) item.setAttribute("acceltext", t(count + " waiting", "czeka " + count));
-    }
-    if (popup.childElementCount) popup.append(doc.createXULElement("menuseparator"));
-    add(t("Manage Spaces", "Zarządzaj Spaces"), event => openSpaces(separate(event)));
-    doc.getElementById("mainPopupSet").append(popup);
-    popup.addEventListener("popuphidden", () => popup.remove(), { once: true });
-    popup.openPopup(spacesButton, { position: "after_start", triggerEvent: event });
+    hide(false);
+    try { openSpace(allSpaces, event.metaKey || event.ctrlKey); } catch { onError(); }
   }, true);
-  spacesButton.setAttribute("aria-haspopup", "menu");
+  const spacesCount = element("b");
+  spacesButton.append(spacesCount);
   spacesButton.hidden = !hasHome();
   const tetButton = element("button", "tet", element("span", "avatar"), element("span", "say"));
   tetButton.addEventListener("click", () => hide());
@@ -451,7 +424,7 @@ export function installConversations(win, { locale, remoteTabs, parentOf, expand
   jumpNote.setAttribute("role", "status");
   area.append(jumpNote);
   const door = element("div", "", element("div", "sky", tetButton, spacesButton),
-    element("div", "threadbar", toggle, clearThreads, waitingButton, find, button("create", "plus", compose, () => start())));
+    element("div", "threadbar", toggle, clearThreads, find, button("create", "plus", compose, () => start())));
   door.id = "nostreka-conversations";
   door.setAttribute("skipintoolbarset", "true");
   for (const type of ["mousedown", "click", "dblclick"]) door.addEventListener(type, e => e.stopPropagation());
@@ -894,10 +867,9 @@ export function installConversations(win, { locale, remoteTabs, parentOf, expand
   const heading = element("h1", "", title);
   const choicesBox = element("div", "space-choices");
   choicesBox.hidden = true;
-  const waitingToggle = button("waiting-filter", "waiting", waitingLabel, toggleWaiting);
   const filterToggle = button("", "filter", filterLabel, () => showChoices(choicesBox.hidden));
   const newThread = button("compose", "plus", compose, () => picking ? choose() : start(), true);
-  const header = element("div", "sheet-header", heading, select, waitingToggle, filterToggle, newThread,
+  const header = element("div", "sheet-header", heading, select, filterToggle, newThread,
     button("", "close", pl ? "Zamknij" : "Close", () => hide()));
   const excerpt = element("bdi", "clip");
   const beside = element("input");
@@ -920,6 +892,21 @@ export function installConversations(win, { locale, remoteTabs, parentOf, expand
   toggle.setAttribute("aria-controls", shade.id);
   toggle.setAttribute("aria-expanded", "false");
   let picking, sharing;
+  // What the agents said is read only for the rows on screen, and kept for the next time the list opens.
+  const lines = threadLines(peek, () => { if (!shade.hidden) draw(); }, () => shade.hidden);
+  const lineRows = new Map(), onScreen = new Map();
+  const sight = new win.IntersectionObserver(changes => {
+    for (const { target, isIntersecting } of changes) {
+      if (isIntersecting) onScreen.set(target, lineRows.get(target));
+      else onScreen.delete(target);
+    }
+    lines.sync([...onScreen.values()], true);
+  }, { root: list });
+  function forgetRows() {
+    sight.disconnect();
+    lineRows.clear();
+    onScreen.clear();
+  }
   let generation = 0, timer, meaningTimer, update, results, alike, index, active, limit;
   let previous, byThread, formats;
 
@@ -932,7 +919,6 @@ export function installConversations(win, { locale, remoteTabs, parentOf, expand
     update = null;
     shade.hidden = true;
     waiting = false;
-    waitingButton.setAttribute("aria-pressed", "false");
     selectedActions.clear();
     showChoices(false);
     picking = sharing = undefined;
@@ -942,6 +928,7 @@ export function installConversations(win, { locale, remoteTabs, parentOf, expand
     heading.textContent = title;
     toggle.setAttribute("aria-expanded", "false");
     input.value = "";
+    forgetRows();
     list.replaceChildren();
     announcement.textContent = "";
     results = alike = index = byThread = active = undefined;
@@ -964,27 +951,26 @@ export function installConversations(win, { locale, remoteTabs, parentOf, expand
     choicesBox.hidden = !show;
     filterToggle.setAttribute("aria-expanded", show);
     if (!show) return choicesBox.replaceChildren();
-    const all = element("button", "", pl ? "Wszystkie Spaces" : "All Spaces");
-    all.onclick = () => {
-      waiting = false;
-      selected.clear();
+    const asks = element("input");
+    asks.type = "checkbox";
+    asks.checked = waiting;
+    asks.onchange = () => {
+      waiting = asks.checked;
       refresh();
-      showChoices(false);
-      filterToggle.focus();
     };
-    choicesBox.replaceChildren(all, ...spaces().filter(s => !s.parentId).sort((a, b) => !!a.archived - !!b.archived).map(space => {
+    const top = spaces().filter(s => !s.parentId);
+    choicesBox.replaceChildren(element("label", "", asks, labels.waiting), ...top.length < 2 ? [] : top.sort((a, b) => !!a.archived - !!b.archived).map(space => {
       const check = element("input");
       check.type = "checkbox";
       check.checked = selected.has(space.id);
       check.onchange = () => {
-        waiting = false;
         if (check.checked) selected.add(space.id);
         else selected.delete(space.id);
         refresh();
       };
       return element("label", "", check, marker(space));
     }));
-    all.focus();
+    asks.focus();
   }
 
   function show(id = space()) {
@@ -992,26 +978,28 @@ export function installConversations(win, { locale, remoteTabs, parentOf, expand
     shade.hidden = false;
     toggle.setAttribute("aria-expanded", "true");
     refresh(id);
+    lines.refresh();
     wake().catch(() => {});
     input.focus({ preventScroll: true });
   }
 
-  let expiryTimer;
+  let expiryTimer, tasksMissing;
   function updateCount() {
     if (!waiting) selectedActions.clear();
     const { rows, partial } = waitingRows(selectedActions);
     win.clearTimeout(expiryTimer);
-    const pending = waitingCount(rows, win, () => shade.hidden ? updateCount() : refresh(select.value, true));
-    expiryTimer = pending.timer;
-    const count = pending.count + (partial ? "+" : "");
-    waitingButton.hidden = pending.count === 0;
-    waitingToggle.hidden = !!picking || (!waiting && pending.count === 0);
-    for (const b of [waitingButton, waitingToggle]) {
-      b.replaceChildren(icon("waiting"), b === waitingButton && pending.count > 9 ? "9+" : count);
-      b.setAttribute("aria-label", waitingLabel + " · " + count);
-      shortcutTooltip(b, "nostreka-next-waiting", waitingLabel + " · " + count);
-      b.setAttribute("aria-pressed", waiting);
-    }
+    tasksMissing = partial;
+    expiryTimer = waitingCount(rows, win, () => {
+      shade.hidden ? updateCount() : refresh(select.value, true);
+      expired();
+    }).timer;
+    // Tet's own question belongs to the conversation with Tet, not to a Space.
+    const count = Object.values(waitingBySpace(spaces(), rows.filter(row => !row.tet))).reduce((sum, n) => sum + n, 0);
+    const label = count ? t(`Spaces · ${count} waiting for you`, `Spaces · czeka na Ciebie: ${count}`) : "Spaces";
+    spacesCount.hidden = !count;
+    spacesCount.textContent = count > 99 ? "99+" : String(count);
+    spacesButton.setAttribute("aria-label", label);
+    shortcutTooltip(spacesButton, count && "nostreka-next-waiting", label);
     return rows;
   }
   updateCount();
@@ -1042,7 +1030,11 @@ export function installConversations(win, { locale, remoteTabs, parentOf, expand
     hide(false);
     jumpNote.textContent = "";
     // An approval whose thread is out of reach can still be answered in the list.
-    if (!row.open) return toggleWaiting();
+    if (!row.open) {
+      selected.clear();
+      waiting = true;
+      return show();
+    }
     try { await row.open(); } catch { onError(); }
     jump.tab = win.gBrowser.selectedTab;
   }
@@ -1056,13 +1048,13 @@ export function installConversations(win, { locale, remoteTabs, parentOf, expand
     const byId = new Map(all.map(space => [space.id, space]));
     // A project that moved into a Space is no longer a choice.
     for (const id of selected) if (!byId.has(id) || byId.get(id).parentId) selected.delete(id);
-    const filtered = !waiting && selected.size || "";
+    const filtered = selected.size + waiting || "";
     const label = filtered ? filterLabel + " · " + filtered : filterLabel;
     filterToggle.replaceChildren(icon("filter"), filtered);
     filterToggle.setAttribute("aria-label", label);
     filterToggle.setAttribute("tooltiptext", label);
     filterToggle.setAttribute("aria-pressed", !!filtered);
-    filterToggle.hidden = !!picking || all.filter(s => !s.parentId).length < 2;
+    filterToggle.hidden = !!picking;
     if (filterToggle.hidden) showChoices(false);
     if (select.length !== choices.length || choices.some((s, i) =>
         select.options[i].value !== s.id || select.options[i].textContent !== s.name)) {
@@ -1080,9 +1072,11 @@ export function installConversations(win, { locale, remoteTabs, parentOf, expand
         (!all.length || byId.has(row.spaceId)));
     } else if (picking) index = entries(select.value, select.value).filter(row =>
       row.status !== "offline" && (row.tet || row.refs[0]?.source === "seszat"));
-    else if (waiting) index = pending;
-    else index = entries(undefined, select.value).filter(row =>
-      !all.length || byId.has(row.spaceId) && (!selected.size || selected.has(row.spaceId)));
+    else {
+      const holder = id => byId.get(id)?.parentId ?? id;
+      index = waiting ? pending : entries(undefined, select.value).filter(row => !all.length || byId.has(row.spaceId));
+      if (selected.size) index = index.filter(row => selected.has(holder(row.spaceId)));
+    }
     index.sort((a, b) => {
       if (picking && a.tet !== b.tet) return a.tet ? -1 : 1;
       return newestFirst(a, b);
@@ -1093,7 +1087,7 @@ export function installConversations(win, { locale, remoteTabs, parentOf, expand
       row.searchTitle = normalized(row.title || compose);
       if (sharing) row.searchSource = normalized([row.source, row.space?.name].join(" "));
       row.searchDraft = normalized(row.draft || "");
-      row.searchPreview = normalized(row.preview || "");
+      row.searchPreview = normalized(row.need || row.preview || "");
       for (const ref of row.refs) current.set(keyOf(ref), row);
       if (row.tet) current.set("tet", row);
     }
@@ -1207,6 +1201,7 @@ export function installConversations(win, { locale, remoteTabs, parentOf, expand
     };
     const when = calendar(formats, pl);
     const items = doc.createDocumentFragment();
+    forgetRows();
     const pointed = list.querySelector(".pointed")?.dataset.key;
     const focused = list.contains(doc.activeElement) && doc.activeElement.dataset.key;
     let day, count = 0, found = false;
@@ -1251,8 +1246,10 @@ export function installConversations(win, { locale, remoteTabs, parentOf, expand
         heading.classList.add("unread-title");
       }
       const sample = element("span", hit ? "passage" : "clip");
-      highlight(sample, hit ? hit.text : draft || row.preview || (sharing ? "" : row.source) || "", query,
-        hit ? undefined : draft ? row.searchDraft : row.preview ? row.searchPreview : undefined);
+      const thread = !hit && !sharing && row.refs[0]?.source === "seszat" && row.refs[0];
+      const said = row.need || (thread && !(query && row.searchPreview.includes(query)) && saidLine(lines.get(thread), t)) || row.preview;
+      highlight(sample, hit ? hit.text : draft || said || (sharing ? "" : row.source) || "", query,
+        !hit && draft ? row.searchDraft : undefined);
       const excerpt = hit ? sample : element("span", "excerpt", sample);
       const unavailable = sharing && (row.shareUnavailable || row.status === "offline");
       const state = draft ? "draft" : row.status;
@@ -1261,6 +1258,7 @@ export function installConversations(win, { locale, remoteTabs, parentOf, expand
         const source = [prefix, row.source].filter(Boolean).join(" · ");
         excerpt.prepend(element("span", "prefix", source + (sample.textContent ? " · " : "")));
       } else if (!hit && labels[state]) excerpt.prepend(element("span", "prefix " + state, labels[state]));
+      if (thread && !draft && said) excerpt.append(element("span", "computer", row.source));
       if (!row.tet) glyph.append(icon(["waiting", "running", "background", "failed", "limit"].includes(row.status) ? row.status : "chat"));
       const b = element("button", "sheet-row", glyph, element("span", "words", line, excerpt));
       b.type = "button";
@@ -1276,6 +1274,10 @@ export function installConversations(win, { locale, remoteTabs, parentOf, expand
         try { await row.open(hit?.ref ?? ref); } catch { onError(); }
       };
       items.append(b);
+      if (thread && !draft) {
+        lineRows.set(b, { environmentId: thread.environmentId, threadId: thread.threadId, status: row.status, ask: row.ask, time: row.time });
+        sight.observe(b);
+      }
     }
     const pending = query.length >= 2 && !results;
     const note = pending ? (pl ? "Szukam w wiadomościach…" : "Searching messages…") :
@@ -1286,7 +1288,8 @@ export function installConversations(win, { locale, remoteTabs, parentOf, expand
         ? (pl ? `Nie udało się przeszukać: ${results.missed.join(", ")}.` : `Couldn’t search ${results.missed.join(", ")}.`)
         : (pl ? "Część historii jest niedostępna." : "Some history is unavailable.")) :
       results?.truncated ? (pl ? "Pokazuję pierwsze 50 wyników." : "Showing the first 50 results.") :
-      !found ? emptyNote(query) : "";
+      !found ? emptyNote(query || waiting && selected.size) :
+      waiting && tasksMissing ? t("Some Kata tasks may be missing.", "Może brakować części zadań z Kata.") : "";
     if (note) items.append(element("p", "sheet-note", note));
     announcement.textContent = note || (query ? (pl ? "Wyniki" : "Results") + " " + Math.min(limit, count) : "");
     const top = list.scrollTop;

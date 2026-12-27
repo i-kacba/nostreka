@@ -4,7 +4,6 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
 import * as integration from "../client/view/integration.js";
-import * as threadLines from "../client/view/thread-lines.js";
 
 const source = path => readFileSync(new URL("../" + path, import.meta.url), "utf8");
 const tick = () => new Promise(resolve => setTimeout(resolve, 2));
@@ -16,7 +15,7 @@ function fakePage() {
     constructor(tag) {
       super();
       Object.assign(this, { tag, children: [], parentNode: null, dataset: {}, className: "", hidden: false, value: "", scrollTop: 0, attributes: {} });
-      this.classList = { add: name => { this.className += " " + name; }, toggle: () => {} };
+      this.classList = { add: name => { this.className += " " + name; }, remove() {}, toggle: () => {} };
     }
     append(...nodes) { for (const node of nodes) this.insertBefore(node, null); }
     insertBefore(node, before) {
@@ -92,19 +91,22 @@ const thread = (threadId, more) => ({ environmentId: "pc", threadId, title: thre
 function openPages(answers = {}) {
   const page = fakePage();
   const { document, el } = page;
-  const asked = [], boxes = [], places = [];
+  const asked = [], boxes = [], places = [], flushed = [];
+  let queued;
   const replies = { spaceTasks: () => ({ projects: [project("plan", "p"), project("shop", "s")], partial: false }),
     spaceDocuments: () => ({ documents: [{ spaceId: "shop", name: "prices.md" }, { spaceId: "home", name: "lease.md" }] }), peekThreads: () => [], ...answers };
   const view = runInNewContext(source("client/view/space-page.js").replace(/^import .*$/gm, "").replace(/^export /gm, "") +
     "\n({ spacePage, forgetSpacePages: typeof forgetSpacePages === 'undefined' ? undefined : forgetSpacePages })", {
-    ...integration, ...threadLines, ...page, document, window: new EventTarget(), Intl, JSON, Map, Set, setTimeout, clearTimeout, setInterval: () => 0, clearInterval() {},
+    ...integration, ...page, document, window: new EventTarget(), Intl, JSON, Map, Set, setTimeout, clearTimeout, setInterval: () => 0, clearInterval() {},
     Option: class { constructor(label, value) { return Object.assign(el("option", "", label), { value }); } },
     locale: "en", noConfirmation: () => "No confirmation", t: en => en, icon: () => el("svg"), reset() {}, report: error => page.failures.push(error.message),
-    submitOnEnter: event => event.key === "Enter", buildPendingUserInputAnswers() {}, togglePendingUserInputOptionSelection() {},
+    submitOnEnter: event => event.key === "Enter",
     storageView: () => ({ bar: el("div", "storage-bar"), refresh() {}, update() {}, dispose() {} }), spaceFiles: () => () => {},
+    stageMark: ({ stage }) => el("span", "", stage),
     caretaker: () => ({ node: Object.assign(el("section"), { hidden: true }), on: false, load() {}, show() {}, place() {}, reset() {} }),
     clearReplyDrafts() {},
-    spaceQueue: () => ({ node: el("section"), reset() {}, update() {} }),
+    spaceQueue: options => ({ node: Object.assign(el("section"), { hidden: true }), reset() {}, flush() { flushed.push(1); }, update: (...args) => { queued = { ...options, tasks: args[0], asked: args[2] }; } }),
+    spaceLines: () => ({ node: el("section"), on: () => false, reset() {}, update() {}, load() {} }),
     spaceDelivery: () => ({ summary: el("div"), prs: el("div"), releases: el("div"), reset() {}, update() {} }),
     currentSpace: state => state.spaces.find(s => s.id === state.spaceId),
     tellPlace: (...place) => places.push(place),
@@ -131,7 +133,7 @@ function openPages(answers = {}) {
       rows: () => main.querySelectorAll("[data-key]").map(node => node.textContent),
       close() { shown.dispose(); main.remove(); } };
   }
-  return { ...page, open, asked, boxes, places, forget: () => view.forgetSpacePages?.() };
+  return { ...page, open, asked, boxes, places, flushed, queue: () => queued, forget: () => view.forgetSpacePages?.() };
 }
 
 // Catches titles of a project that moved to another Space staying on this page, in its filter or in an open dialog.
@@ -139,7 +141,7 @@ test("a project that left the Space takes its tasks and documents along", async 
   const pages = openPages(), page = pages.open();
   await tick();
   assert.ok(page.rows().includes("s1shop") && page.rows().includes("prices.mdshop"));
-  const select = page.main.querySelector("select");
+  const select = page.main.querySelectorAll("select").find(node => node.ariaLabel === "Project");
   select.value = "shop";
   select.onchange();
   page.find("button", "s1").click();
@@ -185,8 +187,9 @@ test("an archived Space keeps its page working", async () => {
     activity: { threads: [], decisions: [{ project: "shop", issue: "ab", title: "Choose", name: "shop", archived: true }] } });
   await tick();
   assert.ok(!other.rows().includes("s1shop"));
-  assert.match(other.main.textContent, /Archived\. A task in the project shop/);
-  other.find("button", "Choose").click();
+  const [choice] = pages.queue().asked;
+  assert.match(choice.need, /Archived\. A task in the project shop/);
+  choice.open();
   await tick();
   await tick();
   assert.deepEqual([pages.boxes.map(box => box.ariaLabel), pages.boxes[0].closed], [["ab"], undefined]);
@@ -218,7 +221,7 @@ test("the page comes back to the place the person left", async () => {
   let page = pages.open();
   await tick();
   page.main.querySelector(".space-tabs").children[1].click();
-  const select = page.main.querySelector("select");
+  const select = page.main.querySelectorAll("select").find(node => node.ariaLabel === "Project");
   select.value = "shop";
   select.onchange();
   const scroll = page.main.querySelector(".scroll");
@@ -229,7 +232,7 @@ test("the page comes back to the place the person left", async () => {
   // Before any answer arrives.
   assert.equal(pages.document.activeElement.textContent, "s3");
   assert.equal(page.main.querySelector(".scroll").scrollTop, 640);
-  assert.equal(page.main.querySelector("select").value, "shop");
+  assert.equal(page.main.querySelectorAll("select").find(node => node.ariaLabel === "Project").value, "shop");
   assert.equal(page.main.querySelector(".space-tabs").children[1].ariaPressed, "true");
   page.close();
   page = pages.open({ accessRevision: 2 });
@@ -387,8 +390,62 @@ test("a failed thread says how it ended first", async () => {
   const page = pages.open({ activity: { threads: [thread("f", { status: "failed" }), thread("l", { status: "limit" }), thread("d")] } });
   await tick();
   await tick();
-  assert.deepEqual(page.main.querySelectorAll(".space-line").map(node => node.textContent),
+  assert.deepEqual(page.main.querySelectorAll(".space-line-text").map(node => node.textContent),
     ["Failed · stream disconnected", "Limit reached · stream disconnected", "stream disconnected"]);
+});
+
+// Catches a question that cannot be answered from the queue, one shown as answerable although it needs a page or a
+// decision only its thread offers, and an answer that waits while the person leaves.
+test("what a thread asks goes to the queue", async () => {
+  const question = { id: "r1", kind: "question", questions: [{ id: "v", question: "Which?", options: [{ label: "A" }] }] };
+  const replies = { ask: { line: "I looked at both.", said: "All of it", question }, same: { line: "Which?", question: { ...question, id: "r2" } },
+    page: { question: { ...question, id: "r3", page: { step: "sign-in", origin: "https://shop.example" } } }, may: { question: { id: "r4", kind: "approval", prompt: "Run it?" } } };
+  const pages = openPages({ peekThreads: ({ threadIds }) => threadIds.map(threadId => ({ threadId, ...replies[threadId] })) });
+  const page = pages.open({ activity: { threads: Object.keys(replies).map((id, i) => thread(id, { status: "waiting", closable: false, spaceId: "home", time: i + 1 })),
+    waiting: [{ key: "action/1", spaceId: "home", title: "Mail" }] } });
+  await tick();
+  await tick();
+  const { asked } = pages.queue();
+  assert.deepEqual(JSON.parse(JSON.stringify(asked.map(row => [row.title, row.text ?? "-", row.need ?? "-", row.questions?.length ?? 0]))), [["ask", "I looked at both.", "-", 1], ["same", "-", "-", 1],
+    ["page", "-", asked[2].need, 0], ["may", "-", "Run it?", 0], ["Mail", "-", "", 0]]);
+  assert.match(asked[2].need, /shop\.example/);
+  assert.deepEqual(JSON.parse(JSON.stringify(asked[0].message({ v: "A" }))),
+    { method: "answerThread", params: { environmentId: "pc", threadId: "ask", requestId: "r1", answers: { v: "A" } } });
+  asked[4].open();
+  assert.deepEqual(JSON.parse(JSON.stringify(pages.asked.at(-1))), ["openWaiting", { key: "action/1", spaceId: "home" }]);
+  const before = pages.flushed.length;
+  pages.document.hidden = true;
+  pages.document.dispatchEvent(new Event("visibilitychange"));
+  assert.equal(pages.flushed.length, before + 1);
+  page.close();
+  assert.equal(pages.flushed.length, before + 2);
+});
+
+// Catches a number on the button that nothing on the page explains, and an answered task that comes back until the list catches up.
+test("the queue has every decision once", async () => {
+  const board = ["decide", "answered", "working"].map(stage => ({ project: "plan", ref: stage, title: stage, stage, updatedAt: "2026-01-01" }));
+  const pages = openPages({ taskBoard: () => ({ tasks: board, projects: [{ id: "plan", name: "plan" }], partial: false }) });
+  pages.open({ activity: { threads: [], decisions: [...board.map(task => task.ref), "gone"].map(issue => ({ project: "plan", spaceId: "home", issue, title: issue, name: "plan" })) } });
+  await tick();
+  await tick();
+  const { tasks, asked } = pages.queue();
+  assert.equal(tasks.length, 3);
+  // An agent proposes to close the one at work. The other is on no board.
+  assert.deepEqual(JSON.parse(JSON.stringify(asked.map(row => row.asked))), ["working", "gone"]);
+});
+
+// Catches another Space that opens at its start instead of where the person was looking, and a count that is not the one on the button.
+test("the switcher keeps the part of the page", async () => {
+  const pages = openPages(), page = pages.open({ all: true, spaceId: "home", show: { tab: "prs" }, activity: { threads: [], counts: { home: 2, other: 1 } } });
+  await tick();
+  const names = () => page.main.querySelector(".space-switch").children.map(node => node.textContent);
+  assert.deepEqual(names(), ["All3", "Home2", "Other1"]);
+  await page.find("button", "Other").click();
+  assert.deepEqual(JSON.parse(JSON.stringify(pages.asked.at(-1))), ["openSpace", { spaceId: "other", show: { tab: "prs" } }]);
+  page.set({ all: undefined, spaceId: "home", activity: { threads: [], counts: {} } });
+  await page.find("button", "All").click();
+  assert.equal(pages.asked.at(-1)[1].all, true);
+  assert.deepEqual(names(), ["All", "Home", "Other"]);
 });
 
 const take = (text, ...names) => names.map(name => text.match(new RegExp(`^(?:async )?function ${name}\\([\\s\\S]*?^}`, "m"))[0]).join("\n");
@@ -417,4 +474,20 @@ test("the desktop undoes only its own close", async () => {
   // This time the thread had no tab, so there is none to bring back.
   await close({ settled: false, ...await close({}) });
   assert.deepEqual(restored, [8]);
+});
+
+// Catches the page of all Spaces, which names no storage, failing each time the person comes back to its tab.
+test("the storage bar asks nothing until it has a Space", async () => {
+  const page = fakePage(), asked = [], failed = [];
+  page.document.addEventListener = function (type, listener) {
+    EventTarget.prototype.addEventListener.call(this, type, event => listener(event)?.catch(error => failed.push(error.message)));
+  };
+  const { storageView } = runInNewContext(source("client/view/storage.js").replace(/^import .*$/gm, "").replace(/^export /gm, "") + "\n({ storageView })", {
+    ...integration, ...page, URL, Intl, JSON, Map, Set, setTimeout, clearTimeout, setInterval: () => 0, clearInterval() {}, locale: "en", t: en => en, icon: () => page.el("svg"),
+    async request(method) { asked.push(method); return new Promise(() => {}); } });
+  const view = storageView();
+  page.document.dispatchEvent(new Event("visibilitychange"));
+  await tick();
+  assert.deepEqual([asked, failed], [[], []]);
+  view.dispose();
 });

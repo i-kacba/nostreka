@@ -13,7 +13,8 @@ const plural = new Intl.PluralRules(locale);
 const countOf = n => t(n + (n === 1 ? " task" : " tasks"), n + " " + ({ one: "zadanie", few: "zadania" }[plural.select(n)] ?? "zadań"));
 const hour = new Intl.DateTimeFormat(locale, { timeStyle: "short" });
 
-export function caretaker() {
+// `ask` reads the caretaker of one Space and changes it. In a line of `compact` size its mode opens the settings.
+export function caretaker(ask = change => request("caretaker", change), compact = false) {
   let state, useful = false, saving = false;
   // An answer from before a choice or from another Space is out of date.
   let version = 0;
@@ -23,8 +24,8 @@ export function caretaker() {
   });
   const heading = el("h2", "grow", t("Caretaker", "Opiekun"));
   const mode = el("small", "");
-  heading.append(mode);
-  const expanded = button(t("Settings", "Ustawienia"), () => {
+  if (!compact) heading.append(mode);
+  const expanded = button(compact ? el("span", "", t("Caretaker: ", "Opiekun: "), mode) : t("Settings", "Ustawienia"), () => {
     settings.hidden = !settings.hidden;
     expanded.setAttribute("aria-expanded", String(!settings.hidden));
   }, "accent");
@@ -46,7 +47,8 @@ export function caretaker() {
       "Świeży agent przegląda każdy PR, który agenci oddadzą. Zużywa to Twoje limity modeli."))), reviews);
   const settings = el("div", "care-settings", group, hint, review, limit);
   settings.hidden = true;
-  const node = el("section", "space-caretaker", el("div", "row", heading, expanded), settings);
+  const head = compact ? expanded : el("div", "row", heading, expanded);
+  const node = compact ? head : el("section", "space-caretaker", head, settings);
   node.hidden = true;
 
   function draw() {
@@ -89,7 +91,7 @@ export function caretaker() {
     state = { ...state, ...change };
     draw();
     try {
-      const next = await request("caretaker", change);
+      const next = await ask(change);
       if (mine === version) state = next;
     } catch (error) {
       if (mine === version) state = before;
@@ -100,13 +102,13 @@ export function caretaker() {
     }
   }
 
-  return { node, get on() { return !!state && state.mode !== "off"; },
+  return { node, head, settings, get on() { return !!state && state.mode !== "off"; },
     async load() {
       if (saving) return;
       const mine = ++version;
       let next;
       // A home from before the caretaker does not know the request, and the page does without it.
-      try { next = await request("caretaker"); } catch (error) { if (error.status !== 403 && error.status !== 404) return; }
+      try { next = await ask(); } catch (error) { if (error.status !== 403 && error.status !== 404) return; }
       if (mine !== version) return;
       state = next;
       draw();

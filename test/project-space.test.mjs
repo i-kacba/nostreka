@@ -314,3 +314,62 @@ test("the person's answer shows without word from the home", { timeout: 10000 },
   await pass(4100);
   assert.deepEqual([reads - before, web.navigation().decisions], [2, []]);
 });
+
+// Catches one Space that hides all others, a change sent to the wrong Space, an answer lost because the person left the
+// page, and a page of one Space that reaches another.
+test("the page of all Spaces joins what each Space answers", { timeout: 10000 }, async t => {
+  const open = { seesOthers: true, visibleToOthers: true };
+  const spaces = [{ id: "personal", name: "Personal", ...open }, { id: "studio", name: "Studio", ...open }, { id: "old", name: "Old", archived: true, ...open },
+    { id: "p", name: "plan", parentId: "studio", kataProject: "plan", ...open }, { id: "q", name: "home", parentId: "personal", kataProject: "home", ...open },
+    { id: "r", name: "gone", parentId: "old", kataProject: "gone", ...open }];
+  const row = (project, ref, day, priority) => ({ project, ref, priority, updatedAt: `2026-01-0${day}T00:00:00Z` });
+  const boards = { personal: [row("q", "a", 1), row("q", "b", 5)], studio: [row("p", "c", 3), row("p", "d", 2, 0)] };
+  const asked = [];
+  let broken, gate;
+  const tet = { owner: "owner", homeEnvironmentId: "home", remote: true, async request({ method, spaceId, params }, signal) {
+    if (method === "changes") return new Promise(() => {});
+    if (method === "catalog") return { status: 200, data: { value: { owner: "owner", homeEnvironmentId: "home", available: true, spaces, assignments: [], history: [], files: [], decisions: [] } } };
+    asked.push([method, spaceId, params]);
+    if (spaceId === broken) return { status: 502, data: { error: "Tasks ledger request failed." } };
+    if (method === "answerTask") {
+      await gate?.promise;
+      signal?.throwIfAborted();
+      asked.push(["answered", spaceId]);
+    }
+    const value = method === "taskBoard" ? { tasks: boards[spaceId], projects: [{ id: spaceId === "studio" ? "p" : "q" }], partial: false, canCreate: true } :
+      method === "changeTasks" ? { tasks: params.changes.map(({ project, ref }) => ({ project, ref })), failed: [] } :
+      method === "spaceDocuments" ? { documents: [{ spaceId, name: spaceId, updatedAt: spaceId === "studio" ? "2026-01-02" : "2026-01-01" }], partial: false } : { spaceId };
+    return { status: 200, data: { value } };
+  } };
+  const web = connect({ hosts: [], tet }, () => true);
+  t.after(() => web.dispose());
+  const client = { id: "browser" };
+  const { id, state } = await web.open(client, { mode: "space", spaceId: "personal", all: true, show: { tab: "tasks" } });
+  assert.deepEqual([state.all, state.spaceId, state.show], [true, "personal", { tab: "tasks" }]);
+  const call = (method, params = {}) => web.request(client, "call", { id, method, params }, t.signal);
+  const board = await call("taskBoard");
+  // First in line on top, then what changed last, whatever Space it is in.
+  assert.deepEqual([board.tasks.map(task => task.ref), board.projects.map(row => row.id), board.partial, board.canCreate], [["d", "b", "c", "a"], ["q", "p"], false, true]);
+  assert.deepEqual((await call("spaceDocuments")).documents.map(row => row.name), ["studio", "personal"]);
+  asked.length = 0;
+  const changes = [{ project: "p", ref: "c", set: { watch: true } }, { project: "q", ref: "a", set: { watch: true } }, { project: "p", ref: "d", set: { watch: true } }];
+  broken = "personal";
+  assert.deepEqual((await call("changeTasks", { changes })), { tasks: [{ project: "p", ref: "c" }, { project: "p", ref: "d" }], failed: [changes[1]] });
+  assert.deepEqual(asked.map(([, space, params]) => [space, params.changes.length]), [["studio", 2], ["personal", 1]]);
+  const part = await call("taskBoard");
+  assert.deepEqual([part.tasks.length, part.partial], [2, true]);
+  broken = undefined;
+  assert.equal((await call("caretaker", { spaceId: "studio", mode: "care" })).spaceId, "studio");
+  for (const [method, params] of [["caretaker", {}], ["projectTasks", { issue: "c" }], ["answerTask", { project: "studio", ref: "c" }], ["spaceFilesList", {}]])
+    await assert.rejects(call(method, params), { status: 403 });
+  // The page sends its last answer as the person leaves.
+  gate = Promise.withResolvers();
+  const answer = call("answerTask", { project: "p", ref: "c", action: "answer", text: "Blue." }).catch(() => {});
+  await new Promise(resolve => setImmediate(resolve));
+  await web.request(client, "close", { id }, t.signal).catch(() => web.close?.(id));
+  gate.resolve();
+  await answer;
+  assert.deepEqual(asked.at(-1), ["answered", "studio"]);
+  const { id: single } = await web.open(client, { mode: "space", spaceId: "personal" });
+  await assert.rejects(web.request(client, "call", { id: single, method: "projectTasks", params: { project: "p", issue: "c" } }, t.signal), { status: 403 });
+});

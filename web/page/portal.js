@@ -901,9 +901,9 @@ export function connectPortal({ gate, resetView, renderNav, open, active, restor
     }
     if (action === "call" && body.method === "peekThreads") {
       const { environmentId, threadIds } = body.params;
-      const { threads, spaces } = navigation();
+      const { threads, spaces, home } = navigation();
       const shown = new Set(spaces.map(s => s.id));
-      if (!view || !threadIds.every(id => threads.some(t => t.environmentId === environmentId && t.threadId === id && !t.unplaced && shown.has(t.spaceId)))) throw ended();
+      if (!view || !threadIds.every(id => threads.some(t => t.environmentId === environmentId && t.threadId === id && !t.unplaced && (!home || shown.has(t.spaceId))))) throw ended();
       return { value: await executor(environmentId).request("peekThreads", { threadIds }, signal) };
     }
     if (action === "search" || action === "resolve") {

@@ -360,8 +360,8 @@ export function spaceActivity(spaceId, spaces, rows, { decisions = [], waiting =
     // A settled thread is done, however its last run ended and whether or not anybody read the result.
     const over = row.settled && !row.waiting && !row.running && !row.background;
     // An unplaced one has left its Space, and the home has yet to say where it went.
-    // What the caretaker does shows while it goes on. The result is on the task.
-    const helper = row.hiddenHelper && !(row.hiddenHelper === "caretaker" && ["waiting", "running", "background"].includes(status));
+    // What the caretaker does shows while it goes on. The result is on the task. Whatever asks the person shows.
+    const helper = row.hiddenHelper && status !== "waiting" && !(row.hiddenHelper === "caretaker" && ["running", "background"].includes(status));
     if (!threadId || !inside.has(row.spaceId) || row.unplaced || helper || row.archived || over) return [];
     // A second question on a thread that already waited has its own notice.
     const page = status === "waiting" ? row.page ?? row.notices?.find(notice => notice.page)?.page : undefined;
@@ -382,3 +382,78 @@ export function spaceActivity(spaceId, spaces, rows, { decisions = [], waiting =
 // may still name one that has left.
 export const heldSpaces = (spaces, space) =>
   new Set([space.id, ...spaces.filter(s => s.parentId === space.id && (space.archived || !s.archived)).map(s => s.id)]);
+
+// What the threads on the page of a Space do or ask. The list names a thread and its status, so the rest is read from
+// the computer that runs it: once for each change, and again while it works.
+export const threadKey = ({ environmentId, threadId }) => environmentId + "/" + threadId;
+const versionOf = ({ status, ask, time }) => [status, ask, time].join();
+
+// Each computer answers one read at a time. Whatever changes meanwhile waits for its next read, and a slow computer
+// holds back only its own threads. Nothing is read while the page is hidden.
+export function threadLines(read, changed, hidden) {
+  let rows = [], known = new Map();
+  const reading = new Set();
+  const entryOf = row => known.get(threadKey(row));
+
+  async function follow(environmentId) {
+    reading.add(environmentId);
+    try {
+      while (!hidden()) {
+        const wanted = rows.filter(row => row.environmentId === environmentId && entryOf(row).due).slice(0, 100)
+          .map(row => [row.threadId, entryOf(row)]);
+        if (!wanted.length) return;
+        for (const [, entry] of wanted) entry.due = entry.failed = false;
+        const answers = await read(environmentId, wanted.map(([threadId]) => threadId)).catch(() => []);
+        for (const [threadId, entry] of wanted) {
+          const answer = answers.find(row => row.threadId === threadId);
+          if (!answer) entry.failed = true;
+          else Object.assign(entry, { line: answer.line, said: answer.said, question: answer.question });
+        }
+        changed();
+      }
+    } finally { reading.delete(environmentId); }
+  }
+
+  function start() {
+    for (const environmentId of new Set(rows.map(row => row.environmentId))) if (!reading.has(environmentId)) void follow(environmentId);
+  }
+
+  return {
+    get: entryOf,
+    // A list that shows only some of its rows keeps what is known about the others.
+    sync(next, keep = false) {
+      rows = next;
+      const listed = new Set(rows.map(threadKey));
+      if (!keep) for (const key of known.keys()) if (!listed.has(key)) known.delete(key);
+      for (const row of rows) {
+        const version = versionOf(row), old = entryOf(row);
+        if (old?.version === version) continue;
+        // Only the same request keeps its answers. Another one shows none until it is read.
+        const same = row.ask && row.ask === old?.ask;
+        known.set(threadKey(row), { version, ask: row.ask, line: old?.line, due: true, ...(same && { said: old.said, question: old.question }) });
+      }
+      start();
+    },
+    // Work goes on without the list changing. A read that failed gets another try.
+    refresh() {
+      for (const row of rows) if (row.status === "running" || entryOf(row).failed) entryOf(row).due = true;
+      start();
+    },
+    forget(row) { known.delete(threadKey(row)); },
+    // Hands over what was read, so a page that comes back shows it at once.
+    stop() {
+      rows = [];
+      return known;
+    },
+    restart(saved = new Map()) {
+      rows = [];
+      known = saved;
+    },
+  };
+}
+
+// What a thread asks, or else what its agent said last.
+export function saidLine({ question, line } = {}, t) {
+  if (question?.page) return pageNeed({ step: question.page.step, site: pageSite(question.page.origin) }, t);
+  return (question?.kind === "approval" ? question.prompt : question?.questions?.[0]?.question) ?? line;
+}

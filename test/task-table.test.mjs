@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
 import test from "node:test";
-import { getReplyDraft, setReplyDraft } from "../client/view/task-drafts.js";
+import { clearReplyDrafts, getReplyDraft, setReplyDraft } from "../client/view/task-drafts.js";
 
 function node(tag) {
   return { tag, children: [], style: {}, dataset: {}, classList: { toggle() {}, add() {} },
@@ -26,6 +27,8 @@ function node(tag) {
 globalThis.document = { documentElement: { dataset: { locale: "en" } }, createElement: node, createElementNS: (_, tag) => node(tag) };
 globalThis.window = new EventTarget();
 globalThis.Option = class { constructor(text, value) { Object.assign(this, { text, value }); } };
+// The page is bundled, so its imports leave out the extension of a TypeScript file.
+registerHooks({ resolve: (name, context, next) => next(name.endsWith("/pendingUserInput") ? name + ".ts" : name, context) });
 const { spaceQueue } = await import("../client/view/space-queue.js");
 const { taskBoard, taskWork } = await import("../client/view/task-board.js");
 const button = (parent, label) => parent.querySelectorAll("button").find(b => b.children.some(child => child.data === label));
@@ -73,57 +76,142 @@ test("the caretaker shortcut limits closed tasks to the current day until the fi
   assert.deepEqual(board.displayed(), ["today", "old"]);
 });
 
+// A queue on a page whose requests this test answers. The clock stands still until the test moves it.
+function queueFor(t, rows, more = {}) {
+  const bar = node("aside"), sent = [], held = [];
+  let now = 1000, refuse;
+  t.mock.method(performance, "now", () => now);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  document.querySelector = () => bar;
+  const serve = ({ detail }) => {
+    const { requestId, method, params } = JSON.parse(detail).message;
+    if (method === "holdAnswer") held.push(params.answer);
+    else sent.push(params);
+    const value = { ...rows.find(row => row.ref === params.ref), stage: params.action === "accept" ? "done" : "answered", asked: undefined, text: params.text };
+    const error = method !== "holdAnswer" && refuse;
+    window.dispatchEvent(new CustomEvent("WebChannelMessageToContent", { detail: { id: "nostreka", message: error ? { requestId, error } : { requestId, value } } }));
+  };
+  window.addEventListener("WebChannelMessageToChrome", serve);
+  const queue = spaceQueue({ refresh: async () => {}, changed(result) {
+    rows = rows.map(row => row.ref === result.ref ? result : row);
+    queue.update(rows, projects, more.asked);
+  } });
+  t.after(() => {
+    window.removeEventListener("WebChannelMessageToChrome", serve);
+    delete document.querySelector;
+    clearReplyDrafts();
+  });
+  queue.node.isConnected = true;
+  queue.update(rows, projects, more.asked);
+  const all = selector => queue.node.querySelectorAll(selector);
+  const settle = async () => { for (let i = 0; i < 30; i++) await Promise.resolve(); };
+  return { queue, bar, sent, held, settle, all, refuse: error => { refuse = error; }, set: next => { rows = next; queue.update(rows, projects, more.asked); },
+    input: () => all("textarea")[0], title: () => all("button").find(b => b.className === "queue-title").children[0].children[0].data,
+    choices: () => all("button").filter(b => b.className === "reply-choice"),
+    // Long enough for the person to have read the question.
+    read: () => { now += 1000; }, press: b => { now += 1000; return b.click(); },
+    async pass(ms) { t.mock.timers.tick(ms); await settle(); } };
+}
+const type = (input, value) => { input.value = value; input.oninput(); };
+
 test("decisions and acceptance share the editor, without carrying a draft to a new question", async t => {
   const first = task("queue", 1, { stage: "decide", asked: "original" });
   const take = task("take", 2, { stage: "accept", asked: "check" });
   const other = task("next", 2, { stage: "decide", asked: "next" });
-  const bar = node("aside");
-  document.querySelector = () => bar;
-  t.after(() => { delete document.querySelector; });
-  let rows = [first, other, take];
-  const queue = spaceQueue({ changed(result) {
-    rows = rows.map(row => row.ref === result.ref ? result : row);
-    queue.update(rows, projects);
-  } });
-  queue.node.isConnected = true;
-  queue.update(rows, projects);
-  const input = () => queue.node.querySelector("textarea");
-  const tab = label => queue.node.querySelectorAll("button").find(b => b.children[0]?.children?.[0]?.data === label);
-  const type = value => { input().value = value; input().oninput(); };
-  type("My reply");
+  const page = queueFor(t, [first, other, take]), { queue, input } = page;
+  const tab = label => page.all("button").find(b => b.children[0]?.children?.[0]?.data === label);
+  type(input(), "My reply");
   const kept = input();
-  queue.update(structuredClone(rows).reverse(), projects);
+  page.set(structuredClone([first, other, take]).reverse());
   assert.equal(input(), kept);
-  assert.equal(queue.node.querySelectorAll("button").find(b => b.className === "queue-select").title, first.title);
+  assert.equal(page.all("button").find(b => b.className === "queue-select").title, first.title);
   await tab("To accept").click();
   assert.equal(input().value, "");
-  type("Needs work");
+  type(input(), "Needs work");
   assert.equal(button(queue.node, "Accept").disabled, true);
   await tab("Decisions").click();
   assert.equal(input().value, "My reply");
   await button(queue.node, "Later").click();
   assert.equal(input().value, "");
-  await button(bar, "Undo").click();
+  await button(page.bar, "Undo").click();
   assert.equal(input().value, "My reply");
-  rows[0] = { ...first, asked: "new" };
-  queue.update(rows, projects);
+  page.set([{ ...first, asked: "new" }, other, take]);
   assert.equal(input().value, "");
   assert.equal(getReplyDraft(first), "My reply");
-  type("New reply");
-  let sent;
-  window.addEventListener("WebChannelMessageToChrome", ({ detail }) => {
-    const { requestId, params } = JSON.parse(detail).message;
-    sent = params;
-    const value = { ...first, stage: "answered", asked: undefined, text: sent.text };
-    window.dispatchEvent(new CustomEvent("WebChannelMessageToContent", { detail: { id: "nostreka", message: { requestId, value } } }));
-  }, { once: true });
-  await button(queue.node, "Save decision").click();
-  assert.deepEqual(sent, { ref: "queue", project: "p1", asked: "new", action: "answer", text: "New reply" });
+  type(input(), "New reply");
+  await page.press(button(queue.node, "Send"));
+  await page.pass(8000);
+  assert.deepEqual(page.sent, [{ ref: "queue", project: "p1", asked: "new", action: "answer", text: "New reply" }]);
   assert.equal(input().value, "");
   await tab("To accept").click();
   assert.equal(input().value, "Needs work");
   queue.update([], []);
   assert.equal(queue.node.hidden, true);
+});
+
+// Catches an answer that leaves before it can be taken back, one that never leaves, a double click that answers the next
+// question too, and an answer lost because sending it failed.
+test("one click answers, and Undo takes it back until it is out", async t => {
+  const options = [{ label: "Yes, now", hint: "The tab closes." }, { label: "Later" }];
+  const page = queueFor(t, [task("a", 1, { stage: "decide", asked: "a", options }), task("b", 2, { stage: "decide", asked: "b", options }), task("c", 3, { stage: "decide", asked: "c" })]);
+  const undo = () => page.all("button").find(b => b.children.some(child => child.data === "Undo"));
+  await page.press(page.choices()[0]);
+  assert.deepEqual([page.sent.length, page.title()], [0, "b"]);
+  assert.deepEqual(page.held.at(-1), { method: "answerTask", params: { project: "p1", ref: "a", asked: "a", action: "answer", text: "Yes, now" } });
+  // The second click of a double click lands on the next question.
+  await page.choices()[0].click();
+  assert.equal(page.title(), "b");
+  await undo().click();
+  assert.deepEqual([page.title(), page.held.at(-1)], ["a", null]);
+  await page.pass(9000);
+  assert.equal(page.sent.length, 0);
+  await page.press(page.choices()[0]);
+  type(page.input(), "But not at night.");
+  await page.press(page.choices()[1]);
+  await page.settle();
+  // The next answer does not wait for the one before it to run out.
+  assert.deepEqual(page.sent.map(row => [row.ref, row.text]), [["a", "Yes, now"]]);
+  assert.equal(page.title(), "c");
+  page.refuse({ status: 503, message: "Offline" });
+  await page.pass(8000);
+  assert.deepEqual([page.sent.length, page.title(), page.input().value], [2, "b", "But not at night."]);
+  assert.equal(page.sent[1].text, "Later\nBut not at night.");
+  page.refuse();
+  await page.press(page.choices()[1]);
+  await page.queue.flush();
+  assert.equal(page.title(), "c");
+  // Without answers to choose from the person can still agree in one click.
+  page.read();
+  await button(page.queue.node, "I agree with the recommendation").click();
+  await page.queue.flush();
+  assert.deepEqual([page.sent.at(-1).ref, page.sent.at(-1).text], ["c", "I agree with your recommendation."]);
+});
+
+// Catches an answer in words of ours instead of the exact value the agent offered, and one sent with a question left open.
+test("a thread gets the exact answers to its questions", async t => {
+  const message = value => ({ method: "answerThread", params: { answers: value } });
+  const ask = (ref, questions) => ({ uid: ref, ref, thread: true, stage: "decide", title: ref, asked: ref, questions, message });
+  const page = queueFor(t, [], { asked: [
+    ask("one", [{ id: "q", question: "Which?", options: [{ label: "The list (Recommended)" }, { label: "Tiles", value: "tiles" }] }]),
+    ask("note", [{ id: "q", question: "Which?", options: [{ label: "The list (Recommended)" }] }]),
+    ask("many", [{ id: "a", question: "Which?", multiSelect: true, options: [{ label: "A" }, { label: "B" }] }, { id: "b", question: "Why?", options: [] }]),
+  ] });
+  await page.press(page.choices()[0]);
+  await page.queue.flush();
+  type(page.input(), "Not on the phone.");
+  await page.press(button(page.queue.node, "The list") ?? page.all("button").find(b => b.className === "primary"));
+  await page.queue.flush();
+  assert.deepEqual(page.sent.map(row => row.answers), [{ q: "The list (Recommended)" }, { q: "The list\nNot on the phone." }]);
+  const send = () => page.all("button").find(b => b.children.some(child => child.data === "Send"));
+  const boxes = page.all("input");
+  boxes[1].checked = true;
+  boxes[1].onchange();
+  assert.equal(send().hidden, true);
+  type(page.all("textarea").at(-1), "It fits.");
+  assert.equal(send().hidden, false);
+  await page.press(send());
+  await page.queue.flush();
+  assert.deepEqual(page.sent.at(-1).answers, { a: ["B"], b: "It fits." });
 });
 
 test("trees sort by the latest change in a branch and search exposes a folded match", async () => {
@@ -138,7 +226,10 @@ test("trees sort by the latest change in a branch and search exposes a folded ma
   assert.deepEqual(board.displayed(), ["plan", "child"]);
 });
 
-test("feedback on a changed result stays readable and cannot be sent as an answer to the new result", async () => {
+// Every look at the clock is a second later, so nobody waits for a question to settle.
+const hurry = t => { let now = 0; t.mock.method(performance, "now", () => now += 1000); };
+test("feedback on a changed result stays readable and cannot be sent as an answer to the new result", async t => {
+  hurry(t);
   const first = task("result", 1, { stage: "accept", asked: "original" });
   const next = { ...first, asked: "replacement" };
   const work = taskWork({ ...first }, { changed() {}, reread: async () => next });
@@ -160,12 +251,13 @@ test("feedback on a changed result stays readable and cannot be sent as an answe
   assert.equal(sent.params.text, input.value);
   const [fresh, previous] = work.querySelectorAll("textarea");
   assert.equal(fresh.value, "");
-  assert.equal(button(work, "Send back").disabled, true);
+  assert.equal(button(work, "Send back").hidden, true);
   assert.equal(previous.value, input.value);
   assert.equal(previous.readOnly, true);
 });
 
-test("a late success never clears a newer shared draft", async () => {
+test("a late success never clears a newer shared draft", async t => {
+  hurry(t);
   const question = task("question", 1, { stage: "decide", asked: "decision" });
   setReplyDraft(question, "First response");
   const work = taskWork({ ...question }, { changed() {} });
@@ -176,12 +268,13 @@ test("a late success never clears a newer shared draft", async () => {
     window.dispatchEvent(new CustomEvent("WebChannelMessageToContent", { detail: { id: "nostreka",
       message: { requestId, value: { ...question, stage: "answered" } } } }));
   }, { once: true });
-  await button(work, "Save decision").click();
+  await button(work, "Send").click();
   assert.equal(getReplyDraft(question), "Newer response");
   assert.equal(work.querySelector("textarea"), undefined);
 });
 
 test("a reply queued behind a setting change stays with the original question", async t => {
+  hurry(t);
   const first = task("queued", 1, { stage: "decide", asked: "original" });
   const work = taskWork({ ...first }, { changed() {} });
   const input = work.querySelector("textarea");
@@ -196,7 +289,7 @@ test("a reply queued behind a setting change stays with the original question", 
   };
   window.addEventListener("WebChannelMessageToChrome", receive);
   t.after(() => window.removeEventListener("WebChannelMessageToChrome", receive));
-  await Promise.all([button(work, "Watch").click(), button(work, "Save decision").click()]);
+  await Promise.all([button(work, "Watch").click(), button(work, "Send").click()]);
   assert.deepEqual(calls, ["changeTasks"]);
   assert.equal(getReplyDraft(first), input.value);
   assert.equal(work.querySelector("textarea").value, "");

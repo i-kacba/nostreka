@@ -9,9 +9,9 @@ import { runInNewContext } from "node:vm";
 import { peekThread } from "../build/seszat/client/notices.mjs";
 import { createHome } from "../build/seszat/tet/service.mjs";
 import { homeGrant } from "../build/seszat/shared/remote.mjs";
-import { spaceActivity } from "../client/view/integration.js";
-import { threadLines } from "../client/view/thread-lines.js";
+import * as integration from "../client/view/integration.js";
 
+const { allSpaces, spaceActivity, threadLines, waitingBySpace } = integration;
 const uid = n => "01H" + String(n).padStart(23, "0");
 const kata = n => "kata-" + uid(n).toLowerCase();
 
@@ -132,14 +132,19 @@ test("the page of a Space lists its threads by whose turn it is", () => {
   assert.deepEqual(threads.filter(t => t.closable).map(t => t.threadId), ["limit", "new", "read"]);
   assert.equal(threads[0].ask, "asks:question:2");
   assert.equal(threads.find(t => t.threadId === "later").line, "CI");
-  assert.deepEqual(decisions, [{ project: "p", issue: "ab", title: "Choose", name: "plan", accept: true }]);
-  assert.deepEqual(waiting, [{ key: "action/1", title: "Mail" }]);
+  assert.deepEqual(decisions, [{ project: "p", spaceId: "home", issue: "ab", title: "Choose", name: "plan", accept: true }]);
+  assert.deepEqual(waiting, [{ key: "action/1", title: "Mail", spaceId: "home" }]);
   // Settled or not, a thread that still does something or asks is on the page.
   assert.deepEqual(spaceActivity("home", spaces, [row("a", { settled: true, background: true, outcome: "failed", stoppable: true }),
     row("b", { settled: true, waiting: true }), row("c", { settled: true, running: true })]).threads.map(t => t.threadId).sort(), ["a", "b", "c"]);
-  // The caretaker's threads are here only while they do something.
+  // The caretaker's threads are here only while they do something, and any helper while it asks.
   assert.deepEqual(spaceActivity("home", spaces, [row("a", { hiddenHelper: "caretaker", running: true }), row("b", { hiddenHelper: "caretaker", unread: true }),
-    row("c", { hiddenHelper: "caretaker", outcome: "failed" }), row("d", { hiddenHelper: true, running: true })]).threads.map(t => t.threadId), ["a"]);
+    row("c", { hiddenHelper: "caretaker", outcome: "failed" }), row("d", { hiddenHelper: true, running: true }), row("e", { hiddenHelper: true, waiting: true })]).threads.map(t => t.threadId), ["e", "a"]);
+  // The page of all Spaces names the Space of each row, never the project.
+  const all = spaceActivity(allSpaces, spaces, [row("later", { spaceId: "p", running: true }), row("elsewhere", { spaceId: "case", waiting: true })],
+    { waiting: [{ spaceId: "case", key: "action/2" }], counts: waitingBySpace(spaces, [{ spaceId: "p" }, { spaceId: "case" }, { spaceId: "home" }, { spaceId: "gone" }]) });
+  assert.deepEqual(all.threads.map(t => [t.threadId, t.spaceId]), [["elsewhere", "case"], ["later", "home"]]);
+  assert.deepEqual([all.waiting[0].spaceId, all.counts], ["case", { home: 2, case: 1 }]);
   const [hidden] = spaceActivity("case", spaces, [row("secret", { spaceId: "case", background: true, backgroundDescription: "secret" })]).threads;
   assert.deepEqual([hidden.title, hidden.line], ["secret", "secret"]);
 });
@@ -151,7 +156,7 @@ test("a change in the list of threads reaches the open page of a Space", () => {
   const published = [];
   const run = runInNewContext(`let current = { mode: "space", spaceId: "home" }, nav, opened = true, portal;
     function renderNav(data) { nav = { ...data, waiting: [] }; }
-    ${["spaceThreads", "refreshActivity", "showNavigation"].map(take).join("\n")}; showNavigation`, { spaceActivity, sending: () => false, publish: event => published.push(event) });
+    ${["spaceThreads", "refreshActivity", "showNavigation"].map(take).join("\n")}; showNavigation`, { ...integration, sending: () => false, publish: event => published.push(event) });
   for (const waiting of [true, true, false]) run({ spaces, threads: [row("asks", { waiting })] });
   assert.deepEqual(published.map(event => event.state.activity.threads[0].status), ["waiting", ""]);
   assert.match(web, /connectPortal\(\{[^}]*renderNav: showNavigation/);
@@ -176,6 +181,13 @@ test("a listed thread says what it does or asks", async () => {
     questions: [{ id: "v", question: "Which?", options: [{ label: "A" }] }] }],
   runtimeRequests: [{ id: "r", kind: "user_input", status: "pending", responseCapability: { type: "message" } }] }), "t");
   assert.deepEqual([question.id, question.kind, question.questions[0].question], ["r", "question", "Which?"]);
+  // What the agent reported before it asked comes whole, with its paragraphs. Without a question nobody needs it.
+  const report = { runs, messages: [said("**Eleven** changes.\n\n" + "Long. ".repeat(80), 6)] };
+  assert.equal((await peekThread(client(report), "t")).said, undefined);
+  const asks = await peekThread(client({ ...report, turnItems: [{ id: "q", threadId: "t", runId: "b", type: "user_input_request", requestId: "r", questions: [{ id: "v", question: "Which?", options: [] }] }],
+    runtimeRequests: [{ id: "r", kind: "user_input", status: "pending", responseCapability: { type: "message" } }] }), "t");
+  assert.match(asks.said, /^Eleven changes\.\n\nLong\./);
+  assert.ok(asks.line.length <= 300 && asks.said.length > 300);
 });
 
 const settled = () => new Promise(resolve => setTimeout(resolve, 5));
