@@ -822,8 +822,10 @@ function release(view) {
   // The page can no longer send the answer it offers to take back.
   const { heldAnswer } = view, entry = sessions.get(view.id);
   delete view.heldAnswer;
-  if (entry && heldAnswer) handle(entry, heldAnswer.method, heldAnswer.params).catch(unavailable);
-  if (sessions.delete(view.id)) broker("close", { id: view.id }).catch(() => {});
+  const sent = entry && heldAnswer && handle(entry, heldAnswer.method, heldAnswer.params).catch(unavailable);
+  const { id } = view, close = () => broker("close", { id }).catch(() => {});
+  // Closing the view stops what is still on its way.
+  if (sessions.delete(id)) sent ? sent.then(close) : close();
 }
 
 function valid(entry) {

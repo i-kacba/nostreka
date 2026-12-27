@@ -116,11 +116,15 @@ test("the page of all Spaces and the page of Personal are two screens", () => {
   assert.equal(tabs.length, 3);
 });
 
-// Catches an answer that is lost, or goes out twice, when its tab closes before the time to take it back runs out.
+// Catches an answer that is lost, stopped by the closing view, or goes out twice, when its tab closes before the time to
+// take it back runs out.
 test("a closing page sends the answer it was holding", async () => {
-  const sent = [], sessions = new Map();
+  const sent = [], sessions = new Map(), arrived = Promise.withResolvers();
   const { handle, release } = runInNewContext(shell("handle|release") + "\n({ handle, release })", { sessions, panels: new Map(), ownerOf() {}, unavailable() {},
-    broker: async (action, { method, params }) => { sent.push([action, method, params?.ref]); } });
+    async broker(action, { id, params }) {
+      sent.push([action, id, params?.ref]);
+      if (params?.ref === "1") await arrived.promise;
+    } });
   const open = id => { const entry = { view: { id, mode: "space", spaceId: "personal" } }; sessions.set(id, entry); return entry; };
   const answer = ref => ({ method: "answerTask", params: { ref } });
   const left = open("a"), done = open("b"), undone = open("c");
@@ -130,5 +134,8 @@ test("a closing page sends the answer it was holding", async () => {
   await handle(undone, "holdAnswer", { answer: answer("3") });
   await handle(undone, "holdAnswer", { answer: null });
   for (const { view } of [left, done, undone]) release(view);
-  assert.deepEqual(sent, [["call", "answerTask", "2"], ["call", "answerTask", "1"], ["close", undefined, undefined], ["close", undefined, undefined], ["close", undefined, undefined]]);
+  assert.deepEqual(sent, [["call", "b", "2"], ["call", "a", "1"], ["close", "b", undefined], ["close", "c", undefined]]);
+  arrived.resolve();
+  await new Promise(setImmediate);
+  assert.deepEqual(sent.slice(4), [["close", "a", undefined]]);
 });

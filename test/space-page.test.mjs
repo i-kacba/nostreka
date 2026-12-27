@@ -246,3 +246,24 @@ test("the lines of a list are read one round at a time and only for a visible pa
   lines.refresh();
   assert.equal(reads.length, 6);
 });
+
+// Catches a view that closes before the answer still waiting on its page goes out, so the computer refuses it.
+test("leaving the web page sends the waiting answer before its view closes", async () => {
+  const web = source("web/page/web.js"), window = new EventTarget(), sent = [], answered = Promise.withResolvers();
+  const view = { id: "v", controller: new AbortController(), leaving: new Set() };
+  runInNewContext(["function closeView", 'window.addEventListener("pagehide"'].map(start =>
+    web.slice(web.indexOf("\n" + start), web.indexOf("\n}", web.indexOf("\n" + start)) + (start.startsWith("window") ? 4 : 2))).join("\n"), {
+    window, view, portal: undefined, clearSearch() {}, get: () => ({}),
+    publish({ type }) {
+      if (type !== "flushDraft") return;
+      sent.push("answerTask");
+      view.leaving.add(answered.promise);
+    },
+    async post(action) { sent.push(action); },
+  });
+  window.dispatchEvent(new Event("pagehide"));
+  assert.deepEqual(sent, ["answerTask"]);
+  answered.resolve();
+  await new Promise(setImmediate);
+  assert.deepEqual(sent, ["answerTask", "close"]);
+});
