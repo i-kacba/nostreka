@@ -444,6 +444,22 @@ Enter after how many days worktrees, browser artifacts and logs are removed. Lea
 
 A worktree with uncommitted changes, or commits that are on no branch, is never removed. Commits stay on their branch in the repository. Files ignored by Git are removed with the worktree. Worktree rules added by hand to the host's settings file still apply, and the page says when there are any.
 
+### Share Seszat preferences between your computers
+
+Your computers can keep the same providers with their names, colors and custom models, Seszat keyboard shortcuts, and preferences for new worktrees and titles written by a model. Changes and resets travel both ways through your Tet home, also with every browser closed. A computer that was offline sends its edits when it returns. If two computers changed the same setting meanwhile, the later edit stays. All shortcuts count as one setting. Sign-ins, paths, environment variables, permissions and the models chosen for **Auto** are never part of it.
+
+It is off until you turn it on, on each computer:
+
+```sh
+nostreka-ai settings-sync on
+```
+
+Restart Nostreka AI there when its agents are free. The computer must be paired with your Tet home and share its Rules, Skills and Tasks, or run that home itself. If a setting differs from your other computers, nothing changes until you choose. `nostreka-ai settings-sync status` lists both values. Then run `nostreka-ai settings-sync on --use shared` to take the values from your other computers, or `--use local` to send the ones here.
+
+If this Seszat used `seszat settings-sync connect` with a service of its own, run `nostreka-ai settings-sync off` first and restart once after `on`. The two are never active together, and the current settings stay. `off` names edits the old service has not received. They stay in effect on this computer, are compared like any other setting when it joins, and their old record is kept. Move the computers one after another. Until a computer has moved, edits made there do not reach the others.
+
+`nostreka-ai settings-sync off` stops sharing after a restart and keeps the current settings. Without a connection, and after `off`, you can change everything as before.
+
 ### Give agents MCP servers
 
 In the desktop app, open **Settings → Integrations & tools → For agents**. On the web, open **MCP & Tools** in **Computer settings**. Choose a computer. Every coding agent on it gets the servers you add, starting with its next session. A command runs there with your account's access. Tet's own connections are under [Integrations](#personal-integrations).

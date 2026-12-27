@@ -13,8 +13,14 @@ try {
   const home = arg("--base-dir");
   if (arg("--host") !== "127.0.0.1" || !home?.startsWith("/") || !file?.startsWith("/") ||
       !/^\d+$/.test(arg("--port"))) throw new Error();
-  const { peerHost } = await import("./peer-engine.mjs");
-  host = peerHost(home, "http://127.0.0.1:" + arg("--port"), file);
+  const [{ peerHost }, { readPrivateBridgeFile }] = await Promise.all([import("./peer-engine.mjs"), import("../shared/bridge.mjs")]);
+  const bridge = process.env.NOSTREKA_LOCAL_TASKS_FILE;
+  host = { ...peerHost(home, "http://127.0.0.1:" + arg("--port"), file),
+    // The bridge gets a new port and token whenever its process starts.
+    settingsService() {
+      const { origin: url, preferencesToken: token } = bridge && readPrivateBridgeFile(bridge) || {};
+      return url && token && { url, token };
+    } };
 } catch {
   console.error("Starting Seszat without Connect links.");
 }

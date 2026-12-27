@@ -10,6 +10,7 @@ import { available, createCatalog } from "./catalog.mjs";
 import { awaitsPerson } from "./task-board.mjs";
 import { spaceReport } from "./space-report.mjs";
 import { createPullHandovers } from "./pull-handovers.mjs";
+import { createSeszatPreferences } from "./seszat-preferences.mjs";
 import { spaceStatus } from "./space-status.mjs";
 import { createCaretaker, threadActivity } from "./caretaker.mjs";
 import { createDeliveryGrants } from "./delivery-grants.mjs";
@@ -129,6 +130,7 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
   const home = hosts.get(homeEnvironmentId);
   home.tetOnly = config.tetOnly === true;
   home.model = createTetModel(db, home);
+  const seszatPreferences = createSeszatPreferences(db);
   home.usage = createUsage(db, home, { timeZone: quietHours.timeZone, now: config.now });
   // History also comes from the person's own threads on work hosts reached through Connect.
   const readers = new Map(hosts);
@@ -938,7 +940,7 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
     }
     if ([
       "getGuidance", "editGuidance", "syncSnapshot", "agentEditGuidance", "tasksProxy", "spaceFilesResolve", "spaceFilesHomeOp",
-      "integrationsFind", "integrationsCall", "integrationsTransfer", "agentListSpaces", "agentSpaceStatus", "agentSpaceReport", "agentEditSpace", "agentMoveToSpace", "agentHandOverPull", "agentClaimPull", "agentPullStatus", "agentRecordReview", "agentReadModelPolicy", "agentEditModelPolicy", "placeThread", "addonState", "undoGuidance", "resolveGuidanceProposal",
+      "integrationsFind", "integrationsCall", "integrationsTransfer", "agentListSpaces", "agentSpaceStatus", "agentSpaceReport", "agentEditSpace", "agentMoveToSpace", "agentHandOverPull", "agentClaimPull", "agentPullStatus", "agentRecordReview", "agentReadModelPolicy", "agentEditModelPolicy", "placeThread", "addonState", "seszatPreferences", "undoGuidance", "resolveGuidanceProposal",
       "importRepoSource", "removeRepoSource", "listGitSources", "attachGitSource", "updateGitSourceScope", "refreshGitSource", "detachGitSource",
     ].includes(method)) {
       if (!ownerRequest) fail(403, "Guidance access unavailable.");
@@ -975,6 +977,10 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
         const state = await addons.read(p.after, signal);
         if (!granted(home)) fail(403, "Access to your home ended.");
         return state;
+      }
+      if (method === "seszatPreferences") {
+        if (s !== "personal") fail(403, "Preferences require the Personal sync scope.");
+        return seszatPreferences(p);
       }
       if (method === "agentReadModelPolicy" || method === "agentEditModelPolicy") {
         if (s !== "personal") fail(403, "Model policy requires the Personal sync scope.");
