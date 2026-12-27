@@ -879,7 +879,7 @@ async function desktopSpace(t) {
     const win = { setTimeout, clearTimeout, closed: false, gBrowser: { selectedTab: tab } };
     sessions.set(view.id, entry);
     return { text: () => chrome.publicDraft(view).text, state: () => ({ ...chrome.fieldState(view) }), events: entry.events,
-      type: text => chrome.saveDraft(entry, { text }), start: (text, spaceId = space) => chrome.startThread(win, tab, view, text ?? chrome.publicDraft(view).text, spaceId),
+      target: () => chrome.publicDraft(view).spaceId, type: (text, spaceId) => chrome.saveDraft(entry, { text, spaceId }), start: (text, spaceId = space) => chrome.startThread(win, tab, view, text ?? chrome.publicDraft(view).text, spaceId),
       recover: () => chrome.recoverField(win, view), close: () => sessions.delete(view.id) };
   };
   return { work, lose, window, prefs, shown };
@@ -890,8 +890,9 @@ async function desktopSpace(t) {
 test("windows on one Space keep each other's text", { timeout: 20_000 }, async t => {
   const { work, lose, window, prefs } = await desktopSpace(t);
   const first = window(), second = window();
-  first.type("A");
-  assert.equal(second.text(), "A");
+  first.type("A", "other");
+  // The Space chosen on the page of all of them stays with the text.
+  assert.deepEqual([second.text(), second.target()], ["A", "other"]);
   let gate = Promise.withResolvers();
   lose.gate = gate.promise;
   let started = first.start();
