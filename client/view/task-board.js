@@ -297,8 +297,12 @@ export function taskBoard({ keyed, openTask, newTask, place }) {
   const todayFilter = el("label", "row", todayOnly, t("Closed today", "Zamknięte dzisiaj"));
   filters.append(stageFilter, priorityFilter, involveFilter, el("label", "row", watchOnly, t("Watching", "Obserwuję")), todayFilter, clear);
   const find = el("label", "task-find", icon("search"), search);
-  const create = newTask && button(t("New task", "Nowe zadanie"), () => newTask(view.project, projects), "primary", "add");
-  if (create) create.hidden = true;
+  const newLabel = t("New task", "Nowe zadanie");
+  const create = newTask && button(el("span", "", newLabel), () => newTask(view.project, projects), "primary", "add");
+  if (create) {
+    create.hidden = true;
+    create.ariaLabel = create.title = newLabel;
+  }
   const controls = el("div", "task-controls", find, projectFilter, filterButton, create);
   const all = Object.assign(el("input"), { type: "checkbox", ariaLabel: t("Select all shown tasks", "Zaznacz wszystkie widoczne zadania") });
   all.onchange = () => {

@@ -77,6 +77,10 @@
   .ticket-toolbar .space-tabs { margin: 0; }
   .ticket-toolbar .space-tabs button { padding-inline: 5px; gap: 4px; font-size: 12px; }
 }
+@container (max-width: 395px) {
+  .task-controls > button.primary { width: 44px; padding-inline: 0; }
+  .task-controls > button.primary span { display: none; }
+}
 @media (pointer: coarse) {
   .task-mode button, .ticket-priority, .ticket-grid .tool, .task-controls > button, .task-controls > select { min-height: 44px; }
 }
