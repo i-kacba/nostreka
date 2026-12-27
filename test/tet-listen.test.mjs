@@ -25,6 +25,16 @@ const bridge = `import { workHosts as open } from "${new URL("../build/seszat/te
     return open(file, home, changed, connect, ...rest);
   }`;
 
+// Return every readable thread as a match, without downloading a model.
+const vectors = `import { listThreads } from "${new URL("../build/seszat/tet/lineage.mjs", import.meta.url)}";
+  export function createEmbeddings(db, { home }) {
+    return { async sync() {}, async close() {}, async search(space, query, readable) {
+      const threads = await listThreads(home);
+      return threads.map(({ id }) => ({ ref: { source: "seszat", environmentId: home.environmentId, threadId: id, messageId: "match" } }))
+        .filter(({ ref }) => readable(ref));
+    } };
+  }`;
+
 // Stands in for Seszat in the Tet process.
 const engine = `import { registerHooks } from "node:module";
   const source = ${JSON.stringify(`
@@ -40,9 +50,12 @@ const engine = `import { registerHooks } from "node:module";
           async getSnapshot(id) { return { projection: { thread: { id }, runs: [], messages: [{ text: "private body" }] } }; },
           async *subscribeList() {}, async *subscribe() {} } };
     }`)};
-  if (process.send) registerHooks({ resolve: (name, context, next) =>
-    name === "./work-hosts.mjs" && context.parentURL.endsWith("/tet/service.mjs")
-      ? { url: "data:text/javascript," + encodeURIComponent(${JSON.stringify(bridge)}), shortCircuit: true } : next(name, context) });
+  if (process.send) {
+    const replacements = new Map([["./work-hosts.mjs", ${JSON.stringify(bridge)}], ["./embeddings.mjs", ${JSON.stringify(vectors)}]]);
+    registerHooks({ resolve: (name, context, next) =>
+      replacements.has(name) && context.parentURL.endsWith("/tet/service.mjs")
+        ? { url: "data:text/javascript," + encodeURIComponent(replacements.get(name)), shortCircuit: true } : next(name, context) });
+  }
   registerHooks({ resolve: (name, context, next) => name === "@seszat/sdk" && context.parentURL.endsWith("/shared/seszat.mjs")
     ? { url: "data:text/javascript," + encodeURIComponent(source), shortCircuit: true } : next(name, context) });`;
 
@@ -250,12 +263,17 @@ test("Connect keeps placements and adopted jobs across a merge without granting 
     db.prepare("INSERT INTO tet_delivery_grants VALUES('existing',?,'github.com/studio/app','main',?)")
       .run(id, JSON.stringify({ environmentId: "work", actions: { merge: "2026-03-28T19:00:00Z" } }));
   }
-  const after = start(["adopted", ref.threadId]);
+  const after = start(["adopted", ref.threadId, "unassigned"]);
   assert.ok(await after.started, after.errors());
   const { request } = after;
   const placement = async () => (await request("catalog")).assignments.find(row => row.ref.threadId === ref.threadId).spaceId;
   assert.equal(await placement(), id);
   assert.deepEqual((await request("catalog")).history[0].live, ref);
+  const guidance = await request("contactMemory", { workPreview: ref }, id);
+  assert.ok(Array.isArray(guidance.entries));
+  await request("contactMemory", { workPreview: { ...ref, threadId: "unassigned" } }, id, 403);
+  const matches = await request("similarThreads", { query: "studio" }, id);
+  assert.deepEqual(matches.refs.find(row => row.threadId === ref.threadId), { ...ref, messageId: "match" });
   const handoff = await request("reserve", { environmentId: "laptop", handoffFrom: ref }, id);
   assert.equal((await request("catalog")).handoffs[0].handoffId, handoff.handoffId);
   assert.equal(await request("finishHandoff", { ...handoff, handoffFrom: ref, arrived: false }, id), true);

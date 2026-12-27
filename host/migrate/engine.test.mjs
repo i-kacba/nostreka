@@ -383,6 +383,24 @@ test("a native agent keeps its revocations, peer history and shared preferences 
   assert.equal(JSON.parse(readFileSync(join(data, "settings-sync.json"))).tokenFile, "/new/userdata/secrets/settings-sync-token-example");
 });
 
+test("host preference sync keeps the agent's pending edits and refuses a second queue", t => {
+  const homes = pairOfHomes(t);
+  for (const [file, value] of [
+    ["settings-sync-host.json", { id: "agent", use: "local" }],
+    ["settings-sync-host-state.json", { connectionId: "agent", sequence: 3, pending: { theme: "dark" } }],
+  ]) {
+    writeFileSync(join(homes.agent, "userdata", file), JSON.stringify(value));
+    const conflict = join(homes.tet, "userdata", file);
+    writeFileSync(conflict, JSON.stringify(value));
+    assert.throws(() => migrateBoth(homes), /shared preferences/);
+    rmSync(conflict);
+  }
+  migrateBoth(homes);
+  for (const file of ["settings-sync-host.json", "settings-sync-host-state.json"]) {
+    assert.equal(digest(join(homes.output, "userdata", file)), digest(join(homes.agent, "userdata", file)));
+  }
+});
+
 test("an interrupted output stays untouched and a fresh attempt rejects missing revocations or linked files", t => {
   const homes = pairOfHomes(t);
   const partial = join(homes.output, "userdata.partial");
