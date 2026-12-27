@@ -8,12 +8,15 @@ import { runInNewContext } from "node:vm";
 const chrome = name => readFileSync(new URL("../overlay/src/zen/urlbar/Nostreka" + name + ".sys.mjs", import.meta.url), "utf8")
   .replace(/^import [\s\S]*?;$/gm, "").replace(/^export \{.*$/gm, "").replace(/^export /gm, "");
 
+// The real one, because an exception in it stops the sidebar while it is being built.
+const { shortcutTooltip } = runInNewContext(chrome("Shortcuts") + "\n({ shortcutTooltip })", { ShortcutUtils: { prettifyShortcut: () => "Alt+Shift+Down" }, pl: false });
+
 function picker(history = []) {
   const nodes = [], sight = {}, peeks = {}, peeked = [];
   function node(ns, tag) {
     const el = { tag, value: "", children: [], dataset: {}, style: { setProperty() {} },
       classList: { add() {}, remove() {}, contains: name => el.className === name },
-      addEventListener(type, fn) { this[type] = fn; }, setAttribute() {}, remove() {}, scrollIntoView() {},
+      addEventListener(type, fn) { this[type] = fn; }, setAttribute() {}, hasAttribute: () => false, ownerDocument: { getElementById: () => null }, remove() {}, scrollIntoView() {},
       focus() { win.document.activeElement = this; },
       append(...items) { this.children.push(...items); }, prepend(...items) { this.children.unshift(...items); },
       after(item) { this.append(item); }, replaceChildren(...items) { this.children = items; },
@@ -53,7 +56,7 @@ function picker(history = []) {
     browserNotice(_, message) { errors.push(message); return { remove() {} }; },
   });
   const waitingList = [];
-  const install = runInNewContext(chrome("Conversations") + "\ninstallConversations", { pl: true, t: (en, pl) => pl, spaceLabel, saidLine, threadLines, waitingBySpace, waitingCount: () => ({}), matchesShortcut: () => false, shortcutTooltip() {} });
+  const install = runInNewContext(chrome("Conversations") + "\ninstallConversations", { pl: true, t: (en, pl) => pl, spaceLabel, saidLine, threadLines, waitingBySpace, waitingCount: () => ({}), matchesShortcut: () => false, shortcutTooltip });
   const { pickThread, nextWaiting } = install(win, { locale: "pl", space: () => "work", spaces: () => spaces, hasHome: () => true, wake: async () => {}, waitingRows: () => ({ rows: [...waitingList] }), selected: () => ({}),
     sources: () => ({ loading: false, offline: ["Hlidskjalf"] }),
     entries: scope => api.conversationRows(win, scope), expired() {},

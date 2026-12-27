@@ -999,7 +999,7 @@ export function installConversations(win, { locale, remoteTabs, parentOf, expand
     spacesCount.hidden = !count;
     spacesCount.textContent = count > 99 ? "99+" : String(count);
     spacesButton.setAttribute("aria-label", label);
-    shortcutTooltip(spacesButton, count && "nostreka-next-waiting", label);
+    shortcutTooltip(spacesButton, count ? "nostreka-next-waiting" : null, label);
     return rows;
   }
   updateCount();
