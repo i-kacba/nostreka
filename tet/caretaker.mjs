@@ -124,7 +124,7 @@ Work by the skill \`nostreka-work\`, except for claiming. Leave alone what anoth
 Work by the skill \`nostreka-work\`. Claim the task with \`ntsk\` before you start. If a thread that is still at work holds it, leave it alone and finish here.
 First make sure that the task still makes sense. Close one that is already done, a duplicate or outdated, with evidence.
 Then see it through to the end: build, verify, review, merge and check it where people use it, as far as the project's own rules and the person's rules allow.
-${reason === "release" ? "" : "Do not release a change on its own. When a tool of the person's merges and releases, hand the pull request to it, set `waiting` and end your turn. Otherwise, when a change is merged and only the release is missing, set `release` in `nostreka.now`. The caretaker releases such changes together.\n"}
+${reason === "release" ? "" : "Do not release a change on its own. When a tool of the person's merges and releases, hand the pull request to it and leave its review and delivery to the tool. Continue any work already requested in this thread that can proceed without the result, even within the same task. Set `waiting` on a task only when nothing but that result is left for it, and end your turn when no such work remains. Otherwise, when a change is merged and only the release is missing, set `release` in `nostreka.now`. The caretaker releases such changes together.\n"}
 Bring these to the person instead of deciding yourself:
 - a new look or behavior that nobody has settled
 - two decisions of theirs that contradict each other

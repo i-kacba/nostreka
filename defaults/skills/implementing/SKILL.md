@@ -73,8 +73,10 @@ and fix failures caused by the change.
 
 Hand over a finished and tested pull request with the tool the person's rules
 name for that, otherwise with `hand_over_pull_request` where it is available.
-The answer says whether somebody reviews it and what you do next. When it takes
-the change off your hands, end your turn and wait for nothing. If a review
+The answer says whether somebody reviews it and what you do next. Once the tool
+accepts a pull request, leave its review and delivery to the tool. Continue any
+work already requested in this thread that can proceed without the result, even
+within the same task. End the turn when no such work remains. If a review
 sends faults back, check each one, repair what is right, push and hand the pull
 request over again. If you leave one out because it is wrong, say why in a
 comment on the task, where the next reviewer reads it. When all are wrong,
