@@ -842,6 +842,15 @@ export function connectPortal({ gate, resetView, renderNav, open, active, restor
       if (views.get(data.id) !== view) throw ended();
       return { value };
     }
+    if (action === "call" && body.method === "createSpace" && view?.host.route.service === "host") {
+      const [home, other] = grants("tet");
+      if (other || !home?.request || !home.nav?.homeId) throw offline();
+      if (view.threadId || view.readOnly || view.archive) throw ended();
+      const value = await callHome(home, view, "personal", body.method, body.params, signal);
+      readNavigation(home);
+      if (views.get(data.id) !== view) throw ended();
+      return { value };
+    }
     if (action === "call" && ["previewMove", "move"].includes(body.method) && view?.host.route.service === "host") {
       if (body.params.id !== undefined || view.readOnly) throw ended();
       const value = await moveLiveThread(body.method, view, body.params.spaceId, body.params.preview, signal);
@@ -948,7 +957,7 @@ export function connectPortal({ gate, resetView, renderNav, open, active, restor
       const route = view.starts ?? active().route;
       const spaceId = route.spaceId || "personal";
       // The same message again keeps the thread that was reserved for it.
-      const again = view.starts && body.params.repeat?.create && body.params.repeat.ref?.threadId;
+      const again = !fork && body.params.repeat?.create && body.params.repeat.ref?.threadId;
       if (again && !spaceKnown(spaceId)) throw keepSpace();
       const reservedThreadId = again || await reserveThread(route, fork, signal);
       if (request !== host.request || !current()) throw ended();
@@ -1195,9 +1204,11 @@ export function connectPortal({ gate, resetView, renderNav, open, active, restor
     const startedAt = moveEpoch;
     void limited(async () => {
       if (request !== host.request || signal.aborted) return;
-      const nav = await request("navigation", {}, AbortSignal.timeout(20000));
+      const nav = await request("navigation", { partial: !host.nav }, AbortSignal.timeout(20000));
       if (request !== host.request) return;
       host.nav = nav;
+      // Threads closed long ago follow in a second read.
+      if (nav.partial) host.changed = true;
       if (host.moves?.size) {
         for (const [key, entry] of host.moves) {
           if (entry.settled !== null && entry.settled <= startedAt) host.moves.delete(key);

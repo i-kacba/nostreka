@@ -115,7 +115,7 @@ fn matches(value: &Value, tabs: Tabs) -> bool {
 /// cancelling, or finding the slot occupied all reopen admission on drop.
 pub(crate) struct Reservation<'a> {
     home: PathBuf,
-    _lock: File,
+    _lock: BrowserLock,
     release: bool,
     tabs: Tabs<'a>,
 }

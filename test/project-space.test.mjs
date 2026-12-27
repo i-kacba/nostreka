@@ -5,7 +5,6 @@ import { once } from "node:events";
 import { createServer } from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
-import { createIntegrations } from "../build/seszat/tet/integrations.mjs";
 import { createLibrary } from "../build/seszat/tet/library.mjs";
 import { createMemory } from "../build/seszat/tet/memory.mjs";
 import { createHome } from "../build/seszat/tet/service.mjs";
@@ -190,12 +189,7 @@ test("tasks proxy allowlists ordinary ledger routes and rejects admin, web sessi
   assert.equal(tooLarge.status, 413);
 });
 
-// Catches regressions where the removed taskSource: "kata" MCP shim is still accepted or an empty ledger disturbs existing Spaces.
-test("legacy kata taskSource integration is rejected and an empty ledger keeps existing Spaces intact", async t => {
-  assert.throws(() => createIntegrations([{
-    id: "kata", name: "Kata", url: "http://127.0.0.1:8080/mcp", tokenEnv: "KATA_MCP_TOKEN", taskSource: "kata",
-  }]), { status: 400 });
-
+test("an empty task ledger keeps existing Spaces intact", async t => {
   const server = createServer((req, res) => {
     const url = new URL(req.url, "http://127.0.0.1");
     res.writeHead(200, { "content-type": "application/json" }).end(

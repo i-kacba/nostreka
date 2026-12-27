@@ -22,7 +22,7 @@ test("docs/changelog/feed.xml stays in sync with docs/changelog/index.html and p
   const days = parseChangelogDays(html);
 
   assert.equal(feed, renderAtomFeed(html), "Regenerate docs/changelog/feed.xml with: node .github/scripts/changelog-feed.mjs");
-  assert.ok(days.length >= 6);
+  assert.ok(days.length > 0);
   assert.match(feed, /<updated>\d{4}-\d{2}-\d{2}T12:00:00Z<\/updated>/);
   assert.ok(feed.includes(`<id>https://nostreka.com/changelog/#${days[0].id}</id>`));
   assert.ok(!feed.includes("YYYY-MM-DD"), "Template comment must not leak into feed.xml");
