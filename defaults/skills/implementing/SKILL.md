@@ -54,24 +54,40 @@ of repeating the same attempt or guessing an architectural cause from a count.
 
 ## Verify and deliver
 
-Use `verifying` to connect completion claims to actual evidence. For a warranted
-independent review, use `reviewing`, assess its findings against the requested
-scope, and resolve the confirmed defects before delivery.
+Use `verifying` to connect completion claims to actual evidence. Look at an
+interface you have changed. A pull request gets its independent review once you
+hand it over, so arrange none before. Arrange one with `reviewing` for work
+without a pull request that is costly to get wrong, or when the answer to
+handing over asks you to.
 
 The runtime and repository instructions own the delivery boundary. Continue
 through the authorized delivery path rather than stopping at an intermediate
-draft when delivery is in scope. Where full delivery authority is granted,
-continue through CI and merge, or hand over to the person's tool for that;
+draft when delivery is in scope. Where full delivery authority is granted, hand
+the pull request over or, where nothing takes it, continue through CI and merge;
 where confirmation is required before push, merge, or release, prepare the
 edits and checks and ask at that exact boundary. Limited requests, drafts and
 discardable experiments end at their stated boundary.
 
 Track existing CI runs and pull requests by their run or revision identities,
-and fix failures caused by the change. When the person's rules name a tool that
-merges and releases, hand the pull request to it and end your turn instead of
-waiting. Otherwise, where `watch_pull_request` is available, it is the way to
-wait for a pull request, and with `until: "merge-checks"` also for the base
-branch's CI after the merge. If completion needs unavailable access or a
+and fix failures caused by the change.
+
+Hand over a finished and tested pull request with the tool the person's rules
+name for that, otherwise with `hand_over_pull_request` where it is available.
+The answer says whether somebody reviews it and what you do next. When it takes
+the change off your hands, end your turn and wait for nothing. If a review
+sends faults back, check each one, repair what is right, push and hand the pull
+request over again. If you leave one out because it is wrong, say why in a
+comment on the task, where the next reviewer reads it. When all are wrong,
+change nothing: have a fresh subagent judge that. It records its own verdict
+for the same commit with `record_review`.
+
+Leave a pull request alone that the person wants to choose from or look at
+first. Set its task to `decide`, name it in your report and say which one you
+would take. Close the others once they have picked.
+
+When you do have to wait for a pull request yourself, `watch_pull_request` is
+the way where it is available, and with `until: "merge-checks"` also for the
+base branch's CI after the merge. If completion needs unavailable access or a
 human-only step, report exactly what is proved, what remains and the next
 action. A session handoff must transfer the remaining obligation explicitly.
 

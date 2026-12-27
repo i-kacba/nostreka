@@ -22,6 +22,12 @@ const draft = {
 
 // Drafts, changed versions and revoked approvals must never write through the owner RPC or escape their exact grant.
 test("owner approves a tested version and only the granted project document changes", async t => {
+  // Keep the 100 ms execution budget independent of time the runner spends descheduled.
+  // The infinite-loop test below still uses the real wall clock.
+  t.mock.method(performance, "now", () => {
+    const { user, system } = process.threadCpuUsage();
+    return (user + system) / 1000;
+  });
   const ready = Promise.withResolvers();
   const home = createHome(":memory:", {
     owner: "local:test", homeEnvironmentId: "test", tetOnly: true,

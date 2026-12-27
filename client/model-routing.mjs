@@ -7,7 +7,8 @@ import { controls, fail, routingTiers, validOptions } from "../shared/seszat.mjs
 export function routingCatalog(config) {
   const entries = [];
   for (const provider of config.providers ?? []) {
-    if (provider.applicationOnly || !provider.enabled || !provider.installed || provider.status !== "ready" ||
+    if (provider.applicationOnly || !provider.enabled || !provider.installed ||
+        (provider.status !== "ready" && !provider.modelsRetained) ||
         provider.auth?.status === "unauthenticated" || !isProviderAvailable(provider)) continue;
     for (const model of provider.models ?? []) {
       if (!model.capabilities?.modelFamily || (model.subProvider &&

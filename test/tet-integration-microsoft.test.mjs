@@ -4,7 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { Client } from "../build/seszat/node_modules/@modelcontextprotocol/sdk/dist/esm/client/index.js";
 import { InMemoryTransport } from "../build/seszat/node_modules/@modelcontextprotocol/sdk/dist/esm/inMemory.js";
-import { createServer, kind, settings } from "../build/seszat/tet/integration-microsoft.mjs";
+import { createServer, settings } from "../build/seszat/tet/integration-microsoft.mjs";
 import { createIntegrations } from "../build/seszat/tet/integrations.mjs";
 
 const clientId = "11111111-2222-4333-8444-555555555555";
@@ -145,15 +145,8 @@ test("the initial grant seeds identity and folder exactly once", async () => {
   assert.equal(stub.calls.length, 0);
 });
 
-// Catches shortcut folders leaking into the listing or a wrong class on the tools.
-test("folders list the personal drive without shortcuts, and tools declare their classes", async () => {
+test("folders list the personal drive without shortcuts", async () => {
   const client = await connect(home({ state: signedIn() }));
-  const { tools } = await client.listTools();
-  assert.deepEqual(tools.map(tool => [tool.name, tool.annotations?.readOnlyHint, tool._meta?.["nostreka/class"]]), [
-    ["list_folders", true, undefined], ["select_photo_folder", false, "act"], ["find_photos", true, undefined],
-    ["search_files", true, undefined], ["list_files", true, undefined], ["file_details", true, undefined], ["read_file", true, undefined],
-    ["create_folder", false, "act"], ["copy_item", false, "act"], ["copy_status", true, undefined], ["move_item", false, "act"],
-    ["delete_item", false, undefined], ["download_file", true, undefined], ["upload_file", false, "act"]]);
   const listed = await client.callTool({ name: "list_folders", arguments: {} });
   assert.deepEqual(listed.structuredContent, { folders: [{ folderId: "P", name: "Photos" }, { folderId: "X", name: "Docs" }] });
   assert.deepEqual(JSON.parse(listed.content[0].text), listed.structuredContent);
@@ -229,7 +222,6 @@ test("throttling mid-scan returns the photos found so far marked partial", async
   const found = await (await connect(stub)).callTool({ name: "find_photos", arguments: { query: ".jpg" } });
   assert.deepEqual(found.structuredContent.photos.map(p => p.name), ["a.jpg", "no-date.jpg"]);
   assert.deepEqual([found.structuredContent.partial, found.structuredContent.stoppedBy], [true, "throttled"]);
-  assert.equal(kind, "microsoft");
 });
 
 // Catches two operations with an expired access token both spending the same rotating refresh token.

@@ -50,6 +50,7 @@
 .fleet-state.blocked { color: var(--red, #d73a49); }
 .fleet-reading { display: flex; flex-direction: column; align-items: flex-end; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .fleet-body { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--line); gap: 10px; }
+.fleet-body > .row > button { flex: none; }
 .fleet-tech { font-size: 13px; }
 .fleet-tech-item { padding: 8px 0; border-top: 1px solid var(--line); }
 .fleet-tech-item code, .fleet-id-list code { font-size: 12px; word-break: break-all; }
