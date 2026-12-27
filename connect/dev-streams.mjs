@@ -16,22 +16,18 @@ export function devStreams(channel, live) {
     if (!route) return;
     routes.delete(id);
     route.controller.abort();
-    for (const socket of route.streams.values()) socket.destroy();
+    for (const { socket } of route.streams.values()) socket.destroy();
     if (notify && live()) void channel.sendBinary("dev/" + id, marker).catch(() => channel.close());
   }
   channel.onclose = code => {
     for (const id of routes.keys()) close(id, false);
     closed?.(code);
   };
-  function bind(route, stream, socket) {
+  function bind(route, stream, socket, client) {
     const { id, streams } = route;
     const key = "dev/" + id + "/" + stream;
-    streams.set(stream, socket);
+    streams.set(stream, { socket, client });
     socket.on("error", () => socket.destroy());
-    socket.once("close", () => {
-      if (streams.delete(stream) && routes.has(id) && live())
-        void channel.sendBinary(key + "/end", marker).catch(() => channel.close());
-    });
     async function pump() {
       for await (const data of socket) {
         for (let i = 0; i < data.length; i += 49152) {
@@ -40,7 +36,12 @@ export function devStreams(channel, live) {
         }
       }
     }
-    void pump().catch(() => socket.destroy());
+    // A socket can close while the last read is still being split into frames.
+    void pump().catch(() => {}).finally(() => {
+      socket.destroy();
+      if (streams.delete(stream) && routes.has(id) && live())
+        void channel.sendBinary(key + "/end", marker).catch(() => channel.close());
+    });
   }
   channel.onbinary = async (key, bytes) => {
     if (typeof key !== "string" || !key.startsWith("dev/")) return previous(key, bytes);
@@ -49,7 +50,7 @@ export function devStreams(channel, live) {
     const route = routes.get(id);
     if (!route) return; // A close and the last bytes can cross in flight.
     if (!stream) return close(id, false);
-    const socket = route.streams.get(stream);
+    const { socket, client } = route.streams.get(stream) ?? {};
     if (action === "open") {
       if (!route.path || !validRequest(stream) || socket || route.streams.size >= 32)
         return channel.close();
@@ -61,7 +62,12 @@ export function devStreams(channel, live) {
       // Bound the time a stalled port can hold up the grant's binary lane.
       if (!socket.write(bytes)) {
         const signal = AbortSignal.any([route.controller.signal, AbortSignal.timeout(5000)]);
-        try { await once(socket, "drain", { signal }); } catch { socket.destroy(); }
+        try { await once(socket, "drain", { signal }); }
+        catch {
+          // duplexPair may close the other half without forwarding the error.
+          client?.destroy(new Error("Development server stalled."));
+          socket.destroy();
+        }
       }
     }
   };
@@ -86,7 +92,7 @@ export function devStreams(channel, live) {
           signal.removeEventListener("abort", stop);
           peer.destroy();
         });
-        bind(route, stream, peer);
+        bind(route, stream, peer, client);
         await channel.sendBinary("dev/" + id + "/" + stream + "/open", marker);
         return client;
       },

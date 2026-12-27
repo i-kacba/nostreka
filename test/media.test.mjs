@@ -13,6 +13,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { browserBroker } from "../build/seszat/browser/broker.mjs";
 import { browserClient } from "../build/seszat/shared/browser-protocol.mjs";
 import { remoteViewer } from "../build/seszat/client/browser-service.mjs";
+import { devStreams } from "../build/seszat/connect/dev-streams.mjs";
 import { executorBridge, forgetBrowser, moveBrowser } from "../build/seszat/connect/gecko.mjs";
 import { encryptedChannel } from "../build/seszat/shared/channel.mjs";
 import { openMedia } from "../build/seszat/shared/media.mjs";
@@ -216,6 +217,21 @@ test("the private Seszat bridge pins the environment and rejects stale input", {
   assert.deepEqual(calls.at(-1).as, { role: "executor", peer: route.device, environment, thread, generation: 2 });
 });
 
+test("a stalled development stream fails the browser request", async t => {
+  let open;
+  const channel = { async sendBinary(key) { open = key; } };
+  const route = devStreams(channel, () => true).register(randomUUID());
+  t.after(() => route.close());
+  const client = await route.dial(route.signal);
+  const failed = once(client, "error", { signal: AbortSignal.timeout(1000) });
+  // Leave the client paused and expire the drain deadline immediately.
+  t.mock.method(AbortSignal, "timeout", () => AbortSignal.abort());
+  const data = open.replace(/open$/, "data");
+  await channel.onbinary(data, image.subarray(0, 49152));
+  await channel.onbinary(data, image.subarray(49152, 98304));
+  assert.match((await failed)[0].message, /stalled/);
+});
+
 test("a development tab reaches only its executor socket until the route closes", { timeout: 20000 }, async t => {
   const home = await mkdtemp(join(tmpdir(), "dev-"));
   const thread = "project", environment = "work", run = "first", operator = random();
@@ -228,6 +244,7 @@ test("a development tab reaches only its executor socket until the route closes"
     assert.equal(req.headers["x-nostreka-preview"], undefined);
     if (req.url === "/start") return res.writeHead(302, { location: "http://localhost:52435/app" }).end();
     if (req.url === "/asset") return res.end(image);
+    if (req.url === "/tail") return res.end(image.subarray(0, 60_000));
     if (req.url === "/stream") {
       res.once("close", closed.resolve);
       return res.write("first");
@@ -273,6 +290,7 @@ test("a development tab reaches only its executor socket until the route closes"
   const { host, port } = new URL(listener.origin);
   const get = (path, proof) => new Promise((resolve, reject) => {
     http.get({ host: "127.0.0.1", port, path, headers: { host, "x-nostreka-preview": proof } }, res => {
+      res.on("error", reject);
       const parts = [];
       res.on("data", data => parts.push(data));
       res.on("end", () => resolve({ status: res.statusCode, location: res.headers.location, data: Buffer.concat(parts) }));
@@ -282,6 +300,8 @@ test("a development tab reaches only its executor socket until the route closes"
   assert.deepEqual(requests, []);
   assert.equal((await get("/start", listener.proof)).location, listener.origin + "/app");
   assert.deepEqual((await get("/asset", listener.proof)).data, image);
+  // The final socket read spans two binary frames even as the server closes.
+  assert.deepEqual((await get("/tail", listener.proof)).data, image.subarray(0, 60_000));
   const watching = http.get({ host: "127.0.0.1", port, path: "/stream",
     headers: { host, "x-nostreka-preview": listener.proof } });
   const [reply] = await once(watching, "response");
