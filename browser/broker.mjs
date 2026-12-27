@@ -2,6 +2,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import { browserProtocol, serveBrowser, uploadChunk, validRequest } from "../shared/browser-protocol.mjs";
 import { attemptTime, note } from "./onepassword.mjs";
+import { listenDevServer } from "../client/dev-http.mjs";
+import { devStreams } from "../connect/dev-streams.mjs";
 
 const refused = reason => ({ meta: { refused: reason } });
 const name = value => typeof value === "string" && value.length > 0 && value.length <= 512;
@@ -21,6 +23,12 @@ async function within(promise, end) {
 // documents and the ordering of run, controller and storage transitions.
 export function browserBroker(worker, manage, onePassword) {
   const peers = new Map(), generations = new Map();
+  const listeners = new Map();
+  worker.onDevClosed = origin => {
+    const tunnel = listeners.get(origin);
+    listeners.delete(origin);
+    tunnel?.close();
+  };
   // Sign-ins with 1Password by tab, and what the agent hears about the last one for a minute.
   const signIns = new Map(), notes = new Map();
   // An older worker cannot fill in a form.
@@ -102,6 +110,7 @@ export function browserBroker(worker, manage, onePassword) {
         assignment?.host !== browser || assignment.device !== peer || assignment.route !== route.id ||
         !["executor", "owner"].includes(assignment.scope)) return channel.close();
     const owner = assignment.scope === "owner";
+    let tunnels;
     // An older worker cannot keep, list or clear sign-ins. Never offer it.
     const keptSignIns = owner && worker.hello.keptSignIns === true;
     // Seszat asks without a field when this is refused.
@@ -151,6 +160,7 @@ export function browserBroker(worker, manage, onePassword) {
         session.ready = true;
         return { meta: { protocol: browserProtocol, browser, worker: worker.id, scope: assignment.scope,
           generation, placement: assignment.placement, uploads: worker.hello.uploads === true,
+          ...(tunnels && { devServers: true }),
           ...(owner && worker.hello.describe && { describe: true }),
           ...(owner && worker.hello.signIn && { signIn: true }),
           ...(keptSignIns && { keptSignIns }),
@@ -208,6 +218,7 @@ export function browserBroker(worker, manage, onePassword) {
       const namespace = owner ? peer : createHash("sha256").update(JSON.stringify([peer, environment, thread])).digest("base64url");
       const ref = namespace + ":" + id;
       let request;
+      let tunnel;
       if (op === "personal" && personalTabs) {
         // Placement limits executors. For the owner it only names the default Browser.
         request = { op, as, url: body.url, ref };
@@ -215,6 +226,26 @@ export function browserBroker(worker, manage, onePassword) {
         if (assignment.placement !== "open" || body.assignment !== assignment.generation)
           return refused("existing-only");
         request = { op, as, url: body.url, ref };
+        if (body.dev !== undefined) {
+          if (!tunnels || body.url !== undefined || typeof body.dev?.path !== "string") return refused("unsupported");
+          tunnel = tunnels.register(id);
+          try {
+            const { origin, proof } = await listenDevServer({ port: body.dev.port }, tunnel.signal, tunnel.dial);
+            if (!valid() || tunnel.signal.aborted) {
+              tunnel.close();
+              return refused("revoked");
+            }
+            listeners.set(origin, tunnel);
+            tunnel.signal.addEventListener("abort", () => {
+              if (listeners.delete(origin))
+                void worker.call({ op: "devClosed", origin }).catch(() => worker.close());
+            }, { once: true });
+            request.dev = { origin, proof, path: body.dev.path };
+          } catch {
+            tunnel.close();
+            return refused("unavailable");
+          }
+        }
       } else if (op === "outcome" && validRequest(body.ref)) {
         request = { op, ref: namespace + ":" + body.ref };
       } else if (op === "settings" && owner) {
@@ -263,6 +294,7 @@ export function browserBroker(worker, manage, onePassword) {
       }
       const { meta, bytes } = await (owner || !request.tab ? worker.call(request) : agentCall(request,
         () => valid() && (generations.get(tab) ?? generation) === generation, arrived + patience));
+      if (tunnel && (meta.refused || !meta.record || !valid())) tunnel.close();
       if (op === "outcome") {
         const disposition = meta.outcome?.disposition;
         return { meta: { disposition: disposition === "done" ? "completed" : disposition ?? "unknown" }, valid };
@@ -292,6 +324,8 @@ export function browserBroker(worker, manage, onePassword) {
       return { meta, bytes, valid: usable };
     }
     session.notify = serveBrowser(channel, live, handle, disconnect);
+    if (!owner && assignment.placement === "open" && worker.hello.devServers === true)
+      tunnels = devStreams(channel, live);
   }
   let preferences = worker.hello.settings;
   return connect;

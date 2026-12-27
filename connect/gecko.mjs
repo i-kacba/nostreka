@@ -7,6 +7,7 @@ import { createConnection, createServer } from "node:net";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { browserClient, packet, validRequest } from "../shared/browser-protocol.mjs";
+import { devStreams } from "./dev-streams.mjs";
 
 async function prepare(path) {
   const parent = dirname(path);
@@ -78,10 +79,17 @@ const refused = reason => ({ meta: { refused: reason } });
 export function executorBridge(home, environment, verify = authorized) {
   const path = join(home, "userdata/browser/agent.sock");
   const services = new Map(), sockets = new Set(), bindings = new Map();
+  const activeTunnels = new Map();
   let server, starting;
   const keyOf = thread => JSON.stringify([environment, thread]);
+  function devServers() {
+    const defaults = [...services.values()].filter(s => s.placement === "open");
+    return defaults.length === 1 && !!defaults[0].tunnels;
+  }
   function lose(socket) {
     sockets.delete(socket);
+    for (const tunnel of activeTunnels.get(socket) ?? []) tunnel.close();
+    activeTunnels.delete(socket);
     for (const [key, record] of bindings) {
       if (record.socket !== socket) continue;
       bindings.delete(key);
@@ -93,7 +101,7 @@ export function executorBridge(home, environment, verify = authorized) {
   }
   async function handle(socket, body) {
     const { id, op, run, thread, browser, tab } = body;
-    if (op === "hello") return { meta: { protocol: 1 } };
+    if (op === "hello") return { meta: { protocol: 1, ...(devServers() && { devServers: true }) } };
     if (body.environment !== environment || typeof thread !== "string" || !thread || thread.length > 512)
       return refused("request");
     const peers = [...services.values()];
@@ -152,11 +160,27 @@ export function executorBridge(home, environment, verify = authorized) {
         command = { ...command, data: undefined };
       }
     }
-    const result = await service.client.call({ op, environment, thread, run, tab, execution,
-      assignment: service.generation, worker: body.worker ?? service.worker, url: body.url,
-      generation: body.generation, command, ref: body.ref }, id, contents);
-    if (bindings.get(key) !== binding || services.get(service.host) !== service) return refused("revoked");
-    return result;
+    let tunnel, dev, keep = false;
+    if (body.dev !== undefined) {
+      if (op !== "open" || !service.tunnels || body.url !== undefined || !body.dev ||
+          typeof body.dev.socket !== "string" || !body.dev.socket.startsWith("/")) return refused("unsupported");
+      tunnel = service.tunnels.register(id, body.dev.socket);
+      const active = activeTunnels.get(socket) ?? new Set();
+      activeTunnels.set(socket, active);
+      active.add(tunnel);
+      tunnel.signal.addEventListener("abort", () => active.delete(tunnel), { once: true });
+      dev = { port: body.dev.port, path: body.dev.path ?? "" };
+    }
+    try {
+      const result = await service.client.call({ op, environment, thread, run, tab, execution,
+        assignment: service.generation, worker: body.worker ?? service.worker, url: body.url, dev,
+        generation: body.generation, command, ref: body.ref }, id, contents);
+      if (bindings.get(key) !== binding || services.get(service.host) !== service) return refused("revoked");
+      keep = !!result.meta.record && !result.meta.refused;
+      return result;
+    } finally {
+      if (!keep) tunnel?.close();
+    }
   }
   async function accept(socket) {
     if (sockets.size >= 16) return socket.destroy();
@@ -223,7 +247,9 @@ export function executorBridge(home, environment, verify = authorized) {
       starting ??= listen(route.device).catch(error => { starting = null; throw error; });
       await starting;
       if (!current() || !channel.active) throw new Error("Browser disconnected.");
-      const service = { ...info, client, host: route.host, device: route.device, server: ownerId };
+      const tunnels = info.devServers === true && info.placement === "open"
+        ? devStreams(channel, () => current() && channel.active) : undefined;
+      const service = { ...info, tunnels, client, host: route.host, device: route.device, server: ownerId };
       if ([...services.values()].some(peer => peer.server !== ownerId)) {
         for (const socket of sockets) socket.destroy();
         for (const peer of services.values()) peer.client.close();
@@ -239,7 +265,9 @@ export function executorBridge(home, environment, verify = authorized) {
         previous?.(code);
       };
       services.get(route.host)?.client.close();
+      const before = devServers();
       services.set(route.host, service);
+      if (before !== devServers()) for (const socket of sockets) socket.destroy();
     },
   };
 }
