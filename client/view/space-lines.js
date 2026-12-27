@@ -39,7 +39,7 @@ export function spaceLines(open) {
       const holder = new Map(spaces.map(s => [s.id, s.parentId]));
       const shown = spaces.filter(s => !s.parentId && !s.archived);
       for (const [id, { line }] of rows) if (!shown.some(s => s.id === id)) { line.remove(); rows.delete(id); }
-      for (const space of shown) {
+      for (const [i, space] of shown.entries()) {
         const { id } = space;
         const own = tasks.filter(task => holder.get(task.project) === id);
         if (!rows.has(id)) {
@@ -50,7 +50,8 @@ export function spaceLines(open) {
         const row = rows.get(id);
         row.update({ ...space, running: threads.filter(thread => thread.spaceId === id && ["running", "background"].includes(thread.status)).length,
           counts: columns.map(([stage]) => own.filter(task => task.stage === stage).length) });
-        body.append(row.line);
+        // Moving a line takes the focus from its settings and closes an open list.
+        if (body.children[i] !== row.line) body.insertBefore(row.line, body.children[i] ?? null);
       }
     },
     load: () => Promise.all([...rows.values()].map(({ care }) => care.load())),

@@ -448,6 +448,40 @@ test("the switcher keeps the part of the page", async () => {
   assert.deepEqual(names(), ["All", "Home", "Other"]);
 });
 
+// Catches the projects of Personal, which holds the page of all Spaces, passing for the projects of every Space.
+test("the page of all Spaces lists no projects of a single one", async () => {
+  const pages = openPages(), page = pages.open({ all: true });
+  await tick();
+  const projects = page.find("section", "Projects");
+  assert.equal(projects.hidden, true);
+  page.set({ all: undefined });
+  await tick();
+  assert.equal(projects.hidden, false);
+});
+
+// Catches an update of the page that takes the focus from the caretaker's settings in the line of a Space.
+test("the lines of the Spaces stay where they are", () => {
+  const page = fakePage(), { el } = page, controls = [];
+  const { spaceLines } = runInNewContext(source("client/view/space-lines.js").replace(/^import .*$/gm, "").replace(/^export /gm, "") + "\n({ spaceLines })", {
+    ...page, Intl, Map, locale: "en", t: en => en, request() {},
+    caretaker() {
+      const threads = el("select");
+      controls.push(threads);
+      return { head: el("div"), settings: el("div", "", threads), on: true, show() {}, async load() {} };
+    } });
+  // The fake element has no style, and the mark of a Space sets its color.
+  page.Node.prototype.style = { setProperty() {} };
+  const lines = spaceLines(() => {}), order = () => lines.node.querySelectorAll(".space-link").map(node => node.textContent);
+  page.document.body.append(lines.node);
+  lines.update(spaces, [], []);
+  controls[1].focus();
+  lines.update(spaces, [], [{ spaceId: "home", status: "running" }]);
+  assert.equal(page.document.activeElement, controls[1]);
+  // A Space that arrives between them still gets its place.
+  lines.update([spaces[0], { id: "new", name: "New" }, ...spaces.slice(1)], [], []);
+  assert.deepEqual(order(), ["Home", "New", "Other"]);
+});
+
 const take = (text, ...names) => names.map(name => text.match(new RegExp(`^(?:async )?function ${name}\\([\\s\\S]*?^}`, "m"))[0]).join("\n");
 
 // Catches a tab of an earlier close that comes back with a later Undo.

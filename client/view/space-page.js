@@ -579,7 +579,8 @@ export function spacePage(main) {
   const quiet = el("details", "", quietLabel, quietRows.list);
   projects.node.append(projectRows.list, quiet);
   function drawProjects() {
-    const inside = isProject ? [] : state.spaces.filter(s => s.parentId === space.id);
+    // On the page of all Spaces the line of each one leads to its projects.
+    const inside = isProject || all ? [] : state.spaces.filter(s => s.parentId === space.id);
     projects.node.hidden = !inside.length;
     const counts = new Map(tasks?.projects.map(row => [row.id, row.open]));
     const active = new Set(state.activeProjects);
