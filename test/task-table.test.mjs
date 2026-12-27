@@ -5,19 +5,29 @@ import test from "node:test";
 import { clearReplyDrafts, getReplyDraft, setReplyDraft } from "../client/view/task-drafts.js";
 
 function node(tag) {
-  return { tag, children: [], style: {}, dataset: {}, classList: { toggle() {}, add() {} },
-    prepend(...items) { this.children.unshift(...items); },
+  const names = new Set();
+  return { tag, children: [], style: {}, dataset: {}, classList: { toggle: (name, on) => { on ? names.add(name) : names.delete(name); }, add: name => names.add(name), contains: name => names.has(name) },
+    prepend(...items) { for (const item of items.reverse()) this.insertBefore(item, this.children[0]); },
+    insertBefore(item, before) {
+      if (item.parentNode) item.parentNode.children = item.parentNode.children.filter(child => child !== item);
+      item.parentNode = this;
+      this.children.splice(before ? this.children.indexOf(before) : this.children.length, 0, item);
+    },
     setAttribute(name, value) { this[name] = value; },
     addEventListener(type, fn) { this["on" + type] = fn; },
     click() { if (!this.disabled) return this.onclick(); },
     focus() { document.activeElement = this; },
     closest() { return null; },
-    append(...items) { this.children.push(...items.map(item => typeof item === "object" ? item : { data: String(item) })); },
-    replaceChildren(...items) { this.children = []; this.append(...items); },
+    append(...items) { for (const item of items) this.insertBefore(typeof item === "object" ? item : { data: String(item) }); },
+    replaceChildren(...items) {
+      for (const child of this.children) child.parentNode = undefined;
+      this.children = [];
+      this.append(...items);
+    },
     get lastChild() { return this.children.at(-1); },
     querySelectorAll(selector) {
       return this.children.flatMap(child => [
-        ...(selector.split(",").includes(child.tag) ? [child] : []), ...child.querySelectorAll?.(selector) ?? [],
+        ...(selector.split(",").some(part => part[0] === "." ? child.className?.split(" ").includes(part.slice(1)) : part === child.tag) ? [child] : []), ...child.querySelectorAll?.(selector) ?? [],
       ]);
     },
     querySelector(selector) { return this.querySelectorAll(selector)[0]; },
@@ -185,6 +195,34 @@ test("one click answers, and Undo takes it back until it is out", async t => {
   await button(page.queue.node, "I agree with the recommendation").click();
   await page.queue.flush();
   assert.deepEqual([page.sent.at(-1).ref, page.sent.at(-1).text], ["c", "I agree with your recommendation."]);
+});
+
+// Catches an answer that goes out by itself while the person sees no way to take it back.
+test("Undo stays in reach beside a draft, over the list and in a folded queue", async t => {
+  const page = queueFor(t, ["a", "b"].map((ref, i) => task(ref, i + 1, { stage: "decide", asked: ref, options: [{ label: "Yes" }, { label: "No" }] })));
+  const undo = () => {
+    const found = page.all("button").find(b => b.children.some(child => child.data === "Undo"));
+    for (let at = found; at; at = at.parentNode) if (at.hidden || (at.className === "queue-question" && page.all(".queue-split")[0].classList.contains("show-list"))) return;
+    return found;
+  };
+  await page.all("button").find(b => b.ariaLabel === "Next task").click();
+  type(page.input(), "Draft of b");
+  await page.all("button").find(b => b.ariaLabel === "Previous task").click();
+  await page.press(page.choices()[0]);
+  assert.deepEqual([page.title(), page.input().value, !!undo()], ["b", "Draft of b", true]);
+  await button(page.queue.node, "Task list").click();
+  assert.ok(undo());
+  await button(page.queue.node, "Back to task").click();
+  assert.ok(undo());
+  const fold = page.all("button").find(b => b.className === "queue-fold");
+  await fold.click();
+  assert.ok(undo());
+  await undo().click();
+  assert.deepEqual([page.title(), page.sent.length], ["a", 0]);
+  await page.pass(9000);
+  assert.equal(page.sent.length, 0);
+  await page.all("button").find(b => b.ariaLabel === "Next task").click();
+  assert.equal(page.input().value, "Draft of b");
 });
 
 // Catches an answer in words of ours instead of the exact value the agent offered, and one sent with a question left open.

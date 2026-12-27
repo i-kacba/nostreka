@@ -135,7 +135,8 @@
 .reply-actions { min-height: 36px; }
 .reply-actions button { padding: 7px 11px; min-height: 36px; font-size: 13px; }
 .reply-actions .reply-later { color: var(--muted); font-weight: 480; padding-inline: 5px; margin-inline-start: -5px; }
-.queue-sent { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 13px; }
+.queue-sent { display: flex; align-items: center; gap: 6px; min-width: 0; color: var(--muted); font-size: 13px; }
+.space-queue > .queue-sent { justify-content: flex-end; min-height: 36px; }
 .queue-sent:empty { display: none; }
 .queue-sent svg { width: 15px; height: 15px; color: light-dark(#137b51, #80dcb2); }
 .queue-sent .truncate { max-width: min(260px, 40cqw); }
