@@ -8,12 +8,32 @@ import { createAssistant } from "../build/seszat/tet/assistant.mjs";
 import { createCatalog } from "../build/seszat/tet/catalog.mjs";
 import { createLibrary } from "../build/seszat/tet/library.mjs";
 import { listThreads, loadThreads, sourceThread } from "../build/seszat/tet/lineage.mjs";
-import { liveRef } from "../build/seszat/shared/seszat.mjs";
+import { liveRef, requirePerson, ownsThread } from "../build/seszat/shared/seszat.mjs";
 import { createMemory } from "../build/seszat/tet/memory.mjs";
 import { createEmbeddings } from "../build/seszat/tet/embeddings.mjs";
 import { serveWork } from "../build/seszat/connect/work.mjs";
 import { agentThreads } from "../build/seszat/tet/threads.mjs";
 import { workHosts } from "../build/seszat/tet/work-hosts.mjs";
+
+test("a merged contact requires the only configured owner on every connection", async t => {
+  const expiresAt = new Date(Date.now() + 60000).toISOString();
+  const person = { subject: "owner", expiresAt, soleOwner: true };
+  const scopes = ["orchestration:read", "orchestration:operate"];
+  const fetch = async () => Response.json({ authenticated: true, sessionMethod: "bearer-access-token",
+    scopes, permissions: scopes, expiresAt });
+  const people = { selfSubject: "owner", environmentOwnerSubject: "owner", people: [{ subject: "owner" }] };
+  const host = { client: { rpc: async () => people }, url: "http://127.0.0.1", auth: {}, person };
+  const check = () => requirePerson(host, fetch, t.signal);
+  host.environmentOwnerSubject = await check();
+  assert.ok(ownsThread(host, {}));
+  assert.equal(ownsThread(host, { ownerSubject: "former" }), false);
+  people.people.push({ subject: "other" });
+  await assert.rejects(check(), { status: 403 });
+  people.environmentOwnerSubject = "other";
+  await assert.rejects(check(), { status: 403 });
+  // A normal individual grant can still connect to a shared computer as that person.
+  assert.equal(await requirePerson({ ...host, person: { subject: "owner", expiresAt } }, fetch, t.signal), "other");
+});
 
 // Catches a subagent that asks right after its start and gets Personal instead of the Space of its parent.
 test("a new subagent belongs to its parent's Space from its first question", async () => {

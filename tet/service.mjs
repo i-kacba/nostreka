@@ -128,7 +128,14 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
     }
     changed();
   };
-  const hosts = new Map(config.hosts.map(spec => [spec.environmentId, connectHost(spec, hostChanged)]));
+  const hosts = new Map(config.hosts.map(spec => {
+    // The local dispatch session keeps its existing scopes. Verify its owner on every reconnect.
+    if (config.mergedEngineId === spec.environmentId && config.mergedOwnerSubject) {
+      const person = { subject: config.mergedOwnerSubject, expiresAt: config.expiresAt, soleOwner: true };
+      return [spec.environmentId, connectHost({ ...spec, person }, hostChanged)];
+    }
+    return [spec.environmentId, connectHost(spec, hostChanged)];
+  }));
   const home = hosts.get(homeEnvironmentId);
   home.tetOnly = config.tetOnly === true;
   home.model = createTetModel(db, home);

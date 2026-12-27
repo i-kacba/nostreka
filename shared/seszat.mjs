@@ -83,6 +83,7 @@ export async function requirePerson({ client, person, url, auth }, fetch, signal
       session.expiresAt !== person.expiresAt || !(Date.parse(person.expiresAt) > Date.now()) ||
       !exact(session.scopes) || !exact(session.permissions)) fail(403, "Invalid person session.");
   if (!environmentOwnerSubject || !person.subject || selfSubject !== person.subject ||
+      (person.soleOwner && (environmentOwnerSubject !== person.subject || people.length !== 1)) ||
       !people.some(p => p.subject === selfSubject)) fail(403, "Unexpected host identity.");
   return environmentOwnerSubject;
 }

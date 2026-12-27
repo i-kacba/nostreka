@@ -69,13 +69,29 @@ function copyTree(from, to, { omit = [], databases = false } = {}) {
   chmodSync(to, 0o600);
 }
 
-function identity(data) {
+function identity(data, operator) {
   const id = readFileSync(regular(join(data, "environment-id")), "utf8").trim();
-  requireState(id && !stat(join(data, "oidc.json")), "Only single-owner environments are supported.");
+  requireState(id, "Missing environment ID.");
+  const person = operator?.person;
+  const oidc = join(data, "oidc.json");
+  if (person) {
+    const settings = json(oidc);
+    const { subject, accountId, prefix } = person;
+    requireState(typeof subject === "string" && subject && subject.trim() === subject && accountId === operator.accountId &&
+      Array.isArray(settings.ownerSubjects) && settings.ownerSubjects.length === 1 && settings.ownerSubjects[0] === subject &&
+      (settings.environmentOwnerSubject === undefined || settings.environmentOwnerSubject === subject) &&
+      typeof prefix === "string" && prefix === (settings.sessionSubjectPrefix ?? "oidc:"),
+      "The agent must be paired with its only OIDC owner.");
+  } else requireState(!stat(oidc), "Only an individually paired agent may retain OIDC settings.");
+  // A retired person's closed threads stay in the original agent with their owner unchanged.
+  // Never import a second person's history from the other engine or resume their work.
   using db = readDb(join(data, "state.sqlite"));
   const other = db.prepare(`SELECT 1 FROM orchestration_v2_projection_threads
-    WHERE json_extract(payload_json, '$.ownerSubject') IS NOT NULL LIMIT 1`).get();
-  requireState(!other, "The engine contains threads with a separate owner.");
+    WHERE json_extract(payload_json, '$.ownerSubject') IS NOT NULL
+      AND (? IS NULL OR payload_json->>'$.ownerSubject' = ? OR
+        (deleted_at IS NULL AND payload_json->>'$.settledAt' IS NULL AND payload_json->>'$.archivedAt' IS NULL)) LIMIT 1`)
+    .get(person?.subject ?? null, person?.subject ?? null);
+  requireState(!other, "The engine contains threads with a separate owner that cannot be merged.");
   return id;
 }
 
@@ -85,7 +101,7 @@ function verifyBindings(agent, tet, engineId, contactId) {
   const valid = id => typeof id === "string" && /^[\w-]{43}$/.test(id);
   requireState(engineId !== contactId && agent.environmentId === engineId && tet.environmentId === contactId &&
     agent.hostOnly === true && !agent.owner && !tet.hostOnly && !tet.home && tet.owner === `local:${contactId}` &&
-    [agent, tet].every(b => !b.person && !b.storageOnly && !b.browserOnly && valid(b.managerId) && valid(b.accountId) &&
+    !tet.person && [agent, tet].every(b => !b.storageOnly && !b.browserOnly && valid(b.managerId) && valid(b.accountId) &&
       b.credentials?.origin && b.credentials.pinnedOrigin === b.credentials.origin) &&
     agent.accountId === tet.accountId && agent.managerId === tet.managerId &&
     ["origin", "instance", "salt"].every(k => agent.credentials[k] && agent.credentials[k] === tet.credentials[k]),
@@ -128,16 +144,21 @@ export function migrateBoth({ agent, operator = agent, tet, output, home = outpu
   requireState(resolve(home) === home && resolve(output) === output &&
     directory(dirname(output)) && !stat(output) && [agent, operator, tet].every(dir => !output.startsWith(dir + sep)),
     "Use a new output directory outside both source trees.");
-  const engineId = identity(work), contactId = identity(personal);
   const external = stat(join(op, "seszat.json"));
   const bindingName = external ? "seszat.json" : "connect.json";
   const binding = json(join(op, bindingName));
+  const engineId = identity(work, external ? binding : null), contactId = identity(personal);
+  // Only the engine that owns state.sqlite can supply the signing key for its sessions.
+  const signingKey = "server-signing-key.bin";
+  const key = stat(join(work, "secrets", signingKey));
+  requireState(key?.isFile() && key.size === 32, "Include the original agent session signing key.");
+  requireState(external || !binding.person, "An individual pairing requires the original external operator.");
   const contact = json(join(folder, "connect.json"));
   const config = json(join(folder, "config.json"));
   verifyBindings(binding, contact, engineId, contactId);
   requireState(config.tetOnly === true && config.homeEnvironmentId === contactId && config.owner === contact.owner &&
     config.hosts?.length === 1 && config.hosts[0].environmentId === contactId && config.devices?.length === 1 &&
-    !config.connectFile && !config.mergedEngineId && !stat(join(work, "secrets/tet/config.json")) &&
+    !config.connectFile && !config.mergedEngineId && !Object.hasOwn(config, "mergedOwnerSubject") && !stat(join(work, "secrets/tet/config.json")) &&
     !(external && stat(join(op, "connect.json"))), "Review conflicting roles or bindings before merging.");
   checkDb(join(folder, "tet.sqlite"));
   checkDb(join(directory(join(folder, "tasks")), "tasks.db"));
@@ -180,7 +201,7 @@ export function migrateBoth({ agent, operator = agent, tet, output, home = outpu
     copyTree(join(agent, "workflows"), join(output, "workflows"));
     requireState(!stat(join(tet, "workflows")) || !readdirSync(directory(join(tet, "workflows"))).length,
       "Review dedicated workflow definitions before enabling them on an agent.");
-    for (const name of ["environment-id", "keybindings.json", "nostreka-account.json", "model-routing.sqlite"]) {
+    for (const name of ["environment-id", "oidc.json", "keybindings.json", "nostreka-account.json", "model-routing.sqlite"]) {
       copyTree(join(work, name), join(dest, name), { databases: true });
     }
     const omit = ["tet", "seszat.json", "connect.json", "connect.json.lock", "connect.json.lock-journal",
@@ -189,7 +210,7 @@ export function migrateBoth({ agent, operator = agent, tet, output, home = outpu
     if (stat(join(work, "secrets"))) {
       copyTree(join(work, "secrets"), secrets, { omit, databases: true });
     }
-    if (operator !== agent) copyTree(op, secrets, { omit, databases: true });
+    if (operator !== agent) copyTree(op, secrets, { omit: [...omit, signingKey], databases: true });
     save(join(secrets, "seszat.json"), { ...binding, home });
     if (external) {
       copyTree(join(op, "seszat.json.lock"), join(secrets, "seszat.json.lock"));
@@ -214,6 +235,7 @@ export function migrateBoth({ agent, operator = agent, tet, output, home = outpu
     // The local SDK grant and runtime descriptors belonged to the old private engine.
     // The supervisor issues a new local session. Device grants stay in tet.sqlite.
     for (const key of ["hosts", "sessionId", "expiresAt", "ownerLibrary", "ownerSubject", "socket", "hostPid", "pid", "port"]) delete config[key];
+    if (binding.person) config.mergedOwnerSubject = binding.person.subject;
     save(join(target, "config.json"), { ...config, tetOnly: false, mergedEngineId: engineId });
     // A killed process leaves an incomplete sibling that setup cannot mistake for a home.
     renameSync(dest, join(output, "userdata"));
