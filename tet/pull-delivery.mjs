@@ -54,7 +54,8 @@ export function createPullDelivery(db, { handovers, grants, look, task, woke = (
   // Writes where this stands to the tasks, and nothing when they say so already.
   async function show(op, row, { state = "queued", ci = row.ci, reason, waiting }) {
     row.ci = ci;
-    const own = row.problem ? "working" : row.manual && approved(op) ? "accept" : undefined;
+    // Only the result itself speaks for the author or the person. A hold or a closed pull request has a reason of its own.
+    const own = !reason ? undefined : row.problem?.kind === reason ? "working" : row.manual === reason && approved(op) ? "accept" : undefined;
     const shown = JSON.stringify([state, ci, reason, waiting, own, op.pull.review?.verdict]);
     if (row.shown === shown) return save(row);
     const { url, head, review } = op.pull, { at: mergedAt, sha } = row.merged ?? {};
@@ -192,6 +193,8 @@ export function createPullDelivery(db, { handovers, grants, look, task, woke = (
     }
     if (seen.state === "closed") {
       row.merged = { over: true };
+      delete row.problem;
+      delete row.manual;
       return show(op, row, { state: "cancelled", reason: "closed" });
     }
     if (seen.head !== op.pull.head) {

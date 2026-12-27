@@ -371,6 +371,39 @@ test("a queue, a protected branch, another branch and a conflict are left alone"
   }
 });
 
+// Catches a closed pull request that still calls its author or asks for a merge, and a hold that stays hidden behind an earlier result.
+test("closing or pausing replaces what was said before", wait, async t => {
+  for (const [change, before] of [[{ checks: [check("failure")] }, "ci_failed"], [{ approvals: 1 }, "merge_blocked"]]) {
+    const { hand, judge, round, allow, world, github, shown, problems } = await open(t, { actions: ["merge"] });
+    await allow();
+    await hand();
+    await judge();
+    Object.assign(github, change);
+    await round();
+    assert.equal((await shown()).reason, before);
+    github.state = "closed";
+    await round();
+    const { task, state, reason, handed } = await shown();
+    assert.deepEqual([task, state, reason, handed, await problems()], ["check", "cancelled", "closed", false, []]);
+    const { looks } = world;
+    await round();
+    assert.equal(world.looks, looks);
+  }
+
+  const { hand, judge, round, allow, github, shown, say } = await open(t);
+  await allow();
+  await hand();
+  await judge();
+  github.approvals = 1;
+  await round();
+  await say({ "nostreka.paused": true });
+  await round();
+  assert.equal((await shown()).reason, "task_paused");
+  await say({ "nostreka.paused": null });
+  await round();
+  assert.deepEqual([(await shown()).task, (await shown()).reason], ["accept", "merge_blocked"]);
+});
+
 // Catches a consent that does nothing where the Space has reviews switched off, or that merges without one there.
 test("without automatic reviews the author arranges one", wait, async t => {
   const { hand, judge, round, allow, world } = await open(t, { reviews: false });
