@@ -9,6 +9,7 @@ import { Client as RemoteClient, StreamableHTTPClientTransport } from "@modelcon
 import { AjvJsonSchemaValidator } from "@modelcontextprotocol/client/validators/ajv";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { credential } from "./credentials.mjs";
 import { builtins as registry } from "./integration-builtins.mjs";
 import { addressOf, createIntegrationStore } from "./integration-store.mjs";
 import { createOAuth as defaultOAuth } from "./integration-oauth.mjs";
@@ -120,7 +121,7 @@ function declare(entry, index, builtins, setup = false) {
 function secret(bank, field) {
   if (bank.person) return bank.person.secrets[field];
   const name = field === "token" ? bank.tokenEnv : bank.settings?.[field];
-  return name ? process.env[name]?.trim() : undefined;
+  return name ? credential(name)?.trim() : undefined;
 }
 
 function secretValues(bank) {
@@ -130,7 +131,7 @@ function secretValues(bank) {
   }
   const names = bank.module ? Object.entries(bank.settings).filter(([field]) => field.endsWith("Env")).map(([, name]) => name)
     : bank.tokenEnv ? [bank.tokenEnv] : [];
-  return names.map(name => process.env[name]?.trim()).filter(Boolean);
+  return names.map(name => credential(name)?.trim()).filter(Boolean);
 }
 
 // Signing in changes the generation. Refreshing a grant for the same account keeps its pending approvals valid.

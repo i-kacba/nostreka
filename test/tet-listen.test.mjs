@@ -67,7 +67,7 @@ async function freePort() {
   return port;
 }
 
-function launch(t, { listen, tetOnly, config: extra, threads = [], root = mkdtempSync(join(tmpdir(), "nostreka-listen-")) }) {
+function launch(t, { listen, tetOnly, files = false, config: extra, threads = [], root = mkdtempSync(join(tmpdir(), "nostreka-listen-")) }) {
   const dir = join(root, "tet");
   mkdirSync(dir, { mode: 0o700, recursive: true });
   const socket = join(dir, "tet.sock"), file = join(dir, "config.json"), descriptor = join(dir, "tasks-local.json");
@@ -76,8 +76,16 @@ function launch(t, { listen, tetOnly, config: extra, threads = [], root = mkdtem
     connectFile: join(root, "connect.json"), devices: [device],
     hosts: [{ environmentId: "home", name: "Home", url: "http://127.0.0.1:1", auth: { type: "bearer", token: secret() } }],
     ...extra }), { mode: 0o600 });
+  const credentials = {};
+  for (const [key, value] of Object.entries({ NOSTREKA_DOCUMENTS_MCP_TOKEN: documents, NOSTREKA_TASKS_TOKEN: tasks })) {
+    if (files) {
+      const path = join(dir, key);
+      writeFileSync(path, value + "\n", { mode: 0o600 });
+      credentials[`NOSTREKA_TET_FILE_${key}`] = path;
+    } else credentials[key] = value;
+  }
   const child = spawn(process.execPath, ["--import", "data:text/javascript," + encodeURIComponent(engine), main, file], {
-    env: { PATH: process.env.PATH, HOME: root, TEST_THREADS: JSON.stringify(threads), NOSTREKA_HOME: root, NOSTREKA_DOCUMENTS_MCP_TOKEN: documents, NOSTREKA_TASKS_TOKEN: tasks,
+    env: { PATH: process.env.PATH, HOME: root, TEST_THREADS: JSON.stringify(threads), NOSTREKA_HOME: root, ...credentials,
       ...(listen !== undefined && { NOSTREKA_TET_LISTEN: listen }) },
     stdio: ["ignore", "pipe", "pipe", ...(extra?.mergedEngineId ? ["ipc"] : [])],
   });
@@ -123,7 +131,7 @@ for (const tetOnly of [false, true]) {
   // and a local bridge that stops or starts taking the tokens of the listener.
   test(`the listener of a ${tetOnly ? "dedicated" : "combined"} home keeps each grant to its own route`, { timeout: 60_000 }, async t => {
     const port = await freePort();
-    const home = launch(t, { tetOnly, listen: `127.0.0.1:${port}` });
+    const home = launch(t, { tetOnly, files: !tetOnly, listen: `127.0.0.1:${port}` });
     assert.ok(await home.started, home.errors());
     const tcp = { host: "127.0.0.1", port }, socket = { socketPath: home.socket };
     const paired = await issue({ config: home.file, url: "https://home.example", tag: "a".repeat(32) });

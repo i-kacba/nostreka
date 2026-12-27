@@ -10,6 +10,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fail } from "../shared/seszat.mjs";
 import { addonRoutes, isAddonRoute } from "../shared/addons.mjs";
 import { createAgentFilesBackend, handleAgentFilesHttp, isPreferencesRoute } from "../shared/agent-files.mjs";
+import { credential } from "./credentials.mjs";
 import { grantDigest, openDevices, readConfig } from "./devices.mjs";
 import { serveDocuments } from "./documents.mjs";
 import { createHome } from "./service.mjs";
@@ -47,11 +48,11 @@ async function main(path) {
     addresses.push({ host: match[1], port: Number(match[2]) });
   }
   const grants = devices.map(key => grantDigest(config, "Bearer " + key));
-  const token = process.env.NOSTREKA_DOCUMENTS_MCP_TOKEN;
+  const token = credential("NOSTREKA_DOCUMENTS_MCP_TOKEN");
   if (token && (!/^[a-zA-Z0-9_-]{32,128}$/.test(token) || devices.includes(token) ||
       config.hosts.some(host => host.auth?.token === token))) fail(400, "Use a separate document grant.");
   const documentGrant = token && grantDigest(config, "Bearer " + token);
-  const tasksToken = process.env.NOSTREKA_TASKS_TOKEN;
+  const tasksToken = credential("NOSTREKA_TASKS_TOKEN");
   if (tasksToken && (!/^[a-zA-Z0-9_-]{32,128}$/.test(tasksToken) || devices.includes(tasksToken) ||
       tasksToken === token || config.hosts.some(host => host.auth?.token === tasksToken))) {
     fail(400, "Use a separate tasks grant.");
