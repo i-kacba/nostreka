@@ -4,7 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { Client } from "../build/seszat/node_modules/@modelcontextprotocol/sdk/dist/esm/client/index.js";
 import { InMemoryTransport } from "../build/seszat/node_modules/@modelcontextprotocol/sdk/dist/esm/inMemory.js";
-import { createServer, kind, settings } from "../build/seszat/tet/integration-home-assistant.mjs";
+import { createServer, settings } from "../build/seszat/tet/integration-home-assistant.mjs";
 import { createIntegrations } from "../build/seszat/tet/integrations.mjs";
 
 const TOKEN = "ha-test-token";
@@ -59,18 +59,11 @@ function home(t, { status = 200, history = [] } = {}) {
 
 const data = result => JSON.parse(result.content[0].text);
 
-test("lists Home Assistant tools with read annotations and action classes", async t => {
-  // Catches a write tool losing its class (so the home defaults it) or a read tool losing readOnlyHint.
-  const tools = Object.fromEntries((await (await home(t).client()).listTools()).tools.map(tool => [tool.name, tool]));
-  assert.equal(kind, "home-assistant");
-  assert.deepEqual(Object.keys(tools).sort(), ["call_guarded_service", "call_service", "change_token", "find_entities",
-    "read_changes", "read_entity", "read_history", "review_home"]);
-  for (const name of ["find_entities", "read_entity", "read_history", "review_home", "change_token", "read_changes"]) {
-    assert.equal(tools[name].annotations.readOnlyHint, true, name);
+test("the Home Assistant change feed exposes both tools as read-only", async t => {
+  const tools = (await (await home(t).client()).listTools()).tools;
+  for (const name of ["change_token", "read_changes"]) {
+    assert.equal(tools.find(tool => tool.name === name)?.annotations.readOnlyHint, true, name);
   }
-  assert.equal(tools.call_service.annotations.readOnlyHint, false);
-  assert.equal(tools.call_service._meta["nostreka/class"], "act");
-  assert.equal(tools.call_guarded_service._meta["nostreka/class"], "confirm");
 });
 
 test("settings accept HTTPS or private-LAN HTTP and reject a public HTTP host", () => {

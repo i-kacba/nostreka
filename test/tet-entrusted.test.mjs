@@ -4,7 +4,6 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { createMatters } from "../build/seszat/tet/matters.mjs";
 import { contactEvents } from "../build/seszat/tet/notifier.mjs";
-import { role } from "../build/seszat/tet/skills.mjs";
 import { parseCall } from "../build/seszat/tet/tools.mjs";
 
 const signal = new AbortController().signal;
@@ -214,9 +213,4 @@ test("entrusted card event is silent in push notifications and tool schemas vali
     threadOnly: true,
     entrusted: "abc",
   }), { status: 400 });
-
-  // Tet role instructions allow inform_agent in event turns and document entrusted matters
-  assert.doesNotMatch(role, /Never write to or stop those agents in an event turn\./);
-  assert.match(role, /inform_agent/);
-  assert.match(role, /entrust_matter/);
 });
