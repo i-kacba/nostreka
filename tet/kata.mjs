@@ -488,6 +488,11 @@ export function createKata(tasks) {
         return owner ? [{ ...boardRow(issue, spaceId(owner.uid)), pulls }] : [];
       });
     },
+    async pullTask(space, ref, signal) {
+      const issue = await showIssue(await resolveProject(space, signal), ref, signal);
+      if (!issue) fail(404, "Task unavailable.");
+      return { ...boardRow(issue, space.id), pulls: pullsOf(issue.metadata) };
+    },
     // Writes what `change` makes of the pull requests and the state of a task. Somebody else may write at the same moment, so
     // it builds on the revision it has read and starts again when there is a newer one. Nothing is written without a patch.
     async changePulls(space, ref, change, signal) {

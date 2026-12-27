@@ -9,7 +9,7 @@ import { addonState } from "./addon-state.mjs";
 import { available, createCatalog } from "./catalog.mjs";
 import { awaitsPerson } from "./task-board.mjs";
 import { spaceReport } from "./space-report.mjs";
-import { handedNow, handing, headOf, judging, pullLink } from "./pull-reviews.mjs";
+import { createPullHandovers } from "./pull-handovers.mjs";
 import { spaceStatus } from "./space-status.mjs";
 import { createCaretaker, threadActivity } from "./caretaker.mjs";
 import { createBackup } from "./backup.mjs";
@@ -504,7 +504,12 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
       { space: s, threadId: p.ref.threadId, text, files, runId, commandId, lookup, report, known, settled, discard, expected }, signal));
   }
 
+  const handovers = assistant.kata && createPullHandovers(db, {
+    kata: assistant.kata, getSpace: lib.space, now: config.now, discoverProjects,
+    reviews: space => caretaker.read(space).reviews, findProject: (caller, name) => findAgentSpace(caller, name, row => row.kataProject),
+  });
   caretaker = assistant.kata && createCaretaker(db, {
+    handovers,
     kata: assistant.kata, readers, projectsIn, changed, result: (s, job, signal) => assistant.jobResult(s, job, signal, { inputsOnly: true }), taskHost: () => work.taskHost(), now: config.now,
     spaces: () => granted(home) ? lib.spaces().filter(row => !row.archived && !row.kataProject) : [],
     start: (s, { environmentId, title, text, commandId, onReserved }, signal) =>
@@ -699,65 +704,6 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
       only: row.kataProject ? row.id : undefined, since: from, until: to, now });
     return { space: row.name, ...report, ...((ledger.partial || away.length) &&
       { incomplete: { ...(ledger.partial && { projects: true }), ...(away.length && { computersAway: away }) } }) };
-  }
-
-  async function editAgentSpace(caller, { space: query, name, description, archived, moveTo, caretaker: mode, caretakerThreads: threads }, signal) {
-  }
-
-  // An agent is done with a change and wants it reviewed. The answer says what happens next, so its instructions need not know the setting.
-  async function handOverPull(caller, { pull, head, task, title, threadId, parentThreadId }, signal) {
-    if (!assistant.kata || !caretaker) fail(404, "This home has no tasks.");
-    const { url, repository } = pullLink(pull), at = new Date((config.now ?? Date.now)()).toISOString();
-    if (typeof threadId !== "string" || !threadId) fail(400, "Hand it over from the conversation that made the change.");
-    // A subagent hands over for its thread, which hears of faults. Neither of the two reviews it.
-    const entry = { head: headOf(head), thread: parentThreadId || threadId, by: threadId, at };
-    const visible = id => lib.spaces().find(row => row.id === id && agentSees(caller)(row));
-    let project, ref;
-    // The same pull request stays with its task, also when an earlier answer got lost.
-    const known = (await assistant.kata.handed(signal)).find(row => row.stage !== "done" && row.pulls.some(item => item.url === url) && visible(row.project));
-    if (known) [project, ref] = [visible(known.project), known.ref];
-    else if (task !== undefined) {
-      const [, name, short] = typeof task === "string" && /^([^#\s]+)#([0-9a-z]{4,26})$/i.exec(task.trim()) || [];
-      if (!name) fail(400, "Name the task as project#ref.");
-      project = findAgentSpace(caller, name, row => row.kataProject);
-      ref = short.toLowerCase();
-    } else {
-      if (typeof title !== "string" || !title.trim()) fail(400, "Name the task, or give a title that says in one sentence what changes for people.");
-      let id = await assistant.kata.projectOf(repository, signal);
-      if (!id) {
-        id = await assistant.kata.createProject(repository, signal);
-        await discoverProjects();
-      }
-      project = visible(id);
-      if (!project) fail(404, "The project of this repository is unavailable here. Name a task as project#ref.");
-    }
-    const space = lib.spaces().find(row => row.id === (project.parentId ?? "personal"));
-    if (!space || space.archived || !caretaker.read(space).reviews) return { review: false, next: "Nobody reviews pull requests here by itself. Where the change deserves it " +
-      "or the project asks for it, have a fresh subagent review it first. Then go on with this project's own way of delivery." };
-    if (ref) await assistant.kata.changePulls(project, ref, handing(url, entry), signal);
-    else ref = await assistant.kata.create(project, { title: title.trim().slice(0, 200), body: url, once: "pull:" + url,
-      metadata: { "seszat.threads": [entry.thread], "nostreka.pulls": { [url]: entry }, "nostreka.now": handedNow(url, entry, title) } }, signal);
-    void caretaker.check();
-    return { review: true, task: `${project.kataProject}#${ref}`, next: "A fresh agent reviews it. You get a message only if it finds a real fault. " +
-      "End your turn now. Don't wait for the review or for CI, and don't merge." };
-  }
-
-  async function recordReview(caller, { pull, head, verdict, text, threadId }, signal) {
-    if (!assistant.kata || !caretaker) fail(404, "This home has no tasks.");
-    const { url } = pullLink(pull), read = headOf(head);
-    if (!["ok", "faults"].includes(verdict)) fail(400, "The verdict is ok or faults.");
-    if (verdict === "faults" && !(typeof text === "string" && text.trim())) fail(400, "Tell the author what to repair.");
-    const tasks = (await assistant.kata.handed(signal)).filter(row => row.pulls.some(item => item.url === url))
-      .map(row => ({ row, project: lib.spaces().find(space => space.id === row.project && agentSees(caller)(space)) })).filter(({ project }) => project);
-    if (!tasks.length) fail(404, "Nobody handed this pull request over, or it is already merged.");
-    if (tasks.some(({ row }) => row.pulls.some(item => item.url === url && [item.thread, item.by].includes(threadId)))) fail(403, "The author can't review their own change.");
-    const review = { head: read, verdict, ...(text && { text: String(text).slice(0, 8000) }), at: new Date((config.now ?? Date.now)()).toISOString() };
-    // Another task can still name an older version. The verdict belongs where this one was handed over.
-    const handed = ({ row }) => row.pulls.find(item => item.url === url), current = tasks.filter(task => handed(task).head === read);
-    const latest = tasks.reduce((a, b) => Date.parse(handed(b).at) > Date.parse(handed(a).at) ? b : a);
-    for (const { row, project } of current.includes(latest) ? current : [latest]) await assistant.kata.changePulls(project, row.ref, judging(url, review), signal);
-    void caretaker.check();
-    return { recorded: verdict, next: "End your turn." };
   }
 
   async function editAgentSpace(caller, { space: query, name, description, archived, moveTo, caretaker: mode, caretakerThreads: threads, reviewPullRequests: reviews }, signal) {
@@ -1017,8 +963,12 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
       }
       if (method === "agentHandOverPull" || method === "agentRecordReview") {
         if (s !== "personal") fail(403, "Reviews require the Personal sync scope.");
+        if (!handovers) fail(404, "This home has no tasks.");
+        await meetThread(p);
         const caller = agentSpace(p.environmentId, p.threadId, p.parentThreadId);
-        return modified(await (method === "agentHandOverPull" ? handOverPull : recordReview)(caller, p, signal));
+        const result = await (method === "agentHandOverPull" ? handovers.handOverPull : handovers.recordReview)(caller, p, signal);
+        if (result.recorded || result.review) void caretaker.check();
+        return modified(result);
       }
       // Tet asks from its own Space. A host's request names the calling conversation, resolved as for its files.
       if (["agentListSpaces", "agentSpaceStatus", "agentSpaceReport", "agentEditSpace", "agentMoveToSpace"].includes(method)) {

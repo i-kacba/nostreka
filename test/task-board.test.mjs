@@ -61,6 +61,47 @@ test("a Space creates a ticket once in the chosen project and only there", async
   await assert.rejects(ask("createTask", { ...params, priority: 5 }), { status: 400 });
 });
 
+test("an invisible handover or an external merger cannot be displaced by a competing task", { timeout: 30000 }, async t => {
+  const { home, id, issues, refs: [ref], ledger, tasks } = await openHome(t, ["First"]);
+  const own = (method, params, space = "personal") => home.call(method, space, params, t.signal, true);
+  const hidden = await own("createSpace", { name: "Private", visibleToOthers: false });
+  await own("editSpace", { id, parentId: hidden.id });
+  await own("caretaker", { reviews: true }, hidden.id);
+  await own("caretaker", { reviews: true });
+  const environmentId = "computer";
+  for (const threadId of ["writer", "reader", "parent"]) home.db.prepare("INSERT INTO lib_threads(key,spaceId) VALUES (?,?)")
+    .run(JSON.stringify({ source: "seszat", environmentId, threadId }), hidden.id);
+  const pull = "https://github.com/org/project/pull/42", head = "a".repeat(40), task = "studio#" + ref;
+  const hand = (threadId, args) => own("agentHandOverPull", { environmentId, threadId, pull, head, ...args });
+  const judge = (threadId, args) => own("agentRecordReview", { environmentId, threadId, pull, head, verdict: "ok", ...args });
+  const [accepted, conflict] = await Promise.all([hand("writer", { task, parentThreadId: "parent" }),
+    hand("other", { title: "A different task", pull: "https://github.com/ORG/Project/pulls/42#note" })]);
+  assert.equal(accepted.task, task);
+  assert.equal(conflict.status, "already-handed-over");
+  assert.doesNotMatch(JSON.stringify(conflict), /studio|Private|writer|parent|computer/);
+  assert.equal((await tasks.request("GET", "/api/v1/issues")).data.issues.length, 1);
+  await assert.rejects(judge("other"), { status: 404 });
+  await assert.rejects(judge("parent"), { status: 403 });
+  const next = "b".repeat(40);
+  assert.deepEqual(await hand("reader", { task, head: next }), conflict);
+  assert.deepEqual(await hand("writer", { task, head: next, environmentId: "another" }), conflict);
+  await judge("reader");
+  const external = "https://forge.example/org/project/~pulls/42", entry = { head, thread: "writer", merges: "tool", at: new Date().toISOString() };
+  const read = async () => (await ledger("GET", `${issues}/${ref}`)).data.issue.metadata;
+  const earlier = await read();
+  assert.equal(earlier["nostreka.reviews"][pull].verdict, "ok");
+  await ledger("POST", `${issues}/${ref}/metadata`, { patch: { "nostreka.pulls": { ...earlier["nostreka.pulls"], [external]: entry } } });
+  assert.deepEqual(await hand("writer", { task, pull: external, head: next }), conflict);
+  await judge("reader", { pull: external });
+  const after = await read();
+  assert.deepEqual(after["nostreka.pulls"][external], entry);
+  assert.equal(after["nostreka.reviews"][external].verdict, "ok");
+  assert.deepEqual(after["nostreka.now"], earlier["nostreka.now"]);
+  await ledger("POST", `${issues}/${ref}/metadata`, { patch: { "nostreka.pulls": earlier["nostreka.pulls"] } });
+  assert.deepEqual(await hand("writer", { task, pull: external, head: next }), conflict);
+  assert.equal((await read())["nostreka.pulls"][external], undefined);
+});
+
 test("delivery stays on a task after merge and only the review of that version counts", async t => {
   const { ask, ledger, issues, refs: [ref] } = await openHome(t, ["Release"]);
   const head = "b".repeat(40), url = "https://github.com/org/project/pull/42", at = new Date().toISOString();

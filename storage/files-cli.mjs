@@ -457,6 +457,7 @@ async function runStdioMcp(env = process.env) {
       inputSchema: z.strictObject({
         pull: z.string().min(1).max(1000).describe("The full link."),
         head: z.string().min(40).max(64).describe("The full hash of its newest commit, from git rev-parse HEAD after the push."),
+        base: z.string().min(40).max(64).optional().describe("The full hash of the base commit you checked, if known."),
         task: z.string().min(1).max(200).optional().describe("The task it belongs to, as project#ref."),
         title: z.string().trim().min(1).max(200).optional()
           .describe("Without a task: what changes for people, in one sentence and in the person's language. It becomes a new task."),
