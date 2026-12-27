@@ -38,7 +38,7 @@ async function openSpace(t, titles) {
     findProject: () => studio, care: owner => caretaker.read(owner) });
   handovers = receipts();
   const open = () => createCaretaker(db, {
-    handovers,
+    handovers, problems: async () => world.problems?.() ?? [],
     kata: { ...kata, async board(...args) {
       const board = await kata.board(...args);
       return { ...board, tasks: board.tasks.filter(task => !world.elsewhere?.includes(task.ref)) };
@@ -927,6 +927,27 @@ test("without a tool that merges the author hears about faults from the home", {
   const task = await stage(refs[1]);
   assert.equal(task.stage, "decide");
   assert.match(task.text, /It loses the draft/);
+});
+
+// Catches an author who never learns that the checks failed, or learns it every minute.
+test("the author hears once why the home does not merge, also with everything else off", { timeout: 30000 }, async t => {
+  const { refs: [ref], sent, threads, world, join, pass, stage } = await openSpace(t, ["Szybszy start przeglądarki"]);
+  await join(ref, "author");
+  const pull = { url: "https://github.com/studio/app/pull/7", head: "a".repeat(40), at: new Date().toISOString(), thread: "author" };
+  const task = await stage(ref), problem = { id: "stuck:one", spaceId: "work", pull, text: "These checks failed: test.", task };
+  world.problems = () => [problem];
+  await pass(minute);
+  await pass(minute);
+  assert.deepEqual(sent, [{ id: "author", text: problem.text, nudge: true }]);
+  // Its thread is closed by now, so the next one goes to the person.
+  threads.get("author").shell.settledAt = new Date().toISOString();
+  problem.id = "stuck:two";
+  await pass(minute);
+  await pass(minute);
+  assert.equal(sent.length, 1);
+  const { stage: now, text } = await stage(ref);
+  assert.equal(now, "decide");
+  assert.match(text, /These checks failed: test/);
 });
 
 // Catches an author's computer that is only away, and a repair by the caretaker's own thread beside a full Space.

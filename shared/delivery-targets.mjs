@@ -3,9 +3,9 @@
 import { fail } from "./seszat.mjs";
 
 // What this computer can carry out on a pull request (connect/pull-actions.mjs). An engine without the guards for account,
-// commit and base branch can do nothing. "release" joins them once something performs it.
+// commit and base branch, or without a look at the base branch, can do nothing. "release" joins them once something performs it.
 export const deliveryActions = config =>
-  config?.environment.capabilities?.pullRequestGitHubDelivery === true ? ["merge", "update", "retry"] : [];
+  config?.environment.capabilities?.pullRequestGitHubDelivery === true && config.environment.capabilities.pullRequestBaseState === true ? ["merge", "update", "retry"] : [];
 
 const same = (a, b) => a.toLowerCase() === b.toLowerCase();
 
@@ -49,4 +49,17 @@ export async function deliveryTargets(client, { repository } = {}, signal) {
   }
   return { repository: row.repository, accountId, account: viewer,
     base: [...branches].find(([, isDefault]) => isDefault)?.[0], branches: [...branches.keys()] };
+}
+
+// One pull request as GitHub has it now, and with `base` also how its base branch stands. `since` is the base commit looked
+// at last.
+export async function pullState(client, { repository, number, accountId, base, since }, signal) {
+  const projectId = await projectOf(client, repository, signal);
+  const [host, ...path] = repository.toLowerCase().split("/");
+  const pull = { projectId, host, repository: path.join("/"), number, expectedAccountId: accountId };
+  const [row, around] = await Promise.all([client.rpc("pullRequests.detail", { ...pull, allowStale: false }, signal),
+    base && client.rpc("pullRequests.baseState", { ...pull, ...(since && { sinceBaseSha: since }) }, signal)]);
+  return { state: row.state, draft: row.isDraft, head: row.headSha, branch: row.baseBranch, mergeability: row.mergeability, mergedAt: row.mergedAt,
+    fork: !same(row.headRepositoryNameWithOwner ?? "", pull.repository), approvals: row.workflowApprovalsRequired ?? 0,
+    checks: row.checks.map(({ name, status, url, placeholder }) => ({ name, status, url, placeholder })), ...(around && { base: around }) };
 }

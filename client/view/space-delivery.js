@@ -106,6 +106,11 @@ const reasons = {
   main_ci_failed: t("Checks failed on main.", "Błąd CI na main."),
   main_ci_retrying: t("Retrying checks on main.", "Ponowne sprawdzanie main przez CI."),
   unreviewed_commit_merged: t("The merged commit has no review.", "Scalony commit nie ma przeglądu."),
+  late_overlap: t("Another change to the same files got in at the same moment.", "W tej samej chwili weszła inna zmiana w tych samych plikach."),
+  head_changed: t("The author needs to hand over the newest commit.", "Autor musi oddać najnowszy commit."),
+  manual: t("Reviewed changes here wait for you to merge them.", "Przejrzane zmiany czekają tu na Twoje scalenie."),
+  merge_queue: t("Merge it through GitHub’s queue.", "Scal przez kolejkę GitHuba."),
+  merge_blocked: t("GitHub asks for something more before the merge.", "GitHub wymaga jeszcze czegoś przed scaleniem."),
   deployment_slow: t("Deployment is taking longer than usual.", "Wdrożenie trwa dłużej niż zwykle."),
 };
 
