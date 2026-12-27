@@ -342,7 +342,7 @@ export function workHosts(file, home, changed, tet, people, onImportGrants, onSt
         syncGuidanceState();
         if (!stat) return;
         saved = binding(file);
-        if (!saved || saved.hostOnly || saved.person || saved.home || saved.environmentId !== home.environmentId ||
+        if (!saved || saved.hostOnly || saved.person || saved.home || saved.environmentId !== (tet?.homeEnvironmentId ?? home.environmentId) ||
             (tet && (!tet.owner || tet.owner !== saved.owner || tet.homeEnvironmentId !== saved.environmentId))) return;
         requireBinding(saved);
         if (local) {

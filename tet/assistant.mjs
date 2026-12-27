@@ -177,6 +177,7 @@ export function createAssistant(db, { home, hosts, readers = hosts, lib, helpers
 
   const backgroundWork = createBackgroundWork(db, config.allowBackgroundInference);
   const pages = createPages(db, { home, hosts, lib, conversation, timeZone, now, changed, invalidateSession,
+    contactId: config.mergedEngineId ? config.homeEnvironmentId : undefined,
     backgroundWork, ideas: () => matters.ideas, ideaReadable });
 
   const emptySession = () => ({
@@ -1960,7 +1961,7 @@ export function createAssistant(db, { home, hosts, readers = hosts, lib, helpers
       const entries = skills.entriesForWorkHost(s, { environmentId, hostName });
       return {
         revision: currentRev,
-        homeEnvironmentId: home.environmentId,
+        homeEnvironmentId: config.homeEnvironmentId ?? home.environmentId,
         spaceId: s,
         syncedAt: Date.now(),
         entries,

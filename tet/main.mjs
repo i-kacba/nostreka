@@ -37,8 +37,12 @@ async function main(path) {
   const listen = process.env.NOSTREKA_TET_LISTEN;
   if (listen !== undefined) {
     const match = /^(127\.0\.0\.1|0\.0\.0\.0):([1-9]\d{0,4})$/.exec(listen);
-    if (!socket || config.tetOnly !== true || !match || Number(match[2]) > 65535) {
-      fail(400, "NOSTREKA_TET_LISTEN requires --tet-only and a private listener address.");
+    if (!socket || !match || Number(match[2]) > 65535) {
+      fail(400, "NOSTREKA_TET_LISTEN requires a private socket and a private listener address.");
+    }
+    // Only a dedicated home runs in a container whose network can be limited to its proxy.
+    if (config.tetOnly !== true && match[1] !== "127.0.0.1") {
+      fail(400, "Without --tet-only, NOSTREKA_TET_LISTEN requires a 127.0.0.1 address.");
     }
     addresses.push({ host: match[1], port: Number(match[2]) });
   }

@@ -1,0 +1,179 @@
+// SPDX-License-Identifier: MPL-2.0
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { request as httpRequest } from "node:http";
+import { createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { migrateTetDatabase } from "../host/migrate/tet.mjs";
+import { issue, revoke } from "../build/seszat/tet/devices.mjs";
+
+const main = new URL("../build/seszat/tet/main.mjs", import.meta.url).pathname;
+const secret = () => randomBytes(32).toString("base64url");
+const json = { "content-type": "application/json" };
+
+// Stands in for Seszat in the Tet process.
+const engine = `import { registerHooks } from "node:module";
+  const source = ${JSON.stringify(`
+    export function createSeszatClient({ expectedEnvironmentId: environmentId }) {
+      const state = { phase: "connected", environmentId, generation: 1,
+        serverConfig: { environment: { capabilities: {} }, providers: [], settings: {} } };
+      return { async connect() {}, async reconnect() {}, async close() {}, async getState() { return state; },
+        async *subscribeState(signal) { yield state; await new Promise(resolve => signal.addEventListener("abort", resolve)); },
+        async rpc() { throw new Error("Not in this test."); },
+        threads: { async list() { return []; }, async *subscribeList() {}, async *subscribe() {} } };
+    }`)};
+  registerHooks({ resolve: (name, context, next) => name === "@seszat/sdk" && context.parentURL.endsWith("/shared/seszat.mjs")
+    ? { url: "data:text/javascript," + encodeURIComponent(source), shortCircuit: true } : next(name, context) });`;
+
+async function freePort() {
+  const server = createServer();
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  await new Promise(resolve => server.close(resolve));
+  return port;
+}
+
+function launch(t, { listen, tetOnly, config: extra, root = mkdtempSync(join(tmpdir(), "nostreka-listen-")) }) {
+  const dir = join(root, "tet");
+  mkdirSync(dir, { mode: 0o700, recursive: true });
+  const socket = join(dir, "tet.sock"), file = join(dir, "config.json"), descriptor = join(dir, "tasks-local.json");
+  const device = secret(), documents = secret(), tasks = secret();
+  writeFileSync(file, JSON.stringify({ owner: "local:home", homeEnvironmentId: "home", socket, tetOnly, connect: true,
+    connectFile: join(root, "connect.json"), devices: [device],
+    hosts: [{ environmentId: "home", name: "Home", url: "http://127.0.0.1:1", auth: { type: "bearer", token: secret() } }],
+    ...extra }), { mode: 0o600 });
+  const child = spawn(process.execPath, ["--import", "data:text/javascript," + encodeURIComponent(engine), main, file], {
+    env: { PATH: process.env.PATH, HOME: root, NOSTREKA_HOME: root, NOSTREKA_DOCUMENTS_MCP_TOKEN: documents, NOSTREKA_TASKS_TOKEN: tasks,
+      ...(listen !== undefined && { NOSTREKA_TET_LISTEN: listen }) },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let errors = "";
+  child.stderr.on("data", data => { errors += data; });
+  const exited = new Promise(resolve => child.once("close", resolve));
+  const ready = new Promise(resolve => child.stdout.on("data", data => { if (`${data}`.includes("Tet is listening.")) resolve(true); }));
+  t.after(async () => {
+    child.kill();
+    await exited;
+    rmSync(root, { recursive: true, force: true });
+  });
+  return { root, stop: () => { child.kill(); return exited; }, socket, file, descriptor, device, documents, tasks, errors: () => errors,
+    started: Promise.race([ready, exited.then(() => false)]) };
+}
+
+function send(target, token, method, path, { body, headers } = {}) {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest({ ...target, method, path, agent: false,
+      headers: { ...(token && { authorization: "Bearer " + token }), ...(body && json), ...headers } }, async res => {
+      const text = Buffer.concat(await res.toArray()).toString();
+      resolve({ status: res.statusCode, text });
+    });
+    req.on("error", reject);
+    req.end(body && JSON.stringify(body));
+  });
+}
+const call = (target, token, method, params = {}) =>
+  send(target, token, "POST", "/call", { body: { method, spaceId: "personal", params } });
+const tools = (target, token) => send(target, token, "POST", "/mcp", {
+  headers: { accept: "application/json, text/event-stream" }, body: { jsonrpc: "2.0", id: 1, method: "tools/list" } });
+const ledger = (target, token, headers) => send(target, token, "GET", "/tasks/api/v1/projects", { headers });
+
+for (const tetOnly of [false, true]) {
+  // Catches a listener that gives a device the owner's rights on the socket, a token accepted on another route,
+  // and a local bridge that stops or starts taking the tokens of the listener.
+  test(`the listener of a ${tetOnly ? "dedicated" : "combined"} home keeps each grant to its own route`, { timeout: 60_000 }, async t => {
+    const port = await freePort();
+    const home = launch(t, { tetOnly, listen: `127.0.0.1:${port}` });
+    assert.ok(await home.started, home.errors());
+    const tcp = { host: "127.0.0.1", port }, socket = { socketPath: home.socket };
+    const paired = await issue({ config: home.file, url: "https://home.example", tag: "a".repeat(32) });
+    const { device, documents, tasks } = home;
+
+    assert.equal((await ledger(tcp, tasks)).status, 200);
+    for (const token of [undefined, secret(), device, paired.token, documents]) assert.equal((await ledger(tcp, token)).status, 401);
+    assert.equal((await ledger(tcp, tasks, { origin: "https://example.com" })).status, 401);
+    assert.equal((await send(tcp, tasks, "GET", "/tasks/api/v1/tokens")).status, 403);
+
+    const listed = await tools(tcp, documents);
+    assert.equal(listed.status, 200, listed.text);
+    assert.deepEqual(JSON.parse(listed.text).result.tools.map(tool => tool.name).sort(), ["list_documents", "read_document", "write_document"]);
+    for (const token of [undefined, secret(), device, paired.token, tasks]) assert.equal((await tools(tcp, token)).status, 401);
+
+    for (const token of [device, paired.token]) assert.equal((await call(tcp, token, "catalog")).status, 200);
+    for (const token of [undefined, secret(), documents, tasks]) assert.equal((await call(tcp, token, "catalog")).status, 401);
+    // Only the local key on the private socket speaks for the owner.
+    assert.equal((await call(socket, device, "getGuidance")).status, 200);
+    for (const [target, token] of [[tcp, device], [tcp, paired.token], [socket, paired.token]]) {
+      for (const method of ["getGuidance", "tasksProxy", "integrationsCall", "agentListSpaces"]) {
+        assert.equal((await call(target, token, method)).status, 403, method);
+      }
+    }
+    for (const path of ["/spaces/list", "/integrations/find", "/models/read"]) {
+      assert.equal((await send(tcp, device, "POST", path, { body: {} })).status, 400, path);
+      for (const token of [documents, tasks]) assert.equal((await send(tcp, token, "POST", path, { body: {} })).status, 401, path);
+    }
+
+    assert.equal(existsSync(home.descriptor), !tetOnly);
+    if (!tetOnly) {
+      const { url, token } = JSON.parse(readFileSync(home.descriptor, "utf8"));
+      const bridge = { host: "127.0.0.1", port: Number(new URL(url).port) };
+      assert.notEqual(bridge.port, port);
+      assert.equal((await ledger(bridge, token)).status, 200);
+      assert.equal((await tools(bridge, token)).status, 200);
+      for (const other of [device, paired.token, documents, tasks]) {
+        assert.equal((await ledger(bridge, other)).status, 401);
+        assert.equal((await tools(bridge, other)).status, 401);
+      }
+      for (const request of [ledger, tools]) assert.equal((await request(tcp, token)).status, 401);
+      assert.equal((await call(tcp, token, "catalog")).status, 401);
+    }
+
+    await revoke({ config: home.file, tag: paired.tag });
+    assert.equal((await call(tcp, paired.token, "catalog")).status, 401);
+  });
+}
+
+// A device paired before the move keeps its original contact identity and can still be revoked.
+test("a dedicated contact keeps its grants when its threads move onto the work engine", { timeout: 60_000 }, async t => {
+  const first = launch(t, { tetOnly: true, config: { connectFile: undefined } });
+  assert.ok(await first.started, first.errors());
+  const paired = await issue({ config: first.file, url: "https://home.example", tag: "a".repeat(32) });
+  await first.stop();
+  migrateTetDatabase(join(first.root, "tet/tet.sqlite"), "home", "work");
+  const port = await freePort();
+  const home = launch(t, { root: first.root, listen: `127.0.0.1:${port}`, tetOnly: false, config: {
+    connectFile: undefined, mergedEngineId: "work",
+    hosts: [{ environmentId: "work", name: "Work", url: "http://127.0.0.1:1", auth: { type: "bearer", token: secret() } }],
+  } });
+  assert.ok(await home.started, home.errors());
+  const tcp = { host: "127.0.0.1", port };
+  const identity = await call(tcp, paired.token, "identity");
+  assert.equal(identity.status, 200);
+  assert.deepEqual(JSON.parse(identity.text).value, { owner: "local:home", homeEnvironmentId: "home" });
+  assert.equal((await ledger(tcp, home.tasks)).status, 200);
+  assert.equal((await tools(tcp, home.documents)).status, 200);
+  await revoke({ config: home.file, tag: paired.tag });
+  assert.equal((await call(tcp, paired.token, "catalog")).status, 401);
+});
+
+// Catches a combined home that opens its listener to the network, and a dedicated one that no longer can in its container.
+test("only a dedicated home listens beyond loopback", { timeout: 60_000 }, async t => {
+  const port = await freePort();
+  const refused = [
+    { listen: `0.0.0.0:${port}` },
+    { listen: `0.0.0.0:${port}`, tetOnly: "true" },
+    ...[false, true].flatMap(tetOnly => [`[::]:${port}`, `192.168.1.2:${port}`, "127.0.0.1:65536"].map(listen => ({ tetOnly, listen }))),
+    ...[false, true].map(tetOnly => ({ tetOnly, listen: `127.0.0.1:${port}`, config: { socket: undefined, port } })),
+  ];
+  await Promise.all(refused.map(async options => {
+    const home = launch(t, options);
+    assert.equal(await home.started, false, JSON.stringify(options));
+    assert.match(home.errors(), /NOSTREKA_TET_LISTEN requires/, JSON.stringify(options));
+  }));
+  const home = launch(t, { tetOnly: true, listen: `0.0.0.0:${port}` });
+  assert.ok(await home.started, home.errors());
+  assert.equal((await send({ host: "127.0.0.1", port }, undefined, "GET", "/healthz")).status, 200);
+});

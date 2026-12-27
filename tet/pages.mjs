@@ -82,7 +82,7 @@ const failure = (reason, rejected = false) => Object.assign(Error(reason), { rea
 // A restored backup imports the same messages under another source.
 const origin = ({ ref }) => JSON.stringify(ref.messageId ? [ref.environmentId, ref.threadId, ref.messageId] : [ref.source, ref.id]);
 
-export function createPages(db, { home, hosts, lib, conversation, timeZone, now, changed, invalidateSession, backgroundWork, ideas, ideaReadable }) {
+export function createPages(db, { home, hosts, lib, conversation, contactId, timeZone, now, changed, invalidateSession, backgroundWork, ideas, ideaReadable }) {
   const sql = db.createTagStore();
   db.exec(`
     CREATE TABLE IF NOT EXISTS tet_memory (
@@ -231,7 +231,10 @@ export function createPages(db, { home, hosts, lib, conversation, timeZone, now,
   }
 
   function original({ ref, text, createdAt }, spaceId) {
-    return { ref, spaceId, createdAt, version: digest([ref, spaceId, createdAt, text]) };
+    // Keep the contact's original identity in memory checkpoints, including partly read messages.
+    const identity = contactId && ref.source === "seszat" && conversation.isContact(ref)
+      ? { ...ref, environmentId: contactId } : ref;
+    return { ref, spaceId, createdAt, version: digest([identity, spaceId, createdAt, text]) };
   }
 
   function imported(message, spaceId) {

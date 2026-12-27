@@ -41,9 +41,19 @@ const imported = ref => ["chatgpt", "backup"].includes(ref?.source);
 
 // A home serves one person. The database, SDK credentials and schedules never
 // change owners when another browser signs in.
-function openHomeDatabase(path, { owner, homeEnvironmentId }) {
+function openHomeDatabase(path, { owner, homeEnvironmentId, mergedEngineId, tetOnly }) {
   if (!owner || !homeEnvironmentId) fail(400, "Configure one owner and a home host.");
   const db = new DatabaseSync(path);
+  const merged = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='tet_merged_engine'").get();
+  if (merged || mergedEngineId !== undefined) {
+    try {
+      if (!merged || !mergedEngineId || tetOnly !== false || owner !== `local:${homeEnvironmentId}` ||
+          !db.prepare(`SELECT 1 FROM tet_owner o JOIN tet_merged_engine m ON m.id=o.id
+            WHERE o.id=1 AND o.owner=? AND o.home=? AND m.environmentId=?`).get(owner, homeEnvironmentId, mergedEngineId)) {
+        fail(403, "This database belongs to another engine.");
+      }
+    } catch (error) { db.close(); throw error; }
+  }
   db.exec(`
     PRAGMA foreign_keys=ON;
     PRAGMA busy_timeout=5000;
@@ -77,7 +87,10 @@ export function checkedGuidanceContext(lib, spaceId, contact, work) {
 }
 
 export function createHome(path, config, announce = () => {}, tasks = null) {
-  const { owner, homeEnvironmentId, feeds } = config;
+  // The contact keeps the identity clients paired. Thread references and SDK
+  // descriptors use the surviving work engine, including on a merged home.
+  const { owner, homeEnvironmentId: contactId, feeds } = config;
+  const homeEnvironmentId = config.mergedEngineId ?? contactId;
   if (!config.hosts?.some(h => h.environmentId === homeEnvironmentId) ||
       new Set(config.hosts.map(h => h.environmentId)).size !== config.hosts.length) {
     fail(400, "Configure one owner and a unique home host.");
@@ -262,10 +275,11 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
   } : undefined);
   // The local host checks this view on demand, so a move counts at once. The switches between Spaces limit what
   // agents find. The owner's Rules & Skills reach their work in every Space, also an archived one.
+  const engine = config.mergedEngineId === undefined ? "home" : "(SELECT environmentId FROM tet_merged_engine WHERE id=1)";
   const personalThreadsView = `CREATE VIEW seszat_personal_threads AS
-      SELECT home AS environment_id, key->>'threadId' AS thread_id
+      SELECT ${engine} AS environment_id, key->>'threadId' AS thread_id
       FROM tet_owner, lib_threads JOIN lib_spaces ON lib_spaces.id=lib_threads.spaceId
-      WHERE owner='local:' || home AND key->>'source'='seszat' AND key->>'environmentId'=home
+      WHERE owner='local:' || home AND key->>'source'='seszat' AND key->>'environmentId'=${engine}
         AND NOT EXISTS (SELECT 1 FROM lib_removed r WHERE r.key=lib_threads.key)`;
   const currentView = db.prepare("SELECT sql FROM sqlite_master WHERE type='view' AND name='seszat_personal_threads'").get()?.sql;
   if (currentView !== personalThreadsView) {
@@ -1111,7 +1125,7 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
         return p.usageDays === undefined ? settings :
           { ...settings, usage: await home.usage.view(p.usageDays, conversation.contact()?.threadId) };
       }
-      case "identity": return { owner, homeEnvironmentId };
+      case "identity": return { owner, homeEnvironmentId: contactId };
       case "projectDocuments": {
         return projectDocumentOp(space, p.name === undefined ? "list" : "read", p, signal);
       }
@@ -1372,7 +1386,7 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
           }
           // Older local conversations were implicitly personal. Bind only roots seen by the home itself.
           const spaceId = lib.spaceOf(ref, { bindPersonal: environmentId === homeEnvironmentId &&
-            owner === `local:${homeEnvironmentId}` && listed(home, threadId) });
+            owner === `local:${contactId}` && listed(home, threadId) });
           if (spaceId !== "personal" || lib.spaceOf(ref, { requireAssignment: true }) === "personal")
             assignments.push({ ref, spaceId });
         }
@@ -1416,7 +1430,7 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
           return [{ spaceId, issue: ref, title: shown(spaceId) ? title : undefined, ...(threadIds && { threadIds }),
             ...(closed && { closed }), ...(accept && { accept }) }];
         };
-        return { owner, homeEnvironmentId, tetOnly: home.tetOnly, postCheckpoints: true, tetQuestions: true, continuationsFollow: true, spaces, handoffs, assignments, history, files,
+        return { owner, homeEnvironmentId: contactId, tetOnly: home.tetOnly, postCheckpoints: true, tetQuestions: true, continuationsFollow: true, spaces, handoffs, assignments, history, files,
           defaultStorageHostId: lib.spaceFiles?.getDefaultBinding().storageHostId,
           canManageStorage: ownerRequest, guidanceSync: ownerRequest && work.syncOptions()
             ? { ...work.syncOptions(), synced: assistant.hostSyncs() } : undefined,

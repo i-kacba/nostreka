@@ -1029,6 +1029,7 @@ fn engine_reads_trusted_agent_env_at_start() {
 cat >/dev/null
 test "$SESZAT_PRIVATE_CONTEXT_KIND" = tet || exit 1
 test -z "${NTSK_AUTH_TOKEN+x}${T3CODE_TEST+x}${SESZAT_PERSONAL_THREADS_DB+x}" || exit 1
+test -z "${NOSTREKA_TASKS_TOKEN+x}${NOSTREKA_DOCUMENTS_MCP_TOKEN+x}${NOSTREKA_TET_LISTEN+x}" || exit 1
 test "$NOSTREKA_MCP_COMMAND" = "$(dirname "$0")/nostreka-ai" || exit 1
 printf '%s\n' "$GIT_SSH_COMMAND" "$NOSTREKA_AGENT_SESSION" "$NTSK_AUTHOR" > observed
 "#,
@@ -1042,6 +1043,9 @@ printf '%s\n' "$GIT_SSH_COMMAND" "$NOSTREKA_AGENT_SESSION" "$NTSK_AUTHOR" > obse
                 .env("XDG_DATA_HOME", root)
                 .env("NOSTREKA_HOME", base.join("host"))
                 .env("GIT_SSH_COMMAND", "inherited")
+                .env("NOSTREKA_TASKS_TOKEN", "fixture")
+                .env("NOSTREKA_DOCUMENTS_MCP_TOKEN", "fixture")
+                .env("NOSTREKA_TET_LISTEN", "127.0.0.1:4823")
                 .env_remove("NOSTREKA_AGENT_SESSION")
                 .env("NTSK_AUTHOR", "caller"),
         );
