@@ -58,6 +58,8 @@ export function createPullHandovers(db, { kata, getSpace, findProject, discoverP
     if (project && holder(project.id) !== op.spaceId) {
       op.spaceId = holder(project.id);
       delete op.caller;
+      // What the person allows in the new Space is about changes handed over there.
+      delete op.handedAt;
       save(op);
     }
     const candidates = rows.filter(({ task, pull }) => {
@@ -264,6 +266,8 @@ export function createPullHandovers(db, { kata, getSpace, findProject, discoverP
     op.caller ??= caller.id;
     op.environmentId ??= environmentId;
     op.base ??= base;
+    // A consent of the person covers only what an agent handed over after it.
+    op.handedAt = entry.at;
     if (op.pull.head !== head) {
       op.previous.push(op.pull.head);
       op.pull = { url, ...entry, before: op.pull.review };
@@ -303,6 +307,11 @@ export function createPullHandovers(db, { kata, getSpace, findProject, discoverP
   }
 
   return {
+    // Who takes it further and in which Space as of now, also when a tool or a move changed that since the last round.
+    receipt: (pull, signal) => serial(async () => {
+      const id = keyOf(pullLink(pull));
+      return observe(id, (await entries(signal)).get(id) ?? []);
+    }),
     handed: signal => serial(() => handed(signal)),
     handOverPull: (...args) => serial(() => handOverPull(...args)),
     pullStatus: (...args) => serial(() => pullStatus(...args)),

@@ -11,6 +11,7 @@ import { routingDocument } from "../client/model-routing.mjs";
 import { workClient } from "../connect/work.mjs";
 import { executorBridge, forgetBrowser } from "../connect/gecko.mjs";
 import { routes } from "../shared/routes.mjs";
+import { deliveryActions, deliveryTargets } from "../shared/delivery-targets.mjs";
 import { storageClient } from "../shared/storage-protocol.mjs";
 import { readHosts } from "../shared/transport.mjs";
 import { fail, liveRef } from "../shared/seszat.mjs";
@@ -245,7 +246,9 @@ export function workHosts(file, home, changed, tet, people, onImportGrants, onSt
       const target = targets.get(route.id);
       if (current() && target?.request === request) jobSettled?.(space, liveRef(target.environmentId, threadId));
     });
-    const { environmentId, name, result, adopt, prepare, guidanceSync, gitSources, modelRouting, modelChoices, history, threadStates, settle, machine } = await request("hello");
+    const { environmentId, name, result, adopt, prepare, guidanceSync, gitSources, modelRouting, modelChoices, history, threadStates, settle, machine, delivery } = await request("hello");
+    // An older computer names nothing it can do on a pull request.
+    const actions = Array.isArray(delivery) ? delivery.filter(action => typeof action === "string") : [];
     if (!current()) return;
     if (!environmentId || environmentId === home.environmentId ||
         [...targets].some(([id, t]) => id !== route.id && t.environmentId === environmentId)) return channel.close();
@@ -256,10 +259,11 @@ export function workHosts(file, home, changed, tet, people, onImportGrants, onSt
     const reconnect = !target.ready;
     const refresh = reconnect || target.name !== name || target.result !== (result >= 3) || target.adopt !== (adopt === true) ||
       target.guidanceSync !== (guidanceSync === true) || target.gitSources !== (gitSources === true) ||
-      target.modelRouting !== (modelRouting === true) || target.modelChoices !== (modelChoices === true) || target.history !== (history === 1) || target.threadStates !== (threadStates === true) || target.machine !== machine;
+      target.modelRouting !== (modelRouting === true) || target.modelChoices !== (modelChoices === true) || target.history !== (history === 1) || target.threadStates !== (threadStates === true) || target.machine !== machine ||
+      target.delivery?.join() !== actions.join();
     Object.assign(target, { name, machine, request, ready: true, lazy: route.mode === "control", result: result >= 3, adopt: adopt === true, prepare,
       modelRouting: modelRouting === true, modelChoices: modelChoices === true, guidanceSync: guidanceSync === true, gitSources: gitSources === true,
-      history: history === 1, threadStates: threadStates === true, settle: settle === true });
+      history: history === 1, threadStates: threadStates === true, settle: settle === true, delivery: actions });
     connectReader(target, route.id);
     if (reconnect && target.modelRouting && home.ready) {
       void pushRouting(target).catch(() => {}).then(() => {
@@ -457,6 +461,16 @@ export function workHosts(file, home, changed, tet, people, onImportGrants, onSt
         fail(409, "Sharing changed. Reopen this list.");
       }
       return { ...scope, recipients, syncHosts: syncHosts() };
+    },
+    // The person's computers and what each can do on a pull request for them.
+    deliveryHosts() {
+      const hosts = Array.from(targets.values(), ({ environmentId, name, ready, delivery }) => ({ environmentId, name, ready, actions: delivery ?? [] }));
+      if (!home.tetOnly && (!home.person || home.environmentOwnerSubject === home.person.subject))
+        hosts.unshift({ environmentId: home.environmentId, name: home.name, ready: home.ready, actions: [...deliveryActions] });
+      return hosts;
+    },
+    deliveryTargets(environmentId, input, signal) {
+      return environmentId === home.environmentId ? deliveryTargets(home.client, input, signal) : this.call(environmentId, "deliveryTargets", input, signal);
     },
     list() {
       const hosts = Array.from(targets.values(), ({ environmentId, name, ready, result, adopt, machine }) =>
