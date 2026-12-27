@@ -202,6 +202,60 @@ test("a terminal-created Fleet keeps its owner and host when the terminal is off
   web.lock();
 });
 
+test("a merged contact keeps its pairing while desktop and saved web settings use only the agent", {
+  skip: !process.env.CONNECT_SRC,
+}, async t => {
+  const { start } = await import(pathToFileURL(join(process.env.CONNECT_SRC, "test/server.mjs")));
+  const srv = await start(t);
+  async function enroll(name, services) {
+    const client = await Connect.begin(srv.origin, name, undefined, services ? { operator: true, services } : {});
+    const response = await fetch(srv.origin + "/v1/identify", { method: "POST", body: JSON.stringify({ id: client.id }),
+      headers: { Origin: srv.origin, Authorization: "Bearer " + srv.token(), "Content-Type": "application/json" } });
+    assert.ok(response.ok);
+    return client;
+  }
+  const first = await enroll("First");
+  await first.start(null);
+  const owner = await Connect.restore(first.credentials(), { originalOwner: true });
+  const tet = await enroll("Tet", ["tet"]), agent = await enroll("Agent", ["host"]);
+  await owner.status();
+  for (const host of [tet, agent]) await owner.trustOperator(host.id);
+  const phrase = randomBytes(32).toString("base64url");
+  await owner.createFleetVault(phrase, [{ id: tet.id, name: "Tet", services: ["tet"] },
+    { id: agent.id, name: "Agent", services: ["host"] }]);
+  const desktop = await enroll("Desktop"), tab = await enroll("Web");
+  async function unlock() {
+    await desktop.unlockFleet(phrase, undefined, { installed: true });
+    return desktop.routes(await desktop.allowFleet({ recipient: desktop.id }));
+  }
+  const before = await unlock();
+  desktop.lock();
+  await tab.unlockFleet(phrase);
+  const web = await tab.approvedWebRoutes(await tab.allowFleet({ recipient: tab.id, web: true }));
+  const saved = tab.webProfile();
+  const management = rows => rows.filter(r => r.service === "manage").map(r => r.host).sort();
+  for (const rows of [before, web]) assert.deepEqual(management(rows), [agent.id, tet.id].sort());
+  await tet.retireManagement();
+  const resumed = await Connect.restore(saved.credentials);
+  const active = await resumed.approvedWebRoutes(await resumed.resumeWeb(saved.hosts));
+  for (const [old, rows] of [[before, await unlock()], [web, active], [web, await resumed.confirmWeb(phrase)]]) {
+    assert.deepEqual(management(rows), [agent.id]);
+    assert.deepEqual(rows.map(r => r.id).sort(), old.filter(r => r.host !== tet.id || r.service !== "manage").map(r => r.id).sort());
+  }
+  assert.ok(resumed.isContactOnly(tet.id));
+  assert.ok(!resumed.webProfile().hosts.find(h => h.id === tet.id).manage);
+  await assert.rejects(desktop.allowFleet({ recipient: desktop.id, manage: tet.id }), { status: 403 });
+  const fresh = await enroll("Fresh");
+  await fresh.unlockFleet(phrase, undefined, { installed: true });
+  await fresh.allowFleet({ recipient: fresh.id });
+  const legacy = await fetch(srv.origin + "/v1/status", { method: "POST", body: JSON.stringify({ sessionManage: 1, sync: 2 }),
+    headers: { Authorization: "Bearer " + owner.credentials().access, "Content-Type": "application/json" } });
+  const { routes } = await legacy.json();
+  const old = routes.filter(r => r.host === tet.id && r.service === "manage");
+  assert.equal(old.length, 2);
+  assert.ok(old.every(r => r.mode === "offline" && r.device !== fresh.id));
+});
+
 // Withdrawing must need neither the other home's ID nor the other owner, and must not survive as a one-sided consent.
 // CONNECT_SRC=/path/to/connect node --test --test-name-pattern="contact between" test/fleet.test.mjs
 test("either owner withdraws a contact between two accounts by name, in the browser or the terminal", {

@@ -37,7 +37,7 @@ async function providers(legacy = false, request, authorize, criticalUntil) {
   get("panel-mcp").hidden = true;
   const pairFleet = { recipient: "browser", hosts: [{ id: "a", name: "One", services: ["tet"] },
     { id: "b", name: "Two", services: ["host"] }] };
-  const sync = { devices: [{ id: "b", online: true }], services: [{ host: "a", device: "browser", id: "grant", service: "manage" }] };
+  const sync = { isContactOnly: () => false, devices: [{ id: "b", online: true }], services: [{ host: "a", device: "browser", id: "grant", service: "manage" }] };
   const rows = [{ instanceId: "test", displayName: "Test", enabled: true, installed: true, auth: { canAuthenticate: true } }];
   const refresh = Promise.withResolvers(), keys = [];
   let notify, closes = 0;
@@ -138,10 +138,11 @@ test("desktop Fleet keeps add-ons through a failed read and drops a stale error"
 // An externally hosted engine must open on its Fleet grant instead of a second, unusable local chip.
 test("computer settings select the browser’s own Fleet computer without a personal host", () => {
   const pairFleet = { recipient: "browser", devices: { b: { computer: "browser" } }, hosts: [
+    { id: "contact", name: "Tet", services: ["tet"] },
     { id: "a", name: "Laptop", services: ["host"] }, { id: "b", name: "Studio", services: ["host"] },
   ] };
   const Hosts = { localAvailable: true, host: { enabled: false }, allHosts: () => [] };
-  const sync = { devices: [], services: [{ host: "b", device: "browser", id: "grant", service: "manage" }] };
+  const sync = { isContactOnly: id => id === "contact", devices: [], services: [{ host: "b", device: "browser", id: "grant", service: "manage" }] };
   const select = () => runInNewContext(desktop + '\nselection("providers")', {
     Hosts, sync, pairFleet, signedIn: () => true, offline: () => false, thisComputer: "This computer",
   });

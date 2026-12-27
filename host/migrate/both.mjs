@@ -146,7 +146,7 @@ function settings(agent, tet, dest, home) {
   }
 }
 
-export function migrateBoth({ agent, operator = agent, tet, output, home = output, localOwner = false }) {
+export function migrateBoth({ agent, operator = agent, tet, output, home = output, localOwner = false, agentManagementOnly = false }) {
   requireState([agent, tet, operator, output, home].every(path => typeof path === "string" && isAbsolute(path)),
     "Use absolute paths for --agent, --tet and --output, and optionally --operator and --home.");
   const work = directory(join(directory(agent), "userdata"));
@@ -189,8 +189,8 @@ export function migrateBoth({ agent, operator = agent, tet, output, home = outpu
     const scope = history.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='contact_scope'").get() &&
       history.prepare("SELECT managed FROM contact_scope WHERE operator=?").get(contactDevice);
     requireState(scope, "Refresh the dedicated Tet pairing with this release before making new offline copies.");
-    requireState(scope.managed === 0,
-      "A device can manage the dedicated Tet engine. Resolve that grant in Fleet before merging the engines.");
+    requireState(scope.managed === 0 || (scope.managed === 1 && agentManagementOnly === true),
+      "A device can manage the dedicated Tet engine. Confirm agent-only management with --agent-management-only.");
   }
   if (external) {
     using sessions = readDb(join(op, "seszat.json.lock"));
@@ -270,8 +270,9 @@ if (import.meta.main) {
     const { values } = parseArgs({ options: {
       ...Object.fromEntries(["agent", "operator", "tet", "output", "home"].map(key => [key, { type: "string" }])),
       "local-owner": { type: "boolean" },
+      "agent-management-only": { type: "boolean" },
     } });
-    const result = migrateBoth({ ...values, localOwner: values["local-owner"] });
+    const result = migrateBoth({ ...values, localOwner: values["local-owner"], agentManagementOnly: values["agent-management-only"] });
     console.log(JSON.stringify({ imported: result.imported, skipped: result.skipped,
       references: result.references, jobs: result.jobs, locationEnvironmentsToReattach: result.locationEnvironments.length }));
   } catch (error) {

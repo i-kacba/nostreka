@@ -455,8 +455,16 @@ export class Connect {
     return this.#request("/v2/attach", {}, signal);
   }
 
+  retireManagement(signal) {
+    return this.#request("contactonly", {}, signal);
+  }
+
+  isContactOnly(id) {
+    return this.#directory?.contactOnly?.includes(id) === true;
+  }
+
   async status(signal, { version, wait, sessionManage } = {}) {
-    const result = await this.#request("status", { sync: 2, version, wait, sessionManage, browserSessions: 1, overview: (this.#overview || !!this.#vault) || undefined }, signal);
+    const result = await this.#request("status", { sync: 2, version, wait, sessionManage, contactOnly: 1, browserSessions: 1, overview: (this.#overview || !!this.#vault) || undefined }, signal);
     if (!result) return null;
     requireValid(result.fleet === 1 && result.wire === 2 && result.instance && !result.webSessions, 426);
     const { instance, salt, sync } = result;
@@ -475,6 +483,7 @@ export class Connect {
       return result;
     }
     requireValid(new Set(result.devices.map(d => d.id)).size === result.devices.length);
+    requireValid(result.contactOnly === undefined || Array.isArray(result.contactOnly) && result.contactOnly.every(validId));
     for (const device of result.devices) {
       requireValid(device.id === await fingerprint(device.publicKey) && !device.web && !device.webOrigin);
       const vault = this.#vault;
@@ -1003,7 +1012,7 @@ export class Connect {
       if (!operator) continue;
       for (const service of ["host", "tet", "storage", "manage"]) {
         if (service === "tet" && host !== home?.id) continue;
-        if (service === "manage" && !canManage) continue;
+        if (service === "manage" && (!canManage || status.contactOnly?.includes(host))) continue;
         if (!serves(services, service) || !serves(operator.services, service)) continue;
         if (service === "manage") manageable.push(host);
         const existing = status.routes.find(r => r.device === target.id && r.host === host && r.service === service);
@@ -1301,7 +1310,7 @@ export class Connect {
   async approvedWebRoutes(status) {
     const routes = await this.routes(status);
     requireValid(this.#fleet?.web && routes.every(r => r.web) && this.#fleet.hosts.every(h =>
-      (!h.manage || routes.some(r => r.host === h.id && r.service === "manage" && r.id === h.manage)) &&
+      (!h.manage || status.contactOnly?.includes(h.id) || routes.some(r => r.host === h.id && r.service === "manage" && r.id === h.manage)) &&
       h.services.every(s => routes.some(r => r.host === h.id && r.service === s))), 403);
     return routes;
   }
@@ -1331,6 +1340,7 @@ export class Connect {
       const routes = web ? await next.approvedWebRoutes(status) : await next.routes(status);
       check();
       this.#credentials = next.#credentials;
+      this.#directory = status;
       this.#fleet = { ...next.#fleet, ...(web && { edits: fleet.edits }) };
       this.#authorize(next.#authority);
       return routes;
@@ -1922,6 +1932,7 @@ export class Connect {
         issuer === await fingerprint(sender) && ["control", "offline"].includes(route.mode) &&
         typeof service === "string" && /^[a-z0-9-]{1,32}$/.test(service), 403);
       if (!["tet", "tools", "host", "guidance", "storage", "manage", "browser", "peer"].includes(service)) continue;
+      if (service === "manage" && status.contactOnly?.includes(host)) continue;
       const sessionManage = route.sessionManage === 1;
       requireValid(route.sessionManage === undefined || sessionManage && service === "manage", 403);
       if (!operatorPin && sessionManage) {

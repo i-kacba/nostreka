@@ -1250,7 +1250,7 @@ export function start(mark) {
       const label = operators.length > 1 ? privateName(device) || t(`Installation ${index + 1}`, `Instalacja ${index + 1}`) : "";
       if (fleetHost(device.id)?.services.includes("browser")) {
         browserRow(body, details, device, label || names.get(device.id));
-      } else releaseRow(body, details, device, names.get(device.id), label);
+      } else if (!sync.isContactOnly(device.id)) releaseRow(body, details, device, names.get(device.id), label);
     }
     const stores = new Set(), readers = new Set();
     for (const route of routes) {
@@ -2430,7 +2430,7 @@ export function start(mark) {
 
   let selectedComputer = "", requestedComputer;
   function selection(section) {
-    const hosts = pairFleet?.hosts.filter(h => h.services.some(s => s === "host" || s === "tet")) ?? [];
+    const hosts = pairFleet?.hosts.filter(h => !sync.isContactOnly(h.id) && h.services.some(s => s === "host" || s === "tet")) ?? [];
     const locked = signedIn() && !pairFleet;
     const fleetOnly = Hosts.localAvailable && !Hosts.host.enabled && (locked || hosts.length > 0);
     const here = fleetOnly && hosts.find(h => pairFleet.devices[h.id]?.computer === pairFleet.recipient);

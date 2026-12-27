@@ -1390,7 +1390,7 @@ export function connectPortal({ gate, resetView, renderNav, open, active, restor
     },
     get supported() { return sessionManage === 1; },
     list() {
-      return client.webProfile().hosts.filter(h => h.manage || h.services.some(s => s === "host" || s === "tet"))
+      return client.webProfile().hosts.filter(h => !client.isContactOnly(h.id) && (h.manage || h.services.some(s => s === "host" || s === "tet")))
         .map(({ id, name, manage }) => {
           const route = management.get(manage);
           return { id, name, route: route && { id: route.id, offline: route.mode !== "control" } };

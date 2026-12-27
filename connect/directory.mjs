@@ -82,7 +82,7 @@ function peerRetired(file, id) {
   } catch { return false; }
 }
 
-export function operator(saved, client, update, { file, services, select, reconcile, observe, onHint, onStatus, signal, people, peerAvailable }) {
+export function operator(saved, client, update, { file, services, select, reconcile, observe, onHint, onStatus, signal, people, peerAvailable, contactOnly }) {
   requireBinding(saved);
   const local = history(file, client.id, saved.owner);
   const expected = JSON.stringify(saved);
@@ -195,6 +195,7 @@ export function operator(saved, client, update, { file, services, select, reconc
     const attempt = generation;
     const attemptSignal = AbortSignal.any([attemptController.signal, stopped]);
     const current = () => attempt === generation && !stopped.aborted;
+    let retiring = false;
     while (dirty && current()) {
       dirty = false;
       const start = Date.now(), started = performance.now();
@@ -226,6 +227,14 @@ export function operator(saved, client, update, { file, services, select, reconc
       }
       const live = local.observe(status, saved.managerId);
       checkOperator(saved, client, status);
+      if (contactOnly && status.contactOnly && !status.contactOnly.includes(client.id)) {
+        if (retiring) throw new Error("Connect did not confirm contact-only access.");
+        retiring = true;
+        await client.retireManagement(attemptSignal);
+        if (!current()) return;
+        dirty = true;
+        continue;
+      }
       // A slow or malformed unrelated envelope cannot delay a withdrawal.
       allowed = allowed.filter(r => live.has(r.id) && (!r.tetRouteId || live.has(r.tetRouteId)));
       update.prune(allowed);
@@ -235,6 +244,7 @@ export function operator(saved, client, update, { file, services, select, reconc
       const pairs = people && await client.people(status, saved.managerId);
       if (!current()) return;
       const wanted = list.filter(route => route.service === "peer" ? peer : select(route, status)).filter(route => {
+        if (contactOnly && route.service === "manage") return false;
         if (!["control", "offline"].includes(route.mode)) throw new Error("Unsupported route.");
         return local.allow(route);
       });

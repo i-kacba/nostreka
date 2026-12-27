@@ -417,7 +417,13 @@ test("local owner conversion drops issuer settings but preserves the operator an
   writeFileSync(oidc, JSON.stringify(settings));
   copyFileSync(oidc, join(source, "nostreka-account.json"));
   const original = digest(oidc);
-  convert();
+  {
+    using db = new DatabaseSync(join(homes.tet, "userdata/secrets/tet/connect.json.fleet.sqlite"));
+    db.exec("UPDATE contact_scope SET managed=1");
+  }
+  assert.throws(convert, /agent-management-only/);
+  execFileSync(process.execPath, [new URL("./both.mjs", import.meta.url).pathname, "--agent", homes.agent,
+    "--tet", homes.tet, "--operator", homes.operator, "--output", homes.output, "--local-owner", "--agent-management-only"]);
   assert.equal(digest(oidc), original);
   assert.equal(digest(join(source, "nostreka-account.json")), original);
   for (const name of ["oidc.json", "nostreka-account.json"]) assert.ok(!existsSync(join(data, name)));
@@ -534,14 +540,18 @@ test("an interrupted output stays untouched and a fresh attempt rejects missing 
   assert.equal(readFileSync(join(partial, "fixture"), "utf8"), "previous");
 });
 
-test("the move requires a confirmed pairing without a dedicated management grant", t => {
+test("the move requires a confirmed pairing and explicit consent to retire dedicated management", t => {
   const homes = pairOfHomes(t);
   const path = join(homes.tet, "userdata/secrets/tet/connect.json.fleet.sqlite");
   const update = sql => { using db = new DatabaseSync(path); db.exec(sql); };
   update("UPDATE contact_scope SET managed=1");
   assert.throws(() => migrateBoth(homes), /manage the dedicated Tet engine/);
   assert.ok(!existsSync(homes.output));
+  const confirmed = { ...homes, agentManagementOnly: true, output: homes.output + "-confirmed" };
+  migrateBoth(confirmed);
+  assert.equal(JSON.parse(readFileSync(join(confirmed.output, "userdata/secrets/tet/config.json"))).mergedEngineId, "work");
   update("UPDATE contact_scope SET operator='another-device', managed=0");
+  assert.throws(() => migrateBoth({ ...homes, agentManagementOnly: true }), /Refresh the dedicated Tet pairing/);
   assert.throws(() => migrateBoth(homes), /Refresh the dedicated Tet pairing/);
   update("DROP TABLE contact_scope");
   assert.throws(() => migrateBoth(homes), /Refresh the dedicated Tet pairing/);
