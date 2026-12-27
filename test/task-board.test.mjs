@@ -88,7 +88,9 @@ test("an invisible handover or an external merger cannot be displaced by a compe
   await assert.rejects(judge("other"), { status: 404 });
   await assert.rejects(judge("parent"), { status: 403 });
   const next = "b".repeat(40);
-  assert.deepEqual(await hand("reader", { task, head: next }), conflict);
+  // Whoever sees the project learns where the work goes on. The other Space above and an unknown thread do not.
+  const stands = { ...conflict, head, tasks: [task] };
+  assert.deepEqual(await hand("reader", { task, head: next }), stands);
   assert.deepEqual(await hand("writer", { task, head: next, environmentId: "another" }), conflict);
   // Catches a reviewer of several pull requests who stops after the first verdict.
   assert.deepEqual(await judge("reader"), { recorded: "ok", next: "Finish any other reviews assigned to this thread, then end your turn." });
@@ -97,14 +99,14 @@ test("an invisible handover or an external merger cannot be displaced by a compe
   const earlier = await read();
   assert.equal(earlier["nostreka.reviews"][pull].verdict, "ok");
   await ledger("POST", `${issues}/${ref}/metadata`, { patch: { "nostreka.pulls": { ...earlier["nostreka.pulls"], [external]: entry } } });
-  assert.deepEqual(await hand("writer", { task, pull: external, head: next }), conflict);
+  assert.deepEqual(await hand("writer", { task, pull: external, head: next }), { ...stands, owner: "tool" });
   await judge("reader", { pull: external });
   const after = await read();
   assert.deepEqual(after["nostreka.pulls"][external], entry);
   assert.equal(after["nostreka.reviews"][external].verdict, "ok");
   assert.deepEqual(after["nostreka.now"], earlier["nostreka.now"]);
   await ledger("POST", `${issues}/${ref}/metadata`, { patch: { "nostreka.pulls": earlier["nostreka.pulls"] } });
-  assert.deepEqual(await hand("writer", { task, pull: external, head: next }), conflict);
+  assert.deepEqual(await hand("writer", { task, pull: external, head: next }), { ...stands, owner: "tool", verdict: "ok" });
   assert.equal((await read())["nostreka.pulls"][external], undefined);
 });
 
