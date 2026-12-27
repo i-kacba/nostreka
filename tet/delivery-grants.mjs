@@ -1,0 +1,85 @@
+// SPDX-License-Identifier: MPL-2.0
+// Where the person lets Nostreka act on pull requests for them. A consent names one repository, base branch, computer and
+// account, and each action has its own. Nothing is allowed without one, and reviews alone never allow anything.
+import { randomUUID } from "node:crypto";
+import { fail } from "../shared/seszat.mjs";
+
+const actions = ["merge", "update", "retry", "release"];
+const text = (value, most = 250) => typeof value === "string" && value.trim() && value.length <= most ? value.trim() : fail(400, "Invalid consent.");
+
+// `hosts` lists the work computers with the actions each can carry out, `targets` asks one of them about a repository.
+export function createDeliveryGrants(db, { hosts, targets, handovers, task, active, now = Date.now }) {
+  db.exec(`CREATE TABLE IF NOT EXISTS tet_delivery_grants (id TEXT PRIMARY KEY, spaceId TEXT NOT NULL, repository TEXT NOT NULL,
+    base TEXT NOT NULL, data TEXT NOT NULL, UNIQUE (spaceId,repository,base))`);
+  const sql = db.createTagStore();
+  const open = row => row && { id: row.id, repository: row.repository, base: row.base, ...JSON.parse(row.data) };
+  const at = () => new Date(now()).toISOString();
+  const able = id => hosts().find(host => host.environmentId === id);
+
+  function read(space) {
+    const computers = hosts();
+    return {
+      grants: sql.all`SELECT * FROM tet_delivery_grants WHERE spaceId=${space.id} ORDER BY repository,base`.map(open).map(grant => {
+        const host = computers.find(row => row.environmentId === grant.environmentId);
+        return { ...grant, actions: Object.keys(grant.actions), host: host?.name ?? grant.host, ready: !!host?.ready, supported: host?.actions ?? [] };
+      }),
+      hosts: computers.filter(host => host.ready && host.actions.length).map(({ environmentId, name, actions }) => ({ environmentId, name, actions })),
+    };
+  }
+
+  async function add(space, { repository, base, environmentId, accountId, actions: wanted }, signal) {
+    const chosen = [...new Set(Array.isArray(wanted) ? wanted : [])];
+    const branch = text(base), host = able(environmentId);
+    if (!host?.ready) fail(503, "Reconnect to the selected computer.");
+    if (!chosen.length || !chosen.every(action => host.actions.includes(action))) fail(400, "Choose what this computer can do.");
+    // The computer names the account. The page only says which one the person saw.
+    const found = await targets(environmentId, { repository: text(repository) }, signal);
+    signal?.throwIfAborted();
+    if (found.accountId !== accountId) fail(409, "Another account is signed in on that computer now. Check it and try again.");
+    if (!found.branches.includes(branch)) fail(400, "This branch is not in the repository.");
+    if (!active(space.id)) fail(409, "This Space changed. Open it again.");
+    const since = at();
+    const data = { environmentId, host: host.name, accountId, account: found.account, actions: Object.fromEntries(chosen.map(action => [action, since])) };
+    const { changes } = sql.run`INSERT INTO tet_delivery_grants VALUES (${randomUUID()},${space.id},${found.repository},${branch},${JSON.stringify(data)}) ON CONFLICT DO NOTHING`;
+    if (!changes) fail(409, "This repository and branch are already on the list.");
+  }
+
+  function change(space, { id, action, on }) {
+    const row = open(sql.get`SELECT * FROM tet_delivery_grants WHERE id=${id} AND spaceId=${space.id}`) ?? fail(404, "This consent is gone.");
+    if (!actions.includes(action) || typeof on !== "boolean") fail(400, "Invalid consent.");
+    if (on === !!row.actions[action]) return;
+    if (on && !able(row.environmentId)?.actions.includes(action)) fail(409, "This computer can’t do that yet.");
+    // Switched on again, it is a new consent. What was handed over before it stays with the person.
+    if (on) row.actions[action] = at();
+    else delete row.actions[action];
+    const { environmentId, host, accountId, account } = row;
+    sql.run`UPDATE tet_delivery_grants SET data=${JSON.stringify({ environmentId, host, accountId, account, actions: row.actions })} WHERE id=${id}`;
+  }
+
+  return {
+    read, add, change,
+    remove(space, id) { sql.run`DELETE FROM tet_delivery_grants WHERE id=${id} AND spaceId=${space.id}`; },
+
+    // Asked right before each action, also a delayed one, with what the computer reads at that moment. A task that cannot
+    // be read throws, and that is no permission either. It says only what the person agreed to, not that a change is ready.
+    async permits({ pull, action, environmentId, accountId, base, head }, signal) {
+      const no = reason => ({ allowed: false, reason });
+      const before = handovers.receipt(pull);
+      if (!before || before.external || !before.handedAt) return no("manual");
+      const tasks = await Promise.all(before.tasks.filter(link => !link.closed).map(link => task(link, signal)));
+      signal?.throwIfAborted();
+      if (!tasks.length || tasks.some(row => ["paused", "decide"].includes(row.stage))) return no("on-hold");
+      // Nothing waits from here on, so a consent taken back while the tasks were read counts.
+      const op = handovers.receipt(pull);
+      if (op.external || op.spaceId !== before.spaceId || op.pull.head !== head) return no("changed");
+      if (!active(op.spaceId)) return no("on-hold");
+      const grant = open(sql.get`SELECT * FROM tet_delivery_grants WHERE spaceId=${op.spaceId} AND repository=${op.id.slice(0, op.id.lastIndexOf("#"))} AND base=${base}`);
+      const since = grant?.actions[action];
+      if (!since || Date.parse(op.handedAt) < Date.parse(since)) return no("manual");
+      if (grant.environmentId !== environmentId) return no("other-computer");
+      if (grant.accountId !== accountId) return no("other-account");
+      if (!able(environmentId)?.actions.includes(action)) return no("unsupported");
+      return { allowed: true, grant: grant.id };
+    },
+  };
+}

@@ -12,6 +12,7 @@ import { spaceReport } from "./space-report.mjs";
 import { createPullHandovers } from "./pull-handovers.mjs";
 import { spaceStatus } from "./space-status.mjs";
 import { createCaretaker, threadActivity } from "./caretaker.mjs";
+import { createDeliveryGrants } from "./delivery-grants.mjs";
 import { createBackup } from "./backup.mjs";
 import { createAssistant } from "./assistant.mjs";
 import { createDynamicHelpers } from "./dynamic-helpers.mjs";
@@ -507,6 +508,11 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
   const handovers = assistant.kata && createPullHandovers(db, {
     kata: assistant.kata, getSpace: lib.space, now: config.now, discoverProjects,
     care: space => caretaker.read(space), findProject: (caller, name) => findAgentSpace(caller, name, row => row.kataProject),
+  });
+  const grants = handovers && createDeliveryGrants(db, {
+    handovers, now: config.now, hosts: () => work.deliveryHosts(), targets: (...args) => work.deliveryTargets(...args),
+    task: (link, signal) => assistant.kata.pullTask(lib.space(link.project), link.ref, signal),
+    active: id => granted(home) && lib.spaces().some(row => row.id === id && !row.archived),
   });
   caretaker = assistant.kata && createCaretaker(db, {
     handovers,
@@ -1302,6 +1308,16 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
         available(caretaker && !space.kataProject && !space.archived);
         if (p.mode !== undefined || p.threads !== undefined || p.reviews !== undefined) caretaker.set(space, p);
         return caretaker.read(space);
+      }
+      // Where Nostreka may act on pull requests for the person. Only they decide it, so agents have no tool for it.
+      case "delivery": {
+        if (!ownerRequest) fail(403, "Use your own Tet home.");
+        available(grants && !space.kataProject && !space.archived);
+        if (p.look) return work.deliveryTargets(p.look.environmentId, { repository: p.look.repository }, signal);
+        if (p.add) await grants.add(space, p.add, signal);
+        else if (p.change) grants.change(space, p.change);
+        else if (p.remove) grants.remove(space, p.remove);
+        return grants.read(space);
       }
       case "projectTasks":
       case "resolveTaskProposal": {

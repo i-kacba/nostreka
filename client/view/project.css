@@ -69,6 +69,16 @@
 .care-settings .role-switch strong { font-weight: 520; }
 .care-settings .role-switch small { display: block; margin-top: 2px; }
 .care-settings .role-switch input { flex: none; }
+.delivery-grants { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line); font-size: 14.5px; }
+.delivery-grants strong { font-weight: 520; }
+.delivery-grants small { display: block; margin-top: 2px; }
+.delivery-grants .grant { margin: 12px 0; padding: 12px 14px; border: 1px solid var(--line); border-radius: 11px; }
+.delivery-grants .grant strong { overflow-wrap: anywhere; }
+.delivery-grants .grant p { margin: 10px 0 0; }
+.delivery-grants .row.end { margin-top: 12px; }
+.delivery-grants > button { margin-inline-start: -9px; }
+.grant-field { display: grid; gap: 4px; margin-bottom: 10px; color: var(--muted); font-size: 13px; }
+.grant-field select { width: 100%; font-size: 14px; color: var(--ink); }
 .space-most { display: flex; align-items: center; gap: 8px; width: fit-content; margin-top: 4px; color: var(--muted); font-size: 14px; }
 .space-most select { width: auto; padding: 5px 8px; font-size: 14px; color: var(--ink); }
 .space-pair { display: grid; column-gap: 34px; align-items: start; }

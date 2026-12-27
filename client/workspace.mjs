@@ -2771,6 +2771,10 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
     }
     if (method === "changeTasks") return library(method, spaceId, { changes: params.changes }, v.cancel.signal).finally(scheduleRefresh);
     if (method === "caretaker") return library(method, spaceId, { mode: params.mode, threads: params.threads, reviews: params.reviews }, v.cancel.signal);
+    if (method === "delivery") {
+      const { look, add, change, remove } = params;
+      return library(method, spaceId, { look, add, change, remove }, v.cancel.signal);
+    }
     if (method === "answerTask") {
       const { project, ref, action, text, asked } = params;
       // An answer goes out as the person leaves the page, so it outlives the view.
@@ -2813,7 +2817,7 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
       if (answers.every(answer => answer.status === "rejected")) throw answers[0].reason;
       return { tasks: answers.flatMap(answer => answer.value?.tasks ?? []), failed: answers.flatMap((answer, i) => answer.value?.failed ?? groups[i][1]) };
     }
-    if (method === "caretaker") return ask(params.spaceId, params);
+    if (method === "caretaker" || method === "delivery") return ask(params.spaceId, params);
     if (["createTask", "answerTask", "projectTasks", "resolveTaskProposal"].includes(method)) return ask(holder(params.project), params);
     fail(403, "Choose a Space first.");
   }
