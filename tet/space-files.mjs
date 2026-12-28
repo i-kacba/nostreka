@@ -3528,7 +3528,7 @@ export function createSpaceFiles(db, options = {}) {
   }
 
   const links = createFileLinks(db, { stat, openRange, rootCapacity, effectiveBinding, freePath, startUpload, uploadStatus,
-    appendUploadChunk, commitUpload, abortUpload }, { now });
+    appendUploadChunk, commitUpload, abortUpload }, { now, onChange });
 
   return {
     enabled: roots.size > 0 || backupRoots.size > 0,

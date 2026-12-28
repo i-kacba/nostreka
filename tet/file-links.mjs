@@ -15,7 +15,7 @@ const KEEP_FREE_BYTES = GIB;
 const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };
 const digest = value => createHash("sha256").update(value).digest("base64url");
 
-export function createFileLinks(db, files, { now }) {
+export function createFileLinks(db, files, { now, onChange }) {
   const sql = db.createTagStore();
   db.exec(`
     CREATE TABLE IF NOT EXISTS lib_file_links (
@@ -138,7 +138,11 @@ export function createFileLinks(db, files, { now }) {
         const { name, size } = await files.commitUpload(owner, uploadId, { sha256, keepBoth: true });
         // A guest who missed the answer asks again and gets the same one.
         const { changes } = sql.run`UPDATE lib_file_link_uploads SET done=1 WHERE uploadId=${uploadId} AND done=0`;
-        if (changes) sql.run`UPDATE lib_file_links SET files=files+1, bytes=bytes+${size} WHERE id=${id}`;
+        if (changes) {
+          sql.run`UPDATE lib_file_links SET files=files+1, bytes=bytes+${size} WHERE id=${id}`;
+          // The folder watcher finds the file already indexed and stays silent.
+          onChange();
+        }
         return { name, size };
       },
       abortUpload: async (_space, uploadId) => files.abortUpload(own(uploadId), uploadId),

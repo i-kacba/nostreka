@@ -82,7 +82,10 @@ test("a download link gives exactly one file", async t => {
 
 // The folder belongs to somebody else: a guest must neither see it nor replace a file in it.
 test("an upload link adds files without showing or replacing any", async t => {
-  const { links, space, dir } = setup(t);
+  const { links, space, dir, store } = setup(t);
+  // Search on the Tet home learns about a new file only from this.
+  let heard = 0;
+  store.subscribe(() => heard++);
   const link = await links.create(space, { path: "inbox", receive: true });
   const guest = await visit(t, links, link);
   assert.deepEqual(await guest.stat(place, "cv.pdf"), { kind: "directory", expires: link.expires, fileBytes: 2 * GIB, left: 10 * GIB });
@@ -96,7 +99,9 @@ test("an upload link adds files without showing or replacing any", async t => {
   // Both start while the name is free, so the second finds it taken only at the end.
   const finish = [await send("new.bin"), await send("new.bin")];
   assert.deepEqual([(await finish[0]()).name, (await finish[1]()).name], ["new.bin", "new-2.bin"]);
+  assert.equal(heard, 2);
   assert.equal((await finish[1]()).name, "new-2.bin");
+  assert.equal(heard, 2);
   assert.equal((await (await send("CV.pdf"))()).name, "CV-2.pdf");
   assert.equal((await (await send("../../secret.txt"))()).name, "secret.txt");
   assert.equal(fs.readFileSync(join(dir, "inbox", "cv.pdf"), "utf8"), "first");
