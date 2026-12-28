@@ -1794,6 +1794,7 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
 
   return {
     db,
+    managedGuidance: assistant.managedGuidance,
     // A native contact can make owner requests without holding a host grant. Only
     // Tet and its caretaker use the internal dispatcher to run work on this engine.
     call: (method, space, params, signal, ownerRequest) =>

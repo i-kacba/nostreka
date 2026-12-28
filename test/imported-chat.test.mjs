@@ -563,7 +563,7 @@ test("a continued chat can be moved and deleted once its home follows the thread
     const view = { threadId: "live", environmentId: "laptop", originRef };
     runInNewContext(source.match(/^function installThreadMenu\([\s\S]*?^}/m)[0] + "\ninstallThreadMenu", { pl: false, Services: { prompt: {} }, Cc: { "@mozilla.org/widget/clipboardhelper;1": { getService() {} } }, Ci: {},
       viewFor: () => view, ownerOf: () => owner, isContactThread: () => false, closing: new Set(), catalog, spaceOf: () => "personal",
-      busy: () => false, canStopOnSettle: () => false, snoozeChoices: () => [] })({ document: { getElementById: () => menu, createDocumentFragment: element, createXULElement: element },
+      busy: () => false, canStopOnSettle: () => false, locale: "en", snoozeChoices: () => [] })({ document: { getElementById: () => menu, createDocumentFragment: element, createXULElement: element },
       TabContextMenu: { contextTab: tab } });
     menu.popupshowing({ target: menu });
     return menu.children[0].children.map(item => item.label).filter(Boolean);

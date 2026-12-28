@@ -1132,6 +1132,11 @@ impl<'a> LocalTet<'a> {
         let mut cmd = Command::new(sys::canonical_exe()?);
         // The home fetches Rules & Skills itself. Keep Tet's own provider and Work settings.
         apply_host_agent_env(&mut cmd, config_path, AgentEnv::Git)?;
+        if let Some(base) = config_path.and_then(Path::parent) {
+            cmd.env("NOSTREKA_TET_DATA_ROOT", base);
+        } else {
+            cmd.env_remove("NOSTREKA_TET_DATA_ROOT");
+        }
         cmd.args(["session", "--tet", &lock_fd.to_string()])
             .arg(&self.service.home)
             .arg(&self.service.binary)
@@ -2103,6 +2108,7 @@ mod tests {
         }).collect();
         assert_eq!(vars, BTreeMap::from([
             ("GIT_SSH_COMMAND", "ssh -o BatchMode=yes"),
+            ("NOSTREKA_TET_DATA_ROOT", tmp.path().to_str().unwrap()),
             ("SSH_AUTH_SOCK", "/run/test-agent"),
         ]));
     }
