@@ -11,6 +11,8 @@ const ciOf = checks => running(checks) ? "pending" : failing(checks) ? "failed" 
 
 // What the person reads on the task. `accept` hands the merge to them, `working` says that the author is back at it.
 const words = {
+  release_checks: ["Waiting for checks and any holds on the release commit.", "Czekam na wynik CI i wyjaśnienie blokad na gałęzi wydania."],
+  dispatch_refused: ["The workflow did not start. Check its inputs and GitHub permissions.", "Workflow nie wystartował. Sprawdź jego pola i uprawnienia na GitHubie."],
   publication_waiting: ["Merged. Waiting for the selected GitHub release file.", "Scalone. Czekam na wybrany plik wydania na GitHubie."],
   publication_failed: ["Publication failed. Check the publishing step in GitHub Actions.", "Publikacja nie powiodła się. Sprawdź krok publikacji w GitHub Actions."],
   release_unavailable: ["Can’t read releases. Check the computer and GitHub account.", "Nie mogę odczytać wydań. Sprawdź komputer i konto GitHub."],
@@ -65,10 +67,10 @@ export function createPullDelivery(db, { handovers, grants, look, task, woke = (
   async function show(op, row, { state = "queued", ci = row.ci, reason, waiting }) {
     row.ci = ci;
     // Only the result itself speaks for the author or the person. A hold or a closed pull request has a reason of its own.
-    const own = reason === "dispatch_unknown" ? "decide" : !reason ? undefined :
+    const own = ["dispatch_unknown", "dispatch_refused", "publication_failed"].includes(reason) ? "decide" : !reason ? undefined :
       row.problem?.kind === reason ? "working" : row.manual === reason && approved(op) ? "accept" : undefined;
     const proof = row.release?.proof;
-    const shown = JSON.stringify([state, ci, reason, waiting, own, op.pull.review?.verdict, proof?.runId, proof?.assetId]);
+    const shown = JSON.stringify([state, ci, reason, waiting, own, op.pull.review?.verdict, proof?.runId, proof?.assetId, row.release?.failedRun]);
     if (row.shown === shown) return save(row);
     const { url, head, review } = op.pull, { at: mergedAt, sha } = row.merged ?? {};
     const entry = { url, state, at: iso(now()), head, ci, ...(review && { review: review.verdict, reviewedAt: review.at }), ...(mergedAt && { mergedAt }), ...(sha && { merge: sha }), reason };
@@ -81,6 +83,7 @@ export function createPullDelivery(db, { handovers, grants, look, task, woke = (
     const spoken = row.release && words[reason] ? say(words[reason], pl => ({
       next: reason === "dispatch_unknown" ? (pl ? "Czy na GitHubie widać uruchomienie dla tego commita? Sprawdź przed ręczną próbą." :
         "Is there a run for this commit on GitHub? Check before starting it manually.") + "\n" + row.release.expectedSha + "\n" + url.split("/pull/")[0] + "/actions" :
+        reason === "publication_failed" && row.release.failedRun ? url.split("/pull/")[0] + "/actions/runs/" + row.release.failedRun :
         proof?.environment ? (pl ? "Środowisko GitHuba" : "GitHub environment") + " · " + proof.environment :
         op.pull.url.split("/pull/")[0] + "/actions",
     })) : own === "working" ? say(words[reason]) :
@@ -91,7 +94,10 @@ export function createPullDelivery(db, { handovers, grants, look, task, woke = (
         pl => ({ next: pl ? "Sprawdzić, czy zadanie ma jeszcze sens." : "Find out whether the task still makes sense." })) :
       state === "merged" ? say(reason ? ["Merged. Checks on the target branch were failing before it.", "Scalone. CI na gałęzi docelowej nie przechodziło już wcześniej."] :
         ["Merged. Checks on the target branch are running.", "Scalone. Trwa CI na gałęzi docelowej."]) : undefined;
-    await handovers.deliver(op, entry, spoken && { state: own ?? (["done", "cancelled", "stopped"].includes(state) ? "check" : "waiting"), say: spoken }, signal);
+    const questions = row.release && (row.release.questions ??= {});
+    await handovers.deliver(op, entry, spoken && {
+      state: own ?? (["done", "cancelled", "stopped"].includes(state) ? "check" : "waiting"), say: spoken, questions,
+    }, signal);
     row.shown = shown;
     save(row);
   }
@@ -156,6 +162,22 @@ export function createPullDelivery(db, { handovers, grants, look, task, woke = (
   // even when a different pull request is the first one checked after a restart.
   db.exec("CREATE TABLE IF NOT EXISTS tet_dispatches (consent TEXT, sha TEXT, commandId TEXT, PRIMARY KEY(consent,sha))");
 
+  function forgetDispatch(release) {
+    sql.run`DELETE FROM tet_dispatches WHERE commandId=${release.commandId}`;
+    delete release.commandId;
+    delete release.expectedSha;
+  }
+
+  // The head of the branch may have moved while this merge was being checked. Only a merge we can
+  // identify and check can authorize a dispatch. We can still observe any release GitHub makes itself.
+  function releaseTip(grant, sha) {
+    const branch = rows().filter(row => row.id.startsWith(grant.repository + "#") && row.merged?.sha &&
+      (row.merged.branch ?? row.release?.base) === grant.base);
+    if (branch.some(row => row.merged.hold || row.problem?.kind === "main_ci_failed" || (row.merged.over && row.ci === "failed"))) return;
+    return branch.find(row => row.merged.sha === sha && row.merged.over && !row.problem &&
+      row.ci !== "failed" && row.ci !== "pending");
+  }
+
   async function publish(op, row) {
     const { merged, release } = row;
     const grant = grants.publication(op, release.base);
@@ -169,7 +191,6 @@ export function createPullDelivery(db, { handovers, grants, look, task, woke = (
       release.over = true;
       return save(row);
     }
-    if (held) return later(row, 5 * minute);
     const report = async (reason, state = "merged") => {
       release.over = state !== "merged";
       await show(op, row, { state, reason });
@@ -178,11 +199,20 @@ export function createPullDelivery(db, { handovers, grants, look, task, woke = (
     if (!merged.sha) return report("release_unknown");
     let seen;
     try {
-      if (release.commandId && !release.runId) {
+      if (release.commandId && !release.runId && !release.refused) {
         const result = await grants.outcome(release.commandId, signal);
-        if (result?.runId) release.runId = result.runId;
+        if (result === null || result?.reason === "branch_moved") forgetDispatch(release);
+        else if (result?.state === "refused") release.refused = true;
+        else if (result?.runId) release.runId = result.runId;
       }
-      seen = await grants.observe(grant, merged.sha, release.runId, signal);
+      const requested = release.runId ?? release.observedRun;
+      seen = await grants.observe(grant, merged.sha, requested, signal);
+      // A replacement run may publish this merge even if the requested run failed or was cancelled.
+      if (requested && (seen.state !== "published" || seen.runId !== requested ||
+          (release.expectedSha && seen.sha !== release.expectedSha))) {
+        const latest = await grants.observe(grant, merged.sha, undefined, signal);
+        if (["published", "superseded"].includes(latest.state) || seen.state === "published") seen = latest;
+      }
     } catch (error) {
       if (signal.aborted) throw error;
       return report("release_unavailable");
@@ -193,23 +223,36 @@ export function createPullDelivery(db, { handovers, grants, look, task, woke = (
 
     const { state, sha, runId, releaseId, assetId, baseSha } = seen;
     delete release.proof;
+    delete release.failedRun;
     if (state === "superseded") return report("superseded", "stopped");
-    if (state === "published" && /^[0-9a-f]{40}$/.test(sha) && runId && releaseId && assetId &&
-        (!release.runId || release.runId === runId) && (!release.expectedSha || release.expectedSha === sha)) {
+    if (state === "published" && /^[0-9a-f]{40}$/.test(sha) && runId && releaseId && assetId) {
       const observedAt = iso(now());
-      release.runId = runId;
+      release.observedRun = runId;
       release.proof = { workflowId, runId, sha, releaseId, assetId, asset, observedAt, environment,
         ...(environment && seen.live === true && seen.deploymentSha && { liveAt: observedAt, deploymentSha: seen.deploymentSha }) };
       if (environment && !release.proof.liveAt) return report("deployment_waiting");
       return report(environment ? "deployed" : "published", "done");
     }
-    if (state === "failed") return report("publication_failed");
+    if (state === "failed") {
+      release.failedRun = runId ?? release.runId;
+      return report("publication_failed");
+    }
+    if (release.refused) return report("dispatch_refused");
     if (state === "waiting") return report("publication_waiting");
     if (release.commandId && !release.runId) return report("dispatch_unknown");
-    if (release.runId) return report("release_unknown");
+    if (release.runId || release.observedRun) return report("release_unknown");
     if (state !== "missing") return report("release_unknown");
-    if (!inputs) return report("publication_waiting");
+    if (!inputs || held) return report("publication_waiting");
     if (!baseSha || !approved(op)) return report("release_unknown");
+
+    const tip = releaseTip(grant, baseSha);
+    if (!tip) return report("release_checks");
+    if (baseSha !== merged.sha) {
+      const { base } = await look(tip, grant, { base: true }, signal);
+      if (base?.baseBranch !== grant.base || base.mergeCommitSha !== baseSha || ciOf(base.mergeChecks ?? []) !== "passed" ||
+          base.mergeChecks.some(check => check.status === "action-required"))
+        return report("release_checks");
+    }
 
     const commandId = randomUUID();
     const first = sql.run`INSERT INTO tet_dispatches VALUES (${key},${baseSha},${commandId}) ON CONFLICT DO NOTHING`.changes;
@@ -219,12 +262,14 @@ export function createPullDelivery(db, { handovers, grants, look, task, woke = (
     if (first) {
       const result = await grants.run({ commandId, action: "release", pull: op.pull.url, head: row.head, base: release.base,
         release: { key, workflowId, inputs, expectedSha: baseSha },
-        ready: owner => owner.handedAt === row.handedAt && approved(owner) }, signal);
+        ready: owner => owner.handedAt === row.handedAt && approved(owner) && !!releaseTip(grant, baseSha) }, signal);
       if (result.runId) release.runId = result.runId;
-      if (!result.allowed) {
-        sql.run`DELETE FROM tet_dispatches WHERE commandId=${commandId}`;
-        delete release.commandId;
-        delete release.expectedSha;
+      if (result.state === "refused" && result.reason !== "branch_moved") {
+        release.refused = true;
+        return report("dispatch_refused");
+      }
+      if (!result.allowed || result.reason === "branch_moved") {
+        forgetDispatch(release);
         return later(row, minute);
       }
     }
@@ -237,6 +282,7 @@ export function createPullDelivery(db, { handovers, grants, look, task, woke = (
     // Nothing is written about it before a computer has seen the merge.
     const { base, mergedAt, head } = await look(op, reader, { base: true, since: merged.ours ? row.baseSha : undefined }, signal);
     if (base?.state !== "merged") return later(row, minute);
+    merged.branch = base.baseBranch;
     if (!merged.sha) {
       Object.assign(merged, { at: mergedAt ?? merged.at, sha: base.mergeCommitSha, red: failing(base.baseChecks) });
       // A release has to wait until somebody has looked at both changes together.
@@ -244,7 +290,8 @@ export function createPullDelivery(db, { handovers, grants, look, task, woke = (
       save(row);
     }
     if (merged.hold && !row.problem) return stop(op, row, "late_overlap", list(merged.hold), "merged");
-    const checks = base.mergeChecks ?? [], ci = ciOf(checks), age = now() - Date.parse(merged.at);
+    const checks = base.mergeChecks ?? [], age = now() - Date.parse(merged.at);
+    const ci = checks.some(check => check.status === "action-required") ? "pending" : ciOf(checks);
     if ((ci === "pending" && age < 3 * hour) || (!ci && age < 10 * minute)) {
       if (!row.problem) await show(op, row, { state: "merged", ci: "pending" });
       return later(row, 2 * minute);
@@ -252,10 +299,10 @@ export function createPullDelivery(db, { handovers, grants, look, task, woke = (
     merged.over = true;
     if (ci === "failed" && !row.problem && !merged.red) return stop(op, row, "main_ci_failed", list(checks.filter(check => failing([check])).map(check => check.name)), "merged");
     if (row.problem) return save(row);
+    row.ci = ci;
     const known = ci !== "failed" && ci !== "pending";
     const grant = known && head === row.head && base.headSha === row.head && grants.publication(op, base.baseBranch);
     if (grant) {
-      row.ci = ci;
       row.release = { key: grant.publication.key, base: grant.base };
       await show(op, row, { state: "merged", reason: "publication_waiting" });
       return publish(op, row);
@@ -280,8 +327,8 @@ export function createPullDelivery(db, { handovers, grants, look, task, woke = (
       const { environmentId, accountId } = observer;
       const reader = { environmentId, accountId };
       const seen = await look(op, reader, {}, signal);
-      if (seen.state !== "merged" || seen.head !== op.pull.head || !grants.publication(op, seen.branch)) return;
-      return follow(op, { id: op.id, head: seen.head, reader, handedAt: op.handedAt, merged: { at: seen.mergedAt ?? iso(now()) } });
+      if (seen.state === "merged" && seen.head === op.pull.head && grants.publication(op, seen.branch))
+        return follow(op, { id: op.id, head: seen.head, reader, handedAt: op.handedAt, merged: { at: seen.mergedAt ?? iso(now()) } });
     }
     if (!mine) {
       if (!row) return;

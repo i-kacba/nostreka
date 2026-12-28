@@ -8,6 +8,11 @@ import { withPullWriter } from "../shared/host-grant.mjs";
 import { fail } from "../shared/seszat.mjs";
 
 const uuid = /^[\da-f]{8}(-[\da-f]{4}){3}-[\da-f]{12}$/i, commit = /^[\da-f]{40}$/;
+// The errors Seszat declares for a dispatch. Each one means that no run was started. A run whose start is in doubt comes
+// back without an id, and a lost connection or a timeout carries none of these tags.
+const refusals = new Set(["PullRequestOperationError", "PullRequestUnavailableError", "EnvironmentAuthorizationError"]);
+// Seszat has no code for this refusal, only this sentence. Any other wording counts as "rejected".
+const branchMoved = "The base branch is no longer at the expected commit.";
 
 // `writer` opens the short local session, runs one function with its client and ends the session.
 export function createPullActions(db, writer) {
@@ -16,6 +21,11 @@ export function createPullActions(db, writer) {
   const finish = id => {
     sql.run`UPDATE pull_actions SET state='done' WHERE id=${id}`;
     return { state: "done" };
+  };
+  const refuse = (id, error) => {
+    const reason = error.detail === branchMoved ? "branch_moved" : "rejected";
+    sql.run`UPDATE pull_actions SET state=${"refused:" + reason} WHERE id=${id}`;
+    return { state: "refused", reason };
   };
 
   // `lookup` only says what became of an earlier request: null means that it was never sent. `confirm` asks the home once
@@ -32,6 +42,7 @@ export function createPullActions(db, writer) {
     const sent = sql.get`SELECT request, state FROM pull_actions WHERE id=${id}`;
     if (sent && sent.request !== request) fail(409, "This request was already used for another action.");
     if (sent?.state.startsWith("run:")) return { state: "done", runId: Number(sent.state.slice(4)) };
+    if (sent?.state.startsWith("refused:")) return { state: "refused", reason: sent.state.slice(8) };
     if (sent?.state === "done") return { state: "done" };
     if (!sent && lookup) return null;
 
@@ -70,7 +81,7 @@ export function createPullActions(db, writer) {
         }
         if (action === "retry") await client.rpc("pullRequests.rerunChecks", { ...guard, checkUrl }, stop);
         else await client.rpc("pullRequests.runAction", { ...guard, action: action === "merge" ? "merge" : "update-branch" }, stop);
-      } catch { return outcome(); }
+      } catch (error) { return action === "release" && refusals.has(error?._tag) ? refuse(id, error) : outcome(); }
       // An accepted merge is not yet a confirmed one.
       return action === "merge" ? outcome() : finish(id);
     }, signal);

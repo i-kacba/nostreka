@@ -114,8 +114,8 @@ export function createDeliveryGrants(db, { hosts, targets, releases, handovers, 
     observer(op) {
       if (!op.external && active(op.spaceId)) return configured(op).find(grant => Date.parse(op.handedAt) >= Date.parse(grant.publication?.since));
     },
-    enrolled: (spaceId, repository, includeObservation = false) => active(spaceId) && sql.all`SELECT * FROM tet_delivery_grants WHERE spaceId=${spaceId} AND repository=${repository}`
-      .some(row => open(row).actions.merge || (includeObservation && open(row).publication)),
+    enrolled: (spaceId, repository) => active(spaceId) && sql.all`SELECT * FROM tet_delivery_grants WHERE spaceId=${spaceId} AND repository=${repository}`
+      .map(open).some(grant => grant.actions.merge || grant.publication),
     covers: (op, base) => mergers(op).some(grant => grant.base === base),
     // The computer and account that read the pull request. An action still needs the consent for its own branch.
     reader(op) {

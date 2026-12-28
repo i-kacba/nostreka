@@ -9,6 +9,8 @@ import test from "node:test";
 import { createPullActions } from "../build/seszat/connect/pull-actions.mjs";
 import { serveWork, workClient } from "../build/seszat/connect/work.mjs";
 import { workHosts } from "../build/seszat/tet/work-hosts.mjs";
+import { EnvironmentAuthorizationError, PullRequestOperationError, PullRequestUnavailableError } from "../build/seszat/node_modules/@seszat/contracts/dist/index.js";
+import { SeszatConnectionError } from "../build/seszat/node_modules/@seszat/sdk/dist/index.js";
 
 const head = "a".repeat(40), repository = "github.com/studio/app", checkUrl = "https://github.com/studio/app/actions/runs/1/job/2";
 const refused = status => error => error.status === status;
@@ -173,6 +175,40 @@ test("a dispatch with no reply stays unconfirmed across a host restart", async t
   db.close();
   assert.deepEqual(await createPullActions(open(), world.writer)(submit), { state: "unconfirmed" });
   assert.equal(world.sent.length, 1);
+});
+
+// Catches a refused start that blocks the next attempt as if GitHub might have taken it, and a doubtful one that allows a second run.
+test("only an error that Seszat declares refuses a dispatch, also across a host restart", async t => {
+  const world = engine(), open = store(t), db = open();
+  world.releases = true;
+  world.pull.state = "merged";
+  const release = { workflowId: 40, expectedSha: head, inputs: {} }, operation = "dispatchRelease";
+  const denied = new EnvironmentAuthorizationError({ message: "Missing scope.", code: "auth_scope_required", requiredScope: "source-control:write" });
+  const cases = [
+    [new PullRequestOperationError({ operation, detail: "The base branch is no longer at the expected commit." }), { state: "refused", reason: "branch_moved" }],
+    [new PullRequestOperationError({ operation, detail: "The selected workflow is not active in this repository." }), { state: "refused", reason: "rejected" }],
+    [new PullRequestUnavailableError({ reason: "cli-unauthenticated" }), { state: "refused", reason: "rejected" }],
+    [denied, { state: "refused", reason: "rejected" }],
+    [new SeszatConnectionError({ reason: "closed", detail: "Operation aborted." }), { state: "unconfirmed" }],
+    [Object.assign(new Error("Socket closed."), { _tag: "RpcClientError" }), { state: "unconfirmed" }],
+    [new DOMException("Timed out.", "TimeoutError"), { state: "unconfirmed" }],
+    [null, { state: "unconfirmed" }],
+  ].map(([error, expected]) => ({ error, expected, submit: ask({ action: "release", release }) }));
+  for (const { error, expected, submit } of cases) {
+    world.write = () => { if (error) throw error; return {}; };
+    assert.deepEqual(await createPullActions(db, world.writer)(submit), expected);
+  }
+  db.close();
+  const again = createPullActions(open(), world.writer);
+  for (const { expected, submit } of cases) {
+    assert.deepEqual(await again({ ...submit, lookup: true }), expected);
+    assert.deepEqual(await again(submit), expected);
+  }
+  assert.equal(world.sent.length, cases.length);
+  // The same error says nothing certain about a merge.
+  world.pull.state = "open";
+  world.write = () => { throw cases[0].error; };
+  assert.deepEqual(await again(ask()), { state: "unconfirmed" });
 });
 
 // Catches a computer whose actions the home does not see, and a question about the consent lost on the way through it.
