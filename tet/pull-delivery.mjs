@@ -137,7 +137,15 @@ export function createPullDelivery(db, { handovers, grants, look, task, woke = (
     if (trigger.kind === "cancelled") return fire("cancelled", `closed without a merge, so it will not reach ${when}.`);
     if (trigger.kind === "merged") {
       if (when === "merged") return fire("merged", `merged at commit ${row.merged.sha}.`);
-      if (trigger.noRollout) return fire("no_rollout", `merged at commit ${row.merged.sha}, with no release tracked here (never reports ${when}).`);
+      if (trigger.noRollout) {
+        const why = trigger.reason === "main_ci_failed" ? "target branch checks failed" :
+          trigger.reason === "ci_timed_out" ? "target branch checks timed out" : "no release is tracked here";
+        return fire("no_rollout", `merged at commit ${row.merged.sha}, but release was not followed because ${why} (never reports ${when}).`);
+      }
+      return;
+    }
+    if (trigger.kind === "task_closed") {
+      if (when !== "merged") return fire("task_closed", `release tracking ended because its task was closed before ${when} was confirmed.`);
       return;
     }
     if (trigger.kind === "release_revoked") {
@@ -182,9 +190,12 @@ export function createPullDelivery(db, { handovers, grants, look, task, woke = (
       const depRow = read(req.id);
       const label = `${req.url} (${req.place})`;
       if (!depOp || depRow?.cancelled) return { stop: "prerequisite_cancelled", detail: label };
+      if (!depRow && !grants.automatic(depOp) && !grants.observer(depOp)) return { stop: "prerequisite_no_rollout", detail: label };
       if (depRow?.release?.superseded) return { stop: "prerequisite_superseded", detail: depRow.release.replacement ? `${label} (replaced by ${depRow.release.replacement})` : label };
       if (depRow?.problem && !depRow.merged?.over) return { wait: "prerequisite_stopped" };
-      if (!depRow?.merged?.sha || !depRow.merged.over || depRow.merged.hold || depRow.ci === "failed" || depRow.ci === "pending")
+      if (depRow?.merged?.over && (depRow.merged.hold || depRow.ci === "failed" || depRow.ci === "pending"))
+        return { stop: "prerequisite_no_rollout", detail: label };
+      if (!depRow?.merged?.sha || !depRow.merged.over)
         return { wait: "waiting_for_prerequisite" };
       const depGrant = grants.publication(depOp, depRow.release?.base ?? depRow.merged.branch);
       if (req.kind === "merged") {
@@ -364,6 +375,7 @@ export function createPullDelivery(db, { handovers, grants, look, task, woke = (
     const held = await grants.holds(op, signal, true);
     if (held === "closed") {
       release.over = true;
+      maybeCallback(op, row, { kind: "task_closed" });
       return save(row);
     }
     const report = async (reason, state = "merged") => {
@@ -487,13 +499,14 @@ export function createPullDelivery(db, { handovers, grants, look, task, woke = (
     row.ci = ci;
     const known = ci !== "failed" && ci !== "pending";
     const grant = known && head === row.head && base.headSha === row.head && grants.publication(op, base.baseBranch);
-    if (known) maybeCallback(op, row, { kind: "merged", noRollout: !grant });
+    const reason = known ? undefined : ci === "failed" ? "main_ci_failed" : "ci_timed_out";
+    maybeCallback(op, row, { kind: "merged", noRollout: !grant, reason });
     if (grant) {
       row.release = { key: grant.publication.key, base: grant.base };
       await show(op, row, { state: "merged", reason: "publication_waiting" });
       return publish(op, row);
     }
-    await show(op, row, { state: known ? "done" : "merged", ci, reason: known ? undefined : ci === "failed" ? "main_ci_failed" : "ci_timed_out" });
+    await show(op, row, { state: known ? "done" : "merged", ci, reason });
   }
 
   async function step(op) {

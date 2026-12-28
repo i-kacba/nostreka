@@ -137,9 +137,10 @@ async function open(t) {
   const meta = async ref => (await tasks.request("GET", `${issues}/${ref}`)).data.issue.metadata;
   const allIssues = async () => (await tasks.request("GET", issues)).data.issues;
   const say = (ref, patch) => tasks.request("POST", `${issues}/${ref}/metadata`, { body: { actor: "agent", patch } });
+  const closeTask = ref => tasks.request("POST", `${issues}/${ref}/actions/close`, { body: { actor: "agent", reason: "done", message: "The task was closed before release confirmation.", evidence: [{ type: "external", account: "Closed the task manually before release." }] } });
   const restart = () => { caretaker.close(); delivery.close(); db.close(); db = new DatabaseSync(file); start(); };
-  return { world, clock, makeTask, makePr, configure, hand, judge, round, careRound, meta, allIssues, say, restart,
-    handovers: () => handovers, delivery: () => delivery, space: work };
+  return { world, clock, makeTask, makePr, configure, hand, judge, round, careRound, meta, allIssues, say, closeTask, restart,
+    handovers: () => handovers, grants: () => grants, delivery: () => delivery, space: work };
 }
 
 test("after validates unknown prerequisites, self-dependency, direct and transitive cycles, and preserves on retry", wait, async t => {
@@ -301,7 +302,7 @@ test("callbacks fire once durably across restart, never send live on no-rollout,
   await careRound();
   assert.equal(world.messages.length, 1);
   assert.equal(world.messages[0].threadId, "author-1");
-  assert.match(world.messages[0].text, /no release tracked/i);
+  assert.match(world.messages[0].text, /no release.*tracked/i);
   assert.doesNotMatch(world.messages[0].text, /confirmed \(deployed\)/i);
   // Next caretaker round sees callback turn completed -> acknowledges and advances task to `check`.
   await careRound();
@@ -429,4 +430,86 @@ test("review regressions: back deployed without places, replacement run after fa
   assert.doesNotMatch(world.messages[0].text, /without deployed confirmation/i);
   assert.ok(world.sent.some(([action, n]) => action === "merge" && n === 2));
   assert.ok(world.sent.some(([action, n]) => action === "merge" && n === 3));
+});
+
+test("review regressions 2: red-before and timed-out target CI callbacks, unenrolled repos, withdrawn consent, and closed task during release", wait, async t => {
+  const { world, makeTask, makePr, configure, hand, judge, round, careRound, meta, closeTask, handovers, grants, space } = await open(t);
+
+  // 1a. Target branch was red before merge (`merged.red`) and fails again -> `back: merged` still fires, and dependent PR stops instead of waiting forever.
+  const refRed = await makeTask("Red-before target CI");
+  const pr1 = makePr(1, sha("1"), sha("a"));
+  pr1.base.baseChecks = [check("failure")];
+  world.threads.set("author-1", { id: "author-1", status: "idle", active: false, closed: false });
+  await hand(1, refRed, { back: { when: "merged", why: "Continue after merge" } }); await judge(1);
+  const refDepRed = await makeTask("Dependent on red-before");
+  makePr(2, sha("2"), sha("b"));
+  await hand(2, refDepRed, { after: [{ pull: prUrl(1), place: "merged" }] }); await judge(2);
+  // Make mergeChecks fail on merge
+  const origPerform = world.sent;
+  await round();
+  pr1.base.mergeChecks = [check("failure")];
+  // Re-simulate merged PR with red-before failing checks by setting up PR 3 directly as already merged with failing mergeChecks
+  const refRed2 = await makeTask("Red-before failing merge checks");
+  const pr3 = makePr(3, sha("3"), sha("d"));
+  pr3.state = "merged";
+  pr3.mergedAt = new Date(Date.now()).toISOString();
+  pr3.base.baseChecks = [check("failure")];
+  pr3.base.mergeCommitSha = pr3.mergedSha;
+  pr3.base.mergeChecks = [check("failure")];
+  world.threads.set("author-3", { id: "author-3", status: "idle", active: false, closed: false });
+  await hand(3, refRed2, { back: { when: "merged", why: "Continue despite red main" } }); await judge(3);
+  const refDep3 = await makeTask("Dependent on PR 3");
+  makePr(4, sha("4"), sha("e"));
+  await hand(4, refDep3, { after: [{ pull: prUrl(3), place: "merged" }] }); await judge(4);
+  await round();
+  await careRound();
+  assert.ok(world.messages.some(m => m.threadId === "author-3" && /merged at commit/i.test(m.text)));
+  assert.equal((await meta(refDep3))["nostreka.delivery"].pulls[0].state, "stopped");
+  assert.equal((await meta(refDep3))["nostreka.delivery"].pulls[0].reason, "prerequisite_no_rollout");
+
+  // 1b. Timed-out target CI (>3h pending) -> `back: live` fires once with actual outcome (never "live").
+  const refTimeout = await makeTask("Timed-out target CI");
+  const pr5 = makePr(5, sha("5"), sha("f"));
+  pr5.state = "merged";
+  pr5.mergedAt = new Date(Date.now() - 4 * 60 * 60_000).toISOString();
+  pr5.base.mergeCommitSha = pr5.mergedSha;
+  pr5.base.mergeChecks = [check("pending")];
+  world.threads.set("author-5", { id: "author-5", status: "idle", active: false, closed: false });
+  await hand(5, refTimeout, { back: { when: "live", why: "Check after rollout" } }); await judge(5);
+  await round();
+  await careRound();
+  const msg5 = world.messages.find(m => m.threadId === "author-5");
+  assert.ok(msg5);
+  assert.match(msg5.text, /timed out/i);
+  assert.doesNotMatch(msg5.text, /confirmed \(deployed\)/i);
+
+  // 2. Unenrolled repo refuses `back` and refuses being used as an `after` prerequisite.
+  const refUnenrolled = await makeTask("Unenrolled repo");
+  const otherPull = "https://github.com/studio/lib/pull/9";
+  await assert.rejects(
+    handovers().handOverPull(space, { pull: otherPull, head: sha("9"), task: "app#" + refUnenrolled, environmentId: "host", threadId: "author-9", back: { when: "merged", why: "Wait" } }, t.signal),
+    { status: 400 },
+  );
+  // Hand over without back (reviews only) -> allowed, but enrolled PR cannot depend on it!
+  await handovers().handOverPull(space, { pull: otherPull, head: sha("9"), task: "app#" + refUnenrolled, environmentId: "host", threadId: "author-9" }, t.signal);
+  const refDepUnenrolled = await makeTask("Depends on unenrolled");
+  makePr(6, sha("6"), sha("7"));
+  await assert.rejects(hand(6, refDepUnenrolled, { after: [{ pull: otherPull, place: "merged" }] }), { status: 400 });
+
+  // 3. Task closed while release is still waiting -> pending `back: live` fires once with task_closed outcome.
+  await configure({ environment: "prod" });
+  const refClosed = await makeTask("Closed before release");
+  const pr7 = makePr(7, sha("7"), sha("8"));
+  world.threads.set("author-7", { id: "author-7", status: "idle", active: false, closed: false });
+  await hand(7, refClosed, { back: { when: "live", why: "Verify prod" } }); await judge(7);
+  world.observe = () => ({ state: "waiting", baseSha: pr7.mergedSha });
+  await round();
+  await closeTask(refClosed);
+  await round();
+  await careRound();
+  const msg7 = world.messages.find(m => m.threadId === "author-7");
+  assert.ok(msg7);
+  assert.match(msg7.text, /task was closed/i);
+  assert.doesNotMatch(msg7.text, /confirmed \(deployed\)/i);
+  void origPerform; void grants;
 });

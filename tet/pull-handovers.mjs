@@ -54,6 +54,8 @@ export function createPullHandovers(db, { kata, getSpace, findProject, discoverP
       const dep = read(depId), first = dep && space(dep.tasks[0]?.project);
       if (!dep || !first || !sees(caller, first)) fail(400, `Hand over ${parsed.url} first.`);
       if (dep.external) fail(409, `${parsed.url} is delivered by ${dep.external}, not Nostreka.`);
+      if (!enrolled(dep.spaceId, pullLink(dep.pull.url).repository))
+        fail(400, `${dep.pull.url} is not tracked by Nostreka delivery, so nothing can wait on it.`);
       const rawPlace = item.place === undefined ? undefined : typeof item.place === "string" && item.place.trim().length > 0 && item.place.trim().length <= 100 ? item.place.trim() : fail(400, "Invalid prerequisite place.");
       const rawKind = item.kind === undefined ? undefined : depKinds.has(item.kind) ? item.kind : fail(400, "Invalid prerequisite kind.");
       let place, kind;
@@ -318,6 +320,8 @@ export function createPullHandovers(db, { kata, getSpace, findProject, discoverP
     if (!owner || owner.archived) return manual;
     const { reviews, work } = care(owner);
     const tracking = enrolled(owner.id, parsed.repository);
+    if (nextBack && !tracking) fail(400, "Delivery callbacks require merge or release tracking for this repository in Space settings.");
+    if (nextAfter?.length && !tracking) fail(400, "Delivery dependencies require merge or release tracking for this repository in Space settings.");
     if (!reviews && !tracking) return manual;
     if (op?.pull.head === head && ["unavailable", "skipped"].includes(op.pull.review?.verdict))
       return { review: false, next: "The automatic review could not run. Have a fresh subagent review this commit and record its verdict before merging." };
