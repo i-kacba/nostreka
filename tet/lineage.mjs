@@ -3,9 +3,26 @@ import { fail, granted, liveRef, ownsThread } from "../shared/seszat.mjs";
 
 export { ownsThread };
 
+// The list of all threads is the most expensive thing Tet asks a host for, and many callers ask at once. Whoever asks
+// while it is being read shares the next read, so nobody gets a list from before their question.
+const reads = new WeakMap();
+export function listThreads(host) {
+  const running = reads.get(host);
+  if (!running || running.config !== host.config) return start(host);
+  return running.next ??= running.rows.catch(() => {}).then(() => start(host));
+}
+
+function start(host) {
+  const read = { config: host.config, rows: readThreads(host) };
+  reads.set(host, read);
+  const done = () => { if (!read.next && reads.get(host) === read) reads.delete(host); };
+  read.rows.then(done, done);
+  return read.rows;
+}
+
 // A delegation follows the thread that started the work, including after a
 // move. Only SDK shells supply parent links. A fork has its own Space.
-export async function listThreads(host) {
+async function readThreads(host) {
   const { config } = host;
   const rows = await host.client.threads.list({
     includeArchived: true, includeOlderSettled: true, includeSubagents: true,
@@ -44,7 +61,14 @@ export async function loadThreads(hosts, refs) {
     if (host?.ready && granted(host) && !known(host, ref.threadId)) needed.add(host);
   }
   // Every host settles first, so one unreachable host leaves the others' lineage loaded.
-  const failed = (await Promise.allSettled([...needed].map(listThreads))).find(row => row.status === "rejected");
+  const failed = (await Promise.allSettled([...needed].map(async host => {
+    // The list being read now can already hold these threads. If not, a read that began after it answers for good.
+    const running = reads.get(host);
+    if (running) await running.rows.catch(() => {});
+    if (refs.every(ref => hosts.get(ref.environmentId) !== host || known(host, ref.threadId))) return;
+    const later = reads.get(host);
+    await (later && later !== running ? later.rows : listThreads(host));
+  }))).find(row => row.status === "rejected");
   if (failed) throw failed.reason;
 }
 
