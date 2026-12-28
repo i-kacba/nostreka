@@ -436,3 +436,100 @@ test("managed-status.json exposes effectiveWorkRule from real resolver and prese
   assert.equal(status().lastSuccessAt, savedLastSuccess);
   assert.equal(status().effectiveWorkRule, true);
 });
+
+test("review regressions: format 1 uniqueness, non-managed library semantics, user-added scope, narrowing from unrestricted, and format 1 withdrawal", async t => {
+  const { root, write } = setup(t);
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+
+  const ENV_A = "11111111-1111-4111-8111-111111111111";
+  const ENV_B = "22222222-2222-4222-8222-222222222222";
+  const ENV_C = "33333333-3333-4333-8333-333333333333";
+
+  const store = createLibraryStore(db, {
+    bundledEntries: [
+      { id: "b-g", kind: "instruction", name: "g", purpose: "", instructions: "Bundled g", forRoles: "all", files: {} },
+      { id: "b-tet", kind: "instruction", name: "narrow-tet", purpose: "", instructions: "Bundled all", forRoles: "all", files: {} },
+      { id: "b-host", kind: "instruction", name: "narrow-host", purpose: "", instructions: "Bundled any host", forRoles: "work", files: {} },
+    ],
+  });
+
+  // Fault 1: Format 1 sync never returns duplicate (kind, name) rows even with harness-restricted personal override
+  store.edit("personal", null, {
+    action: "save", kind: "instruction", name: "g", instructions: "Personal codex g", forRoles: "work", harnesses: ["codex"],
+  }, store.revision());
+  const fmt1 = store.entriesForWorkHost("personal", { environmentId: ENV_A, hostName: "comp-a", includeManaged: false });
+  const fmt1Keys = fmt1.map(e => `${e.kind}\0${e.name}`);
+  assert.equal(new Set(fmt1Keys).size, fmt1Keys.length, "format 1 must never repeat a (kind, name) key");
+  assert.equal(fmt1.filter(e => e.name === "g").length, 1);
+  assert.equal(fmt1.find(e => e.name === "g").instructions, "Personal codex g");
+
+  // Fault 2: Libraries without managed candidates keep main's winner-then-filter behavior
+  store.edit("personal", null, {
+    action: "save", kind: "instruction", name: "narrow-tet", instructions: "Personal Tet only", forRoles: "tet",
+  }, store.revision());
+  store.edit("personal", null, {
+    action: "save", kind: "instruction", name: "narrow-host", instructions: "Personal B only", forRoles: "work", hosts: [ENV_B],
+  }, store.revision());
+  const workA = store.compileForWork({ environmentId: ENV_A, host: "comp-a", driver: "codex" });
+  assert.doesNotMatch(workA.rules, /Bundled all/, "narrowing built-in to Tet must not resurrect built-in for work");
+  assert.doesNotMatch(workA.rules, /Bundled any host/, "narrowing built-in to host B must not resurrect built-in on host A");
+  assert.equal(store.entriesForWorkHost("personal", { environmentId: ENV_A, hostName: "comp-a" }).some(e => e.name === "narrow-tet" || e.name === "narrow-host"), false);
+
+  // Fault 3: User-added role and host on a personal version of a managed entry are preserved
+  write("rules/work-only.md", `---\nname: work-only\nfor: work\n---\nManaged work only`);
+  write("rules/host-a.md", `---\nname: host-a\nfor: work\nhosts:\n  - ${ENV_A}\n---\nManaged host A`);
+  store.acceptManaged(await readManagedTree(root), new Date().toISOString());
+
+  // User overrides managed work-only rule and deliberately sets forRoles: "all" (adding Tet)
+  store.edit("personal", null, {
+    action: "save", kind: "instruction", name: "work-only", instructions: "My work+tet rule", forRoles: "all",
+  }, store.revision());
+  const addedTetRow = store.list("personal").find(e => e.name === "work-only");
+  assert.equal(addedTetRow.managedDetached, undefined);
+  assert.equal(addedTetRow.managedNarrowed, undefined);
+  assert.ok(store.snapshot("personal").context.instructions.some(i => i.name === "work-only" && i.instructions === "My work+tet rule"));
+
+  // User overrides managed work-only rule and switches to forRoles: "tet" -> must NOT be detached!
+  store.edit("personal", null, {
+    action: "save", kind: "instruction", name: "work-only", instructions: "My tet-only rule", forRoles: "tet",
+  }, store.revision());
+  const tetOnlyRow = store.list("personal").find(e => e.name === "work-only");
+  assert.equal(tetOnlyRow.managedDetached, undefined);
+  assert.ok(store.snapshot("personal").context.instructions.some(i => i.name === "work-only" && i.instructions === "My tet-only rule"));
+
+  // Fault 4: Upstream narrows unrestricted managed entry to hosts [ENV_A] and harnesses ["claudeAgent"]
+  write("rules/unrestricted.md", "---\nname: unrestricted\nfor: work\n---\nManaged unrestricted v1");
+  store.acceptManaged(await readManagedTree(root), new Date().toISOString());
+  store.edit("personal", null, {
+    action: "save", kind: "instruction", name: "unrestricted", instructions: "My derived copy",
+  }, store.revision());
+  // Now upstream narrows unrestricted -> hosts: [ENV_A], harnesses: ["claudeAgent"]
+  write("rules/unrestricted.md", `---\nname: unrestricted\nfor: work\nhosts:\n  - ${ENV_A}\nharnesses:\n  - claudeAgent\n---\nManaged narrowed v2`);
+  store.acceptManaged(await readManagedTree(root), new Date().toISOString());
+  const narrowedRow = store.list("personal").find(e => e.name === "unrestricted");
+  assert.equal(narrowedRow.managedNarrowed, true);
+  assert.match(store.compileForWork({ environmentId: ENV_A, driver: "claudeAgent" }).rules, /My derived copy/);
+  assert.doesNotMatch(store.compileForWork({ environmentId: ENV_B, driver: "claudeAgent" }).rules, /My derived copy/, "computer B must not get narrowed derived copy");
+  assert.doesNotMatch(store.compileForWork({ environmentId: ENV_A, driver: "codex" }).rules, /My derived copy/, "codex must not get harness-narrowed derived copy");
+
+  // Fault 5: Format 1 workers must NOT receive withdrawn or narrowed-out derived personal copies
+  assert.equal(
+    store.entriesForWorkHost("personal", { environmentId: ENV_B, hostName: "comp-b", includeManaged: false }).some(e => e.name === "unrestricted"),
+    false,
+    "format 1 worker on B must not receive narrowed derived copy",
+  );
+  rmSync(join(root, "rules/unrestricted.md"));
+  store.acceptManaged(await readManagedTree(root), new Date().toISOString());
+  assert.equal(
+    store.entriesForWorkHost("personal", { environmentId: ENV_A, hostName: "comp-a", includeManaged: false }).some(e => e.name === "unrestricted"),
+    false,
+    "format 1 worker must not receive withdrawn derived copy",
+  );
+  assert.equal(
+    store.entriesForWorkHost("personal", { environmentId: ENV_A, hostName: "comp-a", includeManaged: true }).some(e => e.name === "unrestricted"),
+    false,
+    "format 2 worker must not receive withdrawn derived copy",
+  );
+  assert.equal(ENV_C.length > 0, true);
+});

@@ -13,35 +13,45 @@ function rememberPinned(map, revision, compiled) {
   }
 }
 
+function isWorkEntryEligible(entry, { driver, host, environmentId }) {
+  if (entry.sourceKind === "unknown") return false;
+  if (entry.enabled === false) return false;
+  if (entry.managedDetached) return false;
+  const harnesses = entry.effectiveHarnesses ?? entry.harnesses;
+  if (harnesses?.length && (!driver || !harnesses.includes(driver))) return false;
+  const hosts = entry.effectiveHosts ?? entry.hosts;
+  if (hosts?.length && findMatchedHost(entry, { host, environmentId }) === undefined) return false;
+  if (!effectiveRoleMode(entry, "work")) return false;
+  return true;
+}
+
 function compileFromEntries(syncedEntries, localRepoEntries, revision, { driver, host, environmentId }) {
-  // Filter ineligible roles, hosts (strict UUID for managed/strictHosts), and harnesses
-  // BEFORE resolving precedence: bundled < managed < synced repo < local repo < native.
-  const eligible = [];
   const all = [
     ...syncedEntries.map(e => ({ ...e, sourceKind: e.sourceKind ?? classifySource(e.source) })),
     ...localRepoEntries.map(e => ({ ...e, sourceKind: "repo", repoScope: "local" })),
   ];
-  for (const entry of all) {
-    if (entry.sourceKind === "unknown") continue;
-    if (entry.enabled === false) continue;
-    if (entry.managedDetached) continue;
-    if (entry.harnesses?.length && (!driver || !entry.harnesses.includes(driver))) continue;
-    const hosts = entry.effectiveHosts ?? entry.hosts;
-    if (hosts?.length && findMatchedHost(entry, { host, environmentId }) === undefined) continue;
-    if (!effectiveRoleMode(entry, "work")) continue;
-    eligible.push(entry);
-  }
   const byKey = new Map();
-  for (const entry of eligible) {
+  for (const entry of all) {
     const key = `${entry.kind}\0${entry.name}`;
     const list = byKey.get(key) ?? [];
     list.push(entry);
     byKey.set(key, list);
   }
+  const ctx = { driver, host, environmentId };
   const winners = [];
   for (const list of byKey.values()) {
     list.sort((a, b) => layerRank(a) - layerRank(b));
-    winners.push(list[list.length - 1]);
+    const hasManaged = list.some(e => e.sourceKind === "managed");
+    if (!hasManaged) {
+      // Preserve main's exact behavior for keys without managed candidates: pick winner first, then filter.
+      const winner = list[list.length - 1];
+      if (isWorkEntryEligible(winner, ctx)) winners.push(winner);
+      continue;
+    }
+    const topNative = list[list.length - 1]?.sourceKind === "native" ? list[list.length - 1] : null;
+    if (topNative && topNative.enabled === false) continue;
+    const eligible = list.filter(e => isWorkEntryEligible(e, ctx));
+    if (eligible.length) winners.push(eligible[eligible.length - 1]);
   }
   winners.sort((a, b) => a.kind.localeCompare(b.kind) || a.name.localeCompare(b.name));
 

@@ -155,8 +155,9 @@ export function findMatchedHost(entry, { host, environmentId } = {}) {
 }
 
 function matchesWorkFilters(entry, { driver, host, environmentId } = {}) {
-  if (entry.harnesses?.length) {
-    if (!driver || !entry.harnesses.includes(driver)) return false;
+  const harnesses = entry.effectiveHarnesses ?? entry.harnesses;
+  if (harnesses?.length) {
+    if (!driver || !harnesses.includes(driver)) return false;
   }
   const hosts = entry.effectiveHosts ?? entry.hosts;
   if (hosts?.length) {
@@ -168,13 +169,14 @@ function matchesWorkFilters(entry, { driver, host, environmentId } = {}) {
 export function describeWhy(entry, { role = "work", driver = null, host = null, environmentId = null } = {}) {
   const deliveryMode = effectiveRoleMode(entry, role) || null;
   const hosts = entry.effectiveHosts ?? entry.hosts ?? null;
+  const harnesses = entry.effectiveHarnesses ?? entry.harnesses ?? null;
   const matchedHost = role === "work" && hosts?.length
     ? (findMatchedHost(entry, { host, environmentId }) ?? null)
     : null;
   const matchedHostName = matchedHost && host && (entry.sourceKind === "managed" || entry.strictHosts === true)
     ? host
     : null;
-  const matchedHarness = role === "work" && entry.harnesses?.length && driver && entry.harnesses.includes(driver)
+  const matchedHarness = role === "work" && harnesses?.length && driver && harnesses.includes(driver)
     ? driver
     : null;
   return {
@@ -194,7 +196,7 @@ export function describeWhy(entry, { role = "work", driver = null, host = null, 
     hosts,
     matchedHost,
     ...(matchedHostName ? { matchedHostName } : {}),
-    harnesses: entry.harnesses ?? null,
+    harnesses,
     matchedHarness,
     overridesBundled: entry.overridesBundled === true,
     overridesManaged: entry.overridesManaged === true,
@@ -643,7 +645,7 @@ export function createLibraryStore(db, options = {}) {
     });
   }
 
-  function enrichNativeWithManaged(row, managedByKey, managedDigest) {
+  function enrichNativeWithManaged(row, managedByKey, managedDigest, { includeManagedVersion = true } = {}) {
     if (!row.managedOrigin) return row;
     const origin = row.managedOrigin;
     const key = `${row.kind}\0${row.name}`;
@@ -654,34 +656,79 @@ export function createLibraryStore(db, options = {}) {
         managedDetached: true,
       };
     }
-    const hidesNewerManaged =
+    const hidesNewerManaged = includeManagedVersion &&
       currentManaged.revision !== origin.revision &&
       (currentManaged.revision > origin.revision || (managedDigest && origin.digest && managedDigest !== origin.digest));
+
     let effectiveHosts = row.hosts ?? null;
+    let strictHosts = row.strictHosts === true;
+    let effectiveHarnesses = row.harnesses ?? null;
     let managedNarrowed = false;
     let managedDetached = false;
-    if (origin.hosts?.length && row.hosts?.length) {
-      if (currentManaged.hosts?.length) {
-        const allowed = new Set(currentManaged.hosts.map(h => h.trim().toLowerCase()));
-        const kept = row.hosts.filter(h => allowed.has(h.trim().toLowerCase()));
-        if (kept.length === 0) {
-          managedDetached = true;
-          effectiveHosts = [];
-        } else if (kept.length < row.hosts.length) {
-          managedNarrowed = true;
-          effectiveHosts = kept;
+
+    // Hosts narrowing:
+    // - If origin had hosts: withdraw only hosts that were in origin.hosts and are gone now (keep user-added hosts).
+    // - If origin had no hosts and current managed now restricts hosts (and user didn't set explicit hosts):
+    //   narrow the inherited copy to currentManaged.hosts with strict ID matching.
+    if (!origin.hostsExplicit && currentManaged.hosts?.length) {
+      if (origin.hosts?.length) {
+        if (row.hosts?.length) {
+          const originSet = new Set(origin.hosts.map(h => h.trim().toLowerCase()));
+          const currentSet = new Set(currentManaged.hosts.map(h => h.trim().toLowerCase()));
+          const kept = row.hosts.filter(h => {
+            const norm = h.trim().toLowerCase();
+            return !originSet.has(norm) || currentSet.has(norm);
+          });
+          if (kept.length === 0) {
+            managedDetached = true;
+            effectiveHosts = [];
+          } else if (kept.length < row.hosts.length) {
+            managedNarrowed = true;
+            effectiveHosts = kept;
+          }
         }
+      } else if (!row.hosts?.length) {
+        managedNarrowed = true;
+        effectiveHosts = [...currentManaged.hosts];
+        strictHosts = true;
       }
     }
-    // Check if upstream removed a role that this derived copy still lists.
+
+    // Harnesses narrowing (same semantics as hosts):
+    if (!origin.harnessesExplicit && currentManaged.harnesses?.length) {
+      if (origin.harnesses?.length) {
+        if (row.harnesses?.length) {
+          const originSet = new Set(origin.harnesses);
+          const currentSet = new Set(currentManaged.harnesses);
+          const kept = row.harnesses.filter(h => !originSet.has(h) || currentSet.has(h));
+          if (kept.length === 0) {
+            managedDetached = true;
+            effectiveHarnesses = [];
+          } else if (kept.length < row.harnesses.length) {
+            managedNarrowed = true;
+            effectiveHarnesses = kept;
+          }
+        }
+      } else if (!row.harnesses?.length) {
+        managedNarrowed = true;
+        effectiveHarnesses = [...currentManaged.harnesses];
+      }
+    }
+
+    // Roles narrowing: withdraw a role ONLY if origin.forRoles had it and currentManaged no longer does.
+    // Roles added deliberately by the user are preserved.
+    const originTet = effectiveRoleMode({ kind: row.kind, forRoles: origin.forRoles ?? "all" }, "tet");
+    const originWork = effectiveRoleMode({ kind: row.kind, forRoles: origin.forRoles ?? "all" }, "work");
     const currentTet = effectiveRoleMode(currentManaged, "tet");
     const currentWork = effectiveRoleMode(currentManaged, "work");
     const rowTet = effectiveRoleMode(row, "tet");
     const rowWork = effectiveRoleMode(row, "work");
+    const tetWithdrawn = Boolean(originTet && !currentTet && rowTet);
+    const workWithdrawn = Boolean(originWork && !currentWork && rowWork);
     let effectiveForRoles = row.forRoles;
-    if ((rowTet && !currentTet) || (rowWork && !currentWork)) {
-      const nextTet = rowTet && currentTet ? rowTet : false;
-      const nextWork = rowWork && currentWork ? rowWork : false;
+    if (tetWithdrawn || workWithdrawn) {
+      const nextTet = tetWithdrawn ? false : rowTet;
+      const nextWork = workWithdrawn ? false : rowWork;
       if (!nextTet && !nextWork) {
         managedDetached = true;
       } else {
@@ -689,23 +736,28 @@ export function createLibraryStore(db, options = {}) {
         effectiveForRoles = { ...(nextTet ? { tet: nextTet } : {}), ...(nextWork ? { work: nextWork } : {}) };
       }
     }
+
     return {
       ...row,
+      ...(strictHosts ? { strictHosts: true } : {}),
       ...(hidesNewerManaged ? { hidesNewerManaged: true } : {}),
       ...(managedDetached ? { managedDetached: true } : {}),
       ...(managedNarrowed ? { managedNarrowed: true } : {}),
       ...(effectiveHosts !== (row.hosts ?? null) ? { effectiveHosts } : {}),
+      ...(effectiveHarnesses !== (row.harnesses ?? null) ? { effectiveHarnesses } : {}),
       ...(effectiveForRoles !== row.forRoles ? { forRoles: effectiveForRoles, rawForRoles: row.forRoles } : {}),
-      managedVersion: {
-        purpose: currentManaged.purpose ?? "",
-        instructions: currentManaged.instructions,
-        files: { ...(currentManaged.files ?? {}) },
-        forRoles: currentManaged.forRoles,
-        hosts: currentManaged.hosts ?? null,
-        harnesses: currentManaged.harnesses ?? null,
-        invocation: currentManaged.invocation ?? "auto",
-        revision: currentManaged.revision ?? 0,
-      },
+      ...(includeManagedVersion ? {
+        managedVersion: {
+          purpose: currentManaged.purpose ?? "",
+          instructions: currentManaged.instructions,
+          files: { ...(currentManaged.files ?? {}) },
+          forRoles: currentManaged.forRoles,
+          hosts: currentManaged.hosts ?? null,
+          harnesses: currentManaged.harnesses ?? null,
+          invocation: currentManaged.invocation ?? "auto",
+          revision: currentManaged.revision ?? 0,
+        },
+      } : {}),
     };
   }
 
@@ -752,7 +804,7 @@ export function createLibraryStore(db, options = {}) {
     };
   }
 
-  function isEligibleForContext(entry, { role = null, driver = null, host = null, environmentId = null, excludeForeignManaged = false, preserveHarnessAlternatives = false } = {}) {
+  function isEligibleForContext(entry, { role = null, driver = null, host = null, environmentId = null, excludeForeignManaged = false, ignoreHarnesses = false } = {}) {
     if (entry.sourceKind === "unknown") return false;
     if (excludeForeignManaged && (entry.sourceKind === "managed" || entry.strictHosts === true)) {
       const hosts = entry.effectiveHosts ?? entry.hosts;
@@ -768,8 +820,9 @@ export function createLibraryStore(db, options = {}) {
         if (hosts?.length && findMatchedHost(entry, { host, environmentId }) === undefined) {
           return false;
         }
-        if (!preserveHarnessAlternatives && entry.harnesses?.length) {
-          if (!driver || !entry.harnesses.includes(driver)) return false;
+        const harnesses = entry.effectiveHarnesses ?? entry.harnesses;
+        if (!ignoreHarnesses && harnesses?.length) {
+          if (!driver || !harnesses.includes(driver)) return false;
         }
       }
     }
@@ -800,6 +853,7 @@ export function createLibraryStore(db, options = {}) {
       excludeForeignManaged = false,
       includeSynced = true,
       includeManaged = true,
+      ignoreHarnesses = false,
       preserveHarnessAlternatives = false,
     } = {},
     managedOverride = undefined,
@@ -908,9 +962,11 @@ export function createLibraryStore(db, options = {}) {
     for (const row of localRepoRows) pushLayer(row);
 
     // 4. Native layer (highest precedence)
+    // Always compute detachment/narrowing on Personal so withdrawn or narrowed derived
+    // copies never reach format-1 or format-2 workers; omit managedVersion when includeManaged is false.
     for (const row of nativeRows) {
-      const enriched = s === DEFAULT_SPACE && includeManaged
-        ? enrichNativeWithManaged(row, managedByKey, managedSnap?.digest ?? null)
+      const enriched = s === DEFAULT_SPACE
+        ? enrichNativeWithManaged(row, managedByKey, managedSnap?.digest ?? null, { includeManagedVersion: includeManaged })
         : row;
       pushLayer(enriched);
     }
@@ -921,12 +977,30 @@ export function createLibraryStore(db, options = {}) {
       host: resolvedHost,
       environmentId,
       excludeForeignManaged: excludeForeignManaged || role === "work",
-      preserveHarnessAlternatives,
+      ignoreHarnesses: ignoreHarnesses || preserveHarnessAlternatives,
     };
 
     const resolved = [];
     for (const [key, rawLayers] of stacks.entries()) {
-      // Honor native suppression first when resolving for delivery.
+      const hasManagedCandidate = rawLayers.some(item => item.sourceKind === "managed");
+
+      // Preserve main's exact behavior for keys without managed candidates:
+      // pick the highest layer first, then apply delivery filters.
+      if (!hasManagedCandidate) {
+        const winner = rawLayers[rawLayers.length - 1];
+        const lower = rawLayers.slice(0, -1);
+        if (role !== null && (winner.enabled === false || !isEligibleForContext(winner, filterOpts))) {
+          continue;
+        }
+        if (role === null && excludeForeignManaged && !isEligibleForContext(winner, filterOpts)) {
+          continue;
+        }
+        resolved.push(finalizeResolvedEntry(winner, lower, disabledManagedByKey.get(key) ?? null));
+        continue;
+      }
+
+      // Keys with managed candidates: honor native suppression first, then filter
+      // ineligible context candidates BEFORE choosing the winner.
       const topNative = rawLayers.length && rawLayers[rawLayers.length - 1].sourceKind === "native"
         ? rawLayers[rawLayers.length - 1]
         : null;
@@ -934,7 +1008,6 @@ export function createLibraryStore(db, options = {}) {
         continue;
       }
 
-      // Filter ineligible context candidates BEFORE choosing the winner.
       let layers = rawLayers.filter(item => isEligibleForContext(item, filterOpts));
       if (!layers.length) continue;
 
@@ -963,7 +1036,8 @@ export function createLibraryStore(db, options = {}) {
         for (let i = layers.length - 1; i >= 0; i--) {
           const cand = layers[i];
           const lower = layers.slice(0, i);
-          if (!cand.harnesses?.length) {
+          const candHarnesses = cand.effectiveHarnesses ?? cand.harnesses;
+          if (!candHarnesses?.length) {
             kept.unshift(finalizeResolvedEntry(cand, lower));
             seenUnrestricted = true;
             break;
@@ -1082,9 +1156,9 @@ export function createLibraryStore(db, options = {}) {
   }
 
   function entriesForWorkHost(spaceId = DEFAULT_SPACE, { environmentId, hostName, includeManaged = true } = {}) {
-    // Filter ineligible roles, foreign local repos, foreign managed hosts, and disabled entries
-    // BEFORE choosing the winner, while preserving eligible harness-specific alternatives
-    // because a work host can switch drivers between turns.
+    // Only preserve harness-specific alternatives for format >= 2 workers (includeManaged === true).
+    // Format 1 workers insert synced rows into tet_guides keyed by (spaceId, kind, name) and
+    // require at most one row per key.
     return listEntries(spaceId, {
       environmentId,
       hostName,
@@ -1092,7 +1166,8 @@ export function createLibraryStore(db, options = {}) {
       excludeForeignLocal: true,
       excludeForeignManaged: true,
       includeManaged,
-      preserveHarnessAlternatives: true,
+      ignoreHarnesses: true,
+      preserveHarnessAlternatives: includeManaged,
     });
   }
 
@@ -1572,7 +1647,10 @@ export function createLibraryStore(db, options = {}) {
           digest: managedSnap?.digest ?? null,
           revision: seededFromManaged.revision ?? 0,
           hosts: seededFromManaged.hosts ?? null,
+          harnesses: seededFromManaged.harnesses ?? null,
           forRoles: seededFromManaged.forRoles ?? "all",
+          ...(rawHosts !== undefined ? { hostsExplicit: true } : {}),
+          ...(rawHarnesses !== undefined ? { harnessesExplicit: true } : {}),
         },
       };
     } else if (old?.body) {
@@ -1581,11 +1659,15 @@ export function createLibraryStore(db, options = {}) {
         const updated = { ...prevMeta };
         if (keepIndep) {
           delete updated.managedOrigin;
-        } else if (updated.managedOrigin && managedItem) {
+        } else if (updated.managedOrigin) {
           updated.managedOrigin = {
             ...updated.managedOrigin,
-            digest: managedSnap?.digest ?? updated.managedOrigin.digest,
-            revision: managedItem.revision ?? updated.managedOrigin.revision,
+            ...(managedItem ? {
+              digest: managedSnap?.digest ?? updated.managedOrigin.digest,
+              revision: managedItem.revision ?? updated.managedOrigin.revision,
+            } : {}),
+            ...(rawHosts !== undefined ? { hostsExplicit: true } : {}),
+            ...(rawHarnesses !== undefined ? { harnessesExplicit: true } : {}),
           };
         }
         if (rawHosts !== undefined) delete updated.strictHosts;
@@ -2308,14 +2390,16 @@ export function createLibraryStore(db, options = {}) {
             ...(Array.isArray(entry.shadowed) && entry.shadowed.length ? { shadowed: entry.shadowed } : {}),
           };
           const sourceMetaJson = Object.keys(sourceMeta).length ? JSON.stringify(sourceMeta) : null;
+          const effectiveHosts = entry.effectiveHosts ?? entry.hosts;
+          const effectiveHarnesses = entry.effectiveHarnesses ?? entry.harnesses;
           sql.run`INSERT INTO tet_guide_synced_entries(spaceId, seq, id, revision, kind, name, purpose, body,
             files_json, enabled, source, for_roles, hosts_json, harnesses_json, invocation, updated_at, source_meta_json)
             VALUES (${spaceId}, ${seq++}, ${entry.id}, ${entry.revision ?? remoteRevision}, ${entry.kind}, ${entry.name},
               ${entry.purpose ?? ""}, ${entry.instructions}, ${filesJson},
               ${entry.enabled === false ? 0 : 1}, ${entry.source || "native"},
               ${serializeForRoles(normalizeForRoles(entry.forRoles, "all"))},
-              ${entry.hosts ? JSON.stringify(entry.hosts) : null},
-              ${entry.harnesses ? JSON.stringify(entry.harnesses) : null},
+              ${effectiveHosts ? JSON.stringify(effectiveHosts) : null},
+              ${effectiveHarnesses ? JSON.stringify(effectiveHarnesses) : null},
               ${entry.invocation === "explicit" ? "explicit" : "auto"},
               ${entry.updatedAt ?? syncedAt}, ${sourceMetaJson})`;
         }
