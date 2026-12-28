@@ -390,6 +390,11 @@ test("Tet's conversation opens from its copy and sends a waiting message once", 
   first.app.suspendHome();
   await until(() => disk.size === 2);
   first.app.dispose();
+  // An older version kept the digest of the notices as well, and the home answers that nothing changed.
+  const copy = JSON.parse(disk.get("tet/catalog"));
+  assert.ok(!copy.catalog.notices && !copy.catalog.marks.notices);
+  copy.catalog.marks.notices = changedParts({ notices }).marks.notices;
+  disk.set("tet/catalog", JSON.stringify(copy));
 
   online = false;
   const next = await browser(t, disk, computer());
