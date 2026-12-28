@@ -185,9 +185,12 @@ function merge(db, tet) {
       : "";
     let changes;
     try {
-      ({ changes } = db.prepare(
+      const insert = db.prepare(
         `INSERT ${AGENT_WINS.has(table) ? "OR IGNORE " : ""}INTO main.${table} (${columns}) ${from}${conflict}`,
-      ).run());
+      );
+      // The result also holds the last row ID. Workflow journals have 64-bit ones, which Node 26 refuses as a number.
+      insert.setReadBigInts(true);
+      changes = Number(insert.run().changes);
     } catch (cause) {
       throw new Error(`Cannot merge ${table}: ${cause.message}`, { cause });
     }
