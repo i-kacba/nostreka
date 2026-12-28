@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: MPL-2.0
 // The contact route exposes the preview and Undo, never the full editor.
-export function contactSnapshot({ entries, preview, revision, change, proposals, writes }) {
+export function contactSnapshot({ entries, preview, revision, change, proposals, writes, managed, hostName }) {
   const { instructions, skills } = JSON.parse(preview);
   const rows = entries.map(row => {
     if (!row.active) return row;
     const visible = deliveryMode(row) === "skill" ? skills : instructions;
     return { ...row, ...visible.find(item => item.name === row.name) };
   });
-  return { entries: rows, preview, revision, lastChange: change, proposals, writes, limited: true };
+  return { entries: rows, preview, revision, lastChange: change, proposals, writes, ...(managed ? { managed } : {}), ...(hostName ? { hostName } : {}), limited: true };
 }
 
 function deliveryMode(row) {
@@ -49,8 +49,20 @@ export function repositoryAddress(value) {
 }
 
 export function shareableWith(row, target) {
-  return row.sourceKind !== "repo" || row.repoScope !== "local" ||
-    row.sourceHostEnvironmentId === target.environmentId;
+  if (row.managedDetached) return false;
+  if (row.sourceKind === "repo" && row.repoScope === "local" &&
+      row.sourceHostEnvironmentId !== target.environmentId) return false;
+  const hosts = row.effectiveHosts ?? row.hosts;
+  if ((row.sourceKind === "managed" || row.strictHosts === true) && hosts?.length) {
+    const env = typeof target?.environmentId === "string" ? target.environmentId.trim().toLowerCase() : "";
+    if (!env || !hosts.some(h => h.trim().toLowerCase() === env)) return false;
+  }
+  const harnesses = row.effectiveHarnesses ??
+    (row.sourceKind === "managed" || row.overridesManaged || row.managedOrigin ? row.harnesses : null);
+  if (harnesses?.length && target?.driver && !harnesses.includes(target.driver)) {
+    return false;
+  }
+  return true;
 }
 
 export function sameEntry(a, b) {

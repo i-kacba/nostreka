@@ -68,7 +68,7 @@ export async function manageGuidance({ view, win }, method, params, call, valid,
       : sync.allowFleet({ recipient: fleet.recipient, edit: { host: home.id, access: "edit", homeEnvironmentId, spaceId } }));
   }
   if (home && !grant) denied();
-  const { sharing, entries, revision } = await call("getGuidance", { environmentId: homeEnvironmentId, spaceId, sharing: true });
+  const { sharing, entries, revision } = await call("getGuidance", { environmentId: homeEnvironmentId, spaceId, sharing: true, guidanceFormat: 2 });
   check();
   const source = fleet.hosts.find(h => h.id === sharing?.host && h.services.includes("tet"));
   if (!source || (home && source.id !== home.id)) denied();
@@ -152,8 +152,19 @@ export async function manageGuidance({ view, win }, method, params, call, valid,
   const names = entryIds.map(id => {
     const entry = entries.find(e => e.id === id);
     if (!entry && !removing) denied();
+    if (!removing && entry?.managedDetached) denied();
     if (!removing && entry?.sourceKind === "repo" && entry.repoScope === "local" &&
         entry.sourceHostEnvironmentId !== row.environmentId) {
+      denied();
+    }
+    const hosts = entry?.effectiveHosts ?? entry?.hosts;
+    if (!removing && (entry?.sourceKind === "managed" || entry?.strictHosts === true) && hosts?.length) {
+      const targetEnv = typeof row.environmentId === "string" ? row.environmentId.trim().toLowerCase() : "";
+      if (!targetEnv || !hosts.some(h => h.trim().toLowerCase() === targetEnv)) denied();
+    }
+    const harnesses = entry?.effectiveHarnesses ??
+      (entry?.sourceKind === "managed" || entry?.overridesManaged || entry?.managedOrigin ? entry?.harnesses : null);
+    if (!removing && harnesses?.length && row.driver && !harnesses.includes(row.driver)) {
       denied();
     }
     return entry ? (entry.kind === "skill" ? "Skill · " : t("Instruction · ", "Instrukcja · ")) + label(entry.name) :

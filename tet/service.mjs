@@ -1075,10 +1075,10 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
         check();
         return modified(await assistant.agentEditGuidance(s, p, signal, check));
       }
-      if (method === "undoGuidance") return modified(assistant.undoGuidance(s, p?.expectedRevision));
+      if (method === "undoGuidance") return modified(assistant.undoGuidance(s, p?.expectedRevision, { guidanceFormat: p?.guidanceFormat }));
       if (method === "resolveGuidanceProposal") {
         const context = checkedGuidanceContext(lib, s, conversation.contact(), p?.workPreview);
-        return modified(assistant.resolveGuidanceProposal(s, p?.proposalId, p?.approve === true, context));
+        return modified(assistant.resolveGuidanceProposal(s, p?.proposalId, p?.approve === true, context, { guidanceFormat: p?.guidanceFormat }));
       }
       if (p?.context?.threadId) {
         const contact = conversation.contact();
@@ -1090,11 +1090,11 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
         signal.throwIfAborted();
         if (!sharing || !granted(home) || !lib.spaces().some(row => row.id === s))
           fail(503, "Reconnect to Fleet to share entries.");
-        return { ...assistant.guidance(s, undefined, p?.context), sharing };
+        return { ...assistant.guidance(s, undefined, p?.context, { guidanceFormat: p?.guidanceFormat }), sharing };
       }
       return method === "getGuidance"
-        ? assistant.guidance(s, undefined, p?.context)
-        : modified(assistant.guidance(s, p, p?.context));
+        ? assistant.guidance(s, undefined, p?.context, { guidanceFormat: p?.guidanceFormat })
+        : modified(assistant.guidance(s, p, p?.context, { guidanceFormat: p?.guidanceFormat }));
     }
     if (method === "contactReference") return readContact(method, space, p, signal);
     if (method === "reference" && p.ref?.source === "seszat" && !conversation.isContact(p.ref)) {
@@ -1751,10 +1751,10 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
         if (!ref) {
           if (p.undoRevision !== undefined) fail(403, "Use your own Tet conversation.");
           const context = p.workPreview && checkedGuidanceContext(lib, s, null, p.workPreview);
-          const { entries, preview, revision, writes, proposals } = assistant.contactMemory(s, undefined, {
+          const { entries, preview, revision, writes, proposals, managed, hostName } = assistant.contactMemory(s, undefined, {
             ...context, messageIds: p.messageIds, workPreview: p.workPreview,
-          });
-          return { entries, preview, revision, ...(context && { writes, proposals }) };
+          }, { guidanceFormat: p.guidanceFormat });
+          return { entries, preview, revision, ...(managed ? { managed } : {}), hostName, ...(context && { writes, proposals }) };
         }
         const generation = home.generation;
         const { projection: { thread } } = await home.client.threads.getSnapshot(ref.threadId, { bounded: true });
@@ -1764,7 +1764,7 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
             !lib.spaces().some(row => row.id === s)) fail(403, "Conversation unavailable.");
         return assistant.contactMemory(s, p.undoRevision, {
           ...checkedGuidanceContext(lib, s, ref, p.workPreview), messageIds: p.messageIds, workPreview: p.workPreview,
-        });
+        }, { guidanceFormat: p.guidanceFormat });
       }
       case "sendTet":
         return conversation.submit(s, "tet", p, signal, assistant, ownerRequest);

@@ -88,9 +88,13 @@ export function guidanceGrant(tet, { device, guidance, current, signal, permanen
               hostName: typeof params.hostName === "string" ? params.hostName.slice(0, 160) : "",
             }
           : params;
-      const read = access === "use" ? { work: { source: "seszat", environmentId, threadId: params.threadId } } :
-        permanent && params.sharing === true ? { sharing: true } :
-        params.context ? { context: params.context } : {};
+      const read = access === "use"
+        ? { work: { source: "seszat", environmentId, threadId: params.threadId }, ...(params.guidanceFormat !== undefined ? { guidanceFormat: params.guidanceFormat } : {}) }
+        : {
+            ...(permanent && params.sharing === true ? { sharing: true } : {}),
+            ...(params.context ? { context: params.context } : {}),
+            ...(params.guidanceFormat !== undefined ? { guidanceFormat: params.guidanceFormat } : {}),
+          };
       response = await post(
         { method: passthrough ? method : "getGuidance", spaceId, params: passthrough ? forwardedParams : read },
         lifetime,
@@ -104,8 +108,21 @@ export function guidanceGrant(tet, { device, guidance, current, signal, permanen
     if (access === "edit" || access === "sync" || access === "import") return { status, data: { value: data.value } };
     const rows = data.value.entries.filter(row => {
       if (!selected.has(row.id)) return false;
+      if (row.managedDetached) return false;
       // Local-only Git repo entries must never leave their owning host through a `use` grant.
       if (row.sourceKind === "repo" && row.repoScope === "local" && row.sourceHostEnvironmentId !== environmentId) {
+        return false;
+      }
+      // Managed entries (and strict derived overrides) with host restrictions must match exact environmentId.
+      const effectiveHosts = row.effectiveHosts ?? row.hosts;
+      if ((row.sourceKind === "managed" || row.strictHosts === true) && effectiveHosts?.length) {
+        const target = typeof environmentId === "string" ? environmentId.trim().toLowerCase() : "";
+        if (!target || !effectiveHosts.some(h => h.trim().toLowerCase() === target)) return false;
+      }
+      // Managed entries and derived overrides narrowed/restricted by harness must match the grant's driver.
+      const effectiveHarnesses = row.effectiveHarnesses ??
+        (row.sourceKind === "managed" || row.overridesManaged || row.managedOrigin ? row.harnesses : null);
+      if (effectiveHarnesses?.length && !effectiveHarnesses.includes(driver)) {
         return false;
       }
       return true;
@@ -145,7 +162,7 @@ export function guidanceReceiver(environmentId) {
       if (response.status !== 200) fail(response.status, response.data.error);
       return response.data.value;
     }
-    const { entries } = await request("getGuidance");
+    const { entries } = await request("getGuidance", { guidanceFormat: 2 });
     const expected = new Set(scope.entryIds);
     const skills = new Map();
     for (const entry of entries) {
