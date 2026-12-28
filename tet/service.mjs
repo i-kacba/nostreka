@@ -209,10 +209,8 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
           moreLeft = true;
         }
         if (moreLeft) syncStorageDirty.add(hostId);
-        if (changedAny) {
-          changed();
-          void embeddings?.sync?.();
-        }
+        // The next pass of the index, at most 30 seconds away, reads the new files.
+        if (changedAny) changed();
       } catch { /* host may have gone offline; next reconnect/hint retries from saved cursor */ }
     })().finally(() => {
       syncStorageQueue.delete(hostId);
