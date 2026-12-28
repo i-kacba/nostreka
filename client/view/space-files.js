@@ -2,6 +2,8 @@
 import { button, confirm, date, dialog, el, field, hostError, locale, notice, report, request, t, tool } from "./ui.js";
 import { childPath, parentPath } from "./space-path.js";
 import { downloadStream } from "../space-download.mjs";
+import { createLink, showLinks } from "./space-links.js";
+import { sizeLabel } from "./size-label.js";
 import { uploadFile } from "./space-upload.js";
 
 const cloud = t("Cloud only", "Tylko w chmurze");
@@ -9,13 +11,7 @@ const downloadLabel = t("Download", "Pobierz");
 const removeLabel = t("Delete", "Usuń");
 const compareNames = new Intl.Collator(locale, { numeric: true, sensitivity: "base" });
 const shortDate = new Intl.DateTimeFormat(locale, { day: "numeric", month: "short", year: "numeric" });
-const number = new Intl.NumberFormat(locale, { maximumFractionDigits: 1 });
-
-export function sizeLabel(size) {
-  let unit = 0;
-  while (size >= 1024 && unit < 4) { size /= 1024; unit++; }
-  return number.format(size) + " " + ["B", "KB", "MB", "GB", "TB"][unit];
-}
+export { sizeLabel };
 
 export async function download(entry, text) {
   try {
@@ -632,6 +628,14 @@ export function spaceFiles(container, space, initial, fileList, refreshStorage) 
     void browse(folder);
   }
 
+  function link(entry) {
+    if (!listing?.links) {
+      const host = computerName();
+      return notice(t(`Update Nostreka on ${host} to share by link.`, `Zaktualizuj Nostrekę na komputerze ${host}, żeby udostępniać przez link.`));
+    }
+    createLink(entry);
+  }
+
   function row(entry) {
     const directory = entry.kind === "directory";
     const open = button(el("span", "truncate", entry.name), () => directory ? load(entry.path) :
@@ -645,6 +649,8 @@ export function spaceFiles(container, space, initial, fileList, refreshStorage) 
     const menu = tool(t("Actions", "Opcje") + " · " + entry.name, "more", () => {
       const box = dialog(entry.name, !directory && details(entry),
         !directory && button(downloadLabel, () => download(entry), "choice", "down"),
+        button(directory ? t("Receive files by link", "Zbieraj pliki przez link") : t("Share by link", "Udostępnij przez link"),
+          () => link(entry), "choice", "globe"),
         button(t("Rename", "Zmień nazwę"), () => edit(entry), "choice"),
         button(t("Move", "Przenieś"), () => edit(entry, true), "choice"),
         button(removeLabel, () => { box.close(); remove(entry); }, "choice danger"),
@@ -737,6 +743,7 @@ export function spaceFiles(container, space, initial, fileList, refreshStorage) 
     }
   }
 
+  actions.append(tool(t("Links", "Linki"), "globe", () => listing?.links ? showLinks(space) : link()));
   actions.append(tool(t("Deleted texts", "Usunięte teksty"), "history", openDeletedTexts));
   const pick = Object.assign(el("input"), { type: "file", multiple: true, hidden: true });
   pick.onchange = () => {
@@ -754,7 +761,9 @@ export function spaceFiles(container, space, initial, fileList, refreshStorage) 
         choose(true);
       }, "choice", "send"),
       button(t("New folder", "Nowy folder"), () => edit(null, false, true), "choice", "folder"),
-      button(t("New text file", "Nowy plik tekstowy"), () => edit(null), "choice", "file"))));
+      button(t("New text file", "Nowy plik tekstowy"), () => edit(null), "choice", "file"),
+      button(t("Receive files by link", "Zbieraj pliki przez link"),
+        () => link({ kind: "directory", path: folder, name: folder.split("/").pop() || space.name }), "choice", "globe"))));
   area.ondragover = event => {
     if (!event.dataTransfer.types.includes("Files")) return;
     event.preventDefault();

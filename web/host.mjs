@@ -541,6 +541,7 @@ export function connect({ hosts, tet, storageHosts, standaloneLibrary, remote = 
       case "spaceFilesWrite": case "spaceFilesMkdir": case "spaceFilesMove": case "spaceFilesRemove":
       case "spaceFilesTrash": case "spaceFilesDeletePreview": case "spaceFilesDeletePermanently":
       case "spaceFilesDeletionStatus": case "spaceFilesDeletedTexts":
+      case "spaceFilesLinks": case "spaceFilesCreateLink": case "spaceFilesWithdrawLink":
       case "spaceFilesUploadStart": case "spaceFilesUploadStatus":
       case "spaceFilesUploadCommit": case "spaceFilesUploadAbort":
       case "spaceFilesUndoList": case "spaceFilesUndoRead": case "spaceFilesUndoRestore":

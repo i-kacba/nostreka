@@ -411,6 +411,20 @@ export function createAgentFilesBackend({
     return homeOp({ space, op: "remove", path, baseRevisionId, recursive, ctx, signal });
   }
 
+  // op: links, createLink or withdrawLink. Anyone who gets such a link can use it.
+  async function fileLinks({ space, op, path, receive, expires, link, ctx, signal }) {
+    const { space: binding } = await resolveTarget(space, ctx, signal);
+    if (op === "createLink" && binding.archived) fail(403, "Restore this Space to make changes.");
+    const target = requireLocalOrRemote(binding);
+    if (target.kind === "home") return homeOp({ space, op, path, receive, expires, link, ctx, signal });
+    const run = (links, create, withdraw) => op === "links" ? links() : op === "createLink" ? create() : withdraw();
+    const input = { path, receive, expires };
+    if (target.kind === "remote") return withRemote(target, client => run(() => client.links(target.space, signal),
+      () => client.createLink(target.space, input, signal), () => client.withdrawLink(target.space, link, signal)));
+    const { links } = localSpaceFiles;
+    return run(() => links.list(target.space), () => links.create(target.space, input), () => links.withdraw(target.space, link));
+  }
+
   async function readDocument({ space, name, ctx, signal }) {
     const info = await stat({ space, path: name, ctx, signal });
     if (info.kind === "directory" || info.kind === "dir") fail(400, "Target path is a directory. Use list_documents instead.");
@@ -473,6 +487,7 @@ export function createAgentFilesBackend({
     mkdir,
     move,
     remove,
+    fileLinks,
     readDocument,
     writeDocument,
     callHome,
@@ -663,6 +678,14 @@ export async function handleAgentFilesHttp(request, response, backend, { signal 
         return sendJson(response, 200, await backend.remove({ space, path, baseRevisionId, recursive, ctx, signal }));
       }
       return sendJson(response, 405, { error: "Method not allowed." });
+    }
+    if (url.pathname === "/files/links") {
+      if (request.method === "GET")
+        return sendJson(response, 200, await backend.fileLinks({ space: url.searchParams.get("space") ?? "", op: "links", ctx, signal }));
+      if (request.method !== "POST") return sendJson(response, 405, { error: "Method not allowed." });
+      const { space, path, receive, expires, withdraw: link } = await readJsonBody(request, signal);
+      return sendJson(response, 200, await backend.fileLinks({ space, path, receive, expires, link,
+        op: link === undefined ? "createLink" : "withdrawLink", ctx, signal }));
     }
     if (url.pathname === "/files/mkdir" && request.method === "POST") {
       const body = await readJsonBody(request, signal);

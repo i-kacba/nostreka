@@ -7,6 +7,7 @@ import { hostname } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, resolve, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pipeline } from "node:stream/promises";
+import { createFileLinks } from "./file-links.mjs";
 import { moveToSystemTrash } from "./system-trash.mjs";
 
 export const MAX_TEXT_BYTES = 10 * 1024 * 1024;
@@ -1864,6 +1865,7 @@ export function createSpaceFiles(db, options = {}) {
       storageHostId: binding.storageHostId,
       storageRootId: binding.storageRootId,
       trash: true,
+      links: true,
       computer: computerInfo(),
       entries,
       conflicts,
@@ -2756,6 +2758,7 @@ export function createSpaceFiles(db, options = {}) {
       }
     }
     if (deleteRows) {
+      links.forget(spaceId);
       sql.run`DELETE FROM lib_space_undo WHERE spaceId=${spaceId}`;
       sql.run`DELETE FROM lib_space_archive WHERE spaceId=${spaceId}`;
       sql.run`DELETE FROM lib_space_files WHERE spaceId=${spaceId}`;
@@ -2867,6 +2870,15 @@ export function createSpaceFiles(db, options = {}) {
     return { uploadId, spaceId: space.id, path: relPath, offset: 0, expectedSize: size, expectedSha256: sha256, status: "open" };
   }
 
+  // A free name in a folder for a file from somebody who may not replace anything.
+  function freePath(space, folder, name) {
+    const fileName = sanitizeFileName(name.split(/[/\\]/).pop());
+    const { spaceDir } = resolveSpaceDir(space);
+    const { fullPath } = resolveTargetPath(spaceDir, folder, { mustExist: true, allowDirectory: true });
+    const taken = fs.readdirSync(fullPath).some(entry => entry.normalize("NFC").toLowerCase() === fileName.toLowerCase());
+    return [folder, taken ? suggestFreeName(fullPath, fileName) : fileName].filter(Boolean).join("/");
+  }
+
   function uploadStatus(space, uploadId) {
     check(typeof uploadId === "string" && uploadId.length > 0, 400, "Upload ID is required.");
     const row = sql.get`SELECT * FROM lib_space_uploads WHERE uploadId=${uploadId} AND spaceId=${space.id}`;
@@ -2951,13 +2963,26 @@ export function createSpaceFiles(db, options = {}) {
   async function commitUpload(space, uploadId, input = {}) {
     check(typeof uploadId === "string" && uploadId.length > 0, 400, "Upload ID is required.");
     check(input && typeof input === "object" && !Array.isArray(input), 400, "Invalid commit request.");
-    const { sha256 = null, baseRevisionId } = input;
+    const { sha256 = null, baseRevisionId, keepBoth = false } = input;
     if (sha256 !== null && sha256 !== undefined) {
       check(typeof sha256 === "string" && /^[0-9a-f]{64}$/.test(sha256), 400, "Invalid SHA-256 hex digest.");
     }
     return withUploadLock(uploadId, async () => {
       const row = sql.get`SELECT * FROM lib_space_uploads WHERE uploadId=${uploadId} AND spaceId=${space.id}`;
       check(row, 404, "Upload not found.");
+      const place = async (attempt = 0) => {
+        try {
+          return await commit();
+        } catch (error) {
+          // The name was free when the upload started and has been taken since.
+          if (!keepBoth || error.status !== 409 || attempt >= 20) throw error;
+          const next = freePath(space, dirname(row.relPath).replace(/^\.$/, ""), basename(row.relPath));
+          if (next === row.relPath) throw error;
+          sql.run`UPDATE lib_space_uploads SET relPath=${next} WHERE uploadId=${uploadId}`;
+          row.relPath = next;
+          return place(attempt + 1);
+        }
+      };
       const expectedSha = sha256 ?? row.expectedSha256;
       check(expectedSha, 400, "SHA-256 digest is required to commit an upload.");
       if (row.status === "committed") {
@@ -2982,7 +3007,8 @@ export function createSpaceFiles(db, options = {}) {
       const actualSha = await sha256File(fs, row.tempPath);
       check(actualSha === expectedSha, 400, "Upload SHA-256 mismatch.");
 
-      return withPathLock(space.id, row.relPath, async () => {
+      return place();
+      function commit() { return withPathLock(space.id, row.relPath, async () => {
         const { spaceDir } = resolveSpaceDir(space, { requireWritable: true });
         const { fullPath, stat: currentStat } = resolveTargetPath(spaceDir, row.relPath, { mustExist: false });
         check(!currentStat || currentStat.isFile(), 409, "Target path is a directory.");
@@ -3041,7 +3067,7 @@ export function createSpaceFiles(db, options = {}) {
           sha256: actualSha,
           size: Number(committedStat.size),
         };
-      });
+      }); }
     });
   }
 
@@ -3501,8 +3527,12 @@ export function createSpaceFiles(db, options = {}) {
     return names;
   }
 
+  const links = createFileLinks(db, { stat, openRange, rootCapacity, effectiveBinding, freePath, startUpload, uploadStatus,
+    appendUploadChunk, commitUpload, abortUpload }, { now, onChange });
+
   return {
     enabled: roots.size > 0 || backupRoots.size > 0,
+    links,
     hasBackupRoot: id => backupRoots.has(id),
     writeBackup,
     backupFiles,

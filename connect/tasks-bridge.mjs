@@ -154,7 +154,7 @@ export function createTasksBridge({ home, author = "seszat", environmentId = nul
       }
       return null;
     },
-    homeOp: ({ space, op, path, from, to, text, base64, baseRevisionId, asBase64, includeConflicts, recursive, ctx, signal }) =>
+    homeOp: ({ space, op, path, from, to, text, base64, baseRevisionId, asBase64, includeConflicts, recursive, receive, expires, link, ctx, signal }) =>
       callHomeSync("spaceFilesHomeOp", {
         space,
         op,
@@ -167,6 +167,9 @@ export function createTasksBridge({ home, author = "seszat", environmentId = nul
         ...(asBase64 !== undefined ? { asBase64 } : {}),
         ...(includeConflicts !== undefined ? { includeConflicts } : {}),
         ...(recursive !== undefined ? { recursive } : {}),
+        ...(receive !== undefined ? { receive } : {}),
+        ...(expires !== undefined ? { expires } : {}),
+        ...(link !== undefined ? { link } : {}),
         threadId: ctx?.threadId ?? null,
         parentThreadId: ctx?.parentThreadId ?? null,
       }, signal),
