@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 import http from "node:http";
 import https from "node:https";
+import { addAbortSignal } from "node:stream";
 import { forwarder } from "../client/dev-http.mjs";
 import { Connect } from "../overlay/src/zen/urlbar/NostrekaConnect.sys.mjs";
 import { binding, requireBinding } from "./pair.mjs";
@@ -39,7 +40,9 @@ export function devLinks(file, { dial, onStatus }) {
       accept(socket, host) {
         if (signal.aborted) return socket.destroy();
         const name = label + "." + host;
-        forward ??= forwarder({ port, host: name, origin: "https://" + name, signal, connect: stop => dial(id, stop) });
+        forward ??= forwarder({ port, host: name, origin: "https://" + name, signal,
+          // Seszat hears the signal only while it dials.
+          connect: async stop => addAbortSignal(stop, await dial(id, stop)) });
         sockets.add(socket);
         socket.once("close", () => sockets.delete(socket));
         socket.on("error", () => socket.destroy());
