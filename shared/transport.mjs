@@ -164,3 +164,19 @@ export function connectRoute(route, options = {}) {
   if (!control?.active || route.mode !== "control") throw new Error("Missing control channel.");
   return control.open(route, options, offer);
 }
+
+// Completes an answer of changedParts() (parts.mjs) from the lists that its reader named.
+export function joinParts(base, { changes = {}, ...value }) {
+  for (const [name, change] of Object.entries(changes)) {
+    const known = base?.[name];
+    if (!known) throw new Error("Unknown list.");
+    if (!change) {
+      value[name] = known;
+      continue;
+    }
+    const list = change.object ? Object.entries(known) : known;
+    const rows = change.steps.flatMap(step => Array.isArray(step) ? list.slice(step[0], step[0] + step[1]) : [step.row]);
+    value[name] = change.object ? Object.fromEntries(rows) : rows;
+  }
+  return value;
+}

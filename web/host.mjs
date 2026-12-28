@@ -12,6 +12,7 @@ import { workspace } from "../client/workspace.mjs";
 import { canonicalBase64 } from "../client/transcript.mjs";
 import { busy, fail, granted, online } from "../shared/seszat.mjs";
 import { openMedia } from "../shared/media.mjs";
+import { changedParts } from "../shared/parts.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 
@@ -342,10 +343,10 @@ export function connect({ hosts, tet, storageHosts, standaloneLibrary, remote = 
     if (state.focusId) v.focus = { id: state.focusId, version: v.version };
     v.state = state;
   }
-  function snapshot(v, after, seen, delta) {
+  function snapshot(v, after, seen, delta, have) {
     check(v);
     const reply = { id: v.id, version: v.version, revision,
-      navigation: seen === revision ? undefined : navigation() };
+      navigation: seen === revision ? undefined : changedParts(navigation(), have) };
     if (after !== v.version) {
       const state = { ...v.state, focusId: v.focus?.id };
       if (!v.pagesOnly && delta && v.base && after === v.base.version) reply.delta = viewDelta(v.base, state);
@@ -355,7 +356,7 @@ export function connect({ hosts, tet, storageHosts, standaloneLibrary, remote = 
     return reply;
   }
   async function open(client, { mode = "thread", environmentId, threadId, parentThreadId, spaceId = "personal", originRef,
-    focusId, section, all, show, projectId, choice, runtimeMode, chatModes, autoTiers, seen, pagesOnly }, signal) {
+    focusId, section, all, show, projectId, choice, runtimeMode, chatModes, autoTiers, seen, have, pagesOnly }, signal) {
     if (!authorized(client)) fail(401, "Access ended.");
     if (homeOnly && (threadId || parentThreadId || projectId || (environmentId && environmentId !== primary) ||
         (mode === "thread" && !["chatgpt", "backup"].includes(originRef?.source)) || (["spaces", "space"].includes(mode) && originRef) ||
@@ -401,7 +402,7 @@ export function connect({ hosts, tet, storageHosts, standaloneLibrary, remote = 
       // A caller that left during open never receives the view ID to close it.
       signal?.throwIfAborted();
       const checkpoint = (v.state.mode === "thread" && !originRef) || catalog?.postCheckpoints === true;
-      return { ...snapshot(v, undefined, seen), checkpoint };
+      return { ...snapshot(v, undefined, seen, false, have), checkpoint };
     } catch (error) {
       close(v);
       throw error;
@@ -473,7 +474,7 @@ export function connect({ hosts, tet, storageHosts, standaloneLibrary, remote = 
       if (after === v.version && seen === revision && !signal.aborted) {
         await wait(v, signal, 20_000);
       }
-      return snapshot(v, after, seen, data.delta === true);
+      return snapshot(v, after, seen, data.delta === true, data.have);
     }
     if (action !== "call") fail(404, "Unknown request.");
     const { spaceId, threadId, mode, readOnly, environmentId } = v.state;
