@@ -1071,6 +1071,13 @@ test("a matter takes a correction, a follow-up and a turn written in its thread,
   const check = (ms = 3000) => { now += ms; return matters.check(signal, true); };
   const { id } = await matters.launch(space, origin, { title: "Pismo", brief: "Napisz pismo", commandId }, signal,
     () => call("start", { space, commandId, text: "Napisz pismo", requireResult: true }));
+  // A message held back by a restart is told apart from one that will start, also from another computer.
+  const [begun] = projection.runs, state = async () => { const { status, held } = await call("result", target); return [status, held]; };
+  Object.assign(begun, { status: "queued", queueHeld: true });
+  assert.deepEqual(await state(), ["working", true]);
+  begun.queueHeld = false;
+  assert.deepEqual(await state(), ["working", undefined]);
+  begun.status = "running";
   assert.ok(sent[0].outputSchema.required.includes("revision"));
   const [first] = projection.runs;
   await check();

@@ -563,6 +563,8 @@ export async function workResult(host, target = {}, signal) {
       status = "waiting";
     } else if (ACTIVE_STATUSES.has(run.status)) {
       status = "working";
+      // Its own field, because homes from before it know no other status for a message in the queue.
+      if (run.status === "queued" && run.queueHeld) identity.held = true;
     } else if (run.status === "failed") {
       status = "failed";
     } else if (CANCELLED_STATUSES.has(run.status)) {

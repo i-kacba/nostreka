@@ -47,6 +47,7 @@ function normalizeResult(value, threadId) {
     if (!Array.isArray(value.inputs) || !value.inputs.every(input => validId(input?.id, 1024) && (input.at == null || Number.isFinite(input.at)))) return { runId, status: "unknown" };
     result.inputs = value.inputs;
   }
+  if (value.held === true) result.held = true;
   if (value.continues !== undefined) {
     if (!validId(value.continues)) return { runId, status: "unknown" };
     result.continues = value.continues;
