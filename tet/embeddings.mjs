@@ -557,7 +557,8 @@ export function createEmbeddings(db, { lib, hosts, home, contact, directory, con
           if (!seen.has(id)) sql.run`DELETE FROM tet_vectors WHERE thread=${thread} AND messageId=${id}`;
         }
       }
-      if (page && indexed && active(ref) && !streaming) stamps.set(thread, stamp);
+      // Only an active run can still finish streaming without changing the thread shell first.
+      if (page && indexed && active(ref) && !(running && streaming)) stamps.set(thread, stamp);
       else stamps.delete(thread);
     }
     if (host.config !== config || !granted(host) || !host.ready) return false;
