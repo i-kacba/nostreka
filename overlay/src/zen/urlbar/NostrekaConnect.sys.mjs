@@ -616,14 +616,14 @@ export class Connect {
   // A computer that opens Fleet by itself reads only the names and hosts. A lost
   // one could rewrite that part, so the owner's part repeats them and each
   // computer gets a proof that only the owner can make.
-  async #sealVault(key, salt, hosts, devices) {
+  async #sealVault(key, salt, hosts, devices, ownerKey = this.#ownerKey) {
     const vaultRevision = this.#nextVault;
     const proof = await vaultDigest({ vaultRevision, hosts, devices });
     const proofs = {};
     for (const device of this.#directory.devices) {
       if (!device.operator && !device.session && !device.blocked) proofs[device.id] = await this.#wrap(device, "vault", proof);
     }
-    const sealed = await seal(this.#ownerKey, this.#vaultContext() + "/owner", {
+    const sealed = await seal(ownerKey, this.#vaultContext() + "/owner", {
       credentials: { ...this.#credentials, owner: this.id, vaultRevision }, hosts, devices,
     });
     const body = await encrypt(key, this.#vaultContext(), utf8.encode(JSON.stringify({
@@ -707,6 +707,7 @@ export class Connect {
   lock() {
     this.#generation++;
     this.#fleet = null;
+    this.#replacement = null;
     this.#authorize(null);
     this.#overview = false;
     if (this.#directory?.devices) {
@@ -717,13 +718,16 @@ export class Connect {
     }
   }
 
-  async phraseKind(signal) {
-    return phraseKind(this.#vault?.salt ?? decode((await this.#request("vault", {}, signal)).box).slice(0, 32));
+  get fleetSalt() { return this.#vault && encode(this.#vault.salt); }
+
+  async phraseKind(signal, observe) {
+    const salt = decode((await this.#request("vault", {}, signal)).box).slice(0, 32);
+    observe?.(encode(salt));
+    return phraseKind(salt);
   }
 
-  async #openVault(passphrase, signal, { remembered, remember, keys } = {}) {
+  async #decodeVault(box, passphrase, { remembered, remember, keys } = {}) {
     requireValid(!this.#credentials.mobile || !remembered, 403);
-    const { box } = await this.#request("vault", {}, signal);
     requireValid(typeof box === "string" && box.length <= 65536, 403);
     const bytes = decode(box);
     requireValid(bytes.length > 60 && encode(bytes) === box, 403);
@@ -732,11 +736,19 @@ export class Connect {
     if (remembered) {
       requireValid(this.#credentials.sealed && validId(remembered.owner) && remembered.owner === this.#credentials.owner &&
         remembered.recipient === this.id && remembered.context === context &&
-        remembered.salt === encode(salt) && validId(remembered.key), 403);
+        validId(remembered.key), 403);
+      if (remembered.salt !== encode(salt)) {
+        throw Object.assign(new Error("Fleet passphrase changed."), { status: 403, code: "passphrase-changed" });
+      }
     }
     if (remembered) keys = [await aes(remembered.key)];
     let [key, ownerKey] = keys ?? await vaultKeys(passphrase, salt, !!remember);
-    const wrong = () => requireValid(false, 403);
+    const wrong = () => {
+      if (this.#vault && this.fleetSalt !== encode(salt)) {
+        throw Object.assign(new Error("Fleet passphrase changed."), { status: 403, code: "passphrase-changed" });
+      }
+      requireValid(false, 403);
+    };
     let value = await open(key, context, bytes.subarray(32)).catch(wrong);
     // One key used to open everything, so a saved one may not open such a vault.
     const legacy = !value.sealed;
@@ -759,6 +771,13 @@ export class Connect {
     if (vaultRevision < (this.#credentials.vaultRevision ?? 0)) {
       throw Object.assign(new Error("Connect returned an older Fleet."), { status: 409, code: "stale-fleet" });
     }
+    return { value, owner, manager, vaultRevision, legacy, proof, key, ownerKey, salt };
+  }
+
+  async #openVault(passphrase, signal, options = {}) {
+    const { box } = await this.#request("vault", {}, signal);
+    let { value, owner, manager, vaultRevision, legacy, proof, key, ownerKey, salt } =
+      await this.#decodeVault(box, passphrase, options);
     this.#credentials.vaultRevision = vaultRevision;
     const status = await (manager ?? this).status(signal);
     const previous = await fingerprint(box);
@@ -771,7 +790,7 @@ export class Connect {
     if (legacy) {
       // A saved key for the old vault must not open the new one.
       salt = crypto.getRandomValues(new Uint8Array(32));
-      [key, ownerKey] = await vaultKeys(passphrase, salt, !!remember);
+      [key, ownerKey] = await vaultKeys(passphrase, salt, !!options.remember);
       signal?.throwIfAborted();
     }
     if (manager) manager.#ownerKey = ownerKey;
@@ -847,6 +866,7 @@ export class Connect {
       Object.keys(shown).some(id => !same(shown[id], devices[id]));
     // The passphrase may have changed on another computer. The old key would
     // then seal a vault that no passphrase opens.
+    this.#replacement = null;
     Object.assign(vault, { hosts, devices, key, salt, previous });
     this.#authorize({ manager, until });
     await this.#recordSystem().catch(() => {});
@@ -861,6 +881,92 @@ export class Connect {
     const devices = { ...fleet.devices, [this.id]: { ...own, system } };
     if (await this.#browserPolicy(fleet, fleet.hosts, devices)) return;
     await this.#rewriteVault(fleet, devices, () => requireValid(this.#fleet === fleet, 403));
+  }
+
+  // Keep only the outer key while waiting for a lost reply. The owner key
+  // must never outlive the authorization that allowed the change.
+  #replacement;
+
+  async changeFleetPassphrase(next, repeated, kind, signal, { pending, remember } = {}) {
+    const fleet = this.#fleet, manager = this.#manager;
+    requireValid(fleet.installed && !this.#credentials.web && !this.#credentials.mobile, 403);
+    requireValid(kind === "own" || kind === "words" && phraseWords(next).length === 6);
+    const { previous, hosts, devices } = fleet;
+    const salt = crypto.getRandomValues(new Uint8Array(32));
+    if (kind === "words") salt.set(wordsMark);
+    const [key, ownerKey] = await vaultKeys(next, salt);
+    const box = await manager.#sealVault(key, salt, hosts, devices, ownerKey);
+    // Exercise both layers and restore the owner exactly as a fresh client
+    // would, using only what the person typed from their saved copy.
+    requireValid(phraseText(next, salt) === phraseText(repeated, salt), 403);
+    const opened = await this.#decodeVault(box, repeated, { remember: !!remember });
+    requireValid(opened.manager?.id === fleet.owner && opened.vaultRevision === manager.#nextVault, 409);
+    const change = { before: this.fleetSalt, after: encode(salt), previous };
+    const replacement = { key: opened.key, salt, previous: await fingerprint(box), revision: opened.vaultRevision };
+    signal?.throwIfAborted();
+    await pending?.(change);
+    signal?.throwIfAborted();
+    requireValid(this.#fleet === fleet && this.#manager === manager && previous === fleet.previous, 409);
+    this.#replacement = replacement;
+    const generation = manager.#directory.browser?.generation;
+    let rejected = false;
+    try {
+      await manager.#request("vault", { box, previous, generation, rekey: true }, signal);
+    } catch (error) {
+      rejected = error.status >= 400 && error.status < 500 && error.status !== 408;
+    }
+    // A read racing a timed-out write may still see the original vault.
+    // Ask for another check unless Connect explicitly rejected the write.
+    const result = await this.checkFleetPassphraseChange(change, signal, remember, !rejected);
+    if (result === "changed" && this.#authority?.manager === manager) {
+      manager.#ownerKey = opened.ownerKey;
+      manager.#credentials.vaultRevision = opened.vaultRevision;
+    }
+    return result;
+  }
+
+  async checkFleetPassphraseChange(change, signal, remember, mayBeInFlight = false) {
+    const fleet = this.#fleet, replacement = this.#replacement;
+    let box, salt;
+    try {
+      ({ box } = await this.#request("vault", {}, signal));
+      requireValid(typeof box === "string" && box.length <= 65536);
+      const bytes = decode(box);
+      requireValid(bytes.length > 60 && encode(bytes) === box);
+      salt = encode(bytes.slice(0, 32));
+    } catch {
+      this.#authorize(null);
+      return "unsure";
+    }
+    const current = await fingerprint(box);
+    if (mayBeInFlight && current === change.previous) {
+      this.#authorize(null);
+      return "unsure";
+    }
+    this.#replacement = null;
+    if (salt === change.before) return "unchanged";
+    if (salt !== change.after) {
+      this.#authorize(null);
+      throw Object.assign(new Error("Fleet passphrase changed."), { status: 409, code: "passphrase-changed" });
+    }
+    // After a restart there is no key in memory. The next unlock will
+    // remember it and reseal this computer's offline access.
+    if (fleet && replacement && encode(replacement.salt) === salt) {
+      const { key, previous, revision } = replacement;
+      const secret = remember && new Uint8Array(await crypto.subtle.exportKey("raw", key));
+      if (signal?.aborted || fleet !== this.#fleet) {
+        secret?.fill(0);
+        return "changed";
+      }
+      if (previous !== current) this.#authorize(null);
+      Object.assign(fleet, { key, salt: replacement.salt, previous });
+      this.#credentials.vaultRevision = revision;
+      if (secret) {
+        remember({ owner: fleet.owner, recipient: this.id, context: this.#vaultContext(), salt, key: encode(secret) });
+        secret.fill(0);
+      }
+    }
+    return "changed";
   }
 
   // Another computer can change Fleet while this one is open.

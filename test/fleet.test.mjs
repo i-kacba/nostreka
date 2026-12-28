@@ -456,13 +456,13 @@ test("an older client cannot destroy the vault after a passphrase change", { ski
     // Before the first change the older client works as always.
     await older.confirmFleet(phrase);
     await rename(older, "Before");
-    const access = owner.credentials().access;
-    const { box } = await (await post("vault", access, {})).json();
-    const { generation } = (await owner.status()).browser;
-    assert.equal(generation > 0, browser);
-    const changed = await post("vault", access, { box: await changePassphrase(owner, box, phrase, next),
-      previous: createHash("sha256").update(box).digest("base64url"), generation, rekey: true });
-    assert.equal(changed.status, 204);
+    await owner.unlockFleet(phrase, undefined, { installed: true });
+    assert.equal((await owner.status()).browser.generation > 0, browser);
+    assert.equal(await owner.changeFleetPassphrase(next, next, "own"), "changed");
+    const web = await enroll(Older, "Older web");
+    await web.unlockFleet(next);
+    await web.allowFleet({ recipient: web.id, web: true });
+    assert.ok(web.webProfile().hosts.some(h => h.id === host.id));
     await older.confirmFleet(next);
     await assert.rejects(rename(older, "Broken"), { status: 409 });
     assert.equal(await opened(next), "Before");
@@ -1702,6 +1702,86 @@ async function changePassphrase(client, box, from, to) {
   vault.sealed = (await seal(nextOwnerKey, own, context + "/owner")).toString("base64url");
   return Buffer.concat([salt, await seal(nextKey, vault, context)]).toString("base64url");
 }
+
+test("a passphrase change checks the whole saved copy, updates both keys and preserves offline access", async t => {
+  const setup = await fleet(t);
+  const { owner, host, phrase, origin } = setup;
+  const other = await Connect.begin(origin, "Other");
+  await other.unlockFleet(phrase, undefined, { installed: true });
+  let before, after;
+  await owner.unlockFleet(phrase, undefined, { installed: true, remember: value => { before = value; } });
+  const revision = owner.credentials().vaultRevision, original = setup.box;
+  const next = "acid acorn acre acts afar affix";
+  await assert.rejects(owner.changeFleetPassphrase(next, next.replace("acts", "apple"), "words"), { status: 403 });
+  assert.equal(setup.box, original);
+  assert.equal(await owner.changeFleetPassphrase(next, next, "words", undefined, {
+    remember: value => { after = value; },
+  }), "changed");
+  assert.equal(owner.credentials().vaultRevision, revision + 1);
+  assert.notEqual(before.salt, after.salt);
+  assert.equal(await other.phraseKind(), "words");
+  await assert.rejects(other.refreshFleet(), { code: "passphrase-changed" });
+  const restored = await Connect.restore(owner.credentials());
+  await assert.rejects(restored.unlockFleet(undefined, undefined, { remembered: before }), { code: "passphrase-changed" });
+  await restored.unlockFleet(undefined, undefined, { remembered: after });
+  await assert.rejects(restored.changeFleetPassphrase(phrase, phrase, "own"), { code: "passphrase" });
+  await owner.setFleetDevice(host.id, { name: "After", kind: "host" });
+  await other.confirmFleet(next);
+  const access = { id: host.id };
+  const grant = await other.sealLocalGrant(access);
+  assert.deepEqual(await other.openLocalGrant(grant, { passphrase: next }), access);
+  await assert.rejects(other.openLocalGrant(grant, { passphrase: phrase }));
+  assert.equal(await other.changeFleetPassphrase(phrase, phrase, "own"), "changed");
+  assert.equal(await owner.phraseKind(), "own");
+  assert.equal((await owner.unlockFleet(phrase)).devices[host.id].name, "After");
+});
+
+test("only one of two computers can replace the same vault", async t => {
+  const { owner, origin, phrase } = await fleet(t);
+  const other = await Connect.begin(origin, "Other");
+  await other.unlockFleet(phrase, undefined, { installed: true });
+  await owner.unlockFleet(phrase, undefined, { installed: true });
+  const first = randomBytes(32).toString("base64url"), second = randomBytes(32).toString("base64url");
+  assert.equal(await owner.changeFleetPassphrase(first, first, "own"), "changed");
+  await assert.rejects(other.changeFleetPassphrase(second, second, "own"), { status: 409, code: "passphrase-changed" });
+  await assert.rejects(other.unlockFleet(second), { status: 403 });
+  assert.equal((await other.unlockFleet(first)).owner, owner.id);
+});
+
+test("a lost passphrase change reply is resolved from the vault, including after a restart", async t => {
+  const setup = await fleet(t);
+  const { owner, phrase } = setup, next = randomBytes(32).toString("base64url");
+  await owner.unlockFleet(phrase, undefined, { installed: true });
+  const request = globalThis.fetch;
+  let offline = false, commit = false, pending;
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    const body = JSON.parse(options.body);
+    if (body.rekey) {
+      if (commit) {
+        await request(url, options);
+        offline = true;
+      }
+      throw new TypeError("Reply lost");
+    }
+    if (offline) throw new TypeError("Offline");
+    return request(url, options);
+  });
+  const change = () => owner.changeFleetPassphrase(next, next, "own", undefined, {
+    pending: value => { pending = value; },
+  });
+  assert.equal(await change(), "unsure");
+  assert.equal(await owner.checkFleetPassphraseChange(pending), "unchanged");
+  await owner.confirmFleet(phrase);
+  commit = true;
+  assert.equal(await change(), "unsure");
+  assert.equal(await owner.checkFleetPassphraseChange(pending), "unsure");
+  offline = false;
+  const restored = await Connect.restore(owner.credentials());
+  assert.equal(await restored.checkFleetPassphraseChange(pending), "changed");
+  assert.equal(await owner.checkFleetPassphraseChange(pending), "changed");
+  await assert.rejects(restored.unlockFleet(phrase), { status: 403 });
+  assert.equal((await restored.unlockFleet(next)).owner, owner.id);
+});
 
 // Catches an open Fleet that accepts a new passphrase and then seals the vault under the old key.
 test("a computer that was open during a passphrase change writes under the new one", async t => {

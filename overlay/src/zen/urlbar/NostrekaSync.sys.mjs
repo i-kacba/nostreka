@@ -415,7 +415,10 @@ class SidebarSync {
 
   async #refreshFleet() {
     const fleet = this.fleet;
-    const pins = await this.#client.refreshFleet();
+    const pins = await this.#client.refreshFleet().catch(error => {
+      if (error.code === "passphrase-changed") this.#noticeChange();
+      throw error;
+    });
     if (fleet === this.fleet) Object.assign(fleet, pins);
   }
 
@@ -736,7 +739,7 @@ class SidebarSync {
           r.fleetUnlocked && !r.web && r.expires === undefined);
         const localGrant = route ? { id: route.id, host: operator, device: this.#client.id, owner: fleet.owner,
           origin: this.origin, instance: result.instance } : null;
-        if (localGrant && !same(this.#localGrant ?? null, localGrant)) {
+        if (localGrant && (local.localGrant?.salt !== this.#client.fleetSalt || !same(this.#localGrant ?? null, localGrant))) {
           const sealed = await this.#client.sealLocalGrant(localGrant);
           if (this.#stopping || this.fleet !== fleet) return;
           this.#localGrant = localGrant;
@@ -1027,10 +1030,23 @@ class SidebarSync {
     return credentials.owner ? this.#client : Connect.restore(credentials, { originalOwner: true, checkSidebar });
   }
 
+  get passphraseUnsure() { return !!this.#local?.phraseChange; }
+  get passphraseChanged() { return !this.passphraseUnsure && !!this.#local?.phraseChanged; }
+
+  #noticeChange() {
+    if (!this.#local || this.passphraseUnsure || this.passphraseChanged) return;
+    this.#local.phraseChanged = true;
+    this.#status(this.status);
+  }
+
   // Which fields to show for the passphrase. The single field opens a Fleet with suggested words too.
   async phraseKind() {
     const client = this.#client, saved = this.#local?.localGrant?.salt;
-    return client?.phraseKind(this.#unlock.signal).catch(() =>
+    const known = client?.fleetSalt ?? this.#local?.phrase?.salt ?? saved;
+    return client?.phraseKind(this.#unlock.signal, salt => {
+      if (client === this.#client && known && known !== salt &&
+          known === (client.fleetSalt ?? this.#local?.phrase?.salt ?? saved)) this.#noticeChange();
+    }).catch(() =>
       saved ? phraseKind(Uint8Array.fromBase64(saved, { alphabet: "base64url" })) : "own");
   }
 
@@ -1043,6 +1059,11 @@ class SidebarSync {
 
   async #recordPhrase(change) {
     if (!this.#local) return;
+    if (change?.checked && this.#client.fleetSalt) {
+      delete this.#local.phraseChange;
+      delete this.#local.phraseChanged;
+      change.salt = this.#client.fleetSalt;
+    }
     this.#local.phrase = { since: Date.now(), ...this.#local.phrase, ...change };
     await this.#save();
   }
@@ -1085,6 +1106,10 @@ class SidebarSync {
       // its sidebar connected. Transient errors use the regular sync retry.
       if (error.code === "unauthorized" || error.code === "revoked" && remembered?.owner === this.#client.id) throw error;
       if (![400, 401, 403, 404, 409, 410].includes(error.status)) throw error;
+      if (error.code === "passphrase-changed") {
+        this.#noticeChange();
+        await this.#save();
+      }
       await this.#forgetUnlock();
     }
   }
@@ -1205,12 +1230,17 @@ class SidebarSync {
         return this.#recordPhrase({ checked: Date.now(), typed: true });
       }
       let saved;
+      const previousSalt = this.#client.fleetSalt;
       const { changed, ...pins } = await this.#client.confirmFleet(passphrase, signal, {
-        remember: remember ? key => { saved = key; } : undefined,
+        remember: remember || this.#local.autoUnlock ? key => { saved = key; } : undefined,
+      }).catch(error => {
+        if (error.code === "passphrase-changed") this.#noticeChange();
+        throw error;
       });
       Object.assign(fleet, pins);
+      await this.#resealLocalGrant();
       await this.#recordPhrase({ checked: Date.now(), typed: true });
-      if (remember && saved) {
+      if (saved && (remember || previousSalt !== this.#client.fleetSalt)) {
         this.#local.autoUnlock = true;
         this.#remembered = protectLocal(saved);
         await this.#save();
@@ -1218,6 +1248,65 @@ class SidebarSync {
       }
       if (this.#local.handingOver) await this.#finishHandOver(fleet).catch(error => { console.error(error); });
       if (changed) throw Object.assign(new Error("Fleet changed."), { status: 409, code: "fleet-changed" });
+    });
+  }
+
+  async #resealLocalGrant() {
+    if (this.#localGrant && this.#local.localGrant?.salt !== this.#client.fleetSalt) {
+      this.#local.localGrant = await this.#client.sealLocalGrant(this.#localGrant);
+    }
+  }
+
+  changeFleetPassphrase(next, repeated, kind) {
+    return this.#changePassphrase({ next, repeated, kind });
+  }
+
+  checkFleetPassphraseChange() {
+    return this.#changePassphrase();
+  }
+
+  #changePassphrase(input) {
+    const { signal } = this.#unlock;
+    return this.#run(async () => {
+      signal.throwIfAborted();
+      const local = this.#local;
+      let saved, result;
+      const remember = local.autoUnlock ? key => { saved = key; } : undefined;
+      try {
+        if (input) {
+          const pending = async change => {
+            local.phraseChange = change;
+            await this.#save();
+          };
+          result = await this.#client.changeFleetPassphrase(input.next, input.repeated, input.kind,
+            signal, { pending, remember });
+        } else {
+          result = await this.#client.checkFleetPassphraseChange(local.phraseChange, signal, remember);
+        }
+      } catch (error) {
+        delete local.phraseChange;
+        if (error.code === "passphrase-changed") this.#noticeChange();
+        await this.#save();
+        throw error;
+      }
+      if (result === "unsure" || signal.aborted) return result;
+      const { after } = local.phraseChange;
+      delete local.phraseChange;
+      // Saving the profile cannot undo a confirmed server write.
+      try {
+        if (result === "changed" && this.#client.fleetSalt === after) {
+          await this.#resealLocalGrant();
+          await this.#recordPhrase({ checked: Date.now(), typed: true });
+          if (saved && !signal.aborted) {
+            this.#remembered = protectLocal(saved);
+            if (!this.moving) await this.#saveUnlock();
+          }
+        } else {
+          if (result === "changed") this.#noticeChange();
+          await this.#save();
+        }
+      } catch (error) { console.error(error); }
+      return result;
     });
   }
 

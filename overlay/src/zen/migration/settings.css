@@ -311,6 +311,8 @@ details[open] > summary::before { transform: rotate(45deg); }
 #fleetPhrase .actions, #phraseReminder .actions, #unlock { margin-top: 14px; }
 #fleetSetup:not([hidden]) ~ #fleetLocked .box { padding: 0; border: 0; background: none; }
 #fleetPhrase h2:focus { outline: 0; }
+#fleetPhrase .box + p, #fleetPhrase p:empty + .passphrase { margin-top: 12px; }
+#roster:has(> .alone) > :not(.alone) { display: none; }
 #recovery .box { margin-top: 8px; }
 .steps { display: flex; gap: 14px; font-size: 13px; }
 .steps strong { color: var(--blue); }
