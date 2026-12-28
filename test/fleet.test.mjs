@@ -83,6 +83,45 @@ test("a protected profile can remove a syncing computer but still sends nothing 
   await assert.rejects(lost.status(), { status: 401 });
 });
 
+test("Connect accepts a signed block after an outage without another sign-in", {
+  skip: !process.env.CONNECT_SRC,
+}, async t => {
+  const { start } = await import(pathToFileURL(join(process.env.CONNECT_SRC, "test/server.mjs")));
+  const srv = await start(t);
+  const enroll = async (name, options) => {
+    const client = await Connect.begin(srv.origin, name, undefined, options);
+    const response = await fetch(srv.origin + "/v1/identify", { method: "POST", body: JSON.stringify({ id: client.id }),
+      headers: { Origin: srv.origin, Authorization: "Bearer " + srv.token(), "Content-Type": "application/json" } });
+    assert.ok(response.ok);
+    return client;
+  };
+  const first = await enroll("First");
+  await first.start(null);
+  const owner = await Connect.restore(first.credentials(), { originalOwner: true });
+  const host = await enroll("Host", { operator: true, services: ["host"] });
+  await owner.status();
+  await owner.trustOperator(host.id);
+  const phrase = randomBytes(32).toString("base64url");
+  await owner.createFleetVault(phrase, [{ id: host.id, name: "Host", services: ["host"] }]);
+  await owner.unlockFleet(phrase, undefined, { installed: true });
+  const here = await owner.successor();
+  await owner.adopt(here);
+  owner.moveFleet(here);
+  await here.finishHandOver();
+  const lost = await enroll("Lost");
+  await lost.unlockFleet(phrase, undefined, { installed: true });
+  await lost.allowFleet({ recipient: lost.id });
+  await here.refreshFleet();
+  await here.setFleetDevice(lost.id, { name: "Lost", kind: "browser" });
+  await here.cacheFleet(await here.status());
+  const restored = await Connect.restore(here.credentials());
+  const block = await (await restored.openOfflineFleet(phrase)).sign(lost.id);
+  await restored.forwardBlock(block);
+  await restored.forwardBlock(block);
+  await assert.rejects(lost.status(), { status: 401 });
+  assert.equal((await here.status()).devices.find(d => d.id === lost.id).blocked, true);
+});
+
 // Connect repeats the list of devices and grants only after a change. The poll must still see the whole list, and a
 // withdrawal must arrive with the next answer.
 // CONNECT_SRC=/path/to/connect node --test --test-name-pattern="keeps an unchanged list" test/fleet.test.mjs
@@ -607,6 +646,152 @@ async function fleet(t, services = ["host"], peers = []) {
   return { origin, owner, host, phrase, devices, grant, pins, routes, info, get route() { return route; },
     get box() { return box; }, setBox(next) { box = next; } };
 }
+
+test("only a separated installed client signs a lost device block offline with a fresh phrase", async t => {
+  const f = await fleet(t);
+  const { origin, owner, host, phrase, devices } = f;
+  const desktop = await Connect.begin(origin, "Desktop");
+  await desktop.unlockFleet(phrase, undefined, { installed: true });
+  await desktop.allowFleet({ recipient: desktop.id });
+  assert.equal(desktop.offlinePhraseKind, undefined);
+  await assert.rejects(desktop.openOfflineFleet(phrase), { status: 403 });
+  devices[0].vaulted = true;
+  await desktop.unlockFleet(phrase, undefined, { installed: true });
+  const before = f.box;
+  await desktop.setFleetDevice(host.id, { name: "Den", kind: "host" });
+  assert.notEqual(f.box, before);
+  assert.equal(desktop.credentials().offlineVault === f.box, true);
+  assert.equal(host.credentials().offlineVault, undefined);
+  const web = await Connect.begin(origin, "Web");
+  await web.unlockFleet(phrase);
+  assert.equal(web.credentials().offlineVault, undefined);
+  const restored = await Connect.restore(desktop.credentials());
+  f.setBox(before);
+  await restored.cacheFleet({ vaultHash: createHash("sha256").update(before).digest("base64url") });
+  await assert.rejects(restored.openOfflineFleet(phrase), { code: "stale-fleet" });
+  let calls = 0;
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    calls++;
+    assert.equal(url, origin + "/v1/owner-block");
+    assert.equal(options.headers.Authorization, undefined);
+    assert.equal(JSON.parse(options.body).target, host.id);
+    return new Response(null, { status: 204 });
+  });
+  await assert.rejects(restored.openOfflineFleet("wrong"), { status: 403 });
+  const opened = await restored.openOfflineFleet(phrase);
+  assert.equal(opened.devices[host.id].name, "Den");
+  await assert.rejects(opened.sign(owner.id), { status: 403 });
+  await assert.rejects(opened.sign(desktop.id), { status: 403 });
+  const block = await opened.sign(host.id);
+  const key = await crypto.subtle.importKey("raw", Buffer.from(block.publicKey, "base64url"),
+    { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"]);
+  assert.equal(await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, key,
+    Buffer.from(block.signature, "base64url"),
+    Buffer.from(JSON.stringify(["nostreka/owner-block/1", f.info.instance, owner.id, host.id]))), true);
+  assert.equal(calls, 0);
+  await restored.forwardBlock(block);
+  assert.equal(calls, 1);
+});
+
+test("the locked desktop persists the block before sending, then retries after restart", async t => {
+  const { origin, phrase, devices, host } = await fleet(t);
+  devices[0].vaulted = true;
+  const desktop = await Connect.begin(origin, "Desktop");
+  await desktop.unlockFleet(phrase, undefined, { installed: true });
+  await desktop.allowFleet({ recipient: desktop.id });
+  let profile = { credentials: desktop.credentials(), local: { active: true, paused: true, issued: {} } };
+  const source = readFileSync(new URL("../overlay/src/zen/urlbar/NostrekaSync.sys.mjs", import.meta.url), "utf8");
+  let online = false, attempts = 0, tick;
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    if (!url.endsWith("/owner-block")) throw new TypeError("no directory");
+    attempts++;
+    assert.equal(JSON.parse(options.body).target, host.id);
+    return new Response(null, { status: online ? 204 : 503 });
+  });
+  async function restart() {
+    const sync = runInNewContext(source.slice(source.indexOf("export const statusTopic")).replaceAll("export const", "const") + "\nsync", {
+      Connect, AbortController, hasProtectedSidebar: () => false, checkSidebar() {}, collections: [], managed: false,
+      PathUtils: { join: (_, name) => name }, Ci: {}, Cc: { "@mozilla.org/widget/useridleservice;1": { getService() {} } },
+      Services: { appinfo: {}, io: {}, obs: { addObserver() {}, removeObserver() {}, notifyObservers() {} } },
+      setTimeout(fn, delay) { if (!delay) tick = fn; }, clearTimeout() {},
+      readLocal: structuredClone, protectLocal: structuredClone,
+      IOUtils: { async getChildren() { return []; }, async exists() { return true; }, async setPermissions() {},
+        async readJSON(file) { return file.includes("device") ? { value: profile } : {}; },
+        async writeJSON(file, { value }) { profile = value; } },
+      async broker(method, { block }) {
+        assert.equal(method, "ownerBlock");
+        assert.equal(profile.local.blocks[0].block.signature === block.signature, true);
+        return [host.id];
+      },
+    });
+    await sync.init({ addEventListener() {} });
+    return sync;
+  }
+  const first = await restart();
+  assert.ok((await first.offlineDevices(phrase)).some(d => d.id === host.id));
+  await first.blockDirectly(phrase, host.id);
+  assert.equal(first.directBlocks[0].confirmed[0], host.id);
+  await tick();
+  assert.equal(attempts, 1);
+  assert.equal(first.directBlocks[0].forwarded, false);
+  online = true;
+  const second = await restart();
+  await tick();
+  assert.equal(attempts, 2);
+  assert.equal(second.directBlocks[0].forwarded, true);
+  await restart();
+  await tick();
+  assert.equal(attempts, 2);
+});
+
+test("the emergency panel keeps same-name devices separate and hides names on lock", async () => {
+  const settings = readFileSync(new URL("../overlay/src/zen/migration/settings.js", import.meta.url), "utf8");
+  const source = settings.slice(settings.indexOf("  const directPhrase ="), settings.indexOf("  const pins = [];"));
+  const nodes = new Map();
+  function get(id) {
+    if (!nodes.has(id)) nodes.set(id, {
+      children: [], append(...items) { this.children.push(...items); },
+      replaceChildren(...items) { this.children = items; },
+      addEventListener(event, handler) { this[event] = handler; },
+    });
+    return nodes.get(id);
+  }
+  const input = { clear() { this.value = ""; }, show() {}, focus() {} };
+  const lost = randomBytes(32).toString("base64url"), other = randomBytes(32).toString("base64url");
+  let consent = false, target;
+  const sync = { directBlocks: [],
+    async offlineDevices() { return [other, lost].map(id => ({ id, name: "Laptop" })); },
+    async blockDirectly(value, id) { target = id; },
+  };
+  const render = runInNewContext(source + "renderDirectBlock", {
+    sync, get, deviceKinds: {}, passphraseField: () => input, t: en => en, line: (...parts) => parts,
+    button: (_, click) => ({ click }), element: (_, value) => value, message() {}, update() {},
+    window: { confirm: () => consent }, clearTimeout, setTimeout,
+  });
+  render("here");
+  assert.equal(get("directBlock").hidden, true);
+  sync.offlinePhraseKind = "own";
+  render("here");
+  const panel = get("directBlock");
+  assert.equal(panel.hidden, false);
+  panel.open = true;
+  panel.toggle();
+  input.value = "typed";
+  await get("directList").click();
+  const [a, b] = get("directTargets").children;
+  assert.notEqual(a[0], b[0]);
+  await a[1].click();
+  assert.equal(target, undefined);
+  consent = true;
+  await b[1].click();
+  assert.equal(target, lost);
+  assert.equal(input.value, "");
+  sync.directBlocks.push({ target, confirmed: [other], forwarded: false });
+  render("here", { devices: { [lost]: { name: "Laptop" }, [other]: { name: "Den" } } });
+  assert.match(get("directProgress").children[0], /Laptop.*Waiting for Connect.*Den/);
+  render("here");
+  assert.doesNotMatch(get("directProgress").children[0], /Laptop|Den/);
+});
 
 test("Fleet reads the manager’s rollout and STUN choice on the owner and another unlocked desktop", async t => {
   const { origin, owner, host, phrase, devices } = await fleet(t);

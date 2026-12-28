@@ -5,7 +5,7 @@ import { connectRoute } from "./transport.mjs";
 // and creates a per-grant channel only when a peer actually calls.
 export function routes(open, down) {
   const active = new Map();
-  let endpoint, authorized, revoked;
+  let endpoint, authorized, revoked, onOwnerBlock;
   const waiting = new Set();
   let connecting = 0;
   function closeSession(entry, session, error = new Error("Service disconnected.")) {
@@ -97,6 +97,9 @@ export function routes(open, down) {
         control: endpoint, offer, Peer: RTCPeerConnection, brief: route.brief,
         async onopen(channel) {
           if (!current() || route.expires <= Date.now() || !authorized()) return channel.close();
+          if (route.side === "host" && route.web !== true && route.expires === undefined) {
+            channel.onOwnerBlock = block => current() && channel.active && onOwnerBlock?.(block);
+          }
           await open(route, channel, () => current() && channel.active !== false);
           if (!current()) return;
           entry.delay = 500;
@@ -115,6 +118,7 @@ export function routes(open, down) {
   }
 
   function update(list, control, policy = {}) {
+    onOwnerBlock = policy.onOwnerBlock;
     const wanted = new Map(list.map(r => [r.id, r]));
     const replaced = endpoint !== control;
     endpoint = control;
@@ -180,6 +184,16 @@ export function routes(open, down) {
       entry.parked = false;
       detach(entry, removed);
     }
+  };
+  update.blockDevice = async (block, hosts) => {
+    const channels = new Map();
+    for (const { route, sessions } of active.values()) {
+      if (route.side !== "device" || !hosts.includes(route.host) || channels.has(route.host)) continue;
+      const channel = [...sessions].find(s => s.channel?.independent)?.channel;
+      if (channel) channels.set(route.host, channel);
+    }
+    return (await Promise.all([...channels].map(async ([host, channel]) =>
+      await channel.blockDevice(block) && host))).filter(Boolean);
   };
   update.independent = id => active.has(id) && independent(active.get(id));
   update.prune = list => {

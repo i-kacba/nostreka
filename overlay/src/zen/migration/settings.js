@@ -681,12 +681,88 @@ export function start(mark) {
   }
 
   let fleetKey, rememberIdentity;
+  const directPhrase = passphraseField({ submit: () => get("directList").click() });
+  get("directPhrase").append(directPhrase.node);
+  let directIdentity, directTimeout;
+  function clearDirect() {
+    clearTimeout(directTimeout);
+    directPhrase.clear();
+    get("directTargets").replaceChildren();
+    message("directError", "");
+  }
+  get("directBlock").addEventListener("toggle", () => {
+    clearDirect();
+    if (get("directBlock").open) {
+      directPhrase.show(sync.offlinePhraseKind);
+      directPhrase.focus();
+    }
+  });
+  get("directList").addEventListener("click", async () => {
+    if (directPhrase.problem) return message("directError", directPhrase.problem, true);
+    const identity = directIdentity;
+    const targets = get("directTargets");
+    targets.replaceChildren();
+    message("directError", "");
+    try {
+      const typed = directPhrase.value;
+      const devices = await sync.offlineDevices(typed);
+      if (identity !== directIdentity || !get("directBlock").open || typed !== directPhrase.value) return;
+      clearTimeout(directTimeout);
+      directTimeout = setTimeout(clearDirect, 60000);
+      for (const { id, name, kind } of devices) {
+        const label = [name, deviceKinds[kind], id.slice(0, 12)].filter(Boolean).join(" · ");
+        const block = button(t("Block", "Zablokuj"), async () => {
+          if (!window.confirm(t(
+            `Block ${label}?\n${id}\n\nFleet will send the block over open direct connections now and to Connect when it returns. Downloaded files stay on the device.`,
+            `Zablokować ${label}?\n${id}\n\nFlota wyśle blokadę przez otwarte połączenia bezpośrednie, a gdy Connect wróci, także do niego. Pobrane pliki zostaną na urządzeniu.`))) return;
+          const phrase = directPhrase.value;
+          clearDirect();
+          try {
+            await sync.blockDirectly(phrase, id);
+            get("directBlock").open = false;
+            update();
+          } catch {
+            message("directError", t("Couldn’t save the block. Check the Fleet passphrase and try again.",
+              "Nie udało się zapisać blokady. Sprawdź frazę Floty i spróbuj ponownie."), true);
+          }
+        });
+        block.className = "danger";
+        targets.append(line(element("span", label), block));
+      }
+      if (!devices.length) targets.append(element("p", t("No other devices in this copy.", "W tej kopii nie ma innych urządzeń.")));
+    } catch (e) {
+      message("directError", e.status === 403 ? directPhrase.wrong :
+        t("Couldn’t open the local copy of Fleet.", "Nie udało się otworzyć lokalnej kopii Floty."), true);
+    }
+  });
+
+  function renderDirectBlock(id, fleet) {
+    const identity = id && sync.offlinePhraseKind && [id, !!fleet, sync.offlinePhraseKind].join("/");
+    if (identity !== directIdentity) {
+      directIdentity = identity;
+      get("directBlock").open = false;
+      clearDirect();
+    }
+    get("directBlock").hidden = !identity;
+    const name = key => {
+      const label = fleet?.devices[key]?.name || fleet?.hosts.find(h => h.id === key)?.name;
+      return label ? label + " · " + key.slice(0, 12) : key.slice(0, 12);
+    };
+    get("directProgress").replaceChildren(...(identity ? sync.directBlocks : []).map(({ target, confirmed, forwarded }) =>
+      element("p", name(target) + " · " +
+        (forwarded ? t("Blocked in Connect.", "Zablokowano w Connect.") :
+          t("Waiting for Connect.", "Czeka na Connect.")) + " " +
+        (confirmed.length ? t("Confirmed directly by: ", "Potwierdzenia od hostów: ") + confirmed.map(name).join(", ") :
+          t("No direct confirmations.", "Brak bezpośrednich potwierdzeń.")))));
+  }
+
   const pins = [];
   let setupHome = null;
   function renderFleet() {
     const pending = step === "pending" && !!sync.signIn;
     const id = pending ? sync.signIn.id : signedIn() ? sync.identity.id : null;
     const fleet = id && sync.fleet?.recipient === id ? sync.fleet : null;
+    renderDirectBlock(!pending && id, fleet);
     renderPairing(fleet);
     renderPhraseCheck(fleet);
     renderGuidance(!pending && shown === "guidance" ? fleet : null);
@@ -3764,8 +3840,8 @@ export function start(mark) {
     for (const id of Object.keys(sections)) mark(id, waiting[id]?.());
     const warning = error || pollError || (sync.pairingError || sync.routeError
       ? t("A computer couldn’t connect. Check its address and access in Connect.", "Nie udało się połączyć z komputerem. Sprawdź jego adres i dostęp w Connect.") : "");
-    const local = sync.localUnlocked && t("Only access to this computer is unlocked. Fleet management needs Connect.",
-      "Odblokowano tylko dostęp do tego komputera. Zarządzanie Flotą wymaga Connect.");
+    const local = sync.localUnlocked && t("Only access to this computer is unlocked.",
+      "Odblokowano tylko dostęp do tego komputera.");
     if (!busy) message("status", warning || done || local || messages[sync.status] || "", !!warning);
   }
   function refreshHosts() {
@@ -3773,6 +3849,7 @@ export function start(mark) {
     update();
   }
   function clearSecrets() {
+    clearDirect();
     for (const root of [...panels, confirming]) {
       for (const field of root.querySelectorAll('input[type="password"]')) field.value = "";
     }
@@ -3846,6 +3923,7 @@ export function start(mark) {
     if (controller.signal.aborted) return;
     clearTimeout(timer);
     if (document.hidden) {
+      clearDirect();
       checkController?.abort();
       return;
     }
