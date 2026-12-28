@@ -16,6 +16,7 @@ import { handoffStatus, refused, viewer } from "./hosts.mjs";
 import { answerCard, cardChoices, cardReads } from "./cards.mjs";
 import { chunkSize } from "./space-download.mjs";
 import { connectHome, followContact, spaceFileMethods, spaceFileReads, tetRequest } from "./home.mjs";
+import { changeDevLink } from "./dev-links.mjs";
 import { allowedModes, inspect, modelLabel } from "./inspection.mjs";
 import { forPerson, peekThread } from "./notices.mjs";
 import { follow, savedThread } from "./thread.mjs";
@@ -2934,7 +2935,7 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
         if (threadRead(v) !== read) fail(403, "File access changed.");
         return value;
       }
-      case "inspectThread": case "changePermissions": case "prepareLocation": case "retryLocation": {
+      case "inspectThread": case "changePermissions": case "prepareLocation": case "retryLocation": case "devLink": {
         const { threadId, mode } = params;
         const host = online(hosts, v.environmentId);
         const { generation } = host;
@@ -2955,6 +2956,10 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
           const panel = await inspect(host, projection, writable(), accessSignal);
           current();
           return panel;
+        }
+        if (method === "devLink") {
+          if (!writable()) fail(403, "Public links are unavailable on this computer.");
+          return changeDevLink(host, threadId, params, AbortSignal.any([accessSignal, AbortSignal.timeout(30_000)]));
         }
         if (method === "prepareLocation" || method === "retryLocation") {
           if (!writable() || !sessionGrantsScope(await host.client.getSessionState(), AuthOrchestrationOperateScope))
