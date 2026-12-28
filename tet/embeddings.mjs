@@ -211,7 +211,8 @@ export function createEmbeddings(db, { lib, hosts, home, contact, directory, con
     sql.get`SELECT 1 FROM sqlite_schema WHERE type='table' AND name='lib_space_files'`);
   let current = encoder(directory, provider, key);
   let timer, resident, switching, ready = false, failed = false;
-  // What each conversation looked like when all of it was indexed. Kept in the database, so a restart reads only the changed ones.
+  // What each conversation looked like when it was indexed: all of it, or the newest window while it runs. Kept in the database,
+  // so a restart reads only the changed ones.
   const stamps = {
     get: thread => sql.get`SELECT stamp FROM tet_indexed WHERE thread=${thread}`?.stamp,
     set: (thread, stamp) => sql.run`INSERT OR REPLACE INTO tet_indexed VALUES(${thread},${stamp})`,
@@ -474,7 +475,9 @@ export function createEmbeddings(db, { lib, hosts, home, contact, directory, con
         continue;
       }
       const parent = host.lineage.parents.get(shell.id);
-      const stamp = JSON.stringify([format, shell.updatedAt, shell.itemCount, tet, parent]);
+      // A running thread can change before every pass. Its newest window is enough until it stops, and then all of it is read once.
+      const running = !!shell.activeRunId;
+      const stamp = JSON.stringify([format, shell.updatedAt, shell.itemCount, tet, parent, ...(running ? ["running"] : [])]);
       if (stamps.get(thread) === stamp) { threads.add(thread); continue; }
       if (parent) sql.run`INSERT OR REPLACE INTO tet_delegations VALUES(${thread},${JSON.stringify(parent)})`;
       else sql.run`DELETE FROM tet_delegations WHERE thread=${thread}`;
@@ -501,9 +504,7 @@ export function createEmbeddings(db, { lib, hosts, home, contact, directory, con
       const seen = new Set();
       let page = { items: projection.visibleTurnItems, messages: projection.messages,
         nextCursor: snapshot.historyCursor, hasMoreHistory: snapshot.hasMoreHistory };
-      // A running thread changes before every pass. Its newest window is enough until it stops, and then all of it is read once.
-      const running = !!shell.activeRunId;
-      let indexed = true, streaming = running, waiting = [];
+      let indexed = true, streaming = false, waiting = [];
       const cursors = new Set();
       while (page) {
         const records = page.messages ?? [];

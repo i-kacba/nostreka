@@ -555,11 +555,14 @@ test("a running thread is indexed from its newest window until it stops", async 
   using db = new DatabaseSync(":memory:");
   const thread = { id: "long", title: "long", updatedAt: new Date().toISOString(), itemCount: 2, activeRunId: "run" };
   const item = id => ({ sourceThreadId: "long", item: { type: "user_message", messageId: id, text: id } });
-  let window = ["new"], pages = 0;
+  let window = ["new"], pages = 0, snapshots = 0;
   const home = { ready: true, environmentId: "home", client: { threads: {
     list: async () => [{ ...thread }],
-    getSnapshot: async () => ({ projection: { thread, messages: [], runs: [], visibleTurnItems: window.map(item) },
-      historyCursor: "older", hasMoreHistory: true }),
+    async getSnapshot() {
+      snapshots++;
+      return { projection: { thread, messages: [], runs: [], visibleTurnItems: window.map(item) },
+        historyCursor: "older", hasMoreHistory: true };
+    },
     async getHistoryPage() {
       pages++;
       return { items: [item("old")], nextCursor: null, hasMoreHistory: false };
@@ -573,6 +576,9 @@ test("a running thread is indexed from its newest window until it stops", async 
   await embeddings.settings({ provider: "openai", apiKey: "test" });
   const indexed = () => db.prepare("SELECT messageId FROM tet_vectors ORDER BY messageId").all().map(row => row.messageId);
   await embeddings.sync();
+  // It can wait for an answer for hours without a change.
+  await embeddings.sync();
+  assert.equal(snapshots, 1);
   window = ["newer"];
   thread.itemCount++;
   await embeddings.sync();
