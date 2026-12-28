@@ -5,7 +5,7 @@ import { open as openFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { AuthOrchestrationOperateScope, managedCapabilityDenial, PROVIDER_SEND_TURN_MAX_FILE_BYTES, RuntimeMode, sessionGrantsScope, WS_METHODS } from "@seszat/contracts";
 import { isEnvironmentAuthorizationError, isRpcClientError, isSeszatConnectionError, isSeszatHttpError } from "@seszat/sdk";
-import { readHosts, storageRoute, reconcileHandoffs } from "../shared/transport.mjs";
+import { joinParts, readHosts, storageRoute, reconcileHandoffs } from "../shared/transport.mjs";
 import { busy, checkReplyModel, contextMessage, continuationDeleted, fail, granted, liveRef, online, refreshLimits, refreshModelRoutingPreview, refuseTaken, routingPreviewKey, send } from "../shared/seszat.mjs";
 import { findFile, forkableRuns, rewindTargets, readAsset, readAttachment, outgoing, pendingRequests, replySelection, validPoint } from "./transcript.mjs";
 import { answerError } from "../shared/answer.mjs";
@@ -1304,9 +1304,11 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
   }
   async function loadCatalog(current) {
     const threads = visibleThreads();
-    const next = await library("catalog", "personal", { notices: true, ...(!homeConfig.remote && { threads }) },
+    const base = catalog;
+    const next = joinParts(base, await library("catalog", "personal",
+      { notices: true, ...(!homeConfig.remote && { threads }), have: base?.marks },
       // A read stuck on a lost channel must not hold the old list for minutes. The web app gives it as long.
-      AbortSignal.timeout(20_000));
+      AbortSignal.timeout(20_000)));
     // A cold web channel can open History while navigation or a change
     // notification refreshes the same catalog. Wait for the winning read.
     if (current !== latestRefresh) return latestRefresh?.done;
@@ -1350,7 +1352,7 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
   }
   function publishCatalog(threads) {
     const next = catalog;
-    const { owner, unreadEvents = [], ...metadata } = next;
+    const { owner, unreadEvents = [], marks, ...metadata } = next;
     placement.clear();
     // Keep every helper in the access and search indexes. Only the default chat list uses this flag.
     const hiddenHelpers = {};

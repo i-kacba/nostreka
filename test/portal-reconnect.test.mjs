@@ -5,7 +5,7 @@ import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { runInNewContext } from "node:vm";
 import * as exchanges from "../build/seszat/web/page/exchange.js";
-import { readHosts } from "../build/seszat/shared/transport.mjs";
+import { joinParts, readHosts } from "../build/seszat/shared/transport.mjs";
 import { serveDevice } from "../build/seszat/web/channel.mjs";
 
 // A portal page over fake channels. `reply(host, action, data)` is what each computer answers.
@@ -48,7 +48,7 @@ function portalPage(t, { routes, names = new Map(), status = {}, reply, browserT
   }
   const source = readFileSync(new URL("../build/seszat/web/page/portal.js", import.meta.url), "utf8");
   const connectPortal = runInNewContext(source.replace(/^import .*$/gm, "").replace("export function", "function")
-    .replace('import("./browser.js")', "Promise.resolve({ browserTabs })") + "\nconnectPortal", { ...exchanges, browserTabs, connectRoute, readHosts, attachControl, document, window, crypto, AbortController, AbortSignal,
+    .replace('import("./browser.js")', "Promise.resolve({ browserTabs })") + "\nconnectPortal", { ...exchanges, browserTabs, connectRoute, joinParts, readHosts, attachControl, document, window, crypto, AbortController, AbortSignal,
     BroadcastChannel: class { close() {} }, isSecureContext: true, location: {}, setTimeout, clearTimeout, setInterval, clearInterval,
     localStorage: { getItem() {} }, forgetDevice() {}, t: en => en, button() {},
     device: async () => ({ client, names }) });
@@ -222,7 +222,7 @@ test("the portal calls every computer by its Fleet name", { timeout: 10_000 }, a
 });
 
 // A computer with one thread in Personal and in each kind of Space, and the Tet home that placed them.
-async function placedPage(t, { ids = ["thread", "open", "hidden", "closed"], mode = "control", home = () => {}, move = null } = {}) {
+async function placedPage(t, { ids = ["thread", "open", "hidden", "closed"], mode = "control", home = () => {}, move = null, edit = () => {} } = {}) {
   const sent = [], moved = [];
   const tet = { id: "grant-home", host: "home", service: "tet", web: true, mode, expires: Date.now() + 60_000 };
   const mac = hostRoute("mac"), routes = [mac, tet];
@@ -232,6 +232,7 @@ async function placedPage(t, { ids = ["thread", "open", "hidden", "closed"], mod
       space("secret", false, false)],
     history: [{ ref: { source: "chatgpt", environmentId: "home-env", threadId: "chat" }, spaceId: "hidden", live: { environmentId: "env", threadId: "hidden" } }],
     assignments: ["open", "hidden", "closed"].map(id => ({ ref: { environmentId: "env", threadId: id }, spaceId: id })) };
+  edit(nav);
   const page = portalPage(t, { routes, async reply(host, action, data) {
     if (action === "navigation") return host === "mac" ? { environments: [{ environmentId: "env", ready: true }],
       threads: ids.map(threadId => ({ environmentId: "env", threadId, title: "Title " + threadId })) } : await home(host) ?? nav;
@@ -294,9 +295,10 @@ test("without the Tet home threads in every Space take messages, and only Person
 
 // Catches the owner's Rules & Skills in a thread whose Space the page does not know, and a continued chat held back there.
 test("a thread in an unknown Space takes messages without Rules & Skills", { timeout: 10_000 }, async t => {
-  const { tet, nav, sent, open, call, refresh, known } = await placedPage(t);
-  nav.assignments = nav.assignments.map(row => row.ref.threadId === "closed" ? { ...row, spaceId: "gone" } : row);
-  nav.history = [];
+  const { tet, sent, open, call, refresh, known } = await placedPage(t, { edit(nav) {
+    nav.assignments.find(row => row.ref.threadId === "closed").spaceId = "gone";
+    nav.history = [];
+  } });
   await known(true);
   const chat = { source: "chatgpt", environmentId: "home-env", threadId: "chat" };
   const views = [await open("closed"), await open("closed", undefined, chat)];
@@ -977,7 +979,7 @@ test("reconnecting during an in-flight move waits for the move before answering 
   }
   const source = readFileSync(new URL("../build/seszat/web/page/portal.js", import.meta.url), "utf8");
   const connectPortal = runInNewContext(source.replace(/^import .*$/gm, "").replace("export function", "function")
-    .replace('import("./browser.js")', "Promise.resolve({})") + "\nconnectPortal", { ...exchanges, connectRoute, readHosts, attachControl, document, window, crypto, AbortController, AbortSignal,
+    .replace('import("./browser.js")', "Promise.resolve({})") + "\nconnectPortal", { ...exchanges, connectRoute, joinParts, readHosts, attachControl, document, window, crypto, AbortController, AbortSignal,
     BroadcastChannel: class { close() {} }, isSecureContext: true, location: {}, setTimeout, clearTimeout, setInterval, clearInterval,
     localStorage: { getItem() {} }, forgetDevice() {}, t: en => en, button() {},
     device: async () => ({ client, names: new Map() }) });
@@ -1139,7 +1141,7 @@ async function guidancePortal(t, { trusted = true, directHome = true, expires } 
   const source = readFileSync(new URL("../build/seszat/web/page/portal.js", import.meta.url), "utf8");
   const connectPortal = runInNewContext(source.replace(/^import .*$/gm, "").replace("export function", "function")
     .replace('import("./browser.js")', "Promise.resolve({})") + "\nconnectPortal", {
-    ...exchanges, connectRoute, readHosts, attachControl, document, window, crypto, AbortController, AbortSignal,
+    ...exchanges, connectRoute, joinParts, readHosts, attachControl, document, window, crypto, AbortController, AbortSignal,
     BroadcastChannel: class { close() {} }, isSecureContext: true, location: { replace() {} },
     setTimeout, clearTimeout, setInterval, clearInterval,
     localStorage: { getItem: () => trusted ? "web-browser" : null },

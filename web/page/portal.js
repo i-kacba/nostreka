@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 import { device, leaveDevice } from "./device.js";
 import { browserSlot, choices, defaultHost, forgetDevice, loadDevice, markTemporaryTabHidden, saveChoice, saveDefaultHost, saveDevice, saveThreadView, signInSlot, threadViews } from "./profile.js";
-import { connectRoute, readHosts, reconcileHandoffs, storageRoute } from "./transport.mjs";
+import { connectRoute, joinParts, readHosts, reconcileHandoffs, storageRoute } from "./transport.mjs";
 import { attachControl } from "./control.mjs";
 import { binaryExchange, continuationDeleted, excludesPersonalGuidance, guidanceSpace, dictationHosts, portalNavigation, remoteTabPlace, searchResults, storageExchange } from "./exchange.js";
 import { guidanceSession } from "./channel.mjs";
@@ -932,6 +932,9 @@ export function connectPortal({ gate, resetView, renderNav, open, active, restor
       // A host channel has no home. Sending the placement would make its view wait for Tet.
       if (host.route.service === "host") delete body.spaceId;
     }
+    // The host leaves out the lists that this tab has. An answer completes the ones named here.
+    const listed = host.nav;
+    if (action === "open" || action === "poll") body.have = listed?.marks;
     if (view) body.id = view.id;
     if (action === "close") {
       views.delete(data.id);
@@ -1064,7 +1067,7 @@ export function connectPortal({ gate, resetView, renderNav, open, active, restor
       if (fields?.matters) fields.matters = fields.matters.map(matter => matter.adopted ?
         { ...matter, adopted: { ...matter.adopted, host: computer(matter.thread?.environmentId, matter.adopted.host) } } : matter);
       if (value.navigation) {
-        host.nav = { ...value.navigation, revision: value.revision };
+        host.nav = { ...joinParts(listed, value.navigation), revision: value.revision };
         reconcileMoves();
       }
       if (action === "open" || value.navigation) value.navigation = navigation();
@@ -1208,7 +1211,8 @@ export function connectPortal({ gate, resetView, renderNav, open, active, restor
     const startedAt = moveEpoch;
     void limited(async () => {
       if (request !== host.request || signal.aborted) return;
-      const nav = await request("navigation", { partial: !host.nav }, AbortSignal.timeout(20000));
+      const listed = host.nav;
+      const nav = joinParts(listed, await request("navigation", { partial: !listed, have: listed?.marks }, AbortSignal.timeout(20000)));
       if (request !== host.request) return;
       host.nav = nav;
       // Threads closed long ago follow in a second read.
