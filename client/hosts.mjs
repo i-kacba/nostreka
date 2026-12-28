@@ -290,14 +290,16 @@ export function connections({ emit, native, changed, saved, openHost = connectHo
         host.signIn = signIn;
         emit("providerSignIn", { environmentId: host.environmentId, routeId: host.routeId, providers: signIn });
       }
-      if (native && settings) {
+      if (settings) {
         const { capabilities } = config.environment;
-        emit("threadMenu", { environmentId: host.environmentId, routeId: host.routeId, options: {
+        host.threadMenu = {
           operate: host.operate,
           move: !viewer(host) && !!capabilities.threadWorkspaceMoves,
           handoff: !viewer(host) && !managedCapabilityDenial(config.managedPolicy, "linkedEnvironments"),
           presets: config.settings.snoozePresets,
-        } });
+        };
+        if (native) emit("threadMenu", { environmentId: host.environmentId, routeId: host.routeId, options: host.threadMenu });
+        else emit("delta", { environmentId: host.environmentId, threads: [], removed: [], projects: host.projects });
       }
     }
   }

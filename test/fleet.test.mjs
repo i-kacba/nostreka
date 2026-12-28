@@ -83,6 +83,54 @@ test("a protected profile can remove a syncing computer but still sends nothing 
   await assert.rejects(lost.status(), { status: 401 });
 });
 
+// Connect repeats the list of devices and grants only after a change. The poll must still see the whole list, and a
+// withdrawal must arrive with the next answer.
+// CONNECT_SRC=/path/to/connect node --test --test-name-pattern="keeps an unchanged list" test/fleet.test.mjs
+test("a poll keeps an unchanged list and takes a withdrawal", { skip: !process.env.CONNECT_SRC }, async t => {
+  const { start } = await import(pathToFileURL(join(process.env.CONNECT_SRC, "test/server.mjs")));
+  const srv = await start(t);
+  const enroll = async (name, options) => {
+    const client = await Connect.begin(srv.origin, name, undefined, options);
+    const response = await fetch(srv.origin + "/v1/identify", { method: "POST", body: JSON.stringify({ id: client.id }),
+      headers: { Origin: srv.origin, Authorization: "Bearer " + srv.token(), "Content-Type": "application/json" } });
+    assert.ok(response.ok);
+    return client;
+  };
+  const first = await enroll("First");
+  await first.start({});
+  const owner = await Connect.restore(first.credentials(), { originalOwner: true });
+  const host = await enroll("Host", { operator: true, services: ["host"] });
+  await owner.status();
+  await owner.trustOperator(host.id);
+  const phrase = randomBytes(32).toString("base64url");
+  await owner.createFleetVault(phrase, [{ id: host.id, name: "Host", services: ["host"] }]);
+  const desk = await enroll("Desk");
+  await desk.unlockFleet(phrase, undefined, { installed: true });
+  await desk.allowFleet({ recipient: desk.id });
+
+  const sizes = [], request = globalThis.fetch;
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    const response = await request(url, options);
+    if (String(url).endsWith("/v1/status")) sizes.push((await response.clone().arrayBuffer()).byteLength);
+    return response;
+  });
+  const poll = () => host.status(undefined, { sessionManage: 1 });
+  const before = await poll(), again = await poll();
+  assert.ok(sizes[1] < sizes[0] / 2, sizes.join(" "));
+  assert.deepEqual(again.devices, before.devices);
+  assert.deepEqual(again.routes, before.routes);
+  assert.equal((await host.routes(again, owner.id)).length, before.routes.length);
+  // A changed copy never reaches the next answer.
+  again.routes.length = 0;
+  assert.deepEqual((await poll()).routes, before.routes);
+
+  const waiting = desk.read(1, new AbortController().signal).catch(error => error);
+  await owner.revoke(before.routes.find(r => r.device === desk.id).id);
+  const after = await poll();
+  assert.equal(after.routes.find(r => r.device === desk.id).pending, true);
+  await waiting;
+});
+
 // A proxy denial or a different installation must not make a client discard a saved session.
 test("only the pinned status endpoint can confirm revocation", async t => {
   const { owner } = await fleet(t);
@@ -174,10 +222,15 @@ test("a terminal-created Fleet keeps its owner and host when the terminal is off
   await expect(/Trust this host.*yes\/no/, "yes");
   await expect(/Host ID: /, "");
   await expect(/Seal this list.*yes\/no/, "yes");
-  const phrase = randomBytes(32).toString("base64url");
-  await expect(/Fleet passphrase.*: /, phrase);
-  await expect(/Repeat passphrase: /, phrase);
+  const words = [];
+  for (let i = 1; i <= 6; i++) words.push(await expect(new RegExp(`^  ${i}  ([a-z]+)\\r?$`, "m")));
+  await expect(/type own: /, "");
+  for (let i = 0; i < 2; i++) {
+    const asked = await expect(/Word (\d) from your saved copy: /);
+    terminal.stdin.write(words[asked - 1].toUpperCase() + "\n");
+  }
   assert.equal(await done, 0);
+  const phrase = words.map((word, i) => `${i + 1}. ${word}`).join("\n");
 
   const desktop = await Connect.begin(srv.origin, "Laptop");
   await identify(desktop.id);
@@ -1532,6 +1585,30 @@ test("an older Fleet vault cannot undo a newer choice", async t => {
   setup.setBox(latest);
   const { hosts } = await owner.unlockFleet(phrase);
   assert.equal(hosts.find(h => h.id === worker.id).roles.agents, false);
+});
+
+// Existing passphrases open their Fleet only as they were typed. Suggested words open it however they were copied.
+test("suggested words have one spelling and a person's own passphrase is literal", async t => {
+  const { origin, owner, host, pins, phrase, setBox } = await fleet(t);
+  const enter = async phrase => {
+    const client = await Connect.begin(origin, "Laptop");
+    await client.unlockFleet(phrase);
+  };
+  const probe = await Connect.begin(origin, "New");
+  assert.equal(await probe.phraseKind(), "own");
+  for (const changed of [phrase + " ", phrase.toUpperCase(), " " + phrase]) await assert.rejects(enter(changed), { status: 403 });
+
+  setBox(null);
+  const unsealed = await Connect.restore({ ...owner.credentials(), sealed: false }, { originalOwner: true });
+  await unsealed.createFleetVault("acid acorn acre acts afar affix", pins, {}, "words");
+  assert.equal(await probe.phraseKind(), "words");
+  for (const typed of ["acid acorn acre acts afar affix", "1. Acid\n2. Acorn\n3. Acre\n4. Acts\n5. Afar\n6. Affix\n",
+    " ACID-acorn, acre  acts afar affix ", "ａｃｉｄ acorn acre acts afar affix"]) await enter(typed);
+  await assert.rejects(enter("acorn acid acre acts afar affix"), { status: 403 });
+  // A change of Fleet keeps the kind.
+  await owner.unlockFleet("acid acorn acre acts afar affix");
+  await owner.setFleetDevice(host.id, { name: "Renamed", kind: "host" });
+  assert.equal(await probe.phraseKind(), "words");
 });
 
 // A stolen computer that opens Fleet by itself must not be able to act as the owner, even with its own checks removed.

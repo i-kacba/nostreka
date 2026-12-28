@@ -1386,6 +1386,8 @@ export function connectPortal({ gate, resetView, renderNav, open, active, restor
     if (!signal.aborted) for (const update of settings) update();
   }
 
+  // Without an answer the single field opens every Fleet.
+  const phraseKind = stop => client.phraseKind(stop).catch(() => "own");
   const computers = {
     signal,
     subscribe(update, signal) {
@@ -1400,6 +1402,7 @@ export function connectPortal({ gate, resetView, renderNav, open, active, restor
           return { id, name, route: route && { id: route.id, offline: route.mode !== "control" } };
         });
     },
+    phraseKind,
     async confirm(phrase, attempt) {
       const stop = AbortSignal.any([signal, attempt]);
       const routes = await client.confirmWeb(phrase, stop);
@@ -1653,6 +1656,7 @@ export function connectPortal({ gate, resetView, renderNav, open, active, restor
     },
     status: stop => client.status(stop, { sessionManage: 1 }),
     refresh: () => client.refreshFleet(),
+    phraseKind,
     async unlock(phrase, attempt) {
       const stop = AbortSignal.any([signal, attempt]);
       const before = new Set(client.webProfile().hosts.map(h => h.id));
@@ -1907,5 +1911,5 @@ export function connectPortal({ gate, resetView, renderNav, open, active, restor
     uploadSpaceFileChunk: (id, params, signal) => spaceFiles(id, "spaceFilesUploadChunk", params, signal),
     previewMove: (ref, to, signal) => moveLiveThread("previewMove", ref, to, undefined, signal),
     move: (ref, to, preview, signal) => moveLiveThread("move", ref, to, preview, signal),
-    guidanceAccess, changeGuidance, contactGuidance, dictates, findVoices, dictation, dictate, trusted: () => trusted };
+    guidanceAccess, changeGuidance, phraseKind: () => phraseKind(), contactGuidance, dictates, findVoices, dictation, dictate, trusted: () => trusted };
 }

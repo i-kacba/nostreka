@@ -241,7 +241,7 @@ export function migrateBoth({ agent, operator = agent, tet, output, home = outpu
       }
     }
     settings(work, personal, dest, home);
-    copyTree(folder, target, { databases: true, omit: ["config.json", "lock", "tet.sqlite.lock", "tet.log", "tet.log.1",
+    copyTree(folder, target, { databases: true, omit: ["config.json", "managed-status.json", "lock", "tet.sqlite.lock", "tet.log", "tet.log.1",
       "tasks-local.json", "connect.json.connected", "connect.json.lock", "connect.json.lock-journal"] });
     const tetDb = join(target, "tet.sqlite");
     report.references = migrateTetDatabase(tetDb, contactId, engineId);

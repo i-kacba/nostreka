@@ -276,9 +276,19 @@ async function vaultKey(passphrase, salt, extractable = false) {
     material, { name: "AES-GCM", length: 256 }, extractable, ["encrypt", "decrypt"]);
 }
 
+// A vault says in its salt that the passphrase is the suggested words, so a new
+// device shows the right fields. Older clients keep the mark as ordinary salt.
+const wordsMark = utf8.encode("6 words:");
+export const phraseKind = salt => wordsMark.every((byte, i) => byte === salt[i]) ? "words" : "own";
+export const phraseWords = text => text.normalize("NFKC").toLowerCase().split(/[^\p{L}]+/u).filter(Boolean);
+// Only words have one spelling. A person's own passphrase is taken literally.
+const phraseText = (passphrase, salt) => typeof passphrase === "string" && phraseKind(salt) === "words"
+  ? phraseWords(passphrase).join(" ") : passphrase;
+
 // The second key opens the owner's own credentials. It is never saved, and the
 // saved key for automatic unlock cannot be turned into it.
-async function vaultKeys(passphrase, salt, extractable) {
+async function vaultKeys(typed, salt, extractable) {
+  const passphrase = phraseText(typed, salt);
   const owner = new Uint8Array(await crypto.subtle.digest("SHA-256", new Uint8Array([...utf8.encode("owner"), ...salt])));
   return Promise.all([vaultKey(passphrase, salt, extractable), vaultKey(passphrase, owner)]);
 }
@@ -298,6 +308,7 @@ export class Connect {
   #key;
   #epoch = 0;
   #directory;
+  #listed;
   #overview = false;
   #ownerKey;
   #pages = new Map();
@@ -464,8 +475,19 @@ export class Connect {
   }
 
   async status(signal, { version, wait, sessionManage } = {}) {
-    const result = await this.#request("status", { sync: 2, version, wait, sessionManage, contactOnly: 1, browserSessions: 1, overview: (this.#overview || !!this.#vault) || undefined }, signal);
+    // Polls ask every few seconds, and every sidebar edit asks too. Connect repeats the list only after a change.
+    // Read it in full now and then, because the last activity of a device, kept to the hour, is no change.
+    const known = Date.now() - this.#listed?.at < 30 * 60_000 ? this.#listed.list : null;
+    const result = await this.#request("status", { sync: 2, version, wait, sessionManage, contactOnly: 1, browserSessions: 1, overview: (this.#overview || !!this.#vault) || undefined, directory: known?.directory }, signal);
     if (!result) return null;
+    if (result.unchanged) {
+      requireValid(known && result.directory === known.directory);
+      Object.assign(result, structuredClone(known));
+    } else if (result.directory) {
+      // Callers may change what they receive.
+      const { directory, devices, routes, contactOnly, people } = result;
+      this.#listed = { at: Date.now(), list: structuredClone({ directory, devices, routes, contactOnly, people }) };
+    }
     requireValid(result.fleet === 1 && result.wire === 2 && result.instance && !result.webSessions, 426);
     const { instance, salt, sync } = result;
     if (instance !== undefined || this.#credentials.instance) {
@@ -535,11 +557,12 @@ export class Connect {
     requireValid(credentials.sealed && !credentials.web && !credentials.mobile && validId(credentials.owner), 403);
     if (remembered) requireValid(remembered.owner === credentials.owner && remembered.recipient === this.id &&
       remembered.context === this.#vaultContext() && remembered.salt === salt && validId(remembered.key), 403);
-    const key = remembered ? await aes(remembered.key) : await vaultKey(passphrase, decode(salt));
+    const bytes = decode(salt);
+    const key = remembered ? await aes(remembered.key) : await vaultKey(phraseText(passphrase, bytes), bytes);
     return open(key, this.#localContext(), box);
   }
 
-  async createFleetVault(passphrase, hosts, devices = {}) {
+  async createFleetVault(passphrase, hosts, devices = {}, kind = "own") {
     const status = await this.status();
     requireValid(status.manager && !this.#credentials.sealed && this.#credentials.owner === this.id && hosts.length, 403);
     const pins = hosts.map(({ id, name, services, roles }) => {
@@ -569,6 +592,7 @@ export class Connect {
       initial[this.id] = { name: this.name.trim().slice(0, 60), kind: "browser" };
     }
     const salt = crypto.getRandomValues(new Uint8Array(32));
+    if (kind === "words") salt.set(wordsMark);
     const [key, ownerKey] = await vaultKeys(passphrase, salt);
     this.#ownerKey = ownerKey;
     try {
@@ -691,6 +715,10 @@ export class Connect {
         delete device.kind;
       }
     }
+  }
+
+  async phraseKind(signal) {
+    return phraseKind(this.#vault?.salt ?? decode((await this.#request("vault", {}, signal)).box).slice(0, 32));
   }
 
   async #openVault(passphrase, signal, { remembered, remember, keys } = {}) {
@@ -2119,6 +2147,23 @@ export class Connect {
         requireValid(pages && typeof pages === "object" && !Array.isArray(pages) && !Object.keys(pages).length);
       }
     }
+    const listed = ({ name, page, refs }) => {
+      const entry = this.#pages.get(`block/2/${epoch}/${name}/${page}`);
+      return entry && JSON.stringify(entry.refs) === JSON.stringify(refs);
+    };
+    const wanted = parts.filter(part => !listed(part)).flatMap(({ refs }) => refs.map(([id]) => id));
+    requireValid(wanted.length <= maxBlocks, 413);
+    // A computer that was away can miss most of them. One by one that takes seconds.
+    const blocks = new Map();
+    let received = 0;
+    await Promise.all(Array.from({ length: Math.min(6, wanted.length) }, async () => {
+      while (wanted.length) {
+        const id = wanted.shift();
+        const data = await this.#request("/v2/sync/block", { id }, signal);
+        requireValid((received += data.length) <= maxLive, 413);
+        blocks.set(id, data);
+      }
+    }));
     const cache = new Map(), ids = new Set(), items = new Map();
     let sidebar = false;
     let total = 0, plain = 0;
@@ -2141,7 +2186,7 @@ export class Connect {
         const chunks = [];
         let size = 0;
         for (const [i, [id, hash]] of refs.entries()) {
-          const data = await this.#request("/v2/sync/block", { id }, signal);
+          const data = blocks.get(id);
           size += data.length;
           requireValid(total + size <= maxLive, 413);
           requireValid(await digest(data) === hash);

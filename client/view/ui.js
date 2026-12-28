@@ -321,3 +321,149 @@ export function confirm(title, children, label, action, destructive = false) {
   (box.querySelector("input:not([type=checkbox]),textarea,select") || cancel).focus();
   return box;
 }
+
+// Fields for the Fleet passphrase. Suggested words get six numbered fields, a person's own passphrase gets one.
+const allWords = [0, 1, 2, 3, 4, 5];
+const wordsIn = text => text.normalize("NFKC").split(/[^\p{L}]+/u).filter(Boolean);
+
+export const phraseUnchecked = t("Couldn’t check the passphrase. Check your connection and try again.",
+  "Nie udało się sprawdzić frazy. Sprawdź połączenie i spróbuj ponownie.");
+
+// `submit` runs after Enter in the last field. `manager` lets password managers fill and save the passphrase.
+export function passphraseField({ submit, manager = false, title = t("Fleet passphrase", "Fraza Floty") }) {
+  const node = el("div", "passphrase");
+  let kind, asked = allWords, inputs = [], whole;
+
+  function changed() {
+    // A manager saves one password, not six words.
+    if (whole) whole.value = inputs.every(input => input.value) ? field.value : "";
+  }
+  // A pasted or filled passphrase goes to all fields, with or without its numbers.
+  function spread(text, from = 0) {
+    const words = wordsIn(text);
+    if (!words.length) return;
+    if (words.length >= allWords.length) inputs.forEach((input, i) => { input.value = words[asked[i]]; });
+    else inputs.slice(from).forEach((input, i) => { if (words[i]) input.value = words[i]; });
+    changed();
+    field.focus();
+  }
+
+  function wordInput(position, index) {
+    const input = Object.assign(el("input"), { type: "text", autocomplete: "off", autocapitalize: "none", spellcheck: false,
+      ariaLabel: t("Word", "Słowo") + " " + (position + 1) });
+    input.setAttribute("autocorrect", "off");
+    input.translate = false;
+    input.addEventListener("input", event => {
+      if (event.isComposing) return;
+      if (wordsIn(input.value).length > 1) return spread(input.value, index);
+      // A space, hyphen or comma ends the word.
+      if (/\p{L}[^\p{L}]+$/u.test(input.value)) {
+        [input.value] = wordsIn(input.value);
+        inputs[index + 1]?.focus();
+      }
+      changed();
+    });
+    input.addEventListener("keydown", event => {
+      if (event.isComposing) return;
+      if (event.key === "Enter") {
+        event.preventDefault();
+        event.stopPropagation();
+        if (index + 1 < inputs.length) inputs[index + 1].focus();
+        else if (!event.repeat) submit();
+      } else if (event.key === "Backspace" && !input.value && index) {
+        event.preventDefault();
+        inputs[index - 1].focus();
+      }
+    });
+    return input;
+  }
+
+  function secret() {
+    const input = Object.assign(el("input"), { type: "password", spellcheck: false,
+      autocomplete: manager ? "current-password" : "off" });
+    if (manager) input.name = "fleet-passphrase";
+    return input;
+  }
+
+  const field = {
+    node,
+    get kind() { return kind; },
+    // Words are joined the way every client derives the key from them.
+    get value() {
+      return kind === "words" ? inputs.map(input => wordsIn(input.value).join(" ").toLowerCase()).join(" ") : inputs[0].value;
+    },
+    // What is missing, before anything is checked.
+    get problem() {
+      if (inputs.every(input => input.value.trim())) return "";
+      if (kind !== "words") return t("Enter the passphrase.", "Wpisz frazę.");
+      return asked.length === 2 ? t("Fill in both words.", "Uzupełnij oba słowa.")
+        : t("Fill in all six words.", "Uzupełnij wszystkie sześć słów.");
+    },
+    get wrong() {
+      if (kind !== "words") return t("Passphrase doesn’t match. Try again.", "Fraza nie pasuje. Spróbuj ponownie.");
+      return asked.length === 2 ? t("The words don’t match. Check your copy.", "Słowa się nie zgadzają. Sprawdź zapis.")
+        : t("Passphrase doesn’t match. Check the spelling and word order.", "Fraza nie pasuje. Sprawdź pisownię i kolejność słów.");
+    },
+    get empty() { return inputs.every(input => !input.value); },
+    set disabled(value) { for (const input of inputs) input.disabled = value; },
+    clear() {
+      for (const input of inputs) input.value = "";
+      if (whole) whole.value = "";
+    },
+    focus() {
+      const input = inputs.find(input => !input.value) ?? inputs[0];
+      input.focus();
+      if (kind !== "words") input.select();
+    },
+    show(next = "own", positions = allWords) {
+      kind = next;
+      asked = positions;
+      whole = undefined;
+      // A manager would otherwise offer the password of the sign-in account.
+      const account = manager && Object.assign(el("input"), { type: "text", name: "username", autocomplete: "username",
+        value: "Nostreka Fleet", readOnly: true, hidden: true });
+      if (kind !== "words") {
+        const input = secret();
+        inputs = [input];
+        input.addEventListener("keydown", event => {
+          if (event.key !== "Enter" || event.isComposing || event.repeat) return;
+          event.preventDefault();
+          event.stopPropagation();
+          submit();
+        });
+        const toggle = Object.assign(el("button", "plain", t("Show", "Pokaż")), { type: "button" });
+        toggle.addEventListener("click", () => {
+          const hidden = input.type === "password";
+          input.type = hidden ? "text" : "password";
+          toggle.textContent = hidden ? t("Hide", "Ukryj") : t("Show", "Pokaż");
+        });
+        input.ariaLabel = title;
+        node.replaceChildren(...[account, el("span", "passphrase-label", title), el("div", "passphrase-own", input, toggle)].filter(Boolean));
+        return;
+      }
+      inputs = asked.map(wordInput);
+      const whole6 = asked.length === allWords.length;
+      if (manager && whole6) {
+        whole = secret();
+        whole.className = "passphrase-whole";
+        whole.tabIndex = -1;
+        whole.ariaHidden = "true";
+        whole.addEventListener("input", () => spread(whole.value));
+      }
+      const paste = whole6 && Object.assign(el("button", "plain", t("Paste all", "Wklej całą")), { type: "button" });
+      if (paste) paste.addEventListener("click", async () => {
+        const text = await navigator.clipboard.readText().catch(() => "");
+        if (text) spread(text);
+        else field.focus();
+      });
+      const heading = whole6 ? title : t(`Word ${asked[0] + 1} and word ${asked[1] + 1}`, `Słowo ${asked[0] + 1} i słowo ${asked[1] + 1}`);
+      const cells = el("div", "passphrase-words", ...inputs.map((input, i) =>
+        el("label", "", el("span", "", String(asked[i] + 1)), input)));
+      cells.role = "group";
+      cells.ariaLabel = heading;
+      node.replaceChildren(...[account, whole, el("div", "passphrase-head", el("span", "passphrase-label", heading), paste), cells].filter(Boolean));
+    },
+  };
+  field.show();
+  return field;
+}

@@ -4,7 +4,7 @@ import {
   allHosts, broker, canSwitch, chooseAfterRestart, connectRoutes, ensureClient, draftOperators, host, localOperator, localOperators,
   managed, protectLocal, readLocal, usingConnect, withdrawHost,
 } from "./NostrekaHost.sys.mjs";
-import { Connect, fleetHosts } from "./NostrekaConnect.sys.mjs";
+import { Connect, fleetHosts, phraseKind } from "./NostrekaConnect.sys.mjs";
 import {
   apply, checkedItems, checkSidebar, collect, hasProtectedSidebar, isEmpty, merge,
 } from "./NostrekaSidebar.sys.mjs";
@@ -24,6 +24,9 @@ const file = PathUtils.join(PathUtils.profileDir, "nostreka-connect-device.json"
 const unlockFile = PathUtils.join(PathUtils.profileDir, "nostreka-fleet-unlock.json");
 // A server this profile left keeps its enrollment and saved unlock together, in a file under its address.
 const leftFile = origin => file.replace(/json$/, encodeURIComponent(origin) + ".json");
+
+const idleService = Cc["@mozilla.org/widget/useridleservice;1"].getService(Ci.nsIUserIdleService);
+const restAfter = 5 * 60;
 
 const system = Services.appinfo.OS === "Darwin" ? "macOS" : "Linux";
 
@@ -63,6 +66,8 @@ class SidebarSync {
   #statusKey;
   #refreshing;
   #stopPlaces;
+  #resting = false;
+  #behind = false;
   #stopSettings;
   #applyingCollection;
   #watchingNetwork = false;
@@ -261,6 +266,11 @@ class SidebarSync {
     this.changed();
   };
 
+  #presence = { observe: (subject, topic) => {
+    this.#resting = topic === "idle";
+    if (!this.#resting && this.#behind) this.#schedule(0);
+  } };
+
   #observe() {
     const active = this.connected && !this.#stopping && this.status !== "denied";
     // Pausing the sidebar leaves device grants active. While offline the
@@ -287,10 +297,13 @@ class SidebarSync {
     }
     if (sharing && !this.#stopPlaces) {
       this.#stopPlaces = observePlaces(this.#collectionChanged);
+      idleService.addIdleObserver(this.#presence, restAfter);
       Services.obs.addObserver(this.#sidebarChanged, "zen-sidebar-data-collected");
     } else if (!sharing && this.#stopPlaces) {
       this.#stopPlaces();
       this.#stopPlaces = null;
+      idleService.removeIdleObserver(this.#presence, restAfter);
+      this.#resting = false;
       Services.obs.removeObserver(this.#sidebarChanged, "zen-sidebar-data-collected");
     }
   }
@@ -1014,14 +1027,38 @@ class SidebarSync {
     return credentials.owner ? this.#client : Connect.restore(credentials, { originalOwner: true, checkSidebar });
   }
 
-  setupFleet(passphrase, hosts, remember = false) {
+  // Which fields to show for the passphrase. The single field opens a Fleet with suggested words too.
+  async phraseKind() {
+    const client = this.#client, saved = this.#local?.localGrant?.salt;
+    return client?.phraseKind(this.#unlock.signal).catch(() =>
+      saved ? phraseKind(Uint8Array.fromBase64(saved, { alphabet: "base64url" })) : "own");
+  }
+
+  // What this computer knows about the passphrase, never the passphrase itself. A week without typing it
+  // asks for it once.
+  get phraseCheck() {
+    const { since, checked, typed, dismissed } = this.#local?.phrase ?? {};
+    return { checked, due: !!this.fleet && !!since && !typed && !dismissed && Date.now() - since >= 7 * 24 * 60 * 60_000 };
+  }
+
+  async #recordPhrase(change) {
+    if (!this.#local) return;
+    this.#local.phrase = { since: Date.now(), ...this.#local.phrase, ...change };
+    await this.#save();
+  }
+
+  dismissPhraseCheck() {
+    return this.#run(() => this.#recordPhrase({ dismissed: true }));
+  }
+
+  setupFleet(passphrase, hosts, remember = false, kind = "own") {
     const { signal } = this.#unlock;
     return this.#run(async () => {
       signal.throwIfAborted();
       const owner = await this.#setupClient();
-      await owner.createFleetVault(passphrase, hosts);
+      await owner.createFleetVault(passphrase, hosts, {}, kind);
       this.#client = owner;
-      await this.#save();
+      await this.#recordPhrase({ since: Date.now(), checked: Date.now(), typed: false, dismissed: false });
       return this.#unlockFleet(passphrase, remember, signal);
     });
   }
@@ -1039,6 +1076,7 @@ class SidebarSync {
       const fleet = await this.#client.unlockFleet(undefined, signal, { remembered, localOperators, installed: true, system });
       const status = await this.#enroll(fleet, signal, true);
       this.#remembered = null;
+      if (!this.#local.phrase) await this.#recordPhrase().catch(error => { console.error(error); });
       return status;
     } catch (error) {
       this.#client.lock();
@@ -1149,7 +1187,11 @@ class SidebarSync {
 
   unlockFleet(passphrase, remember = false) {
     const { signal } = this.#unlock;
-    return this.#run(() => this.#unlockFleet(passphrase, remember, signal));
+    return this.#run(async () => {
+      const fleet = await this.#unlockFleet(passphrase, remember, signal);
+      await this.#recordPhrase({ checked: Date.now(), typed: true });
+      return fleet;
+    });
   }
 
   // Keep the same Fleet object, so a choice waiting for the passphrase stays valid.
@@ -1158,12 +1200,16 @@ class SidebarSync {
     return this.#run(async () => {
       signal.throwIfAborted();
       const fleet = this.fleet;
-      if (!fleet) return this.#unlockFleet(passphrase, remember, signal);
+      if (!fleet) {
+        await this.#unlockFleet(passphrase, remember, signal);
+        return this.#recordPhrase({ checked: Date.now(), typed: true });
+      }
       let saved;
       const { changed, ...pins } = await this.#client.confirmFleet(passphrase, signal, {
         remember: remember ? key => { saved = key; } : undefined,
       });
       Object.assign(fleet, pins);
+      await this.#recordPhrase({ checked: Date.now(), typed: true });
       if (remember && saved) {
         this.#local.autoUnlock = true;
         this.#remembered = protectLocal(saved);
@@ -1782,6 +1828,10 @@ class SidebarSync {
   }
 
   async #exchange() {
+    // What another computer changed can wait until somebody is here to see it. One read then brings all of it, instead
+    // of one for every page opened there. Access was checked before this, and changes made here never wait.
+    this.#behind = this.#resting && this.#attached && !!this.#latest && !this.#dirty;
+    if (this.#behind) return;
     const wait = !this.#attached && !this.routeError && this.#latest && !this.#dirty && !this.#queued;
     this.#dirty = false;
     if (wait) this.#watch = new AbortController();
