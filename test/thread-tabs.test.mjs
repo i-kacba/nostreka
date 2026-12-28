@@ -14,6 +14,7 @@ import { connectHome } from "../build/seszat/client/home.mjs";
 import { createHome } from "../build/seszat/tet/service.mjs";
 import { createMatters } from "../build/seszat/tet/matters.mjs";
 import { routes } from "../shared/routes.mjs";
+import { routes as connectedRoutes } from "../build/seszat/shared/routes.mjs";
 
 const chrome = name => readFileSync(new URL("../overlay/src/zen/urlbar/Nostreka" + name + ".sys.mjs", import.meta.url), "utf8")
   .replace(/^import [\s\S]*?;$/gm, "").replace(/^export \{.*$/gm, "").replace(/^export /gm, "");
@@ -1181,7 +1182,7 @@ test("a quiet Tet stays online and still wakes on the next Connect hint", async 
     setTimeout, clearTimeout, identity: () => "tet", remote: async () => ({ tet: {} }),
     routes(open) {
       const update = ([target]) => { if (target) opening = open(target, {}, () => true); };
-      return Object.assign(update, { prune() {}, park() {} });
+      return Object.assign(update, { prune() {}, canPark: () => true, park() {} });
     },
     async attachControl(origin, info, { onhint }) {
       const control = { active: true, subscribe() {} };
@@ -1238,6 +1239,48 @@ test("an action waits for a restarting host but not for one that has been away",
   now += 60_000;
   await assert.rejects(act(), { message: "Service offline." });
   assert.equal(runs, 1);
+});
+
+// Connect can list a computer as offline while its direct channel works. Its conversation used to refuse every action
+// then, and an idle one lost its client although the channel could not open again.
+test("a kept direct channel stays usable until Connect reaches the computer again", { timeout: 10_000 }, async t => {
+  const route = { id: "route", side: "device", service: "host", mode: "control", origin: "https://example.com" };
+  const events = [], opened = [];
+  const pool = { hosts: new Map(), suspend: () => events.push("suspend"), detach() {},
+    park() { events.push("park"); return true; },
+    register(spec) { events.push("register"); this.hosts.set("env", { ...spec, ready: true }); spec.onReady(true); spec.onSnapshot(); } };
+  let lose;
+  const connect = runInNewContext("(" + connectedServices + ")", {
+    setTimeout, clearTimeout, identity: () => "person", remote: async () => ({ host: { environmentId: "env" } }), routes: connectedRoutes,
+    async attachControl(origin, info, { onlost }) {
+      const control = { active: true, subscribe() {}, close() {}, open(_, { onopen }) {
+        const channel = { active: true, independent: true, close() { this.active = this.independent = false; } };
+        opened.push(channel);
+        queueMicrotask(() => onopen(channel));
+        return channel;
+      } };
+      lose = () => { control.active = false; onlost(4000, control); };
+      return control;
+    },
+  })(pool, {}, () => false, () => {}, { idleMs: 300 });
+  t.after(() => connect([]));
+  const apply = mode => connect([{ ...route, mode }], null, null, { origin: route.origin, info: {} });
+  const act = () => connect.command("call", { environmentId: "env" }, async () => "done");
+  const idle = () => new Promise(resolve => setTimeout(resolve, 700));
+  await apply("control");
+  await t.waitFor(() => assert.deepEqual(events, ["register"]));
+  assert.equal(await act(), "done");
+  lose();
+  assert.equal(await act(), "done");
+  await apply("offline");
+  assert.equal(await act(), "done");
+  await idle();
+  assert.deepEqual([events, opened.length, opened[0].active], [["register"], 1, true]);
+  await apply("control");
+  await t.waitFor(() => assert.deepEqual(events, ["register", "park"]));
+  assert.equal(opened[0].active, false);
+  assert.equal(await act(), "done");
+  assert.equal(opened.length, 2);
 });
 
 // Switching transports must never signal removal (which deletes drafts), even when a local probe fails.

@@ -100,8 +100,8 @@ export function connectedServices(pool, app, assignedHome, notify, { idleMs = 60
     if (!service.lazy || service.users) return;
     service.idle = setTimeout(() => {
       if (services.get(service.id) !== service || service.users) return;
-      // Without Connect a closed channel could not open again.
-      if (!control || control.waiting) return idle(service);
+      // A channel closed now could not open again.
+      if (!control || control.waiting || !update.canPark(service.id)) return idle(service);
       if ((!service.storage && [...views.values()].some(view => view.environmentId === service.environmentId)) ||
           (!service.tet && !service.storage && [...jobs.values()].some(ids => ids.has(service.environmentId)))) return;
       if (!service.tet && !service.storage && !pool.park(service.environmentId)) return;

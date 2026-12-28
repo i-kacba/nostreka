@@ -186,9 +186,11 @@ export function routes(open, down) {
     const ids = new Set(list.map(r => r.id));
     for (const [id, entry] of active) if (!ids.has(id)) detach(entry, true);
   };
+  // A closed channel can open again only while Connect reaches the other computer.
+  update.canPark = id => !!endpoint && active.get(id)?.route.mode === "control";
   update.park = id => {
     const entry = active.get(id);
-    if (entry && endpoint && entry.route.mode === "control") {
+    if (update.canPark(id)) {
       entry.parked = true;
       detach(entry, false);
       return true;
@@ -197,7 +199,8 @@ export function routes(open, down) {
   };
   update.acquire = async id => {
     const entry = active.get(id);
-    if (!entry || entry.route.side !== "device" || entry.route.mode === "offline") throw new Error("Service offline.");
+    if (!entry || entry.route.side !== "device" ||
+        entry.route.mode === "offline" && !independent(entry)) throw new Error("Service offline.");
     entry.parked = false;
     waiting.delete(entry);
     clearTimeout(entry.retry);
