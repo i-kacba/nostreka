@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: MPL-2.0
 export let guidanceDrafts;
 let handle;
-let receive;
+const observers = new Set();
 
 export function bind(handler, storage) { handle = handler; guidanceDrafts = storage; }
 // The web page has neither an address nor a tab to name for each screen.
 export function place() {}
 export function call(method, params = {}) { return handle(method, params); }
-export function subscribe(observer) { receive = observer; }
-export function publish(update) { receive?.(update); }
+export function subscribe(observer) {
+  observers.add(observer);
+  return () => observers.delete(observer);
+}
+export function publish(update) { for (const observer of observers) observer(update); }
 
 export function forgetGuidance(storage, keys, grant) {
   const prefix = "nostreka.guidance.";

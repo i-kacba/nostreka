@@ -304,10 +304,15 @@ async function signIn(begin) {
   } catch (error) {
     if (error.name === "AbortError") return;
     delete get("actions").dataset.request;
-    gate(t("Couldn’t open this computer", "Nie udało się otworzyć tego komputera"),
-      error.status ? error.message : t("Check the connection to your private network.", "Sprawdź połączenie z prywatną siecią."),
-      button(t("Try again", "Spróbuj ponownie"), () => signIn(false), "primary"),
-      button(t("Start over", "Zacznij od nowa"), () => clear()));
+    const title = t("Couldn’t open this computer", "Nie udało się otworzyć tego komputera");
+    const detail = error.status ? error.message : t("Check the connection to your private network.", "Sprawdź połączenie z prywatną siecią.");
+    // Trying again must not take the focus from these buttons.
+    if (get("gate").hidden || get("heading").textContent !== title || get("description").textContent !== detail) {
+      gate(title, detail, button(t("Try again", "Spróbuj ponownie"), () => signIn(false), "primary"),
+        button(t("Start over", "Zacznij od nowa"), () => clear()));
+    }
+    // The computer may only be restarting.
+    if (!error.status || error.status === 503) loginTimer = setTimeout(() => signIn(false), 2000);
   }
 }
 

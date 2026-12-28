@@ -18,7 +18,7 @@ import { createIdeas } from "../build/seszat/tet/ideas.mjs";
 import { workspace } from "../build/seszat/client/workspace.mjs";
 import { connect, threadNavigation } from "../build/seszat/web/host.mjs";
 import { serveContact, serveDevice } from "../build/seszat/web/channel.mjs";
-import { applyViewDelta, forgetGuidance } from "../build/seszat/web/page/bridge.js";
+import { applyViewDelta, forgetGuidance, publish, subscribe } from "../build/seszat/web/page/bridge.js";
 import { describeAction, waitingAction } from "../client/view/integration.js";
 import { transcript } from "../build/seszat/client/transcript.mjs";
 import { binaryExchange, waitingRows, guidanceSpace, jobPages, portalNavigation, searchResults } from "../build/seszat/web/page/exchange.js";
@@ -1276,4 +1276,17 @@ test("standalone web open returns immediately with an AbortSignal while remote c
   while (portal.opens() < 2) await setImmediate();
   midAbort.abort(new DOMException("Disconnected", "AbortError"));
   await assert.rejects(waiting, { name: "AbortError" });
+});
+
+// Catches a part of the conversation, such as the list of background commands, taking the updates away from
+// the whole page, which then stays on "Loading thread…".
+test("every subscriber on the web page gets updates until it leaves", () => {
+  const page = [], part = [];
+  const leavePage = subscribe(update => page.push(update));
+  const leavePart = subscribe(update => part.push(update));
+  publish(1);
+  leavePart();
+  publish(2);
+  leavePage();
+  assert.deepEqual([page, part], [[1, 2], [1]]);
 });
