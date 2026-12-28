@@ -52,6 +52,7 @@ CREATE VIRTUAL TABLE lib_search USING fts5(words, tokenize='trigram');
 CREATE TABLE lib_revisions (seq INTEGER PRIMARY KEY, id TEXT, spaceId TEXT REFERENCES lib_spaces, data TEXT, words TEXT, saveKey TEXT);
 CREATE TABLE tet_vectors (thread TEXT, messageId TEXT, vector BLOB NOT NULL, PRIMARY KEY(thread,messageId));
 CREATE TABLE tet_delegations (thread TEXT PRIMARY KEY, parent TEXT NOT NULL);
+CREATE TABLE tet_indexed (thread TEXT PRIMARY KEY, stamp TEXT NOT NULL);
 CREATE VIEW seszat_personal_threads AS SELECT home AS environment_id, key->>'threadId' AS thread_id FROM tet_owner, lib_threads;`;
 
 let files = 0;
@@ -102,6 +103,7 @@ test("live references move to the new engine, and the home keeps its identity an
       data: json({ kind: "document", fileRef: { ...at, fileId: "f" }, statement: { ref: at, text: `Sent from ${OLD}` }, refs: [ref(LAPTOP, "far")] }) });
     add("tet_vectors", { thread: key, messageId: "m", vector: Buffer.from("v") });
     add("tet_delegations", { thread: child, parent: key });
+    add("tet_indexed", { thread: child, stamp: json([1, "2026-12-28T08:00:00.000Z", 3, false, ref(OLD, "tet")]) });
     add("tet_matters", { id: "job", spaceId: "personal", kind: "job", status: "active", origin: json({ ...at, requestedIn: "personal" }), checkpoint: "null",
       data: json({ title: "Job", brief: `Look at t3-thread://v2/${OLD}/tet`, environmentId: OLD, args: { environmentId: OLD },
         work: { ref: ref(OLD, "child"), messageId: "w" }, changes: [{ origin: at, text: "More" }] }) });
@@ -136,6 +138,7 @@ test("live references move to the new engine, and the home keeps its identity an
     statement: { ref: moved, text: `Sent from ${OLD}` }, refs: [ref(LAPTOP, "far")] }));
   assert.equal(db.tet_vectors[0].thread, thread);
   assert.deepEqual(db.tet_delegations, [{ thread: json(ref(ENGINE, "child")), parent: thread }]);
+  assert.deepEqual(db.tet_indexed, [{ thread: json(ref(ENGINE, "child")), stamp: json([1, "2026-12-28T08:00:00.000Z", 3, false, ref(ENGINE, "tet")]) }]);
   assert.equal(db.tet_matters[0].origin, json({ ...moved, requestedIn: "personal" }));
   assert.equal(db.tet_matters[0].data, json({ title: "Job", brief: `Look at t3-thread://v2/${OLD}/tet`, environmentId: ENGINE, args: { environmentId: OLD },
     work: { ref: ref(ENGINE, "child"), messageId: "w" }, changes: [{ origin: moved, text: "More" }] }));
