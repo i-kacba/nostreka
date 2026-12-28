@@ -1305,8 +1305,10 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
   async function loadCatalog(current) {
     const threads = visibleThreads();
     const base = catalog;
+    // A copy saved before digests were stripped names lists that it lacks.
+    const have = base?.marks && Object.fromEntries(Object.entries(base.marks).filter(([name]) => base[name]));
     const next = joinParts(base, await library("catalog", "personal",
-      { notices: true, ...(!homeConfig.remote && { threads }), have: base?.marks },
+      { notices: true, ...(!homeConfig.remote && { threads }), have },
       // A read stuck on a lost channel must not hold the old list for minutes. The web app gives it as long.
       AbortSignal.timeout(20_000)));
     // A cold web channel can open History while navigation or a change
