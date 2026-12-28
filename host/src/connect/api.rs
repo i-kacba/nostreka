@@ -237,6 +237,8 @@ pub struct ConnectClient {
     private_key: SecretKey,
     /// `#epoch` and `#secret`: the newest sync key this client accepted.
     unlocked: Mutex<(i64, Option<String>)>,
+    /// The last validated list with the token that names it.
+    listed: Mutex<Option<Value>>,
     http: reqwest::Client,
 }
 
@@ -266,6 +268,7 @@ impl ConnectClient {
             credentials: Mutex::new(credentials.as_object().cloned().unwrap_or_default()),
             private_key,
             unlocked: Mutex::new((0, None)),
+            listed: Mutex::new(None),
             http,
         })
     }
@@ -370,9 +373,21 @@ impl ConnectClient {
     /// server sends no directory. The display-only device `name` and `phrase`
     /// are not rewritten.
     pub async fn status(&self) -> Result<Value, ApiError> {
-        let mut result = self.request("status", &json!({ "sync": 2, "sessionManage": 1 })).await?;
+        // Connect repeats the list only after a change. This client asks every few seconds.
+        let known = self.listed.lock().unwrap().clone();
+        let mut body = json!({ "sync": 2, "sessionManage": 1 });
+        if let Some(known) = &known {
+            body["directory"] = known["directory"].clone();
+        }
+        let mut result = self.request("status", &body).await?;
         if !truthy(Some(&result)) {
             return Ok(Value::Null);
+        }
+        if truthy(result.get("unchanged")) {
+            let known = known.filter(|known| known["directory"] == result["directory"]).ok_or(ApiError::invalid(400))?;
+            for (name, value) in known.as_object().into_iter().flatten() {
+                result[name.as_str()] = value.clone();
+            }
         }
         require(
             is_number(result.get("fleet"), 1.0)
@@ -445,6 +460,13 @@ impl ConnectClient {
             self.unlock(&result)?;
         }
         result["sidebar"] = sidebar.into();
+        *self.listed.lock().unwrap() = result.get("directory").filter(|v| v.is_string()).map(|_| {
+            ["directory", "devices", "routes", "contactOnly", "people"]
+                .into_iter()
+                .filter_map(|name| Some((name.to_owned(), result.get(name)?.clone())))
+                .collect::<Map<_, _>>()
+                .into()
+        });
         Ok(result)
     }
 
@@ -679,6 +701,57 @@ mod tests {
     use p256::pkcs8::EncodePrivateKey;
 
     use super::*;
+
+    // Catches an operator that loses its grants when Connect only names an unchanged list, or accepts one it never had.
+    #[tokio::test]
+    async fn status_keeps_a_list_that_connect_calls_unchanged() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let secret = SecretKey::from_slice(&[2; 32]).unwrap();
+        let public = encode(secret.public_key().to_encoded_point(false).as_bytes());
+        let id = fingerprint(Some(&json!(public))).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let client = ConnectClient::restore(&json!({
+            "origin": origin, "publicKey": public, "access": "a".repeat(43),
+            "privateKey": encode(secret.to_pkcs8_der().unwrap().as_bytes()),
+        }))
+        .unwrap();
+        let common = json!({ "status": "connected", "fleet": 1, "wire": 2, "instance": "fixture",
+            "salt": "https://salt.example", "manager": false });
+        let with = |extra: Value| {
+            let mut value = common.clone();
+            value.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            value
+        };
+        let answers = [
+            with(json!({ "version": "1", "directory": "one", "routes": [{ "id": "grant" }], "contactOnly": [],
+                "devices": [{ "id": id, "publicKey": public, "sidebar": false, "manager": false }] })),
+            with(json!({ "version": "2", "directory": "one", "unchanged": 1 })),
+            with(json!({ "version": "3", "directory": "two", "unchanged": 1 })),
+        ];
+        let server = tokio::spawn(async move {
+            let mut asked = Vec::new();
+            for answer in answers {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"}") {
+                    assert_ne!(socket.read_buf(&mut request).await.unwrap(), 0);
+                }
+                let text = String::from_utf8(request).unwrap();
+                asked.push(serde_json::from_str::<Value>(text.split_once("\r\n\r\n").unwrap().1).unwrap()["directory"].clone());
+                let body = answer.to_string();
+                let head = format!("HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: {}\r\n\r\n", body.len());
+                socket.write_all((head + &body).as_bytes()).await.unwrap();
+            }
+            asked
+        });
+        let first = client.status().await.unwrap();
+        let second = client.status().await.unwrap();
+        assert_eq!(second["version"], "2");
+        assert_eq!((&second["devices"], &second["routes"]), (&first["devices"], &first["routes"]));
+        assert_eq!(client.status().await.unwrap_err().status, Some(400));
+        assert_eq!(server.await.unwrap(), [Value::Null, json!("one"), json!("one")]);
+    }
 
     // Catches an operator accepting a grant whose sealed box was altered in the directory.
     #[tokio::test]

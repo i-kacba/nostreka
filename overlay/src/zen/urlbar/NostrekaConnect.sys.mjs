@@ -298,6 +298,7 @@ export class Connect {
   #key;
   #epoch = 0;
   #directory;
+  #listed;
   #overview = false;
   #ownerKey;
   #pages = new Map();
@@ -464,8 +465,19 @@ export class Connect {
   }
 
   async status(signal, { version, wait, sessionManage } = {}) {
-    const result = await this.#request("status", { sync: 2, version, wait, sessionManage, contactOnly: 1, browserSessions: 1, overview: (this.#overview || !!this.#vault) || undefined }, signal);
+    // Polls ask every few seconds, and a sidebar edit wakes them too. Connect repeats the list only after a change.
+    // Every other caller reads it in full, because the last activity of a device changes without one.
+    const known = wait || sessionManage || this.#credentials.mobile ? this.#listed : null;
+    const result = await this.#request("status", { sync: 2, version, wait, sessionManage, contactOnly: 1, browserSessions: 1, overview: (this.#overview || !!this.#vault) || undefined, directory: known?.directory }, signal);
     if (!result) return null;
+    if (result.unchanged) {
+      requireValid(known && result.directory === known.directory);
+      Object.assign(result, structuredClone(known));
+    } else if (result.directory) {
+      // Callers may change what they receive.
+      const { directory, devices, routes, contactOnly, people } = result;
+      this.#listed = structuredClone({ directory, devices, routes, contactOnly, people });
+    }
     requireValid(result.fleet === 1 && result.wire === 2 && result.instance && !result.webSessions, 426);
     const { instance, salt, sync } = result;
     if (instance !== undefined || this.#credentials.instance) {
