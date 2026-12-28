@@ -22,6 +22,7 @@ const incomplete = t("Some projects couldn’t be loaded.", "Nie udało się wcz
 
 function status(pull) {
   if (pull.reason === "published" && pull.releasedAt) return [t("Published", "Opublikowano"), "green", "closed"];
+  if (pull.reason === "installed" && pull.releasedAt) return [t("Installed", "Zainstalowano"), "green", "closed"];
   if (pull.reason === "deployed" && pull.releasedAt) return [t("Deployed", "Wdrożono"), "green", "closed"];
   if (pull.reason === "superseded") return [t("Reverted", "Wycofano"), "", "stop"];
   if (pull.reason === "deployment_waiting") return [t("Published", "Opublikowano"), "green", "closed", t("Awaiting deployment", "Czeka na wdrożenie")];
@@ -85,6 +86,8 @@ const places = { web: "Web", browser: t("Browser", "Przeglądarka"), tet: "Tet",
 const placeName = key => Object.hasOwn(places, key) ? places[key] : key;
 const reasons = {
   publication_waiting: t("Waiting for the release file on GitHub.", "Czeka na plik wydania na GitHubie."),
+  release_checks: t("Waiting for checks and holds on the release branch.", "Czeka na wynik CI i wyjaśnienie blokad na gałęzi wydania."),
+  dispatch_refused: t("The release workflow did not start. Check its inputs and permissions.", "Workflow wydania nie wystartował. Sprawdź jego pola i uprawnienia."),
   publication_failed: t("Check the publishing step in GitHub Actions.", "Sprawdź krok publikacji w GitHub Actions."),
   release_unavailable: t("Check the computer and GitHub account.", "Sprawdź komputer i konto GitHub."),
   release_unknown: t("Couldn’t confirm the source and file.", "Nie udało się potwierdzić źródła i pliku."),
@@ -101,6 +104,8 @@ const reasons = {
   prerequisite_not_live: t("Waiting for an earlier change to go live.", "Czeka na wdrożenie wcześniejszej zmiany."),
   waiting_for_prerequisite: t("Waiting for an earlier PR.", "Czeka na wcześniejszy PR."),
   prerequisite_cancelled: t("An earlier PR was cancelled.", "Wcześniejszy PR anulowano."),
+  prerequisite_superseded: t("An earlier PR was reverted before release.", "Wcześniejszy PR wycofano przed wydaniem."),
+  prerequisite_no_rollout: t("An earlier PR will not reach the required destination.", "Wcześniejszy PR nie trafi do wymaganego miejsca."),
   review_requested_from_author: t("The author arranges a review.", "Autor ma zlecić przegląd."),
   ci_retrying: t("Retrying checks.", "Ponowne sprawdzanie przez CI."),
   ci_overdue: t("Checks are taking longer than usual.", "CI trwa dłużej niż zwykle."),

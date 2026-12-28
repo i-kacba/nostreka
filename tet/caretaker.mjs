@@ -181,9 +181,9 @@ const faulty = pull => `The review of ${pull.url} at commit ${pull.review.head} 
   "Check each one. Repair what is right, push it and hand the pull request over again with `hand_over_pull_request`. If you are sure that all are wrong, have a fresh subagent judge that. It records its own verdict for the same commit with `record_review`.";
 
 // A message that goes back to the author of a pull request, whatever the mode of the caretaker.
-const returned = id => /^(faults|stuck):/.test(id);
+const returned = id => /^(faults|stuck|back):/.test(id);
 
-export function createCaretaker(db, { kata, handovers, problems = async () => [], spaces, projectsIn, readers, taskHost, start, adopt, result, write, settle, changed, now = Date.now, every = minute }) {
+export function createCaretaker(db, { kata, handovers, problems = async () => [], callbacks = async () => [], acknowledge = async () => {}, spaces, projectsIn, readers, taskHost, start, adopt, result, write, settle, changed, now = Date.now, every = minute }) {
   db.exec(`CREATE TABLE IF NOT EXISTS tet_care (spaceId TEXT PRIMARY KEY, mode TEXT NOT NULL, rest INTEGER NOT NULL DEFAULT 0);
     CREATE TABLE IF NOT EXISTS tet_care_starts (uid TEXT PRIMARY KEY, starts INTEGER NOT NULL, answer TEXT);
     CREATE TABLE IF NOT EXISTS tet_care_reviews (uid TEXT PRIMARY KEY, at INTEGER NOT NULL);
@@ -558,6 +558,48 @@ export function createCaretaker(db, { kata, handovers, problems = async () => []
     return used;
   }
 
+  // Delivers --back callbacks once to the requesting thread, or creates one priority-0 fallback task if the thread is gone.
+  async function returnCallbacks(space, pendingBacks, projects, { states, complete }, used) {
+    for (const { id, pull, task, text: message, why, at } of pendingBacks) {
+      const row = sql.get`SELECT data,ended FROM tet_care_work WHERE id=${id}`;
+      if (row && row.ended === null) continue;
+      if (row && !JSON.parse(row.data).message) {
+        await acknowledge(id);
+        continue;
+      }
+      const owner = projects.find(item => item.id === task.project), state = states.get(pull.thread);
+      const job = { id, spaceId: space.id, reason: "resume", startedAt: now(), sent: [], message: { id: randomUUID(), text: message },
+        tasks: [{ project: owner.id, name: owner.kataProject, uid: task.uid, ref: task.ref, title: task.title, moved: moved(task) }] };
+      if (!row && state && !state.closed) {
+        job.ref = { source: "seszat", environmentId: state.environmentId, threadId: pull.thread };
+        const mine = sql.get`SELECT data FROM tet_care_work WHERE data->>'$.ref.threadId'=${pull.thread} AND data->'$.answer' IS NULL ORDER BY rowid DESC`;
+        if (mine && sql.get`SELECT 1 FROM tet_care_threads WHERE threadId=${pull.thread} AND theirs=0`) {
+          if (used >= slots(settings(space.id))) continue;
+          const { messageId, sent } = JSON.parse(mine.data);
+          Object.assign(job, { messageId, sent });
+          used++;
+        } else Object.assign(job, { answer: at ?? pull.at, adoptId: randomUUID() });
+        save(job);
+        await dispatch(job);
+        changed();
+        continue;
+      }
+      // Wait for an offline host unless the thread is confirmed gone/closed or unreachable for a full day.
+      if (!row && !state && !complete && now() - Date.parse(at) < day) continue;
+      const pl = polish([task.title, task.text, why]);
+      const title = (pl ? `Powrót po wydaniu: ${task.title}` : `Follow-up after delivery: ${task.title}`).slice(0, 200);
+      const body = `${message}\n\n${owner.kataProject}#${task.ref}`;
+      const text = pl ? `Wątek autora nie przyjmie już powrotu dla ${pull.url}.` : `The author's thread can no longer receive the callback for ${pull.url}.`;
+      await kata.create(owner, { title, body, priority: 0, once: id, metadata: { "nostreka.go": true,
+        "nostreka.now": { state: "ready", text, next: why, at: new Date(now()).toISOString() } } }, signal);
+      save({ ...job, message: undefined });
+      end(job);
+      await acknowledge(id);
+      changed();
+    }
+    return used;
+  }
+
   // Which project a repository belongs to. Remembered for a while, because most closed threads never change.
   const homes = new Map();
   async function projectOf(url) {
@@ -609,7 +651,7 @@ export function createCaretaker(db, { kata, handovers, problems = async () => []
     }
   }
 
-  async function care(space, handed, problems) {
+  async function care(space, handed, problems, backs = []) {
     const jobs = atWork(space.id);
     const projects = projectsIn(space.id);
     // An archived project gets no work, but what an agent hands over there is reviewed like everything else.
@@ -618,9 +660,10 @@ export function createCaretaker(db, { kata, handovers, problems = async () => []
     const latest = new Map();
     for (const task of mine) for (const pull of task.pulls) if (!(Date.parse(latest.get(pull.url)?.pull.at) >= Date.parse(pull.at))) latest.set(pull.url, { task, pull });
     const waiting = [...latest.values()], stuck = problems.filter(({ spaceId, task }) => spaceId === space.id && every.some(row => row.id === task.project));
+    const pendingBacks = backs.filter(({ spaceId, task }) => spaceId === space.id && every.some(row => row.id === task.project));
     // A tool that merges learns from the task that nobody reviews here. Where the home merges, the author arranges a review.
     if (!reviews(space.id)) for (const { pull } of waiting) if (!settled(pull) && !handovers.automatic(pull)) await note(pull, "skipped");
-    if (settings(space.id).mode === "off" && !jobs.length && !threadsLeft(space.id).length && !(reviews(space.id) && waiting.length) && !stuck.length) return;
+    if (settings(space.id).mode === "off" && !jobs.length && !threadsLeft(space.id).length && !(reviews(space.id) && waiting.length) && !stuck.length && !pendingBacks.length) return;
     const over = new Set(mine.map(task => task.uid)), isHanded = task => over.has(task.uid);
     // Read after the threads, the board has everything that the idle ones wrote.
     const threads = await threadStates(), { states } = threads;
@@ -633,10 +676,12 @@ export function createCaretaker(db, { kata, handovers, problems = async () => []
       if (job.message && job.id.startsWith("faults:") && !waiting.some(({ pull }) =>
           !pull.merges && pull.review?.verdict === "faults" && job.id === "faults:" + versionOf(pull))) end(job);
       else if (job.message && job.id.startsWith("stuck:") && !stuck.some(({ id }) => id === job.id)) end(job);
+      else if (job.message && job.id.startsWith("back:") && !pendingBacks.some(({ id }) => id === job.id)) end(job);
       else if (await (job.reason === "pull" ? followReview(job, waiting, threads) : follow(job, board, projects, threads, isHanded))) used++;
     }
     const setting = settings(space.id);
     used = await returnFaults(space, reviews(space.id) ? waiting : [], stuck, every, threads, used);
+    used = await returnCallbacks(space, pendingBacks, every, threads, used);
     if (setting.rest > now()) return;
     const running = atWork(space.id);
     if (reviews(space.id)) used = await startReviews(space, waiting, every, running, used);
@@ -733,11 +778,12 @@ export function createCaretaker(db, { kata, handovers, problems = async () => []
           const handed = await handovers.handed(signal);
           // Keep the receipt while this version can still return faults, even after the ordinary job history expires.
           const stuck = await problems(signal);
-          const versions = [...handed.flatMap(task => task.pulls.map(pull => "faults:" + versionOf(pull))), ...stuck.map(({ id }) => id)];
+          const backs = await callbacks(signal);
+          const versions = [...handed.flatMap(task => task.pulls.map(pull => "faults:" + versionOf(pull))), ...stuck.map(({ id }) => id), ...backs.map(({ id }) => id)];
           sql.run`DELETE FROM tet_care_work WHERE ended<${now() - 30 * day} AND id NOT IN (SELECT value FROM json_each(${JSON.stringify(versions)})) AND NOT EXISTS
             (SELECT 1 FROM tet_care_threads t WHERE t.threadId=tet_care_work.data->>'$.ref.threadId' AND t.theirs=0 AND t.closed=0)`;
           for (const space of spaces()) {
-            await care(space, handed, stuck).catch(failed);
+            await care(space, handed, stuck, backs).catch(failed);
             if (signal.aborted) return;
           }
           if (spaces().some(space => reviews(space.id))) await findLost((looked || await threadStates()).states, handed).catch(failed);
