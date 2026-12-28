@@ -211,7 +211,8 @@ export function createEmbeddings(db, { lib, hosts, home, contact, directory, con
     sql.get`SELECT 1 FROM sqlite_schema WHERE type='table' AND name='lib_space_files'`);
   let current = encoder(directory, provider, key);
   let timer, resident, switching, ready = false, failed = false;
-  // What each conversation looked like when all of it was indexed. Kept in the database, so a restart reads only the changed ones.
+  // What each conversation looked like when it was indexed: all of it, or the newest window while it runs. Kept in the database,
+  // so a restart reads only the changed ones.
   const stamps = {
     get: thread => sql.get`SELECT stamp FROM tet_indexed WHERE thread=${thread}`?.stamp,
     set: (thread, stamp) => sql.run`INSERT OR REPLACE INTO tet_indexed VALUES(${thread},${stamp})`,
@@ -474,7 +475,9 @@ export function createEmbeddings(db, { lib, hosts, home, contact, directory, con
         continue;
       }
       const parent = host.lineage.parents.get(shell.id);
-      const stamp = JSON.stringify([format, shell.updatedAt, shell.itemCount, tet, parent]);
+      // A running thread can change before every pass. Its newest window is enough until it stops, and then all of it is read once.
+      const running = !!shell.activeRunId;
+      const stamp = JSON.stringify([format, shell.updatedAt, shell.itemCount, tet, parent, ...(running ? ["running"] : [])]);
       if (stamps.get(thread) === stamp) { threads.add(thread); continue; }
       if (parent) sql.run`INSERT OR REPLACE INTO tet_delegations VALUES(${thread},${JSON.stringify(parent)})`;
       else sql.run`DELETE FROM tet_delegations WHERE thread=${thread}`;
@@ -536,7 +539,7 @@ export function createEmbeddings(db, { lib, hosts, home, contact, directory, con
         }
         indexed = await index(engine, rows, row => active({ ...ref, messageId: row.id }), pass) && indexed;
         engine.signal.throwIfAborted();
-        if (!page.hasMoreHistory || !page.nextCursor) break;
+        if (running || !page.hasMoreHistory || !page.nextCursor) break;
         // A repeated cursor would loop forever. Treat the thread as unread and back off.
         if (cursors.has(page.nextCursor)) {
           skip(engine, pass, "history", { reason: "cursor" });
@@ -550,7 +553,7 @@ export function createEmbeddings(db, { lib, hosts, home, contact, directory, con
       if (!page) snapshotRetries.set(thread, Date.now() + 3_600_000);
       else {
         snapshotRetries.delete(thread);
-        for (const id of previous.keys()) {
+        for (const id of running ? [] : previous.keys()) {
           if (!seen.has(id)) sql.run`DELETE FROM tet_vectors WHERE thread=${thread} AND messageId=${id}`;
         }
       }
