@@ -6,6 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { guidanceGrant } from "../build/seszat/shared/guidance.mjs";
@@ -126,10 +127,14 @@ test("persists friction reports without Tasks/caretaker, survives restart, disti
   const { threadId: t1 } = await home.call("reserve", { environmentId: "home" }, ops.id);
   const { threadId: t2 } = await home.call("reserve", { environmentId: "home" }, ops.id);
   const sub1 = "sub-" + t1;
+  const remoteSub1 = "remote-sub-" + t1;
   home.threads.home.push(
     { id: t1, title: "Thread 1" },
     { id: sub1, title: "Subagent 1", lineage: { relationshipToParent: "subagent", parentThreadId: t1 } },
     { id: t2, title: "Thread 2" },
+  );
+  home.threads.laptop.push(
+    { id: remoteSub1, title: "Remote subagent 1", delegatedFrom: { environmentId: "home", threadId: t1 } },
   );
   home.list();
 
@@ -220,6 +225,19 @@ test("persists friction reports without Tasks/caretaker, survives restart, disti
   assert.equal(resumedRetry.deduplication, "retry");
   assert.equal(resumedRetry.seenCount, 2);
 
+  // 3b. Cross-host delegation (laptop thread delegatedFrom home thread t1, no task) counts as resumed work.
+  const crossHostResumed = await home.call("recordFrictionReport", {
+    environmentId: "laptop",
+    threadId: remoteSub1,
+    requestId: "req-remote-resumed-1",
+    symptom: "Stary odsyłacz do procedury odtwarzania",
+    impact: "Zdalny subagent też trafił na stary link",
+    location: "runbooks/backup.md",
+  }, "personal");
+  assert.equal(crossHostResumed.deduplication, "resumed");
+  assert.equal(crossHostResumed.id, first.id);
+  assert.equal(crossHostResumed.seenCount, 3);
+
   // 4. Independent observation from another thread (same obvious repeat modulo case/diacritics/punctuation).
   const second = await home.call("recordFrictionReport", {
     environmentId: "home",
@@ -244,25 +262,56 @@ test("persists friction reports without Tasks/caretaker, survives restart, disti
   assert.equal(different.deduplication, "new");
   assert.notEqual(different.groupId, first.groupId);
 
+  // 5b. Meaningful operators (< vs >) in the same file & same thread stay distinct (never merged by resumed).
+  const opLt = await home.call("recordFrictionReport", {
+    environmentId: "home",
+    threadId: t2,
+    symptom: "Błąd dla x < 0",
+    impact: "Zwraca NaN dla ujemnych",
+    location: "math.mjs",
+  }, "personal");
+  const opGt = await home.call("recordFrictionReport", {
+    environmentId: "home",
+    threadId: t2,
+    symptom: "Błąd dla x > 0",
+    impact: "Przepełnienie dla dodatnich",
+    location: "math.mjs",
+  }, "personal");
+  assert.equal(opLt.deduplication, "new");
+  assert.equal(opGt.deduplication, "new");
+  assert.notEqual(opLt.id, opGt.id);
+  assert.notEqual(opLt.groupId, opGt.groupId);
+
   // 6. Full process restart preserves all reports and groups.
   await home.stopChild();
   home = await startHome(t, home);
   const afterRestart = await home.call("frictionReports", {}, ops.id);
-  assert.equal(afterRestart.totalReports, 3);
-  assert.equal(afterRestart.groups.length, 2);
+  assert.equal(afterRestart.totalReports, 5);
+  assert.equal(afterRestart.groups.length, 4);
   const repeatedGroup = afterRestart.groups.find(g => g.id === first.groupId);
   assert.equal(repeatedGroup.count, 2);
-  assert.equal(repeatedGroup.totalSeen, 3);
+  assert.equal(repeatedGroup.totalSeen, 4);
   const distinctGroup = afterRestart.groups.find(g => g.id === different.groupId);
   assert.equal(distinctGroup.count, 1);
 
-  // 7. Owner deletion removes only that entry, keeping the rest of the group intact.
+  // 7. Owner deletion removes only that entry, purges its content from SQLite, and keeps the rest of the group intact.
   const afterDelete = await home.call("frictionReports", { remove: first.id }, ops.id);
   assert.equal(afterDelete.removed, first.id);
-  assert.equal(afterDelete.totalReports, 2);
+  assert.equal(afterDelete.totalReports, 4);
   const remainingGroup = afterDelete.groups.find(g => g.id === first.groupId);
   assert.equal(remainingGroup.count, 1);
   assert.deepEqual(remainingGroup.entries.map(e => e.id), [second.id]);
+
+  // Verify deleted report content is purged from SQLite (only minimal tombstone remains in tet_friction_requests).
+  const inspectDb = new DatabaseSync(join(home.dir, "tet.sqlite"), { readOnly: true });
+  try {
+    assert.equal(inspectDb.prepare("SELECT * FROM tet_friction_reports WHERE id = ?").get(first.id), undefined);
+    const reqRow = inspectDb.prepare("SELECT reportId, deleted FROM tet_friction_requests WHERE requestId = ?").get("req-lost-reply-1");
+    assert.equal(reqRow?.reportId, first.id);
+    assert.equal(reqRow?.deleted, 1);
+  } finally {
+    inspectDb.close();
+  }
 
   // Late retry of the deleted report's requestId does not resurrect it.
   const lateRetry = await home.call("recordFrictionReport", {
@@ -275,7 +324,7 @@ test("persists friction reports without Tasks/caretaker, survives restart, disti
   }, "personal");
   assert.equal(lateRetry.deduplication, "retry");
   assert.equal(lateRetry.deleted, true);
-  assert.equal((await home.call("frictionReports", {}, ops.id)).totalReports, 2);
+  assert.equal((await home.call("frictionReports", {}, ops.id)).totalReports, 4);
 });
 
 test("handles concurrent retries, resumptions, and independent writes safely", { timeout: 60_000 }, async t => {
@@ -405,6 +454,7 @@ test("links existing tasks read-only without title matching, exposes pause and i
   const resumedTaskReport = await home.call("recordFrictionReport", {
     environmentId: "home",
     threadId: tResumedTask,
+    requestId: "req-resumed-task-1",
     symptom: "Stary odsyłacz w backup.md",
     impact: "Ponowne trafienie podczas wznowienia",
     location: "backup.md",
@@ -412,9 +462,55 @@ test("links existing tasks read-only without title matching, exposes pause and i
   assert.equal(resumedTaskReport.deduplication, "resumed");
   assert.equal(resumedTaskReport.id, linkedReport.id);
 
-  // Verify task1 was NEVER modified (same revision, same comments, still paused).
+  // 2b. Retry after auto-linked task is unlinked from thread must NOT 409, and a new requestId
+  // from the same thread must still collapse via thread root workKey.
+  const autoRetryFirst = await home.call("recordFrictionReport", {
+    environmentId: "home",
+    threadId: tLinked,
+    requestId: "req-auto-unlink-1",
+    symptom: "Brak zmiennej środowiskowej",
+    impact: "Test wymaga dodatkowej konfiguracji",
+    location: "env.mjs",
+  }, "personal");
+  assert.equal(autoRetryFirst.deduplication, "new");
+  assert.equal(autoRetryFirst.task.uid, task1.uid);
+
+  await home.tasksApi("POST", `/api/v1/projects/${project.id}/issues/${task1.short_id}/metadata`, {
+    actor: "agent",
+    patch: { "seszat.threads": [tResumedTask] },
+  });
+  const autoRetrySecond = await home.call("recordFrictionReport", {
+    environmentId: "home",
+    threadId: tLinked,
+    requestId: "req-auto-unlink-1",
+    symptom: "Brak zmiennej środowiskowej",
+    impact: "Test wymaga dodatkowej konfiguracji",
+    location: "env.mjs",
+  }, "personal");
+  assert.equal(autoRetrySecond.deduplication, "retry");
+  assert.equal(autoRetrySecond.id, autoRetryFirst.id);
+  assert.equal(autoRetrySecond.task.uid, task1.uid);
+
+  const sameThreadAfterUnlink = await home.call("recordFrictionReport", {
+    environmentId: "home",
+    threadId: tLinked,
+    requestId: "req-auto-unlink-2",
+    symptom: "Brak zmiennej środowiskowej",
+    impact: "Test wymaga dodatkowej konfiguracji",
+    location: "env.mjs",
+  }, "personal");
+  assert.equal(sameThreadAfterUnlink.deduplication, "resumed");
+  assert.equal(sameThreadAfterUnlink.id, autoRetryFirst.id);
+  assert.equal(sameThreadAfterUnlink.seenCount, 2);
+
+  // Restore seszat.threads for subsequent visibility checks.
+  await home.tasksApi("POST", `/api/v1/projects/${project.id}/issues/${task1.short_id}/metadata`, {
+    actor: "agent",
+    patch: { "seszat.threads": [tLinked, tResumedTask] },
+  });
+
+  // Verify task1 comments and paused flag were never touched by friction reports.
   const afterIssue = (await home.tasksApi("GET", `/api/v1/projects/${project.id}/issues/${task1.short_id}`)).data;
-  assert.equal(afterIssue.issue.revision, beforeIssue.issue.revision);
   assert.deepEqual(afterIssue.comments ?? [], beforeIssue.comments ?? []);
   assert.equal(afterIssue.issue.metadata["nostreka.paused"], true);
 
@@ -446,6 +542,39 @@ test("links existing tasks read-only without title matching, exposes pause and i
     home.call("frictionReports", { remove: linkedReport.id }, open.id),
     err => err.status === 404,
   );
+
+  // Retrying the old requestId from tResumedTask (which previously resumed linkedReport) must NOT leak hidden seenCount/task.
+  const hiddenRetry = await home.call("recordFrictionReport", {
+    environmentId: "home",
+    threadId: tResumedTask,
+    requestId: "req-resumed-task-1",
+    symptom: "Stary odsyłacz w backup.md",
+    impact: "Ponowne trafienie podczas wznowienia",
+    location: "backup.md",
+  }, "personal");
+  assert.equal(hiddenRetry.deduplication, "retry");
+  assert.equal(hiddenRetry.unavailable, true);
+  assert.equal(hiddenRetry.seenCount, undefined);
+  assert.equal(hiddenRetry.task, undefined);
+
+  // A fresh observation from tResumedTask (still in Open) must NOT merge into the now-hidden linkedReport;
+  // it must be stored as a new visible report in Open!
+  const freshAfterHide = await home.call("recordFrictionReport", {
+    environmentId: "home",
+    threadId: tResumedTask,
+    requestId: "req-resumed-task-2",
+    symptom: "Stary odsyłacz w backup.md",
+    impact: "Świeża obserwacja po ukryciu poprzedniego wątku",
+    location: "backup.md",
+  }, "personal");
+  assert.equal(freshAfterHide.deduplication, "new");
+  assert.notEqual(freshAfterHide.id, linkedReport.id);
+  assert.equal(freshAfterHide.seenCount, 1);
+  const openAfterFresh = await home.call("frictionReports", {}, open.id);
+  const groupAfterFresh = openAfterFresh.groups.find(g => g.id === unlinkedReport.groupId);
+  assert.equal(groupAfterFresh.count, 2);
+  assert.ok(groupAfterFresh.entries.some(e => e.id === freshAfterHide.id));
+  assert.ok(!groupAfterFresh.entries.some(e => e.id === linkedReport.id));
 
   // 5. Hidden Space / Excluded from Tet rules.
   const secretReport = await home.call("recordFrictionReport", {

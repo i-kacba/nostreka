@@ -33,12 +33,15 @@ function shortText(value, field, max, required) {
   return trimmed;
 }
 
+// Preserve meaningful technical operators (<, >, =, !=, +, -, *, /, %, &, |, ^, ~, ≤, ≥, ≠)
+// while stripping only sentence/clause punctuation and standalone exclamation/question marks.
 const fold = text => text
   .normalize("NFD")
   .toLowerCase()
   .replace(/\p{M}/gu, "")
   .replaceAll("ł", "l")
-  .replace(/[\p{P}\p{S}]+/gu, " ")
+  .replace(/[.,;:'"„”«»()[\]{}?]+/gu, " ")
+  .replace(/(?<![=<>!])!(?!=)/gu, " ")
   .replace(/\s+/g, " ")
   .trim();
 
@@ -101,21 +104,25 @@ export function createFrictionReports(db, { lib, sourceThread, kata = null, find
       taskRef TEXT,
       createdAt TEXT NOT NULL,
       updatedAt TEXT NOT NULL,
-      seenCount INTEGER NOT NULL DEFAULT 1,
-      deletedAt TEXT
+      seenCount INTEGER NOT NULL DEFAULT 1
     );
     CREATE TABLE IF NOT EXISTS tet_friction_requests (
       sourceKey TEXT NOT NULL,
       requestId TEXT NOT NULL,
       reportId TEXT NOT NULL,
       payloadHash TEXT NOT NULL,
+      deleted INTEGER NOT NULL DEFAULT 0,
       PRIMARY KEY (sourceKey, requestId)
     );
-    CREATE INDEX IF NOT EXISTS tet_friction_reports_space ON tet_friction_reports (spaceId, deletedAt);
-    CREATE INDEX IF NOT EXISTS tet_friction_reports_project ON tet_friction_reports (projectId, deletedAt);
-    CREATE INDEX IF NOT EXISTS tet_friction_reports_work ON tet_friction_reports (scopeKey, fingerprint, workKey, deletedAt);
+    CREATE INDEX IF NOT EXISTS tet_friction_reports_space ON tet_friction_reports (spaceId);
+    CREATE INDEX IF NOT EXISTS tet_friction_reports_project ON tet_friction_reports (projectId);
+    CREATE INDEX IF NOT EXISTS tet_friction_reports_fp ON tet_friction_reports (spaceId, fingerprint);
+    CREATE INDEX IF NOT EXISTS tet_friction_requests_report ON tet_friction_requests (reportId);
   `);
   const sql = db.createTagStore();
+  if (!sql.get`SELECT 1 FROM pragma_table_info('tet_friction_requests') WHERE name='deleted'`) {
+    db.exec("ALTER TABLE tet_friction_requests ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0");
+  }
 
   function atomic(fn) {
     db.exec("BEGIN IMMEDIATE");
@@ -175,6 +182,16 @@ export function createFrictionReports(db, { lib, sourceThread, kata = null, find
     };
   }
 
+  async function resolveVisibleTask(uid, viewerA, viewerB, signal) {
+    if (!uid || !kata) return null;
+    const inspected = await kata.inspectIssue(uid, signal).catch(() => null);
+    signal?.throwIfAborted();
+    if (!inspected) return null;
+    const projectSpace = lib.spaces().find(row => row.id === inspected.spaceId && row.kataProject);
+    if (!projectSpace || !sees(viewerA, projectSpace) || !sees(viewerB, projectSpace)) return null;
+    return formatTask(inspected, projectSpace);
+  }
+
   // Record a friction report from an authenticated call context.
   // Never creates or modifies Tasks, never wakes threads, never triggers notifications or models.
   async function record(caller, params = {}, context, signal) {
@@ -204,7 +221,7 @@ export function createFrictionReports(db, { lib, sourceThread, kata = null, find
     }
 
     // Build trusted source identity strictly from the authenticated call context.
-    let sourceKind, sourceEnvId = null, sourceThreadId = null, sourceRootThreadId = null, workKey;
+    let sourceKind, sourceEnvId = null, sourceThreadId = null, sourceRootThreadId = null, threadWorkKey;
     if (context?.kind === "thread") {
       sourceKind = "thread";
       sourceEnvId = context.environmentId;
@@ -213,19 +230,28 @@ export function createFrictionReports(db, { lib, sourceThread, kata = null, find
       const currentSpace = lib.spaceOf(ref);
       if (!currentSpace) fail(403, "Conversation unavailable.");
       const root = sourceThread(ref);
+      const sourceRootEnvId = root?.environmentId ?? sourceEnvId;
       sourceRootThreadId = root?.threadId ?? context.parentThreadId ?? sourceThreadId;
-      workKey = `thread:${sourceEnvId}:${sourceRootThreadId}`;
+      threadWorkKey = `thread:${sourceRootEnvId}:${sourceRootThreadId}`;
     } else {
       sourceKind = "tet";
       const contactRef = contact();
       sourceEnvId = contactRef?.environmentId ?? null;
       sourceThreadId = contactRef?.threadId ?? null;
       sourceRootThreadId = sourceThreadId;
-      workKey = `tet:${callerHolderId}:${sourceThreadId ?? "home"}`;
+      threadWorkKey = `tet:${callerHolderId}:${sourceThreadId ?? "home"}`;
     }
 
-    // Optional read-only task linking (explicit or unambiguous open thread task).
+    // Hash only client-supplied inputs for idempotency so auto-discovered task state changes
+    // (closed/unlinked task or temporary Tasks outage) never turn a valid retry into a 409.
     const parsedTask = parseTaskInput(params.task);
+    const explicitTaskKey = parsedTask
+      ? (parsedTask.uid ? `uid:${parsedTask.uid}` : `ref:${parsedTask.project.toLowerCase()}#${parsedTask.ref.toLowerCase()}`)
+      : "";
+    const payloadHash = hash([holderId, projectId ?? "", symptom, impact, location ?? "", explicitTaskKey]);
+    const sourceKey = JSON.stringify([sourceKind, sourceEnvId ?? "", sourceThreadId ?? "", holderId, projectId ?? ""]);
+
+    // Optional read-only task linking (explicit or unambiguous open thread task).
     let linkedTask = null;
     let linkedTaskInfo = null;
     if (parsedTask) {
@@ -252,23 +278,34 @@ export function createFrictionReports(db, { lib, sourceThread, kata = null, find
         const found = await kata.findTaskForThread([sourceThreadId, sourceRootThreadId], visibleProjects, signal).catch(() => null);
         signal?.throwIfAborted();
         if (found) {
-          const inspected = await kata.inspectIssue(found.uid, signal).catch(() => null);
-          signal?.throwIfAborted();
-          const projectSpace = inspected && lib.spaces().find(row => row.id === inspected.spaceId && row.kataProject);
-          if (inspected && projectSpace && sees(caller, projectSpace) && sees(target, projectSpace)) {
-            linkedTask = { uid: inspected.uid, projectId: projectSpace.id, ref: inspected.ref };
-            linkedTaskInfo = formatTask(inspected, projectSpace);
+          const info = await resolveVisibleTask(found.uid, caller, target, signal);
+          if (info) {
+            linkedTask = { uid: info.uid, projectId: info.projectId, ref: info.ref };
+            linkedTaskInfo = info;
           }
         }
       }
     }
 
-    // Resuming the same task in a new thread counts as the same work, not a second independent observation.
-    if (linkedTask) {
-      workKey = `task:${linkedTask.uid}`;
+    // If this is a retry of a previously stored report with a different/stored taskUid, verify its
+    // live visibility separately before entering the synchronous DB transaction.
+    let retryTaskInfo = undefined;
+    if (requestId) {
+      const priorHint = sql.get`SELECT reportId, deleted FROM tet_friction_requests
+        WHERE sourceKey=${sourceKey} AND requestId=${requestId}`;
+      if (priorHint && !priorHint.deleted) {
+        const priorRow = sql.get`SELECT taskUid FROM tet_friction_reports WHERE id=${priorHint.reportId}`;
+        if (priorRow?.taskUid) {
+          retryTaskInfo = linkedTaskInfo?.uid === priorRow.taskUid
+            ? linkedTaskInfo
+            : await resolveVisibleTask(priorRow.taskUid, caller, target, signal);
+        } else {
+          retryTaskInfo = null;
+        }
+      }
     }
 
-    // Re-check visibility after async task lookup in case a Space was hidden or moved meanwhile.
+    // Re-check visibility after async task lookups in case a Space or thread moved meanwhile.
     const liveSpaces = new Map(lib.spaces().map(row => [row.id, row]));
     const liveCaller = liveSpaces.get(caller.id);
     const liveTarget = liveSpaces.get(target.id);
@@ -287,37 +324,80 @@ export function createFrictionReports(db, { lib, sourceThread, kata = null, find
     const scopeKey = JSON.stringify([holderId, projectId ?? "", boundary]);
     const fingerprint = hash([normalizeLocation(location), fold(symptom)]).slice(0, 32);
     const groupId = groupIdOf(holderId, projectId, boundary, fingerprint);
-    const payloadHash = hash([holderId, projectId ?? "", symptom, impact, location ?? "", linkedTask?.uid ?? ""]);
-    const sourceKey = JSON.stringify([sourceKind, sourceEnvId ?? "", sourceThreadId ?? "", holderId, projectId ?? ""]);
     const ts = new Date(now()).toISOString();
+
+    const isRowVisibleInScope = row => {
+      if (!row) return false;
+      if (row.projectId) {
+        const proj = liveSpaces.get(row.projectId);
+        if (!proj || !sees(liveCaller, proj) || !sees(liveTarget, proj)) return false;
+      }
+      const rowSrc = resolveSourceSpace(row, liveSpaces);
+      if (!rowSrc || !sees(liveCaller, rowSrc) || !sees(liveTarget, rowSrc)) return false;
+      return accessBoundary(rowSrc) === boundary;
+    };
+
+    const verifyTaskStillVisible = taskInfo => {
+      if (!taskInfo) return null;
+      const proj = liveSpaces.get(taskInfo.projectId);
+      return proj && proj.kataProject && sees(liveCaller, proj) && sees(liveTarget, proj) ? taskInfo : null;
+    };
 
     return atomic(() => {
       // 1. Retry after a lost response: exact idempotency check by (sourceKey, requestId).
       if (requestId) {
-        const prior = sql.get`SELECT reportId, payloadHash FROM tet_friction_requests
+        const prior = sql.get`SELECT reportId, payloadHash, deleted FROM tet_friction_requests
           WHERE sourceKey=${sourceKey} AND requestId=${requestId}`;
         if (prior) {
           if (prior.payloadHash !== payloadHash) {
             fail(409, "Request ID was already used for a different report.");
           }
+          if (prior.deleted) {
+            return {
+              id: prior.reportId,
+              groupId,
+              spaceId: holderId,
+              ...(projectId && { projectId }),
+              deduplication: "retry",
+              deleted: true,
+            };
+          }
           const row = sql.get`SELECT * FROM tet_friction_reports WHERE id=${prior.reportId}`;
+          if (!isRowVisibleInScope(row)) {
+            return {
+              id: prior.reportId,
+              spaceId: holderId,
+              ...(projectId && { projectId }),
+              deduplication: "retry",
+              unavailable: true,
+            };
+          }
+          const taskOut = verifyTaskStillVisible(retryTaskInfo !== undefined ? retryTaskInfo : linkedTaskInfo);
           return {
-            id: prior.reportId,
+            id: row.id,
             groupId,
             spaceId: holderId,
             ...(projectId && { projectId }),
             deduplication: "retry",
-            ...(row?.deletedAt && { deleted: true }),
-            seenCount: row?.seenCount ?? 1,
-            task: linkedTaskInfo,
+            seenCount: row.seenCount,
+            task: row.taskUid ? taskOut : null,
           };
         }
       }
 
-      // 2. Resumption of the same work: same scope, same fingerprint, same workKey.
-      const resumed = sql.get`SELECT * FROM tet_friction_reports
-        WHERE scopeKey=${scopeKey} AND fingerprint=${fingerprint} AND workKey=${workKey} AND deletedAt IS NULL
-        ORDER BY createdAt DESC LIMIT 1`;
+      // 2. Resumption of the same work: match by thread root workKey OR same linked taskUid,
+      //    only among rows whose live source and access scope remain visible to this caller.
+      const candidates = projectId
+        ? sql.all`SELECT * FROM tet_friction_reports
+            WHERE spaceId=${holderId} AND projectId=${projectId} AND fingerprint=${fingerprint}
+            ORDER BY createdAt DESC`
+        : sql.all`SELECT * FROM tet_friction_reports
+            WHERE spaceId=${holderId} AND projectId IS NULL AND fingerprint=${fingerprint}
+            ORDER BY createdAt DESC`;
+      const resumed = candidates.find(row =>
+        (row.workKey === threadWorkKey || (linkedTask && row.taskUid === linkedTask.uid)) &&
+        isRowVisibleInScope(row),
+      );
       if (resumed) {
         const nextSeen = resumed.seenCount + 1;
         const nextTaskUid = resumed.taskUid ?? linkedTask?.uid ?? null;
@@ -327,8 +407,8 @@ export function createFrictionReports(db, { lib, sourceThread, kata = null, find
           SET updatedAt=${ts}, seenCount=${nextSeen}, taskUid=${nextTaskUid}, taskProjectId=${nextTaskProjectId}, taskRef=${nextTaskRef}
           WHERE id=${resumed.id}`;
         if (requestId) {
-          sql.run`INSERT INTO tet_friction_requests (sourceKey, requestId, reportId, payloadHash)
-            VALUES (${sourceKey}, ${requestId}, ${resumed.id}, ${payloadHash})`;
+          sql.run`INSERT INTO tet_friction_requests (sourceKey, requestId, reportId, payloadHash, deleted)
+            VALUES (${sourceKey}, ${requestId}, ${resumed.id}, ${payloadHash}, 0)`;
         }
         return {
           id: resumed.id,
@@ -337,7 +417,7 @@ export function createFrictionReports(db, { lib, sourceThread, kata = null, find
           ...(projectId && { projectId }),
           deduplication: "resumed",
           seenCount: nextSeen,
-          task: linkedTaskInfo,
+          task: verifyTaskStillVisible(linkedTaskInfo),
         };
       }
 
@@ -346,16 +426,16 @@ export function createFrictionReports(db, { lib, sourceThread, kata = null, find
       sql.run`INSERT INTO tet_friction_reports (
         id, spaceId, projectId, scopeKey, fingerprint, symptom, impact, location,
         sourceKind, sourceSpaceId, sourceEnvId, sourceThreadId, sourceRootThreadId,
-        workKey, taskUid, taskProjectId, taskRef, createdAt, updatedAt, seenCount, deletedAt
+        workKey, taskUid, taskProjectId, taskRef, createdAt, updatedAt, seenCount
       ) VALUES (
         ${id}, ${holderId}, ${projectId}, ${scopeKey}, ${fingerprint}, ${symptom}, ${impact}, ${location},
         ${sourceKind}, ${callerHolderId}, ${sourceEnvId}, ${sourceThreadId}, ${sourceRootThreadId},
-        ${workKey}, ${linkedTask?.uid ?? null}, ${linkedTask?.projectId ?? null}, ${linkedTask?.ref ?? null},
-        ${ts}, ${ts}, 1, NULL
+        ${threadWorkKey}, ${linkedTask?.uid ?? null}, ${linkedTask?.projectId ?? null}, ${linkedTask?.ref ?? null},
+        ${ts}, ${ts}, 1
       )`;
       if (requestId) {
-        sql.run`INSERT INTO tet_friction_requests (sourceKey, requestId, reportId, payloadHash)
-          VALUES (${sourceKey}, ${requestId}, ${id}, ${payloadHash})`;
+        sql.run`INSERT INTO tet_friction_requests (sourceKey, requestId, reportId, payloadHash, deleted)
+          VALUES (${sourceKey}, ${requestId}, ${id}, ${payloadHash}, 0)`;
       }
       return {
         id,
@@ -364,25 +444,25 @@ export function createFrictionReports(db, { lib, sourceThread, kata = null, find
         ...(projectId && { projectId }),
         deduplication: "new",
         seenCount: 1,
-        task: linkedTaskInfo,
+        task: verifyTaskStillVisible(linkedTaskInfo),
       };
     });
   }
 
   function candidateRowsFor(readerSpace, allSpaces) {
     if (readerSpace.kataProject) {
-      return sql.all`SELECT * FROM tet_friction_reports WHERE projectId=${readerSpace.id} AND deletedAt IS NULL ORDER BY updatedAt DESC, id ASC`;
+      return sql.all`SELECT * FROM tet_friction_reports WHERE projectId=${readerSpace.id} ORDER BY updatedAt DESC, id ASC`;
     }
     const projects = heldProjects(allSpaces, readerSpace.id, Boolean(readerSpace.archived))
       .filter(p => sees(readerSpace, p))
       .map(p => p.id);
     const direct = sql.all`SELECT * FROM tet_friction_reports
-      WHERE spaceId=${readerSpace.id} AND projectId IS NULL AND deletedAt IS NULL
+      WHERE spaceId=${readerSpace.id} AND projectId IS NULL
       ORDER BY updatedAt DESC, id ASC`;
     if (!projects.length) return direct;
     const placeholders = projects.map(() => "?").join(",");
     const fromProjects = db.prepare(
-      `SELECT * FROM tet_friction_reports WHERE projectId IN (${placeholders}) AND deletedAt IS NULL ORDER BY updatedAt DESC, id ASC`,
+      `SELECT * FROM tet_friction_reports WHERE projectId IN (${placeholders}) ORDER BY updatedAt DESC, id ASC`,
     ).all(...projects);
     return [...direct, ...fromProjects];
   }
@@ -524,7 +604,8 @@ export function createFrictionReports(db, { lib, sourceThread, kata = null, find
     };
   }
 
-  // Delete a single report entry owned by the person, preserving the rest of the group and any linked task.
+  // Delete a single report entry owned by the person: purge its content from SQLite,
+  // keeping only the minimal request tombstone so late retries do not resurrect it.
   function remove(readerSpace, reportId) {
     if (typeof reportId !== "string" || !reportId.trim()) fail(400, "Invalid report ID.");
     const id = reportId.trim();
@@ -533,7 +614,7 @@ export function createFrictionReports(db, { lib, sourceThread, kata = null, find
     const reader = spaceMap.get(readerSpace.id);
     if (!reader) fail(404, "Space not found.");
 
-    const row = sql.get`SELECT * FROM tet_friction_reports WHERE id=${id} AND deletedAt IS NULL`;
+    const row = sql.get`SELECT * FROM tet_friction_reports WHERE id=${id}`;
     if (!row) fail(404, "Report not found.");
 
     // Verify the report belongs to `readerSpace` and its source is visible (never leak invisible IDs).
@@ -549,13 +630,20 @@ export function createFrictionReports(db, { lib, sourceThread, kata = null, find
     const srcSpace = resolveSourceSpace(row, spaceMap);
     if (!belongs || !srcSpace || !sees(reader, srcSpace)) fail(404, "Report not found.");
 
-    const ts = new Date(now()).toISOString();
-    sql.run`UPDATE tet_friction_reports SET deletedAt=${ts} WHERE id=${id} AND deletedAt IS NULL`;
+    atomic(() => {
+      sql.run`UPDATE tet_friction_requests SET deleted=1 WHERE reportId=${id}`;
+      sql.run`DELETE FROM tet_friction_reports WHERE id=${id}`;
+    });
     return { removed: id };
   }
 
   function purgeSpace(spaceId) {
-    sql.run`DELETE FROM tet_friction_reports WHERE spaceId=${spaceId} OR projectId=${spaceId}`;
+    atomic(() => {
+      sql.run`DELETE FROM tet_friction_requests WHERE reportId IN (
+        SELECT id FROM tet_friction_reports WHERE spaceId=${spaceId} OR projectId=${spaceId}
+      )`;
+      sql.run`DELETE FROM tet_friction_reports WHERE spaceId=${spaceId} OR projectId=${spaceId}`;
+    });
   }
 
   return { record, list, remove, purgeSpace };
