@@ -179,6 +179,7 @@ function resetView() {
   lines.restart();
   listLimits.clear();
   foldedSpaces.clear();
+  visited.clear();
   lastTopSpaces = [];
   shownGroupHeadIds = new Set();
   currentTopSpaces = [];
@@ -258,6 +259,25 @@ function spaceRoute() {
 // The page of all Spaces belongs to Personal, but has an address of its own.
 const pageOf = id => id === allSpaces ? { mode: "space", spaceId: "personal", all: true } : { mode: "space", spaceId: id };
 const spaceHash = ({ all, spaceId }) => "#space/" + (all ? allSpaces : spaceId);
+// The conversations beside a Space in the history, by entry. Only a random key goes into the entry.
+const visited = new Map();
+
+// A Space opened over a thread gets an entry of its own, and whatever opens next takes the entry it finds.
+function recordVisit(route, last) {
+  const url = location.pathname + location.search;
+  const space = location.hash.startsWith("#space/");
+  const mark = shown => {
+    const key = visited.has(history.state?.visit) ? history.state.visit : crypto.randomUUID();
+    visited.set(key, shown);
+    history.replaceState({ visit: key }, "", space ? url : "");
+  };
+  if (route.mode !== "space") {
+    if (space || history.state?.visit) mark(route);
+  } else if (last && (last.threadId || last.originRef) && !space) {
+    mark(last);
+    history.pushState(null, "", url + spaceHash(route));
+  } else history.replaceState(null, "", url + spaceHash(route));
+}
 
 function savedRoute() {
   const space = spaceRoute();
@@ -2665,9 +2685,7 @@ async function open({ follow, show, ...route }, { reconnect = false, background 
   if (portal || changeTetSpace) storeDraft(draft());
   if (view.pending && !view.pending.checkpoint) saveSend(view, null);
   sessionStorage.setItem(slot + ".route", JSON.stringify(route));
-  if (route.mode === "space" || location.hash.startsWith("#space/")) {
-    history.replaceState(null, "", location.pathname + location.search + (route.mode === "space" ? spaceHash(route) : ""));
-  }
+  recordVisit(route, last?.route);
   get("gate").hidden = true;
   get("desk").hidden = false;
   browse(false);
@@ -3359,9 +3377,13 @@ document.addEventListener("contextmenu", event => {
   linkMenu(link, url, event);
 });
 document.addEventListener("visibilitychange", () => { if (!document.hidden) { lines.refresh(); void readTabs(false); } });
+window.addEventListener("popstate", () => {
+  const route = view && !tabLink() && visited.get(history.state?.visit);
+  if (route) open({ ...route }).catch(report);
+});
 window.addEventListener("hashchange", () => {
   if (tabLink() && portal?.remoteTabs()) return void showTabs();
-  if (!view) return;
+  if (!view || visited.has(history.state?.visit)) return;
   const route = spaceRoute();
   if (route) open(route).catch(report);
   else if (view.route.mode === "space") open({ mode: "tet" }).catch(report);
@@ -3408,6 +3430,7 @@ if (callback) {
       forgetSends(grant);
       for (const [key, draft] of drafts) if (!grant || draft.grant === grant) drafts.delete(key);
       if (lastThread?.grant === grant) lastThread = null;
+      for (const [key, route] of visited) if (route.grant === grant) visited.delete(key);
       if (!grant || view?.route.grant === grant) sessionStorage.removeItem(slot + ".route");
     },
     restore(id) {

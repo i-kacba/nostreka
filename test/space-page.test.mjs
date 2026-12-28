@@ -267,3 +267,45 @@ test("leaving the web page sends the waiting answer before its view closes", asy
   await new Promise(setImmediate);
   assert.deepEqual(sent, ["answerTask", "close"]);
 });
+
+test("Back and Forward pass between a Space and the threads opened around it", () => {
+  const web = readFileSync(new URL("../web/page/web.js", import.meta.url), "utf8");
+  const location = { pathname: "/", search: "", hash: "" };
+  const entries = [{ state: null, hash: "" }];
+  let at = 0;
+  const put = (state, url) => {
+    if (url) location.hash = url.includes("#") ? url.slice(url.indexOf("#")) : "";
+    entries[at] = { state, hash: location.hash };
+  };
+  const history = {
+    get state() { return entries[at].state; },
+    replaceState: (state, _, url) => put(state, url),
+    pushState(state, _, url) { entries.length = ++at; put(state, url); },
+  };
+  const context = { location, history, crypto, allSpaces: "all" };
+  runInNewContext(web.match(/^const spaceHash = .*$/m)[0] + web.match(/^const visited = [\s\S]*?^}/m)[0] +
+    "\nglobalThis.recordVisit = recordVisit; globalThis.visited = visited;", context);
+  let shown;
+  const open = route => { context.recordVisit(route, shown); shown = route; };
+  // The page opens what the entry it lands on stands for.
+  const go = by => {
+    location.hash = entries[at += by].hash;
+    const route = context.visited.get(history.state?.visit);
+    if (route) open(route);
+    return route?.threadId ?? location.hash;
+  };
+  const thread = threadId => ({ mode: "thread", threadId });
+  const space = { mode: "space", spaceId: "personal" };
+  open(thread("a"));
+  assert.deepEqual(entries, [{ state: null, hash: "" }]);
+  open(space);
+  assert.equal(go(-1), "a");
+  assert.equal(go(1), "#space/personal");
+  open(space);
+  open(thread("b"));
+  assert.deepEqual([go(-1), go(1), go(-1)], ["a", "b", "a"]);
+  open(thread("c"));
+  open(space);
+  assert.equal(go(-1), "c");
+  assert.doesNotMatch(JSON.stringify(entries), /threadId|"[abc]"/);
+});

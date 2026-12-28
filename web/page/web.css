@@ -270,8 +270,23 @@ dialog.invite .choices { max-height:44dvh; overflow:auto }
 .conversation .thread-icon, .conversation .views svg { display:none }
 .conversation > .top > .grow { container:heading / inline-size }
 @container heading (max-width: 235px) {
-  .subtitle > button:not(.draft-permissions) .truncate { position:absolute; width:1px; height:1px; clip-path:inset(50%) }
+  .subtitle > button:not(.draft-permissions, .thread-space) .truncate { position:absolute; width:1px; height:1px; clip-path:inset(50%) }
   .subtitle > button:not(.draft-permissions) { flex:none }
+}
+.subtitle > .thread-space.lone { display:none }
+/* The computer gives way first, then the Space takes a line of its own. */
+@container heading (48px <= width <= 420px) {
+  .subtitle:has(> .thread-space) { flex-wrap:wrap; row-gap:1px }
+  .subtitle:has(> .thread-space) > span.truncate { flex:1 1 44px; max-width:max-content }
+  .subtitle > .thread-space { position:relative; flex:none; max-width:100% }
+  .subtitle > .thread-space .truncate { white-space:normal; overflow-wrap:anywhere; text-align:start }
+  .subtitle > .thread-space::after { content:""; position:absolute; inset:0 -4px -8px }
+  .subtitle > .thread-space ~ button { position:relative }
+  .subtitle > .thread-space.lone { display:flex }
+}
+/* Too little room for a word. */
+@container heading (width < 48px) {
+  .subtitle > .thread-space .truncate { position:absolute; width:1px; height:1px; clip-path:inset(50%) }
 }
 .conversation .views { background:var(--glass) }
 .conversation .views button[aria-pressed=true] { background:var(--selected); box-shadow:none }
