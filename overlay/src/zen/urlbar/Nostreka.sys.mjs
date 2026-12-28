@@ -2,6 +2,7 @@
 
 import { BrowserWindowTracker } from "resource:///modules/BrowserWindowTracker.sys.mjs";
 import { PrivateBrowsingUtils } from "resource://gre/modules/PrivateBrowsingUtils.sys.mjs";
+import { clearTimeout, setTimeout } from "resource://gre/modules/Timer.sys.mjs";
 import { WebChannel } from "resource://gre/modules/WebChannel.sys.mjs";
 import { SessionHistory } from "resource://gre/modules/sessionstore/SessionHistory.sys.mjs";
 import { SessionStore } from "moz-src:///browser/components/sessionstore/SessionStore.sys.mjs";
@@ -38,6 +39,7 @@ import { remoteSignIn } from "./NostrekaRemoteSignIn.sys.mjs";
 import { hideScreen, installScreens, isScreen, isSettings, settingsURL, wantsTab } from "./NostrekaScreens.sys.mjs";
 import { installScreenshots } from "./NostrekaScreenshots.sys.mjs";
 import { locale, polish as pl, t } from "./NostrekaLanguage.sys.mjs";
+import { acceptPromptLinks, maxPrompt, retryPromptLinks } from "./NostrekaLinks.sys.mjs";
 import { installShortcuts } from "./NostrekaShortcuts.sys.mjs";
 import { installMenu, menuAction } from "./NostrekaMenu.sys.mjs";
 import { allSpaces, jobKey, jobRequest, pageBackText, pageNeed, pageRequestOf, sees, spaceActivity, spaceLabel, waitingBySpace } from "./NostrekaIntegration.sys.mjs";
@@ -2440,6 +2442,7 @@ function connected(owner) {
   }
   for (const thread of owner.threads.values()) if (hasWork(thread)) showWork(owner, thread);
   if (owner.standingBrowserTabs) offerAgentTabs(owner);
+  retryPromptLinks();
 }
 
 // `keepDraft` takes the draft off the screen and leaves it sealed in the profile.
@@ -3959,10 +3962,9 @@ async function chooseProject(owner, entry) {
   });
 }
 
-// The computer for a new thread. Asks when the default one cannot take it. Nothing when the person changed their mind.
-function newThreadHost(win) {
+// The computer for a new thread. Asks when the wanted one cannot take it. Nothing when the person changed their mind.
+function newThreadHost(win, owner = defaultHost()) {
   const source = win.gBrowser.selectedTab;
-  let owner = defaultHost();
   if (!canDraft(owner)) {
     const available = allHosts().filter(canDraft);
     if (available.length) {
@@ -3977,14 +3979,41 @@ function newThreadHost(win) {
   void openSettings(win, "computer");
 }
 
-async function openDraft(win, text = "", selection = {}, spaceId = "personal") {
+async function openDraft(win, text = "", selection = {}, spaceId = "personal", wanted) {
   if (!windows.has(win)) return;
   const source = win.gBrowser.selectedTab;
-  const owner = newThreadHost(win);
+  const owner = newThreadHost(win, wanted);
   if (!owner) return;
   const projectId = projectFor(owner)?.id ?? null;
   return openView(win, { environmentId: owner.environmentId, projectId, spaceId: holder(spaceId),
     sourceId: selection.quote ? source.id : undefined, sealedDraft: protectLocal({ text, ...selection }) });
+}
+
+// A computer that is still connecting gets a moment before the person has to choose another one.
+let promptTimer, promptsLate = false;
+function openPrompts(links) {
+  const win = BrowserWindowTracker.orderedWindows.find(w => windows.has(w));
+  if (!win || !links.length) return !!win;
+  // Null, unlike undefined, never stands for the default computer.
+  const wanted = ({ here }) => !here ? defaultHost() : host.enabled ? host : allHosts().find(owner => owner.loopback) ?? null;
+  if (!promptsLate && links.some(link => !canDraft(wanted(link)))) {
+    promptTimer ??= setTimeout(() => {
+      promptsLate = true;
+      retryPromptLinks();
+    }, 15000);
+    return true;
+  }
+  clearTimeout(promptTimer);
+  promptTimer = undefined;
+  promptsLate = false;
+  win.focus();
+  for (const link of links.splice(0)) {
+    if (link.prompt.length > maxPrompt) {
+      Services.prompt.alert(win, "Nostreka", t(`This prompt is longer than ${maxPrompt} characters, so it wasn’t opened.`,
+        `Ten prompt ma ponad ${maxPrompt} znaków, więc nie został otwarty.`));
+    } else openDraft(win, link.prompt, {}, "personal", wanted(link)).catch(unavailable);
+  }
+  return true;
 }
 
 function fileKey(owner, file) {
@@ -5231,6 +5260,7 @@ export function initWindow(win) {
       });
     }
     windows.add(win);
+    SessionStore.promiseAllWindowsRestored.then(() => acceptPromptLinks(openPrompts));
     startHost({
       initialRoutes: () => sync.initialRoutes(),
       signedOut: () => ["off", "denied"].includes(sync.status),
