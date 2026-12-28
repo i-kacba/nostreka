@@ -174,7 +174,12 @@ fn without_tet_access(cmd: &mut Command) -> &mut Command {
         .env_remove("NOSTREKA_TET_LISTEN")
 }
 
-fn apply_agent_env(cmd: &mut Command, path: &Path) -> io::Result<()> {
+enum AgentEnv {
+    Full,
+    Git,
+}
+
+fn apply_agent_env(cmd: &mut Command, path: &Path, scope: AgentEnv) -> io::Result<()> {
     // Follow operator-managed symlinks and check the same file we read.
     let mut file = match File::options()
         .read(true)
@@ -208,6 +213,9 @@ fn apply_agent_env(cmd: &mut Command, path: &Path) -> io::Result<()> {
             && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
             && !value.contains('\0')
         {
+            if matches!(scope, AgentEnv::Git) && !key.starts_with("GIT_") && key != "SSH_AUTH_SOCK" {
+                continue;
+            }
             // Preserve the launch environment prepared by run_session.
             if !is_engine_setting(key) && !matches!(key, "PATH" | "NOSTREKA_HOME") {
                 cmd.env(key, value);
@@ -225,12 +233,16 @@ fn apply_agent_env(cmd: &mut Command, path: &Path) -> io::Result<()> {
 
 /// Apply the operator's `agent.env` next to `hosting.json` (or in the data directory).
 /// Callers set their own host-controlled variables afterwards so those stay authoritative.
-fn apply_host_agent_env(cmd: &mut Command, config_path: Option<&Path>) -> AppResult<()> {
+fn apply_host_agent_env(
+    cmd: &mut Command,
+    config_path: Option<&Path>,
+    scope: AgentEnv,
+) -> AppResult<()> {
     let agent_env = match config_path {
         Some(path) => path.with_file_name("agent.env"),
         None => crate::install::data_dir()?.join("agent.env"),
     };
-    if let Err(err) = apply_agent_env(cmd, &agent_env) {
+    if let Err(err) = apply_agent_env(cmd, &agent_env, scope) {
         sys::log_error(&format!("Ignoring {}: {err}", agent_env.display()));
     }
     Ok(())
@@ -364,7 +376,7 @@ impl LocalHost {
         let mut cmd = Command::new(&self.binary);
         // An operator may set an agent-specific Tasks author. Never inherit the caller's.
         cmd.env_remove("NTSK_AUTHOR");
-        apply_host_agent_env(&mut cmd, config_path)?;
+        apply_host_agent_env(&mut cmd, config_path, AgentEnv::Full)?;
 
         without_tet_access(&mut cmd).args([
             "serve",
@@ -1098,7 +1110,7 @@ impl<'a> LocalTet<'a> {
         Ok(config)
     }
 
-    pub fn start_if_idle(&self) -> AppResult<Option<Child>> {
+    pub fn start_if_idle(&self, config_path: Option<&Path>) -> AppResult<Option<Child>> {
         // The launch lock serializes browsers. This second lock outlives every
         // browser and is inherited by the independent home and its supervisor.
         let lock = sys::open_no_follow(
@@ -1111,9 +1123,15 @@ impl<'a> LocalTet<'a> {
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(None),
             Err(err) => return Err(err.into()),
         }
-        let exe = sys::canonical_exe()?;
-        let lock_fd = lock.as_raw_fd();
-        let mut cmd = Command::new(&exe);
+        let child = self.supervisor_command(lock.as_raw_fd(), config_path)?.spawn()?;
+        drop(lock);
+        Ok(Some(child))
+    }
+
+    fn supervisor_command(&self, lock_fd: RawFd, config_path: Option<&Path>) -> AppResult<Command> {
+        let mut cmd = Command::new(sys::canonical_exe()?);
+        // The home fetches Rules & Skills itself. Keep Tet's own provider and Work settings.
+        apply_host_agent_env(&mut cmd, config_path, AgentEnv::Git)?;
         cmd.args(["session", "--tet", &lock_fd.to_string()])
             .arg(&self.service.home)
             .arg(&self.service.binary)
@@ -1130,13 +1148,15 @@ impl<'a> LocalTet<'a> {
                 Ok(())
             });
         }
-        let child = cmd.spawn()?;
-        drop(lock);
-        Ok(Some(child))
+        Ok(cmd)
     }
 
     /// Wait for Tet while the engine watched by `host_fd` runs.
-    pub fn connect(&self, host_fd: RawFd) -> AppResult<(TetDevice, i32)> {
+    pub fn connect(
+        &self,
+        host_fd: RawFd,
+        config_path: Option<&Path>,
+    ) -> AppResult<(TetDevice, i32)> {
         let mut supervisor: Option<Child> = None;
         // Like the engine, a registered service's Tet has no startup limit.
         let deadline = self
@@ -1151,7 +1171,7 @@ impl<'a> LocalTet<'a> {
             }
             if !self.attach_only {
                 if supervisor.is_none() {
-                    supervisor = self.start_if_idle()?;
+                    supervisor = self.start_if_idle(config_path)?;
                 }
                 if let Some(proc) = supervisor.as_mut()
                     && proc.try_wait()?.is_some()
@@ -1460,7 +1480,7 @@ fn serve_headless(
             false
         } else {
             let tet = LocalTet::new(service, host, false)?;
-            tet.connect(pidfd)?;
+            tet.connect(pidfd, config_path)?;
             if service.host_only {
                 // Only an explicit personal launch can promote an execution host.
                 service.host_only = false;
@@ -1538,7 +1558,7 @@ fn serve_headless(
                 let mut lost = false;
                 if has_tet {
                     let tet = LocalTet::new(service, host, false)?;
-                    if tet.start_if_idle()?.is_some() {
+                    if tet.start_if_idle(config_path)?.is_some() {
                         started = true;
                         lost = true;
                     }
@@ -1579,7 +1599,7 @@ fn serve_headless(
                     sys::terminate_child(&mut standalone_library);
                     let mut cmd = Command::new(root.join("nostreka-ai"));
                     // Git sources fetched by the Connect worker use the same credentials.
-                    apply_host_agent_env(&mut cmd, config_path)?;
+                    apply_host_agent_env(&mut cmd, config_path, AgentEnv::Full)?;
                     without_tet_access(&mut cmd)
                         .arg("listen")
                         .arg(operator);
@@ -1598,7 +1618,7 @@ fn serve_headless(
                     };
                     if lib_dead {
                         let mut cmd = Command::new(root.join("node"));
-                        apply_host_agent_env(&mut cmd, config_path)?;
+                        apply_host_agent_env(&mut cmd, config_path, AgentEnv::Full)?;
                         without_tet_access(&mut cmd)
                             .arg(root.join("tet/library-main.mjs"))
                             .arg(operator)
@@ -1941,7 +1961,7 @@ pub fn run_session(
         && let Some(root) = binary.parent()
     {
         let mut cmd = Command::new(root.join("nostreka-ai"));
-        apply_host_agent_env(&mut cmd, config_path)?;
+        apply_host_agent_env(&mut cmd, config_path, AgentEnv::Full)?;
         without_tet_access(&mut cmd)
             .arg("listen")
             .arg(&home)
@@ -2003,7 +2023,8 @@ pub fn run_session(
             management,
         );
     }
-    let (device, tet_pid) = LocalTet::new(&service, &host, attach_only)?.connect(pidfd.raw_fd())?;
+    let (device, tet_pid) =
+        LocalTet::new(&service, &host, attach_only)?.connect(pidfd.raw_fd(), config_path)?;
     let tet_fd = ProcessExit::open(tet_pid)?;
     service.attach(
         &host,
@@ -2056,6 +2077,35 @@ pub fn resolve_path(path: &Path) -> io::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tet_supervisor_gets_git_settings_without_replacing_home_settings() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = sys::create_temp_dir(&std::env::temp_dir(), "tet-git-").unwrap();
+        let service = LocalHost::new(tmp.path().into(), "engine".into(), tmp.path().into());
+        sys::mkdir_p_private(&service.tet_folder).unwrap();
+        let host = HostDescriptor {
+            origin: "http://127.0.0.1".into(),
+            environment_id: "work".into(),
+        };
+        let tet = LocalTet::new(&service, &host, false).unwrap();
+        let env = tmp.path().join("agent.env");
+        fs::write(&env, concat!(
+            "GIT_SSH_COMMAND=ssh -o BatchMode=yes\nSSH_AUTH_SOCK=/run/test-agent\n",
+            "NOSTREKA_TET_LISTEN=other\nNOSTREKA_TASKS_TOKEN=other\nANTHROPIC_BASE_URL=other\n",
+        )).unwrap();
+        fs::set_permissions(&env, fs::Permissions::from_mode(0o600)).unwrap();
+        let config = tmp.path().join("hosting.json");
+        let cmd = tet.supervisor_command(3, Some(&config)).unwrap();
+        let vars: BTreeMap<_, _> = cmd.get_envs().map(|(k, v)| {
+            (k.to_str().unwrap(), v.unwrap().to_str().unwrap())
+        }).collect();
+        assert_eq!(vars, BTreeMap::from([
+            ("GIT_SSH_COMMAND", "ssh -o BatchMode=yes"),
+            ("SSH_AUTH_SOCK", "/run/test-agent"),
+        ]));
+    }
 
     #[test]
     fn merged_contact_uses_the_work_engine_without_reusing_its_old_local_grant() {
