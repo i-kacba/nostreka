@@ -17,6 +17,7 @@ import { localOperator, localOperators } from "./local-route.mjs";
 import { modelRouting, publishRouting, routingCatalog, routingDocument, validateRouting } from "./model-routing.mjs";
 import { savedCopies } from "./saved.mjs";
 import { fail, online } from "../shared/seszat.mjs";
+import { keepTraffic } from "../shared/traffic.mjs";
 import { threadReadSocket } from "./thread-read.mjs";
 import { pathToFileURL } from "node:url";
 import { dirname, join } from "node:path";
@@ -27,6 +28,7 @@ if (![0, 1].every(fd => fstatSync(fd).isFIFO() || fstatSync(fd).isSocket())) {
 process.umask(0o077);
 const waiting = new Map();
 const listener = await pages(process.argv[2]);
+if (process.argv[3]) keepTraffic(process.argv[3]);
 let managed = false;
 let localHome;
 let localService;

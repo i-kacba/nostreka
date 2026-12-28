@@ -117,7 +117,9 @@ export function startStorageHost({
           select: route => route.side === "host" && route.service === "storage",
         });
       }
-      await directory?.tick();
+      await directory?.tick()?.catch(error => {
+        if (error.code === "revoked" || [401, 403].includes(error.status)) throw error;
+      });
     } catch (error) {
       if (!stat || [401, 403].includes(error.status)) directory?.close();
       else directory?.reset();

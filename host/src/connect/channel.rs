@@ -19,7 +19,7 @@ use sha2::Sha256;
 use tokio::sync::{Notify, mpsc, oneshot};
 
 use super::direct::{DirectEvent, DirectPath};
-use super::{decode, encode, now_ms};
+use super::{decode, encode, now_ms, traffic};
 
 const CHUNK: usize = 12 * 1024;
 const MAX_MESSAGE: usize = 75 * 1024 * 1024;
@@ -39,8 +39,13 @@ const MAX_DELAY: Duration = Duration::from_secs(8);
 
 /// The control socket's side of a channel: `link` in `shared/control.mjs`.
 pub trait Link: Send + Sync {
-    /// The control socket is up and, for an operator, the lease is fresh.
+    /// The control socket is up and, for an operator, the lease is fresh, or
+    /// the channel is independent of both.
     fn alive(&self) -> bool;
+    /// The direct channel of an installed device, which works without Connect.
+    fn independent(&self) -> bool {
+        false
+    }
     /// Close this channel on control. The control socket then calls `finish`.
     fn stop(&self, code: u16, reason: Option<&str>, retry_at: Option<i64>);
     /// Send an encrypted signal through the control socket.
@@ -271,6 +276,7 @@ struct Inner {
     confirmed: Done,
     stopped: Done,
     direct: Option<DirectPath>,
+    direct_path: AtomicBool,
     writers: [mpsc::UnboundedSender<WriteJob>; 2],
     incoming: mpsc::UnboundedSender<Vec<u8>>,
     deliver: [Notify; 2],
@@ -344,6 +350,7 @@ impl Channel {
             confirmed: Done { flag: AtomicBool::new(false), notify: Notify::new() },
             stopped: Done { flag: AtomicBool::new(false), notify: Notify::new() },
             direct,
+            direct_path: AtomicBool::new(false),
             writers: [w0, w1],
             incoming,
             deliver: [Notify::new(), Notify::new()],
@@ -368,9 +375,20 @@ impl Channel {
         Arc::ptr_eq(&self.0, &other.0)
     }
 
+    /// `channel.independent`: whether this channel continues without Connect.
+    pub fn independent(&self) -> bool {
+        self.0.link.independent()
+    }
+
     /// `channel.active`.
     pub fn active(&self) -> bool {
         self.live()
+    }
+
+    /// `link.direct()`: whether confirmed keys and WebRTC carry this channel.
+    /// Read without the state lock, which `Link::alive` runs under.
+    pub fn direct(&self) -> bool {
+        self.0.direct_path.load(Ordering::SeqCst)
     }
 
     pub fn path(&self) -> Option<&'static str> {
@@ -439,8 +457,13 @@ impl Channel {
         !self.0.route.host_side && self.0.route.service == "browser"
     }
 
-    /// `link.receive(packet)`: one frame from the relay or the direct path.
+    /// `link.receive(packet)`: one frame from the relay.
     pub fn receive(&self, packet: Vec<u8>) {
+        traffic::count(&self.0.route.service, false, packet.len());
+        self.received(packet);
+    }
+
+    fn received(&self, packet: Vec<u8>) {
         let mut state = self.0.state.lock().unwrap();
         let pending_limit = if self.receives_images() { 1024 * 1024 } else { MAX_PENDING_BYTES };
         if !self.live_locked(&state)
@@ -524,7 +547,8 @@ impl Channel {
         !state.closed
             && self.0.link.alive()
             && now < state.local_expiry
-            && (self.0.route.expires)().is_none_or(|expires| expires > now)
+            // A channel that works without Connect also outlives its directory.
+            && (self.0.link.independent() || (self.0.route.expires)().is_none_or(|expires| expires > now))
     }
 
     fn check(&self) -> Result<(), Disconnected> {
@@ -629,9 +653,10 @@ impl Channel {
             && let Some(direct) = &self.0.direct
             && direct.send(packet)
         {
-            return;
+            return traffic::count(&self.0.route.service, true, packet.len());
         }
         if state.path == Some(PathKind::Relay) && state.relayed {
+            traffic::count(&self.0.route.service, false, packet.len());
             self.0.link.forward(packet.clone());
         }
     }
@@ -641,6 +666,7 @@ impl Channel {
             return;
         }
         state.path = next;
+        self.0.direct_path.store(state.ready && next == Some(PathKind::Direct), Ordering::SeqCst);
         let Some(next) = next else { return };
         // The same ciphertext can move between paths only within this generation.
         let now = Instant::now();
@@ -1130,7 +1156,10 @@ impl Channel {
             };
             match event {
                 DirectEvent::Signal(message) => self.signal(&message),
-                DirectEvent::Receive(bytes) => self.receive(bytes),
+                DirectEvent::Receive(bytes) => {
+                    traffic::count(&self.0.route.service, true, bytes.len());
+                    self.received(bytes);
+                }
                 DirectEvent::Up => {
                     let mut state = self.0.state.lock().unwrap();
                     state.retry_at = None;

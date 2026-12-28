@@ -119,14 +119,16 @@ impl History {
         Ok(live)
     }
 
-    fn allow(&self, route: &Route) -> rusqlite::Result<bool> {
+    fn withdrawn(&self, route: &Route) -> rusqlite::Result<bool> {
         if self.retired(&route.id)? || self.blocked(&route.host)? || self.blocked(&route.device)? {
-            return Ok(false);
+            return Ok(true);
         }
         // A new edit envelope cannot revive a contact this operator already retired.
-        if let Some(tet) = &route.tet_route_id
-            && self.retired(tet)?
-        {
+        route.tet_route_id.as_ref().map_or(Ok(false), |tet| self.retired(tet))
+    }
+
+    fn allow(&self, route: &Route) -> rusqlite::Result<bool> {
+        if self.withdrawn(route)? {
             return Ok(false);
         }
         if route.expires.is_some_and(|e| e <= now_ms()) {
@@ -281,25 +283,34 @@ impl Directory {
         }
     }
 
-    fn invalidate(&self, state: &mut State) {
+    fn disconnect(&self) -> Option<Control> {
+        let mut state = self.0.state.lock().unwrap();
+        state.generation += 1;
+        state.attempt.stop();
+        state.attempt = Stop::new();
+        state.requested.clear();
         state.dirty = true;
         state.version = None;
         state.checked = 0;
         state.mono = None;
-        state.allowed.clear();
+        state.control.take()
+    }
+
+    /// Connect is unavailable, which withdraws nothing. The channels that work without it
+    /// stay, and the next snapshot applies its withdrawals before anything can connect.
+    fn suspend(&self) {
+        if let Some(old) = self.disconnect() {
+            old.release();
+        }
+        let kept = self.0.routes.pause();
+        self.0.state.lock().unwrap().allowed.retain(|r| kept.contains(&r.id));
+        self.watch(Vec::new());
     }
 
     /// Drop the control socket and every channel; the next tick starts over.
     pub fn reset(&self) {
-        let old = {
-            let mut state = self.0.state.lock().unwrap();
-            state.generation += 1;
-            state.attempt.stop();
-            state.attempt = Stop::new();
-            state.requested.clear();
-            self.invalidate(&mut state);
-            state.control.take()
-        };
+        let old = self.disconnect();
+        self.0.state.lock().unwrap().allowed.clear();
         self.0.routes.update(Vec::new(), None, None, None);
         self.watch(Vec::new());
         if let Some(old) = old {
@@ -471,9 +482,11 @@ impl Directory {
                     let source = source.clone();
                     tokio::spawn(async move { directory.incoming(id, channel, source).await });
                 }
-                ControlEvent::Lost(_) => {
-                    if current {
+                ControlEvent::Lost(code) => {
+                    if current && code == 4003 {
                         self.reset();
+                    } else if current {
+                        self.suspend();
                     }
                     return;
                 }
@@ -500,14 +513,11 @@ impl Directory {
         if self.stopped() {
             return Ok(());
         }
-        if let Err(error) = self.check_binding() {
-            self.reset();
-            return Err(error);
-        }
+        self.check_local()?;
         {
             let has_version = self.0.state.lock().unwrap().version.is_some();
             if has_version && !self.authorized() {
-                self.reset();
+                self.suspend();
             }
         }
         let _guard = self.0.refresh.lock().await;
@@ -526,9 +536,15 @@ impl Directory {
         };
         let (attempt, cancel) = attempt;
         // A reset or close cancels the attempt, including a request in flight.
-        let result = tokio::select! {
-            result = self.refresh(attempt) => result,
-            _ = cancel.wait() => Ok(()),
+        let refresh = self.refresh(attempt);
+        tokio::pin!(refresh);
+        let result = loop {
+            tokio::select! {
+                result = &mut refresh => break result,
+                _ = cancel.wait() => break Ok(()),
+                // Connect can take long to answer or never do. That must not delay a local withdrawal.
+                _ = tokio::time::sleep(Duration::from_secs(1)) => self.check_local()?,
+            }
         };
         if let Err(error) = &result {
             let mut state = self.0.state.lock().unwrap();
@@ -536,15 +552,40 @@ impl Directory {
                 return Ok(());
             }
             drop(state);
-            self.reset();
+            let denied = matches!(error.status, Some(401 | 403));
+            if denied {
+                self.reset();
+            } else {
+                self.suspend();
+            }
             state = self.0.state.lock().unwrap();
-            if matches!(error.status, Some(401 | 403)) {
+            if denied {
                 state.terminal = Some(error.clone());
             }
             state.retry_at = now_ms() + (state.backoff as f64 * (0.8 + rand_unit() * 0.4)) as i64;
             state.backoff = (state.backoff * 2).min(30_000);
         }
         result
+    }
+
+    /// Another process can unpair this computer, block a device or withdraw a grant while Connect is away.
+    fn check_local(&self) -> Result<(), ApiError> {
+        self.check_binding().and_then(|()| self.apply_withdrawals()).inspect_err(|_| self.reset())
+    }
+
+    fn apply_withdrawals(&self) -> Result<(), ApiError> {
+        let allowed = self.0.state.lock().unwrap().allowed.clone();
+        let withdrawn = {
+            let local = self.0.local.lock().unwrap();
+            allowed.iter().map(|route| local.withdrawn(route)).collect::<Result<Vec<_>, _>>()
+        }
+        .map_err(|_| internal("Cannot read the Fleet history."))?;
+        if withdrawn.contains(&true) {
+            let kept: Vec<_> = allowed.into_iter().zip(withdrawn).filter(|(_, gone)| !gone).map(|(route, _)| route).collect();
+            self.0.state.lock().unwrap().allowed.retain(|r| kept.iter().any(|k| k.id == r.id));
+            self.0.routes.prune(&kept);
+        }
+        Ok(())
     }
 
     async fn refresh(&self, attempt: u64) -> Result<(), ApiError> {

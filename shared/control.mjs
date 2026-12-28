@@ -17,6 +17,9 @@ const quietMs = 10000, busyMs = 3000;
 // One generation per authenticated endpoint. A recipient that loses its socket
 // takes the same channels back on a new one while Connect still holds them.
 // Otherwise reconnection gets a fresh grant snapshot and fresh keys.
+//
+// An installed computer or phone keeps a direct channel without Connect, until
+// a grant is withdrawn. Web and temporary sessions and the relay need Connect.
 export async function attachControl(origin, info, {
   services = [], web = false, sessionManage, peer, signal, onchange, onoffer, onlost, onhint, onwatch, onwaiting, canOpen,
 } = {}) {
@@ -55,7 +58,14 @@ export async function attachControl(origin, info, {
     link.finish(code, reason, retryAt);
     checkIdle();
   }
-  function close(code, intentional = false) {
+  // Leave a channel that works without Connect to its owner. End any other.
+  function release(link, ...args) {
+    if (!link.independent()) return stop(link, ...args);
+    link.released = true;
+    link.wants = link.bound = false;
+    if (channels.get(link.id) === link) channels.delete(link.id);
+  }
+  function close(code, intentional = false, keep = code !== 4003 && !intentional) {
     if (closed) return;
     closed = true;
     clearTimeout(auth);
@@ -74,7 +84,7 @@ export async function attachControl(origin, info, {
     for (const attempt of attempts.splice(0)) drop(attempt);
     // A control socket can expire independently of every underlying grant.
     // Only a scoped revocation or the next authenticated directory may remove it.
-    for (const link of [...channels.values(), ...pending.values()]) stop(link, 4000, "offline");
+    for (const link of [...channels.values(), ...pending.values()]) (keep ? release : stop)(link, 4000, "offline");
     offers.clear();
     challenges.clear();
     queues.forEach(queue => { queue.length = 0; });
@@ -175,7 +185,8 @@ export async function attachControl(origin, info, {
     for (const link of [...channels.values()]) {
       const known = kept.delete(link.id);
       // The peers' greetings can be lost with the old socket, and nobody repeats them.
-      if (!known || !link.opened()) stop(link, 4000, "offline", undefined, known);
+      if (!link.opened()) stop(link, 4000, "offline", undefined, known);
+      else if (!known) release(link, 4000, "offline", undefined, false);
     }
     for (const key of kept) send({ type: "close", channel: key });
     for (const link of pending.values()) send(link.hello);
@@ -355,14 +366,18 @@ export async function attachControl(origin, info, {
     if (closed || !started || canOpen?.() === false || route.origin !== origin || (route.side === "host") !== !!offer) {
       throw new Error("Connect endpoint unavailable.");
     }
+    // The owner sealed both into the grant. Neither the relay nor the peer can change them.
+    const installed = route.web !== true && route.expires === undefined;
     const link = {
       id: offer, nonce: nonce(), route: route.id, operator: !!offer, lease: clock(),
-      alive: () => !closed && !link.closed && (!link.operator || socket.readyState === 1 && fresh(link.lease)),
+      independent: () => installed && !link.closed && !!link.direct?.(),
+      alive: () => !link.closed && (link.independent() ||
+        !closed && !link.released && (!link.operator || socket.readyState === 1 && fresh(link.lease))),
       stop: (...args) => stop(link, ...args),
-      signal: data => send({ type: "signal", channel: link.id, data }),
+      signal: data => { if (!link.released) send({ type: "signal", channel: link.id, data }); },
       forward: packet => forward(link, packet),
       useRelay(want) {
-        if (link.closed) return;
+        if (link.closed || link.released) return;
         link.wants = want;
         if (want) {
           requestRelay();
@@ -403,6 +418,8 @@ export async function attachControl(origin, info, {
 
   const control = {
     open, probe, close: cancel,
+    // Give up the connection, but not the channels that work without it.
+    release: () => close(4000, true, true),
     get active() { return started && !closed; },
     // When the connection was lost, while its channels wait for the next one.
     get waiting() { return waiting; },
@@ -486,7 +503,8 @@ export async function attachControl(origin, info, {
     const link = channels.get(v.channel);
     if (!link) return;
     switch (v.type) {
-      case "closed": stop(link, v.code, v.reason, undefined, false); break;
+      // Connect reports a lost peer and a closed one alike. The direct path knows which it was.
+      case "closed": (v.code === 4000 ? release : stop)(link, v.code, v.reason, undefined, false); break;
       case "connected":
         if (link.accepted || link.route !== v.id) return stop(link);
         link.accepted = true;

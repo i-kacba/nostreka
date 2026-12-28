@@ -12,6 +12,7 @@ pub mod directory;
 pub mod existing;
 pub mod listener;
 pub mod routes;
+pub mod traffic;
 pub mod worker;
 
 use base64::Engine;

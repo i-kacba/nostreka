@@ -89,14 +89,20 @@ export function connectedServices(pool, app, assignedHome, notify, { idleMs = 60
   const jobs = new Map();
   let home, verified, selected, control, identityKey, generation = 0;
 
+  // An open direct channel works without Connect. Before that, only Connect can reach a computer.
+  const reachable = id => !!control?.active || update.independent(id);
+  const interrupted = id => !!control?.waiting && !update.independent(id);
+
   // Keep the summary when no view needs the SDK. Permission loss still
   // removes the host, while a sleeping operator keeps its draft namespace.
   function idle(service) {
     clearTimeout(service.idle);
     if (!service.lazy || service.users) return;
     service.idle = setTimeout(() => {
-      if (services.get(service.id) !== service || service.users ||
-          (!service.storage && [...views.values()].some(view => view.environmentId === service.environmentId)) ||
+      if (services.get(service.id) !== service || service.users) return;
+      // A channel closed now could not open again.
+      if (!control || control.waiting || !update.canPark(service.id)) return idle(service);
+      if ((!service.storage && [...views.values()].some(view => view.environmentId === service.environmentId)) ||
           (!service.tet && !service.storage && [...jobs.values()].some(ids => ids.has(service.environmentId)))) return;
       if (!service.tet && !service.storage && !pool.park(service.environmentId)) return;
       update.park(service.id);
@@ -136,10 +142,10 @@ export function connectedServices(pool, app, assignedHome, notify, { idleMs = 60
     const { owner, homeEnvironmentId } = service.tet;
     // The local observer needs only a change indication. Open an encrypted
     // service channel on demand to fetch the actual contact or library state.
-    let revision = 1, wake;
+    let revision = 1, seen, wake;
     service.changed = () => { revision++; wake?.(); };
     return { owner, homeEnvironmentId, remote: true, routeId: service.id, operator: service.operator,
-      interrupted: () => !!control?.waiting,
+      interrupted: () => interrupted(service.id),
       // Each new channel says again whether its home accepts edits. Locking Fleet ends them at once.
       get guidance() { return service.tet.guidance && fleet.has(service.id); },
       transport: () => routeTransport(service),
@@ -147,6 +153,14 @@ export function connectedServices(pool, app, assignedHome, notify, { idleMs = 60
       async request(call, signal) {
         signal.throwIfAborted();
         if (call.method !== "changes") return use(service, () => service.tet.request(call, signal));
+        // Hints come through Connect. Without it, ask the home over the open channel.
+        if ((!control || control.waiting) && update.independent(service.id)) {
+          const { data } = await use(service, () => service.tet.request({ ...call, params: { after: seen } }, signal));
+          if (data.revision !== seen) revision++;
+          seen = data.revision;
+          return { status: 200, data: { revision } };
+        }
+        seen = undefined;
         if (call.params.after === revision) {
           const wait = Promise.withResolvers();
           wake = wait.resolve;
@@ -275,7 +289,7 @@ export function connectedServices(pool, app, assignedHome, notify, { idleMs = 60
     }
     if (route.service === "browser") {
       if (!current() || !fleet.has(route.id) || route.browser?.scope !== "owner") return channel.close();
-      const client = browserClient(channel, () => current() && control?.active && fleet.has(route.id));
+      const client = browserClient(channel, () => current() && reachable(route.id) && fleet.has(route.id));
       const info = await client.hello(route);
       if (current()) {
         const entry = { client, route, info, channel };
@@ -344,7 +358,7 @@ export function connectedServices(pool, app, assignedHome, notify, { idleMs = 60
         entry.contact ??= contact(entry);
         app.setHome(entry.contact);
         idle(entry);
-      } else app.setHome({ ...tet, routeId: route.id, operator: route.host, interrupted: () => !!control?.waiting, transport: () => routeTransport(entry) });
+      } else app.setHome({ ...tet, routeId: route.id, operator: route.host, interrupted: () => interrupted(route.id), transport: () => routeTransport(entry) });
     } else if (route.service === "host" && host) {
       const { environmentId } = host;
       const existing = pool.hosts.get(environmentId);
@@ -357,9 +371,9 @@ export function connectedServices(pool, app, assignedHome, notify, { idleMs = 60
       const synced = Promise.withResolvers();
       entry.synced = synced.promise;
       pool.register({ ...host, browserOperator: route.host, name: pin?.name ?? host.name, routeId: route.id, draftAccount: pin?.account,
-        readAllowed: () => current() && control?.active && fleet.has(route.id),
-        browserAllowed: () => current() && control?.active && route.expires === undefined && fleet.has(route.id),
-        interrupted: () => !!control?.waiting,
+        readAllowed: () => current() && reachable(route.id) && fleet.has(route.id),
+        browserAllowed: () => current() && reachable(route.id) && route.expires === undefined && fleet.has(route.id),
+        interrupted: () => interrupted(route.id),
         onReady: ready.resolve,
         onSnapshot: () => synced.resolve(true) });
       if (entry.lazy) {
@@ -556,7 +570,7 @@ export function connectedServices(pool, app, assignedHome, notify, { idleMs = 60
     fleet.clear();
     for (const route of targets) {
       if (route.fleetUnlocked === true && ["host", "tet", "storage", "browser"].includes(route.service) &&
-          route.mode === "control" && route.device === directory?.device) fleet.add(route.id);
+          (route.mode === "control" || update.independent(route.id)) && route.device === directory?.device) fleet.add(route.id);
     }
     // A restored computer or Tet stays only while its grant does. An offline unlock knows nothing about the others.
     if (directory || !profile) {
@@ -588,13 +602,15 @@ export function connectedServices(pool, app, assignedHome, notify, { idleMs = 60
         onlost(code, source) {
           if (control !== source) return;
           control = null;
-          update.pause();
+          update.pause({ all: code === 4003 });
+          for (const service of services.values()) service.changed?.();
           notify(true);
         },
         // The channels wait for the connection. Views only say so.
         onwaiting(_waiting, source) {
           if (control !== source) return;
           for (const id of owners.values()) if (pool.hosts.has(id)) app.changed(pool.hosts.get(id), []);
+          for (const service of services.values()) service.changed?.();
           app.homeInterrupted();
         },
         onhint(id, source) {
@@ -636,7 +652,7 @@ export function connectedServices(pool, app, assignedHome, notify, { idleMs = 60
     }
   };
 
-  apply.routingAllowed = environmentId => !!control?.active && fleet.has(home) &&
+  apply.routingAllowed = environmentId => reachable(home) && fleet.has(home) &&
     services.get(home)?.environmentId === environmentId;
 
   apply.managementRoute = operator => [...management.values()].find(route => route.host === operator)?.id;
@@ -675,7 +691,7 @@ export function connectedServices(pool, app, assignedHome, notify, { idleMs = 60
       return current() ? { ...sample, peerStatus: host.peerStatus } : null;
     }
     const service = services.get(routeId);
-    const allowed = () => control?.active && fleet.has(routeId) && services.get(routeId) === service;
+    const allowed = () => reachable(routeId) && fleet.has(routeId) && services.get(routeId) === service;
     if (!service?.hostLoad || !allowed()) return null;
     return use(service, async () => {
       if (!allowed()) return null;

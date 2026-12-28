@@ -3,6 +3,7 @@ import { existsSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { attachControl } from "../shared/control.mjs";
+import { keepTraffic } from "../shared/traffic.mjs";
 import { linkRoute } from "../shared/link-keys.mjs";
 import { connectRoute } from "../shared/transport.mjs";
 import { binding, checkOperator, requireBinding } from "./pair.mjs";
@@ -59,10 +60,11 @@ function history(file, operator, contact) {
       }
       return live;
     },
+    // A new edit envelope cannot revive a contact this operator already retired.
+    withdrawn: route => !!(retired.get(route.id) || blocked.get(route.host) || blocked.get(route.device) ||
+      route.tetRouteId && retired.get(route.tetRouteId)),
     allow(route) {
-      if (retired.get(route.id) || blocked.get(route.host) || blocked.get(route.device)) return false;
-      // A new edit envelope cannot revive a contact this operator already retired.
-      if (route.tetRouteId && retired.get(route.tetRouteId)) return false;
+      if (this.withdrawn(route)) return false;
       if (route.expires !== undefined && (!Number.isSafeInteger(route.expires) || route.expires <= Date.now())) {
         retire.run(route.id, operator);
         return false;
@@ -87,6 +89,7 @@ function peerRetired(file, id) {
 export function operator(saved, client, update, { file, services, select, reconcile, observe, onHint, onStatus, signal, people, peerAvailable, contactOnly, links }) {
   requireBinding(saved);
   const local = history(file, client.id, saved.owner);
+  keepTraffic(file + ".traffic.json");
   const expected = JSON.stringify(saved);
   const lifetime = new AbortController();
   const stopped = AbortSignal.any([lifetime.signal, signal]);
@@ -138,27 +141,35 @@ export function operator(saved, client, update, { file, services, select, reconc
       })();
     }
   }
-  function invalidate() {
+  // Connect is unavailable, which withdraws nothing. The channels that work without it
+  // stay, and the next snapshot applies its withdrawals before anything can connect.
+  function suspend() {
+    control?.release();
+    disconnect();
+    update.pause({ removed: true });
+    allowed = allowed.filter(r => update.independent(r.id));
+  }
+  function reset() {
+    const old = control;
+    disconnect();
+    allowed = [];
+    update([]);
+    old?.close();
+  }
+  function disconnect() {
+    generation++;
+    control = null;
+    attemptController.abort();
+    attemptController = new AbortController();
+    task = null;
+    requested = [];
+    lastSubscribed = "";
     dirty = true;
     version = null;
     checked = 0;
     mono = 0;
-    allowed = [];
-    update([]);
     people?.([]);
     watch([]);
-  }
-  function reset() {
-    generation++;
-    attemptController.abort();
-    attemptController = new AbortController();
-    task = null;
-    const old = control;
-    control = null;
-    requested = [];
-    lastSubscribed = "";
-    invalidate();
-    old?.close();
   }
   function changed(source) {
     if (source !== control || stopped.aborted) return;
@@ -288,7 +299,11 @@ export function operator(saved, client, update, { file, services, select, reconc
         const next = await attachControl(client.origin, info, {
           services, sessionManage: 1, peer, signal: attemptSignal, onchange: changed, onoffer: incoming, canOpen,
           onhint: id => onHint?.(id),
-          onlost(_code, source) { if (control === source) reset(); },
+          onlost(code, source) {
+            if (control !== source) return;
+            if (code === 4003) reset();
+            else suspend();
+          },
           onwatch(list, source) {
             if (source !== control) return;
             requested = list;
@@ -341,29 +356,54 @@ export function operator(saved, client, update, { file, services, select, reconc
       backoff = 500;
     }
   }
+  // Another process can unpair this computer, block a device or withdraw a grant while Connect is away.
+  function checkLocal() {
+    try {
+      checkBinding();
+      const kept = allowed.filter(r => !local.withdrawn(r));
+      if (kept.length === allowed.length) return;
+      allowed = kept;
+      update.prune(allowed);
+    } catch (error) {
+      reset();
+      throw error;
+    }
+  }
   function tick() {
     if (terminal) return Promise.reject(terminal);
     if (stopped.aborted) return;
-    try { checkBinding(); } catch (error) { reset(); return Promise.reject(error); }
+    try { checkLocal(); } catch (error) { return Promise.reject(error); }
     const available = peerAvailable?.() ? 1 : undefined;
-    if (peer !== available || version != null && !authorized()) reset();
+    if (peer !== available) reset();
+    else if (version != null && !authorized()) suspend();
     peer = available;
     if (task || Date.now() < retryAt) return task;
     if (Date.now() - checked >= 6000 || performance.now() - mono >= 6000) dirty = true;
     if (!dirty) return;
     const attempt = generation;
+    // Connect can take long to answer or never do. That must not delay a local withdrawal.
+    const watching = setInterval(() => {
+      if (stopped.aborted || attempt !== generation) return;
+      try { checkLocal(); } catch { /* The next tick reports it. */ }
+    }, 1000);
     const run = refresh().catch(error => {
       if (stopped.aborted || attempt !== generation) return;
-      reset();
-      if ([401, 403].includes(error.status)) terminal = error;
+      if ([401, 403].includes(error.status)) {
+        reset();
+        terminal = error;
+      } else suspend();
       retryAt = Date.now() + backoff * (0.8 + Math.random() * 0.4);
       backoff = Math.min(30000, backoff * 2);
       throw error;
-    }).finally(() => { if (task === run) task = null; });
+    }).finally(() => {
+      clearInterval(watching);
+      if (task === run) task = null;
+    });
     task = run;
     return run;
   }
   return {
+    // After an error the directory has already dropped what needs Connect. Only 401 and 403 end it.
     tick, reset,
     notify(event) {
       return authorized() && !!control?.notify(event);

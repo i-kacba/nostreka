@@ -64,7 +64,7 @@ test("an operator remembers withdrawals across restarts, including outbound tool
       return { ...status, version, devices: peers, routes };
     };
     const update = (list, _control, policy) => { accepted = list; authorized = policy?.authorized; };
-    update.prune = () => {};
+    update.prune = update.pause = update.independent = () => {};
     const directory = operator(saved, client, update, {
       file, services: self.services, select: () => true, signal: new AbortController().signal,
     });
@@ -95,7 +95,7 @@ test("a dedicated operator keeps an existing management grant classified across 
   async function restart(routes) {
     client.status = async () => ({ ...status, devices, routes });
     const update = () => {};
-    update.prune = () => {};
+    update.prune = update.pause = update.independent = () => {};
     const directory = operator(saved, client, update, {
       file, services: self.services, select: () => true, signal: new AbortController().signal,
     });
@@ -117,7 +117,7 @@ test("a merged contact retires management and refuses stale routes even on an ol
   client.status = async () => ({ ...status, devices, routes: [a, grant], contactOnly });
   client.retireManagement = async () => { retirements++; contactOnly = [self.id]; };
   const update = list => { accepted = list; };
-  update.prune = () => {};
+  update.prune = update.pause = update.independent = () => {};
   for (const support of [undefined, [], [self.id]]) {
     contactOnly = support;
     const directory = operator(saved, client, update, {
@@ -141,7 +141,7 @@ test("the operator advertises and opens peer routes only while the bridge is ava
   client.status = async () => ({ ...status, devices, routes });
   let ready = false, accepted;
   const update = list => { accepted = list; };
-  update.prune = () => {};
+  update.prune = update.pause = update.independent = () => {};
   const directory = operator(saved, client, update, {
     file, services: self.services, select: () => true, signal: new AbortController().signal,
     peerAvailable: () => ready,
@@ -160,7 +160,7 @@ test("an operator confirms a listing only at the live control version", async t 
   const seen = [], confirmed = [];
   client.status = async () => ({ ...status, version: 2, devices, routes: [a] });
   const update = () => {};
-  update.prune = () => {};
+  update.prune = update.pause = update.independent = () => {};
   const directory = operator(saved, client, update, {
     file, services: self.services, select: () => true, signal: new AbortController().signal,
     reconcile: routes => { seen.push(routes); }, onStatus: (_status, id, routes) => { confirmed.push([id, routes]); },
@@ -258,6 +258,8 @@ test("directory retries preserve only current leases and apply withdrawals immed
   };
   const update = (list, _, next) => { routes = list; policy = next; };
   update.prune = list => { routes = list; };
+  update.pause = () => { routes = []; };
+  update.independent = () => false;
   update.incoming = () => { incoming++; };
   const directory = operator(saved, client, update, {
     file, services: self.services, select: () => true, signal: new AbortController().signal,
@@ -300,6 +302,124 @@ test("directory retries preserve only current leases and apply withdrawals immed
   t.mock.timers.tick(6000);
   await assert.rejects(directory.tick(), { status: 403 });
   assert.deepEqual(routes, []);
+});
+
+// Connect used to take a working direct channel down with it. A withdrawal on this host must still end it at once,
+// even while Connect accepts requests and never answers them.
+test("an operator keeps independent channels through an outage until a local withdrawal", async t => {
+  const { file, saved, self, devices, a, b, status, client, socket } = setup(t);
+  let hang = false, control;
+  const live = new Set(), ended = [];
+  client.status = signal => hang ? new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason)))
+    : { ...status, devices, routes: [a, b] };
+  const update = (list, next) => { control = next; if (list.length) list.forEach(r => live.add(r.id)); else live.clear(); };
+  update.prune = list => { for (const id of live) if (!list.some(r => r.id === id)) { live.delete(id); ended.push(id); } };
+  update.pause = options => { assert.deepEqual(options, { removed: true }); };
+  update.independent = id => live.has(id);
+  const directory = operator(saved, client, update, {
+    file, services: self.services, select: () => true, signal: new AbortController().signal,
+  });
+  t.after(() => directory.close());
+  await directory.tick();
+  hang = true;
+  socket().onclose({ code: 1006 });
+  assert.equal(control.active, false);
+  assert.deepEqual([...live], [a.id, b.id]);
+  void directory.tick();
+  using db = new DatabaseSync(file + ".fleet.sqlite", { timeout: 1000 });
+  db.prepare("UPDATE routes SET retired=1 WHERE id=?").run(a.id);
+  const deadline = Date.now() + 5000;
+  while (!ended.length && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 50));
+  assert.deepEqual([ended, [...live]], [[a.id], [b.id]]);
+  writeFileSync(file, JSON.stringify({ ...saved, managerId: id() }));
+  while (live.size && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 50));
+  assert.equal(live.size, 0);
+});
+
+// Both ends run the real protocol. Connect only passes their messages on, and the data channel is a pair of queues.
+test("only an installed device's direct channel outlives Connect", async t => {
+  const origin = "https://connect.invalid";
+  const sockets = [], peers = [];
+  const deliver = (socket, message) => queueMicrotask(() => socket.onmessage?.({ data: JSON.stringify(message) }));
+  t.mock.property(globalThis, "WebSocket", class {
+    readyState = 1;
+    bufferedAmount = 0;
+    constructor(url) {
+      if (!url.endsWith("/v2/control")) return;
+      const side = sockets.push(this) - 1;
+      this.other = () => sockets[1 - side];
+      queueMicrotask(() => this.onopen());
+    }
+    send(data) {
+      const v = JSON.parse(data);
+      if (v.ticket) deliver(this, { type: "ready", wire: 2, version: 1, leaseMs: 15000, maxFrame: 65536 });
+      else if (v.type === "open") {
+        this.nonce = v.nonce;
+        deliver(this, { type: "pending", request: v.nonce, id: v.id, channel: 1 });
+        deliver(this.other(), { type: "open", id: v.id, channel: 1 });
+      } else if (v.type === "accept") {
+        deliver(this, { type: "connected", id: v.id, channel: 1, nonce: this.other().nonce });
+        deliver(this.other(), { type: "connected", id: v.id, channel: 1, nonce: v.nonce });
+      } else if (v.type === "signal") deliver(this.other(), v);
+    }
+    close() { this.readyState = 3; }
+  });
+  class Peer {
+    iceGatheringState = "complete";
+    connectionState = "connected";
+    constructor() { peers.push(this); }
+    createDataChannel() {
+      const peer = this;
+      return this.data = { readyState: "open", send(buffer) {
+        const other = peers.find(p => p !== peer);
+        queueMicrotask(() => other.data.onmessage?.({ data: buffer }));
+      } };
+    }
+    createOffer() { return { type: "offer", sdp: "" }; }
+    createAnswer() { return { type: "answer", sdp: "" }; }
+    setLocalDescription(value) { this.localDescription = value; }
+    setRemoteDescription() { return Promise.resolve(); }
+    close() { peers.find(p => p !== this)?.data.onclose?.(); }
+  }
+  for (const [name, grant, direct, survives] of [
+    ["installed", {}, true, true],
+    ["installed, relay only", {}, false, false],
+    ["web", { web: true }, true, false],
+    ["temporary", { expires: Date.now() + 60_000 }, true, false],
+  ]) {
+    sockets.length = peers.length = 0;
+    const route = { id: id(), host: id(), device: id(), service: "host", secret: id(), token: id(), origin, ...grant };
+    const info = { wire: 2, ticket: id(), relay: "wss://connect.invalid/v2/relay" };
+    let host;
+    const hosting = await attachControl(origin, info, { services: ["host"], onoffer(_, offer, control) {
+      host = control.open({ ...route, side: "host" }, { Peer }, offer);
+    } });
+    const using = await attachControl(origin, info);
+    const opened = Promise.withResolvers();
+    const device = using.open({ ...route, side: "device" }, { Peer, onopen: opened.resolve });
+    await opened.promise;
+    while (!host.active || peers.length < 2) await new Promise(setImmediate);
+    if (direct) {
+      peers.forEach(peer => peer.data.onopen());
+      assert.deepEqual([host.path, device.path], ["direct", "direct"], name);
+    }
+    sockets.forEach(socket => socket.onclose({ code: 1006 }));
+    assert.deepEqual([hosting.active, using.active], [false, false], name);
+    assert.deepEqual([host.active, device.active], [survives, survives], name);
+    if (survives) {
+      const received = Promise.withResolvers();
+      host.onmessage = received.resolve;
+      await device.send({ id: 1, text: "still here" });
+      assert.deepEqual(await received.promise, { id: 1, text: "still here" });
+      const ended = Promise.withResolvers();
+      device.onclose = ended.resolve;
+      host.close();
+      await ended.promise;
+      assert.equal(device.active, false);
+    }
+    hosting.close();
+    using.close();
+  }
 });
 
 // An older server closes the connection of an operator that sends it a message it does not know.

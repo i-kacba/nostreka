@@ -512,6 +512,7 @@ test("storage protocol isolates stalled downloads, avoids unhandled uploadChunk 
     }
     fn.prune = () => {};
     fn.pause = () => {};
+    fn.canPark = () => true;
     fn.park = id => {
       const e = entries.get(id);
       if (!e || e.parked) return false;

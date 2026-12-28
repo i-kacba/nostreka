@@ -750,6 +750,10 @@ pub async fn run(root: &Path, home: &Path, external: bool) -> AppResult<()> {
     let pid = if external { None } else { runtime_pid(home) };
     let browser_dir = work_home.join("userdata/browser");
     let mut asked: Option<Instant> = None;
+    let mut traffic = path.clone().into_os_string();
+    traffic.push(".traffic.json");
+    let traffic = PathBuf::from(traffic);
+    let mut counted = Instant::now();
     let result = async {
         while !stop.stopped() && read_binding(&path).ok().flatten().as_ref() == Some(&saved) {
             let available = peer_available(&path, &work_home).unwrap_or(false);
@@ -805,6 +809,10 @@ pub async fn run(root: &Path, home: &Path, external: bool) -> AppResult<()> {
                     }
                 }
             }
+            if counted.elapsed() >= Duration::from_secs(60) {
+                counted = Instant::now();
+                super::traffic::save(&traffic);
+            }
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_millis(1500)) => {}
                 _ = stop.wait() => {}
@@ -814,6 +822,7 @@ pub async fn run(root: &Path, home: &Path, external: bool) -> AppResult<()> {
     }
     .await;
     directory.close();
+    super::traffic::save(&traffic);
     let _ = std::fs::remove_file(tasks_bridge_path(home));
     listener.detach_owner_library_host().await;
     if let Some(existing) = &existing {

@@ -19,6 +19,8 @@ export function routes(open, down) {
     channel?.close();
     return true;
   }
+  // An open direct channel of an installed device outlives Connect.
+  const independent = entry => [...entry.sessions].some(session => session.channel?.independent);
   function detach(entry, removed, error = new Error("Service disconnected.")) {
     clearTimeout(entry.retry);
     waiting.delete(entry);
@@ -118,9 +120,12 @@ export function routes(open, down) {
     endpoint = control;
     for (const [id, entry] of active) {
       const route = wanted.get(id);
+      const kept = route && independent(entry);
       if (!route) detach(entry, true);
-      else if (replaced || route.token !== entry.route.token || route.secret !== entry.route.secret ||
-          route.expires !== entry.route.expires || route.stun !== entry.route.stun || route.mode !== entry.route.mode ||
+      // The other computer may return to Connect later. Its direct channel doesn't wait for that.
+      else if (!kept && (replaced || route.mode !== entry.route.mode) ||
+          route.token !== entry.route.token || route.secret !== entry.route.secret ||
+          route.expires !== entry.route.expires || route.stun !== entry.route.stun ||
           route.service !== entry.route.service || route.device !== entry.route.device ||
           route.host !== entry.route.host || route.side !== entry.route.side ||
           route.web !== entry.route.web || route.desktop !== entry.route.desktop ||
@@ -132,7 +137,7 @@ export function routes(open, down) {
         entry.parked = false;
         detach(entry, false);
         entry.route = route;
-      } else if (route.browser?.scope === "owner") {
+      } else if (kept || route.browser?.scope === "owner") {
         // Another default Browser changes only the next hello. The person's open tabs stay connected.
         entry.route = route;
       }
@@ -167,20 +172,25 @@ export function routes(open, down) {
     if (entry.route.web !== true && [...entry.sessions].some(s => s.channel)) detach(entry, false);
     return dial(entry, offer);
   };
-  update.pause = () => {
-    for (const entry of active.values()) {
-      entry.parked = false;
-      detach(entry, false);
-    }
+  // Connect is unavailable. That withdraws no grant, so channels that work without it stay.
+  update.pause = ({ removed = false, all = false } = {}) => {
     endpoint = null;
+    for (const entry of [...active.values()]) {
+      if (!all && independent(entry)) continue;
+      entry.parked = false;
+      detach(entry, removed);
+    }
   };
+  update.independent = id => active.has(id) && independent(active.get(id));
   update.prune = list => {
     const ids = new Set(list.map(r => r.id));
     for (const [id, entry] of active) if (!ids.has(id)) detach(entry, true);
   };
+  // A closed channel can open again only while Connect reaches the other computer.
+  update.canPark = id => !!endpoint && active.get(id)?.route.mode === "control";
   update.park = id => {
     const entry = active.get(id);
-    if (entry && endpoint && entry.route.mode === "control") {
+    if (update.canPark(id)) {
       entry.parked = true;
       detach(entry, false);
       return true;
@@ -189,7 +199,8 @@ export function routes(open, down) {
   };
   update.acquire = async id => {
     const entry = active.get(id);
-    if (!entry || entry.route.side !== "device" || entry.route.mode === "offline") throw new Error("Service offline.");
+    if (!entry || entry.route.side !== "device" ||
+        entry.route.mode === "offline" && !independent(entry)) throw new Error("Service offline.");
     entry.parked = false;
     waiting.delete(entry);
     clearTimeout(entry.retry);

@@ -74,6 +74,18 @@ export async function readHosts(hosts, read, signal, timeout = 9000, grace = 150
   return { values, partial: values.length !== hosts.length };
 }
 
+// Bytes each service sent and received directly and through the relay since the last
+// take. An installed device keeps them for itself. Nothing here goes to Connect.
+let traffic = {};
+export function count(service, path, bytes) {
+  (traffic[service] ??= { direct: 0, relay: 0 })[path] += bytes;
+}
+export function takeTraffic() {
+  const taken = traffic;
+  traffic = {};
+  return taken;
+}
+
 const random = () => crypto.getRandomValues(new Uint8Array(32));
 export const encode = bytes => btoa(String.fromCharCode(...bytes)).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
 export const decode = value => Uint8Array.from(atob(value.replaceAll("-", "+").replaceAll("_", "/")), c => c.charCodeAt(0));
