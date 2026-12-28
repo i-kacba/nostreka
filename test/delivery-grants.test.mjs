@@ -234,8 +234,9 @@ test("a computer names its GitHub repositories, its account and the default bran
     project("github.com/studio/old", { archivedAt: "2026-01-01T00:00:00Z" }), project(null)] }) },
   rpc: async (method, input) => {
     asked.push([method, input.repository ?? input.cwd]);
+    // Like the engine, it leaves out a remote branch that is also checked out here unless asked for it.
     return method === "vcs.listRefs" ? { refs: [{ name: "origin/HEAD", remoteName: "origin" }, { name: "origin/next", remoteName: "origin", isDefault: false },
-      { name: "origin/main", remoteName: "origin", isDefault: true }] } : { accountId: "1", viewer: "ada" };
+      ...input.includeMatchingRemoteRefs ? [{ name: "origin/main", remoteName: "origin", isDefault: true }] : []] } : { accountId: "1", viewer: "ada" };
   } };
   assert.deepEqual(await deliveryTargets(client), { repositories: [repository] });
   assert.deepEqual(await deliveryTargets(client, { repository }), { repository, accountId: "1", account: "ada", base: "main", branches: ["next", "main"] });
