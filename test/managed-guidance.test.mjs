@@ -7,7 +7,7 @@ import test from "node:test";
 import { createLibraryStore } from "../build/seszat/shared/library-store.mjs";
 import { createOwnerLibraryController } from "../build/seszat/shared/owner-library.mjs";
 import { guidanceGrant } from "../build/seszat/shared/guidance.mjs";
-import { shareableWith } from "../build/seszat/client/view/guidance-data.js";
+import { shareableWith } from "../client/view/guidance-data.js";
 import { startManagedGuidance } from "../build/seszat/tet/managed-guidance.mjs";
 import { readManagedTree } from "../build/seszat/tet/managed-reader.mjs";
 
