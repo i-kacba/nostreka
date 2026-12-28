@@ -821,6 +821,40 @@ test("work-host vectors survive drops, restarts and asleep parent hosts, and go 
   assert.equal(count(), 0);
 });
 
+// Every connected client asked for its own full list of threads whenever an agent started a new one.
+test("concurrent readers share a thread list that is never older than their question", async () => {
+  const reads = [];
+  const thread = id => ({ id, title: id });
+  const host = { ready: true, environmentId: "home", config: {}, client: { threads: {
+    list() { const read = Promise.withResolvers(); reads.push(read); return read.promise; },
+  } } };
+  const hosts = new Map([["home", host]]), ref = threadId => ({ environmentId: "home", threadId });
+  const ids = async list => (await list).map(row => row.id);
+  const first = ids(listThreads(host)), later = [ids(listThreads(host)), ids(listThreads(host))];
+  const met = loadThreads(hosts, [ref("a")]), unmet = loadThreads(hosts, [ref("b")]);
+  assert.equal(reads.length, 1);
+  reads[0].resolve([thread("a")]);
+  assert.deepEqual(await first, ["a"]);
+  await met;
+  assert.equal(reads.length, 2);
+  reads[1].resolve([thread("a"), thread("b")]);
+  assert.deepEqual(await Promise.all(later), [["a", "b"], ["a", "b"]]);
+  await unmet;
+  // A failed read ends for those who shared it only, and a new connection does not wait for the old one.
+  const failed = listThreads(host), next = ids(listThreads(host));
+  reads[2].reject(new Error("offline"));
+  await assert.rejects(failed, /offline/);
+  while (reads.length < 4) await new Promise(setImmediate);
+  host.config = {};
+  const fresh = ids(listThreads(host));
+  assert.equal(reads.length, 5);
+  reads[4].resolve([thread("c")]);
+  assert.deepEqual(await fresh, ["c"]);
+  reads[3].resolve([]);
+  await assert.rejects(next, /The connection changed/);
+  assert.deepEqual(await Promise.all([loadThreads(hosts, [ref("c")]), reads.length]), [undefined, 5]);
+});
+
 // Library backfill pages through large message and revision sets without loading every document at once.
 test("library backfill pages messages and revisions across chunk boundaries while preserving integrity checks", async t => {
   using db = new DatabaseSync(":memory:");
