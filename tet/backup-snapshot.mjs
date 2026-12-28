@@ -65,7 +65,7 @@ for (const name of ["tet.sqlite", "tasks.db"]) {
   // and rebuildable caches. Never edit the original or publish its free pages.
   const tables = name === "tet.sqlite" ? [
     "tet_memory", "tet_memory_seen", "tet_memory_visits", "tet_memory_corrections",
-    "tet_devices", "tet_installation", "tet_search", "tet_vectors", "tet_delegations", "tet_integration_state",
+    "tet_devices", "tet_installation", "tet_search", "tet_vectors", "tet_indexed", "tet_delegations", "tet_integration_state",
     "tet_session", "tet_runs", "tet_events", "tet_receipts", "tet_requests", "tet_posts", "tet_contact",
     "tet_integrations", "tet_integration_secrets", "tet_integration_clients", "tet_integration_signins",
     // A restored copy must not bring back a link that was withdrawn since.

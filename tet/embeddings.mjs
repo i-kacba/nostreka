@@ -7,6 +7,8 @@ import { eventPrefix } from "../client/transcript.mjs";
 
 const openai = "text-embedding-3-large";
 const dimensions = { local: 384, openai: 1024 };
+// Raise it when an unchanged conversation has to be read and indexed again.
+const format = 1;
 const models = { local: "multilingual-e5-small@761b726d", openai: `${openai}@${dimensions.openai}` };
 
 function encoder(directory, provider, key) {
@@ -182,6 +184,7 @@ export function createEmbeddings(db, { lib, hosts, home, contact, directory, con
       revision INTEGER UNIQUE REFERENCES lib_revisions(seq) ON DELETE CASCADE,
       PRIMARY KEY(thread,messageId));
     CREATE TABLE IF NOT EXISTS tet_delegations (thread TEXT PRIMARY KEY, parent TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS tet_indexed (thread TEXT PRIMARY KEY, stamp TEXT NOT NULL);
     CREATE TRIGGER IF NOT EXISTS tet_forget_vector AFTER INSERT ON lib_removed
     WHEN new.key->>'source'='seszat' AND new.key->>'fileId' IS NULL BEGIN
       DELETE FROM tet_vectors WHERE thread IN (
@@ -208,7 +211,12 @@ export function createEmbeddings(db, { lib, hosts, home, contact, directory, con
     sql.get`SELECT 1 FROM sqlite_schema WHERE type='table' AND name='lib_space_files'`);
   let current = encoder(directory, provider, key);
   let timer, resident, switching, ready = false, failed = false;
-  const stamps = new Map();
+  // What each conversation looked like when all of it was indexed. Kept in the database, so a restart reads only the changed ones.
+  const stamps = {
+    get: thread => sql.get`SELECT stamp FROM tet_indexed WHERE thread=${thread}`?.stamp,
+    set: (thread, stamp) => sql.run`INSERT OR REPLACE INTO tet_indexed VALUES(${thread},${stamp})`,
+    delete: thread => sql.run`DELETE FROM tet_indexed WHERE thread=${thread}`,
+  };
   // A thread's history read can time out on every try. Retrying it each pass loads its host.
   const snapshotRetries = new Map();
   const visits = new WeakMap();
@@ -226,11 +234,11 @@ export function createEmbeddings(db, { lib, hosts, home, contact, directory, con
     const keep = sql.get`SELECT ready FROM tet_search WHERE provider=${provider} AND model=${model}`;
     ready = !!keep?.ready;
     failed = false;
-    stamps.clear();
     snapshotRetries.clear();
     const savedKey = secret ? null : key;
     sql.run`INSERT OR REPLACE INTO tet_search VALUES(1,${provider},${model},${savedKey},${Number(ready)})`;
-    sql.run`DELETE FROM tet_vectors WHERE provider!=${provider} OR model!=${model} OR length(vector)!=${dimensions[provider] * 4}`;
+    const { changes } = sql.run`DELETE FROM tet_vectors WHERE provider!=${provider} OR model!=${model} OR length(vector)!=${dimensions[provider] * 4}`;
+    if (!keep || changes) sql.run`DELETE FROM tet_indexed`;
     sql.run`DELETE FROM tet_evicted`;
     purgeRevoked();
     current = engine;
@@ -466,7 +474,7 @@ export function createEmbeddings(db, { lib, hosts, home, contact, directory, con
         continue;
       }
       const parent = host.lineage.parents.get(shell.id);
-      const stamp = JSON.stringify([shell.updatedAt, shell.itemCount, tet, parent]);
+      const stamp = JSON.stringify([format, shell.updatedAt, shell.itemCount, tet, parent]);
       if (stamps.get(thread) === stamp) { threads.add(thread); continue; }
       if (parent) sql.run`INSERT OR REPLACE INTO tet_delegations VALUES(${thread},${JSON.stringify(parent)})`;
       else sql.run`DELETE FROM tet_delegations WHERE thread=${thread}`;
@@ -550,7 +558,7 @@ export function createEmbeddings(db, { lib, hosts, home, contact, directory, con
       else stamps.delete(thread);
     }
     if (host.config !== config || !granted(host) || !host.ready) return false;
-    for (const { thread } of sql.all`SELECT DISTINCT thread FROM tet_vectors
+    for (const { thread } of sql.all`SELECT thread FROM (SELECT thread FROM tet_vectors UNION SELECT thread FROM tet_indexed)
       WHERE thread->>'source'='seszat' AND thread->>'environmentId'=${environmentId}`) {
       if (threads.has(thread)) continue;
       sql.run`DELETE FROM tet_vectors WHERE thread=${thread}`;
@@ -560,7 +568,8 @@ export function createEmbeddings(db, { lib, hosts, home, contact, directory, con
   }
 
   function purgeRevoked() {
-    for (const { thread } of sql.all`SELECT DISTINCT thread FROM tet_vectors WHERE thread->>'source'='seszat'`) {
+    for (const { thread } of sql.all`SELECT thread FROM (SELECT thread FROM tet_vectors UNION SELECT thread FROM tet_indexed)
+      WHERE thread->>'source'='seszat'`) {
       if (granted(hosts.get(JSON.parse(thread).environmentId))) continue;
       sql.run`DELETE FROM tet_vectors WHERE thread=${thread}`;
       stamps.delete(thread);
