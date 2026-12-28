@@ -42,7 +42,7 @@ import { locale, polish as pl, t } from "./NostrekaLanguage.sys.mjs";
 import { acceptPromptLinks, maxPrompt, retryPromptLinks } from "./NostrekaLinks.sys.mjs";
 import { installShortcuts } from "./NostrekaShortcuts.sys.mjs";
 import { installMenu, menuAction } from "./NostrekaMenu.sys.mjs";
-import { allSpaces, jobKey, jobRequest, pageBackText, pageNeed, pageRequestOf, sees, spaceActivity, spaceLabel, waitingBySpace } from "./NostrekaIntegration.sys.mjs";
+import { snoozeChoices, allSpaces, jobKey, jobRequest, pageBackText, pageNeed, pageRequestOf, sees, spaceActivity, spaceLabel, waitingBySpace } from "./NostrekaIntegration.sys.mjs";
 import { updateNotifications } from "./NostrekaNotifications.sys.mjs";
 import { guidanceRevokedTopic, statusTopic, sync } from "./NostrekaSync.sys.mjs";
 import { guidanceAccess } from "./NostrekaGuidance.sys.mjs";
@@ -4764,38 +4764,6 @@ function cancelBrowserPrompts() {
   }
 }
 
-function snoozeChoices(presets) {
-  const now = new Date();
-  const days = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
-  const choices = new Map();
-  for (const { minutes, day, time } of presets) {
-    const wake = new Date(now);
-    let label;
-    if (minutes) {
-      wake.setTime(now.getTime() + minutes * 60000);
-      const hours = minutes % 60 === 0;
-      const unit = hours ? "hour" : "minute";
-      label = new Intl.RelativeTimeFormat(locale).format(hours ? minutes / 60 : minutes, unit);
-      label = label[0].toLocaleUpperCase(locale) + label.slice(1);
-    } else {
-      const ahead = day === "today" ? 0 : day === "tomorrow" ? 1 : (days.indexOf(day) - now.getDay() + 7) % 7 || 7;
-      const [hour, minute] = time.split(":").map(Number);
-      wake.setDate(now.getDate() + ahead);
-      wake.setHours(hour, minute, 0, 0);
-      if (wake <= now) continue;
-      if (!ahead) label = hour < 12 ? (pl ? "Dziś rano" : "This morning")
-        : hour < 17 ? (pl ? "Dziś po południu" : "This afternoon") : (pl ? "Dziś wieczorem" : "This evening");
-      else if (ahead === 1) label = pl ? "Jutro" : "Tomorrow";
-      else if (day === "monday") label = pl ? "W przyszłym tygodniu" : "Next week";
-      else label = wake.toLocaleDateString(locale, { weekday: "long" });
-    }
-    const key = Math.floor(wake.getTime() / 60000);
-    const when = wake.toLocaleTimeString(locale, { hour: "numeric", minute: "2-digit" });
-    if (!choices.has(key)) choices.set(key, { label: label + " · " + when, minutes, wake });
-  }
-  return [...choices.values()].sort((a, b) => a.wake - b.wake);
-}
-
 // Seszat pastes the HTML fragment as a thread chip. Other apps get the same link as plain text.
 function copyThread(environmentId, { id: threadId, title }) {
   const segment = id => encodeURIComponent(id).replace(/[.!~*'()]/g, c => "%" + c.charCodeAt(0).toString(16).toUpperCase());
@@ -4955,7 +4923,7 @@ function installThreadMenu(win) {
       } else {
         const snooze = action(section, pl ? "Uśpij" : "Snooze", null, !thread.canSnooze);
         const until = snoozedUntil => organize("thread.snooze", { snoozedUntil });
-        for (const { label, minutes, wake } of snoozeChoices(owner.threadMenu.presets)) {
+        for (const { label, minutes, wake } of snoozeChoices(owner.threadMenu.presets, locale, pl)) {
           action(snooze, label, () => until((minutes ? new Date(Date.now() + minutes * 60000) : wake).toISOString()));
         }
         action(snooze, pl ? "Bezterminowo" : "Indefinitely", () => until("9999-12-31T23:59:59.000Z"));
