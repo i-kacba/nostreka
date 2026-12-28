@@ -465,9 +465,9 @@ export class Connect {
   }
 
   async status(signal, { version, wait, sessionManage } = {}) {
-    // Polls ask every few seconds, and a sidebar edit wakes them too. Connect repeats the list only after a change.
-    // Every other caller reads it in full, because the last activity of a device changes without one.
-    const known = wait || sessionManage || this.#credentials.mobile ? this.#listed : null;
+    // Polls ask every few seconds, and every sidebar edit asks too. Connect repeats the list only after a change.
+    // Read it in full now and then, because the last activity of a device, kept to the hour, is no change.
+    const known = Date.now() - this.#listed?.at < 30 * 60_000 ? this.#listed.list : null;
     const result = await this.#request("status", { sync: 2, version, wait, sessionManage, contactOnly: 1, browserSessions: 1, overview: (this.#overview || !!this.#vault) || undefined, directory: known?.directory }, signal);
     if (!result) return null;
     if (result.unchanged) {
@@ -476,7 +476,7 @@ export class Connect {
     } else if (result.directory) {
       // Callers may change what they receive.
       const { directory, devices, routes, contactOnly, people } = result;
-      this.#listed = structuredClone({ directory, devices, routes, contactOnly, people });
+      this.#listed = { at: Date.now(), list: structuredClone({ directory, devices, routes, contactOnly, people }) };
     }
     requireValid(result.fleet === 1 && result.wire === 2 && result.instance && !result.webSessions, 426);
     const { instance, salt, sync } = result;
