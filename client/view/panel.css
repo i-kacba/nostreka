@@ -41,6 +41,11 @@
 .tab-row .tool { width: 32px; }
 .pro-panel .tab-row svg.done { color: var(--green); }
 .pro-panel .tab-row svg.danger { color: var(--danger); }
+.dev-links { padding-block: 6px; }
+.dev-links > :is(h3, small) { padding: 5px 14px; }
+.dev-links h3 { font-size: 12px; font-weight: 550; color: var(--muted); }
+.dev-link-picker form { align-items: end; gap: 8px; }
+.dev-link-picker input { width: 100%; margin-top: 5px; }
 .roster details .tab-row { padding-inline-start: 15px; }
 .pro-panel summary { display: flex; min-height: 42px; padding: 9px 14px; gap: 9px; align-items: center; font-weight: 550; cursor: pointer; }
 .pro-panel summary { color: var(--muted); }

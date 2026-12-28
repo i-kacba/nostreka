@@ -531,7 +531,7 @@ export function connect({ hosts, tet, storageHosts, standaloneLibrary, remote = 
         return call(method, params);
       case "handoffOptions": case "respond": case "reference": case "stop": case "cancelQueued": case "retryTet": case "focusMessage": case "forkThread":
       case "backgroundCommand": case "threadCommand": case "retryMessage": case "rewindMessage": case "limitRecovery": case "skills":
-      case "visit": case "older": case "inspectThread": case "changePermissions": case "prepareLocation": case "retryLocation": case "editQueued": case "promoteQueued": case "resumeQueue": case "refreshPullRequests": case "workDetail": case "previewFile": case "waitingRequests":
+      case "visit": case "older": case "inspectThread": case "changePermissions": case "devLink": case "prepareLocation": case "retryLocation": case "editQueued": case "promoteQueued": case "resumeQueue": case "refreshPullRequests": case "workDetail": case "previewFile": case "waitingRequests":
       case "checkProviders": case "chooseModel": case "choosePermissions": case "curateModels": case "react": case "search": case "library": case "startWork":
       case "resolveGuidanceProposal": case "resolveTask":
       case "spaceStorageBindings": case "spaceStorageStatus": case "setSpaceStorage": case "recreateSpaceFolder":
@@ -541,6 +541,7 @@ export function connect({ hosts, tet, storageHosts, standaloneLibrary, remote = 
       case "spaceFilesWrite": case "spaceFilesMkdir": case "spaceFilesMove": case "spaceFilesRemove":
       case "spaceFilesTrash": case "spaceFilesDeletePreview": case "spaceFilesDeletePermanently":
       case "spaceFilesDeletionStatus": case "spaceFilesDeletedTexts":
+      case "spaceFilesLinks": case "spaceFilesCreateLink": case "spaceFilesWithdrawLink":
       case "spaceFilesUploadStart": case "spaceFilesUploadStatus":
       case "spaceFilesUploadCommit": case "spaceFilesUploadAbort":
       case "spaceFilesUndoList": case "spaceFilesUndoRead": case "spaceFilesUndoRestore":

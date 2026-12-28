@@ -190,6 +190,8 @@ export function serveStorage(channel, store, {
   name = hostId,
   current = () => channel.active,
   backupWriter = false,
+  // A guest of a link may use only these actions.
+  actions = null,
   readHostLoad = sampleLocalHostLoad,
   activityTimeoutMs = DEFAULT_ACTIVITY_TIMEOUT_MS,
   writeTimeoutMs = STREAM_WRITE_TIMEOUT_MS,
@@ -278,6 +280,10 @@ export function serveStorage(channel, store, {
     }
     if (typeof action !== "string") return;
     if (!current() || !channel.active) return;
+    if (actions && !actions.includes(action)) {
+      await sendJson({ id, status: 403, error: "This link does not allow that." });
+      return;
+    }
     // Never allow a duplicate active request ID to overwrite or fail an in-flight entry.
     if (active.has(id)) return;
     if (active.size >= MAX_CONCURRENT_REQUESTS) {
@@ -521,6 +527,22 @@ export function serveStorage(channel, store, {
       if (action === "uploadAbort") {
         const sp = resolveRef(msg.space);
         const value = await spaceFiles.abortUpload(sp, msg.uploadId);
+        await sendJson({ id, ok: true, value });
+        return;
+      }
+      if (action === "links") {
+        await sendJson({ id, ok: true, value: spaceFiles.links.list(resolveRef(msg.space)) });
+        return;
+      }
+      if (action === "createLink") {
+        const sp = resolveRef(msg.space);
+        ensureTracked(sp);
+        const value = await spaceFiles.links.create(sp, { path: msg.path, receive: msg.receive, expires: msg.expires });
+        await sendJson({ id, ok: true, value });
+        return;
+      }
+      if (action === "withdrawLink") {
+        const value = await spaceFiles.links.withdraw(resolveRef(msg.space), msg.link);
         await sendJson({ id, ok: true, value });
         return;
       }
@@ -1034,6 +1056,9 @@ export function storageClient(channel, {
     uploadStatus: (space, uploadId, signal) => call("uploadStatus", { space, uploadId }, signal),
     uploadCommit: (space, uploadId, sha256 = null, signal) => call("uploadCommit", { space, uploadId, sha256 }, signal),
     uploadAbort: (space, uploadId, signal) => call("uploadAbort", { space, uploadId }, signal),
+    links: (space, signal) => call("links", { space }, signal),
+    createLink: (space, { path, receive, expires } = {}, signal) => call("createLink", { space, path, receive, expires }, signal),
+    withdrawLink: (space, link, signal) => call("withdrawLink", { space, link }, signal),
     mkdir: (space, path, signal) => call("mkdir", { space, path }, signal),
     move: (space, from, to, opts = {}, signal) => call("move", { space, from, to, ...opts }, signal),
     remove: (space, path, opts = {}, signal) => call("remove", { space, path, ...opts }, signal),

@@ -24,6 +24,12 @@ Usage: nostreka-ai files spaces [--json]
        nostreka-ai files mkdir <space> <path>
        nostreka-ai files mv <space> <from> <to> [--base-revision <rev>]
        nostreka-ai files rm <space> <path> [--base-revision <rev>] [--recursive]
+       nostreka-ai files link <space> <path> [--expires <1h..30d>]
+                         Anyone with the link can download this file. It lasts 7 days by default.
+       nostreka-ai files link <space> [folder] --receive [--expires <1h..30d>]
+                         Anyone with the link can add files to this folder, but not see or replace any.
+       nostreka-ai files links <space> [--json]
+       nostreka-ai files unlink <space> <link-id>
        nostreka-ai files mcp    (the same server as nostreka-ai mcp)`;
 
 function defaultNostrekaHome() {
@@ -514,7 +520,7 @@ function parseFlags(argv) {
     }
     if (arg === "--") {
       afterDoubleDash = true;
-    } else if (arg === "--json" || arg === "--create" || arg === "--recursive" || arg === "-r") {
+    } else if (arg === "--json" || arg === "--create" || arg === "--recursive" || arg === "-r" || arg === "--receive") {
       flags[arg.replace(/^-+/, "")] = true;
     } else if (arg === "-o" || arg === "--out") {
       if (i + 1 >= argv.length) throw Object.assign(new Error(`Missing value for ${arg}.`), { status: 400 });
@@ -522,6 +528,11 @@ function parseFlags(argv) {
     } else if (arg === "--base-revision") {
       if (i + 1 >= argv.length) throw Object.assign(new Error(`Missing value for ${arg}.`), { status: 400 });
       flags.baseRevision = argv[++i];
+    } else if (arg === "--expires") {
+      if (i + 1 >= argv.length) throw Object.assign(new Error(`Missing value for ${arg}.`), { status: 400 });
+      flags.expires = argv[++i];
+    } else if (arg.startsWith("--expires=")) {
+      flags.expires = arg.slice("--expires=".length);
     } else if (arg.startsWith("--base-revision=")) {
       flags.baseRevision = arg.slice("--base-revision=".length);
     } else if (arg.startsWith("--out=")) {
@@ -601,6 +612,33 @@ export async function runFilesCli(argv, env = process.env) {
     else throw Object.assign(new Error("--base-revision <rev|null> (or --create) is required."), { status: 400 });
     const res = await streamPut(endpoint, space, path, src, baseRevisionId, env);
     console.log(JSON.stringify(res, null, 2));
+    return 0;
+  }
+  if (cmd === "link") {
+    const [space, path = ""] = pos;
+    const [, count, unit] = /^(\d+)([hd])$/.exec(flags.expires ?? "7d") ?? [];
+    if (!space || (!path && !flags.receive) || !count) {
+      throw Object.assign(new Error("Usage: nostreka-ai files link <space> <path> [--receive] [--expires <1h..30d>]"), { status: 400 });
+    }
+    const res = await apiJson(endpoint, "POST", "/files/links", { space, path, receive: flags.receive === true,
+      expires: Date.now() + count * (unit === "h" ? 3_600_000 : 86_400_000) }, env);
+    console.log(JSON.stringify(res, null, 2));
+    return 0;
+  }
+  if (cmd === "links") {
+    const [space] = pos;
+    if (!space) throw Object.assign(new Error("Usage: nostreka-ai files links <space> [--json]"), { status: 400 });
+    const res = await apiJson(endpoint, "GET", `/files/links?${new URLSearchParams({ space })}`, undefined, env);
+    if (flags.json) console.log(JSON.stringify(res, null, 2));
+    else for (const link of res.links) {
+      console.log([link.id, link.receive ? "receive" : "download", new Date(link.expires).toISOString(), link.path || ".", link.url ?? "offline"].join("\t"));
+    }
+    return 0;
+  }
+  if (cmd === "unlink") {
+    const [space, withdraw] = pos;
+    if (!space || !withdraw) throw Object.assign(new Error("Usage: nostreka-ai files unlink <space> <link-id>"), { status: 400 });
+    console.log(JSON.stringify(await apiJson(endpoint, "POST", "/files/links", { space, withdraw }, env), null, 2));
     return 0;
   }
   if (cmd === "mkdir") {

@@ -207,6 +207,9 @@ export function storageExchange(channel, { activityTimeoutMs = 30_000, writeTime
       call("read", { space, path, offset, length, allowHydrate, stream: true }, signal),
     write: (space, path, { text, base64, baseRevisionId } = {}, signal) =>
       call("write", { space, path, text, base64, baseRevisionId }, signal),
+    links: (space, signal) => call("links", { space }, signal),
+    createLink: (space, { path, receive, expires } = {}, signal) => call("createLink", { space, path, receive, expires }, signal),
+    withdrawLink: (space, link, signal) => call("withdrawLink", { space, link }, signal),
     mkdir: (space, path, signal) => call("mkdir", { space, path }, signal),
     move: (space, from, to, { baseRevisionId, expectedKind } = {}, signal) => call("move", { space, from, to, baseRevisionId, expectedKind }, signal),
     remove: (space, path, { baseRevisionId, expectedKind, recursive } = {}, signal) =>

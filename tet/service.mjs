@@ -260,7 +260,7 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
     },
     undefined,
     {
-      readers, db, observeHandoffs, contactOnly: !!config.mergedEngineId,
+      readers, db, observeHandoffs, contactOnly: !!config.mergedEngineId, links: () => lib.spaceFiles?.links,
       jobSettled(space, ref) {
         assistant.background.jobSettled(space, ref);
         void caretaker?.check();
@@ -879,6 +879,9 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
       };
     }
     if (op === "stat") return sf.stat(row, p.path);
+    if (op === "links") return sf.links.list(row);
+    if (op === "createLink") return sf.links.create(row, p);
+    if (op === "withdrawLink") return sf.links.withdraw(row, p.link);
     if (op === "read") {
       return sf.read(row, p.path, { allowHydrate: true, asBase64: p.asBase64 === true, maxBytes: 10 * 1024 * 1024 });
     }
@@ -1254,6 +1257,8 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
           allowHydrate: p.allowHydrate === true,
           asBase64: p.asBase64 === true,
         });
+      case "spaceFilesLinks": return requireSpaceFiles().links.list(space);
+      case "spaceFilesWithdrawLink": return requireSpaceFiles().links.withdraw(space, p.link);
       case "spaceFilesUndoList": return requireSpaceFiles().listUndo(space, p.path);
       case "spaceFilesUndoRead": return requireSpaceFiles().readUndo(space, p.path, p.revisionId);
       case "spaceFilesDeletionStatus":
@@ -1663,6 +1668,7 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
           base64: p.base64,
           baseRevisionId: p.baseRevisionId ?? null,
         }));
+      case "spaceFilesCreateLink": return requireSpaceFiles().links.create(space, p);
       case "spaceFilesMkdir": return modified(requireSpaceFiles().mkdir(space, p.path));
       case "spaceFilesMove":
         return modified(requireSpaceFiles().move(space, p.from, p.to, {

@@ -103,6 +103,7 @@ export function startStorageHost({
           file: bindingFile,
           services: ["storage"],
           signal: stop.signal,
+          links: store.spaceFiles.links,
           async observe(service, signal, hint) {
             if (service !== "storage") return;
             const unsubscribe = store.subscribe(hint);

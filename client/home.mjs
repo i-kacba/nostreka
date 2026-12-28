@@ -9,8 +9,10 @@ import { endpoint, fail } from "../shared/seszat.mjs";
 export const spaceFileReads = [
   "spaceFilesList", "spaceFilesStat", "spaceFilesRead", "spaceFilesUndoList", "spaceFilesUndoRead",
   "spaceFilesDeletedTexts", "spaceFilesDeletionStatus", "spaceFilesDownloadChunk",
+  // Access can be taken back in an archived Space too.
+  "spaceFilesLinks", "spaceFilesWithdrawLink",
 ];
-export const spaceFileMethods = [...spaceFileReads, "spaceFilesWrite", "spaceFilesMkdir", "spaceFilesMove",
+export const spaceFileMethods = [...spaceFileReads, "spaceFilesWrite", "spaceFilesCreateLink", "spaceFilesMkdir", "spaceFilesMove",
   "spaceFilesRemove", "spaceFilesTrash", "spaceFilesDeletePreview", "spaceFilesDeletePermanently",
   "spaceFilesUndoRestore", "spaceFilesUploadStart", "spaceFilesUploadStatus",
   "spaceFilesUploadChunk", "spaceFilesUploadCommit", "spaceFilesUploadAbort"];
