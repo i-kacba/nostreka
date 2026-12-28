@@ -3994,8 +3994,14 @@ let promptTimer, promptsLate = false;
 function openPrompts(links) {
   const win = BrowserWindowTracker.orderedWindows.find(w => windows.has(w));
   if (!win || !links.length) return !!win;
-  // Null, unlike undefined, never stands for the default computer.
-  const wanted = ({ here }) => !here ? defaultHost() : host.enabled ? host : allHosts().find(owner => owner.loopback) ?? null;
+  function wanted({ here }) {
+    if (!here) return defaultHost();
+    if (host.enabled && canDraft(host)) return host;
+    // Connect can reach this computer over the network while its personal host is offline.
+    const local = allHosts().find(owner => owner.loopback || (owner.routeId && sync.hasLocalHost(owner.routeId)));
+    // Null, unlike undefined, never stands for the default computer.
+    return local ?? (host.enabled ? host : null);
+  }
   if (!promptsLate && links.some(link => !canDraft(wanted(link)))) {
     promptTimer ??= setTimeout(() => {
       promptsLate = true;
