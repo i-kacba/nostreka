@@ -59,14 +59,14 @@ test("the web list lets go of a filter on a project that moved into a Space", ()
 // Exercise both stores with the real open and draft handlers. Only the server and rendered controls are stand-ins.
 function composer(split) {
   const source = readFileSync(new URL("../web/page/web.js", import.meta.url), "utf8");
-  const code = source.match(/^(async )?function (open|switchDraft|draftKey|draft|storeDraft|clearDraft|edit|sendKey|threadSpaceMove|submit|settle|saveSend|modes|closeView)\([\s\S]*?^}|^const (filled|importedChat) = .*$/gm).join("\n");
+  const code = source.match(/^(async )?function (open|switchDraft|draftKey|draft|storeDraft|clearDraft|edit|sendKey|threadSpaceMove|submit|settle|saveSend|modes|closeView|recordVisit)\([\s\S]*?^}|^const (filled|importedChat) = .*$/gm).join("\n");
   const storage = new Map(), opens = [], defaults = [];
   const nav = { home: true, homeId: "home", spaces: [{ id: "personal" }, { id: "work" }], environments: [] };
   const page = { generation: 0, opened: true, opening: {}, view: null, drafts: new Map(), slot: "tab", login: "test",
     choices: { getItem: () => null }, chatModesKey: String, autoTiersKey: String, nav, current: null,
     sessionStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value), removeItem: key => storage.delete(key) },
     portal: split ? { target(route) { route.environmentId ??= "home"; route.grant = "grant-" + route.environmentId; }, findVoices() {} } : null,
-    saveDefaultHost: id => defaults.push(id), location: { hash: "" }, get: () => ({}), browse() {}, recover() {}, observe() {},
+    saveDefaultHost: id => defaults.push(id), location: { hash: "" }, history: { state: null }, get: () => ({}), browse() {}, recover() {}, observe() {},
     publish() {}, update({ state }) { page.current = state; }, t: text => text, AbortController, crypto,
     continuing: () => false, continuationDeleted: "deleted", uncertain: () => new Error("Unconfirmed"), sealReply() {}, button: (label, action) => ({ label, action, focus() {} }),
     el: (_, __, ...items) => items, dialog(_, __, buttons) { page.buttons = buttons; return { close() {} }; },

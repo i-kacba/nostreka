@@ -193,7 +193,7 @@ test("an agent’s move over Connect uses the home and the work host", async t =
 // One browser tab running the page's own code for opening, drafts and sending. A reload keeps only what was sealed.
 function tab({ portal, sealed, state }) {
   const web = readFileSync(new URL("../build/seszat/web/page/web.js", import.meta.url), "utf8");
-  const names = "draftKey|draft|edit|storeDraft|moveDraft|replyScope|sealReply|sendKey|saveSend|recoverSend|submit|settle|modes|chatModesKey|autoTiersKey|openArchive|open|post|recover|sending|showField|sendFromSpace|startThread|closeView|forgetSent|openStarted|loadedState|refreshActivity|clearDraft";
+  const names = "draftKey|draft|edit|storeDraft|moveDraft|replyScope|sealReply|sendKey|saveSend|recoverSend|submit|settle|modes|chatModesKey|autoTiersKey|openArchive|open|post|recover|sending|showField|sendFromSpace|startThread|closeView|forgetSent|openStarted|loadedState|refreshActivity|clearDraft|recordVisit";
   const code = [...web.matchAll(new RegExp(`^(?:async )?function (?:${names})\\([\\s\\S]*?^}|^const (?:uncertain|continuing|importedChat|filled|holder|spaceHash) = [\\s\\S]*?;$`, "gm"))].join("\n");
   const memory = {}, element = {};
   const storage = { getItem: k => memory[k] ?? null, setItem: (k, v) => { memory[k] = v; }, removeItem: k => delete memory[k] };
