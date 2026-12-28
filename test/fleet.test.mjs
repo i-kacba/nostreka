@@ -83,6 +83,54 @@ test("a protected profile can remove a syncing computer but still sends nothing 
   await assert.rejects(lost.status(), { status: 401 });
 });
 
+// Connect repeats the list of devices and grants only after a change. The poll must still see the whole list, and a
+// withdrawal must arrive with the next answer.
+// CONNECT_SRC=/path/to/connect node --test --test-name-pattern="keeps an unchanged list" test/fleet.test.mjs
+test("a poll keeps an unchanged list and takes a withdrawal", { skip: !process.env.CONNECT_SRC }, async t => {
+  const { start } = await import(pathToFileURL(join(process.env.CONNECT_SRC, "test/server.mjs")));
+  const srv = await start(t);
+  const enroll = async (name, options) => {
+    const client = await Connect.begin(srv.origin, name, undefined, options);
+    const response = await fetch(srv.origin + "/v1/identify", { method: "POST", body: JSON.stringify({ id: client.id }),
+      headers: { Origin: srv.origin, Authorization: "Bearer " + srv.token(), "Content-Type": "application/json" } });
+    assert.ok(response.ok);
+    return client;
+  };
+  const first = await enroll("First");
+  await first.start({});
+  const owner = await Connect.restore(first.credentials(), { originalOwner: true });
+  const host = await enroll("Host", { operator: true, services: ["host"] });
+  await owner.status();
+  await owner.trustOperator(host.id);
+  const phrase = randomBytes(32).toString("base64url");
+  await owner.createFleetVault(phrase, [{ id: host.id, name: "Host", services: ["host"] }]);
+  const desk = await enroll("Desk");
+  await desk.unlockFleet(phrase, undefined, { installed: true });
+  await desk.allowFleet({ recipient: desk.id });
+
+  const sizes = [], request = globalThis.fetch;
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    const response = await request(url, options);
+    if (String(url).endsWith("/v1/status")) sizes.push((await response.clone().arrayBuffer()).byteLength);
+    return response;
+  });
+  const poll = () => host.status(undefined, { sessionManage: 1 });
+  const before = await poll(), again = await poll();
+  assert.ok(sizes[1] < sizes[0] / 2, sizes.join(" "));
+  assert.deepEqual(again.devices, before.devices);
+  assert.deepEqual(again.routes, before.routes);
+  assert.equal((await host.routes(again, owner.id)).length, before.routes.length);
+  // A changed copy never reaches the next answer.
+  again.routes.length = 0;
+  assert.deepEqual((await poll()).routes, before.routes);
+
+  const waiting = desk.read(1, new AbortController().signal).catch(error => error);
+  await owner.revoke(before.routes.find(r => r.device === desk.id).id);
+  const after = await poll();
+  assert.equal(after.routes.find(r => r.device === desk.id).pending, true);
+  await waiting;
+});
+
 // A proxy denial or a different installation must not make a client discard a saved session.
 test("only the pinned status endpoint can confirm revocation", async t => {
   const { owner } = await fleet(t);
