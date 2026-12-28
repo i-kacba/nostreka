@@ -17,7 +17,7 @@ const REFERENCES = new Set([
   "tet_care_work.data", "tet_delegations.parent", "tet_delegations.thread", "tet_events.data",
   "tet_guide_drafts.conflict_json", "tet_guide_drafts.payload_json", "tet_guide_proposals.payload_json",
   "tet_guide_undo.change", "tet_guide_writes.result",
-  "tet_guides.source_meta_json", "tet_ideas.data", "tet_matters.checkpoint", "tet_matters.data", "tet_matters.origin",
+  "tet_guides.source_meta_json", "tet_ideas.data", "tet_indexed.stamp", "tet_indexed.thread", "tet_matters.checkpoint", "tet_matters.data", "tet_matters.origin",
   "tet_memory.claims", "tet_memory_withdrawn.claim", "tet_pull_handovers.data", "tet_session.state",
   "tet_vectors.thread", "tet_watches.delivery", "tet_watches.ref",
 ]);
