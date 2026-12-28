@@ -303,23 +303,25 @@ test("directory retries preserve only current leases and apply withdrawals immed
 });
 
 // An older server closes the connection of an operator that sends it a message it does not know.
-test("an operator announces its links and their withdrawal only to a server that knows them", async t => {
-  for (const greeting of [{ links: 1 }, {}]) {
+for (const [server, greeting] of [["a server that knows them", { links: 1 }], ["an older server", {}]]) {
+  test("an operator's links and their withdrawal with " + server, async t => {
     const { file, saved, devices, status, client, socket } = setup(t, greeting);
     client.status = async () => ({ ...status, devices, routes: [] });
     const update = Object.assign(() => {}, { prune() {}, incoming() {} });
-    let list = [{ id: id(), auth: id(), expires: Date.now() + 60_000 }], origin, changed;
+    const first = [{ id: id(), auth: id(), expires: Date.now() + 60_000 }];
+    let list = first, origin, changed;
     const links = { find() {}, announced: () => list, connected(value) { origin = value; },
       subscribe(listener) { changed = listener; return () => { changed = null; }; } };
-    const directory = operator(saved, client, update, { file, services: ["tet"], select: () => true, signal: t.signal, links });
+    const directory = operator(saved, client, update, {
+      file, services: ["tet"], select: () => true, signal: new AbortController().signal, links,
+    });
+    t.after(() => directory.close());
     await directory.tick();
-    const sent = () => socket().sent.filter(m => m.type === "links").map(m => m.links);
-    const first = list;
     list = [];
     changed();
-    assert.deepEqual(sent(), greeting.links ? [first, []] : []);
+    assert.deepEqual(socket().sent.filter(m => m.type === "links").map(m => m.links), greeting.links ? [first, []] : []);
     assert.equal(origin, greeting.links ? client.origin : null);
     directory.close();
     assert.deepEqual([origin, changed], [null, null]);
-  }
-});
+  });
+}
