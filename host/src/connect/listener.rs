@@ -839,7 +839,7 @@ fn browser_device(dir: &Path) -> Option<String> {
     Some(if tabs.iter().all(|t| t["peer"] == peer) { peer.to_owned() } else { String::new() })
 }
 
-/// Seszat uses Browser instead of Chromium while this directory exists, so remove it only
+/// Seszat uses Browser while this directory exists, so remove it only
 /// when Connect confirms that this device has no Browser grant.
 fn forget_browser(dir: &Path) {
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {

@@ -45,7 +45,7 @@ function browserDevice(dir) {
   }
 }
 
-// Seszat uses Browser instead of Chromium while this directory exists, so remove it only
+// Seszat uses Browser while this directory exists, so remove it only
 // when Connect confirms that this device has no Browser grant. `sole` means no other
 // person's pairing can own an unnamed directory.
 export function forgetBrowser(home, device, sole) {

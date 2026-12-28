@@ -317,7 +317,7 @@ test("a development tab reaches only its executor socket until the route closes"
   await assert.rejects(get("/asset", listener.proof));
 });
 
-// Seszat falls back to Chromium without this directory, so only the end of this device's own grant may remove it.
+// Seszat loses Browser without this directory, so only the end of this device's own grant may remove it.
 test("the Browser directory follows its own device's grant and nothing else", { timeout: 10000 }, async t => {
   const home = await mkdtemp(join(tmpdir(), "browser-")), dir = join(home, "userdata/browser");
   const operator = random(), other = random();
