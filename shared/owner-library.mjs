@@ -30,6 +30,11 @@ function compileFromEntries(syncedEntries, localRepoEntries, revision, { driver,
     ...syncedEntries.map(e => ({ ...e, sourceKind: e.sourceKind ?? classifySource(e.source) })),
     ...localRepoEntries.map(e => ({ ...e, sourceKind: "repo", repoScope: "local" })),
   ];
+  const syncedCountByKey = new Map();
+  for (const entry of syncedEntries) {
+    const key = `${entry.kind}\0${entry.name}`;
+    syncedCountByKey.set(key, (syncedCountByKey.get(key) ?? 0) + 1);
+  }
   const byKey = new Map();
   for (const entry of all) {
     const key = `${entry.kind}\0${entry.name}`;
@@ -39,9 +44,10 @@ function compileFromEntries(syncedEntries, localRepoEntries, revision, { driver,
   }
   const ctx = { driver, host, environmentId };
   const winners = [];
-  for (const list of byKey.values()) {
+  for (const [key, list] of byKey.entries()) {
     list.sort((a, b) => layerRank(a) - layerRank(b));
-    const hasManaged = list.some(e => e.sourceKind === "managed");
+    const hasManaged = list.some(e => e.sourceKind === "managed" || Boolean(e.managedOrigin)) ||
+      (syncedCountByKey.get(key) ?? 0) > 1;
     if (!hasManaged) {
       // Preserve main's exact behavior for keys without managed candidates: pick winner first, then filter.
       const winner = list[list.length - 1];

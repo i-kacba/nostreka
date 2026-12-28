@@ -5,6 +5,9 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { createLibraryStore } from "../build/seszat/shared/library-store.mjs";
+import { createOwnerLibraryController } from "../build/seszat/shared/owner-library.mjs";
+import { guidanceGrant } from "../build/seszat/shared/guidance.mjs";
+import { shareableWith } from "../build/seszat/client/view/guidance-data.js";
 import { startManagedGuidance } from "../build/seszat/tet/managed-guidance.mjs";
 import { readManagedTree } from "../build/seszat/tet/managed-reader.mjs";
 
@@ -513,7 +516,12 @@ test("review regressions: format 1 uniqueness, non-managed library semantics, us
   assert.doesNotMatch(store.compileForWork({ environmentId: ENV_B, driver: "claudeAgent" }).rules, /My derived copy/, "computer B must not get narrowed derived copy");
   assert.doesNotMatch(store.compileForWork({ environmentId: ENV_A, driver: "codex" }).rules, /My derived copy/, "codex must not get harness-narrowed derived copy");
 
-  // Fault 5: Format 1 workers must NOT receive withdrawn or narrowed-out derived personal copies
+  // Fault 5 (round 1) + Fault 3 (round 2): Format 1 workers receive effective hosts/harnesses in hosts/harnesses
+  const fmt1A = store.entriesForWorkHost("personal", { environmentId: ENV_A, hostName: "comp-a", includeManaged: false });
+  const fmt1Narrowed = fmt1A.find(e => e.name === "unrestricted");
+  assert.ok(fmt1Narrowed);
+  assert.deepEqual(fmt1Narrowed.harnesses, ["claudeAgent"], "format 1 row must carry effective harnesses in harnesses");
+  assert.deepEqual(fmt1Narrowed.hosts, [ENV_A], "format 1 row must carry effective hosts in hosts");
   assert.equal(
     store.entriesForWorkHost("personal", { environmentId: ENV_B, hostName: "comp-b", includeManaged: false }).some(e => e.name === "unrestricted"),
     false,
@@ -532,4 +540,201 @@ test("review regressions: format 1 uniqueness, non-managed library semantics, us
     "format 2 worker must not receive withdrawn derived copy",
   );
   assert.equal(ENV_C.length > 0, true);
+});
+
+test("review round 2: worker/home parity, limited use grant narrowing, explicit host withdrawal, and withdrawn copy fallback", async t => {
+  const { root, write } = setup(t);
+  const homeDb = new DatabaseSync(":memory:");
+  t.after(() => homeDb.close());
+
+  const ENV_HOME = "00000000-0000-4000-8000-000000000000";
+  const ENV_A = "11111111-1111-4111-8111-111111111111";
+  const ENV_B = "22222222-2222-4222-8222-222222222222";
+  const ENV_C = "33333333-3333-4333-8333-333333333333";
+
+  const bundledEntries = [
+    { id: "b-x", kind: "instruction", name: "x", purpose: "", instructions: "Bundled x", forRoles: "all", files: {} },
+    { id: "b-fall", kind: "instruction", name: "fall", purpose: "", instructions: "Bundled fall", forRoles: "all", files: {} },
+  ];
+  const homeStore = createLibraryStore(homeDb, { bundledEntries });
+
+  // Fault 1: Built-in "x", managed "x" limited to host B, personal "x" limited to codex.
+  // Host A receives [built-in "x", personal "x"] without the managed row.
+  // Home and worker (both cache: false and cache: true) must agree: claudeAgent on A gets "Bundled x", codex gets "Personal codex x".
+  write("rules/x.md", `---\nname: x\nfor: work\nhosts:\n  - ${ENV_B}\n---\nManaged x on B`);
+  homeStore.acceptManaged(await readManagedTree(root), new Date().toISOString());
+  homeStore.edit("personal", null, {
+    action: "save", kind: "instruction", name: "x", instructions: "Personal codex x", forRoles: "work", hosts: null, harnesses: ["codex"],
+  }, homeStore.revision());
+
+  const homeClaudeA = homeStore.compileForWork({ environmentId: ENV_A, host: "comp-a", driver: "claudeAgent" });
+  const homeCodexA = homeStore.compileForWork({ environmentId: ENV_A, host: "comp-a", driver: "codex" });
+  assert.match(homeClaudeA.rules, /Bundled x/);
+  assert.match(homeCodexA.rules, /Personal codex x/);
+
+  for (const cache of [false, true]) {
+    const workerDb = new DatabaseSync(":memory:");
+    t.after(() => workerDb.close());
+    const workerStore = createLibraryStore(workerDb, { defaultsDir: null });
+    const controller = createOwnerLibraryController({
+      store: workerStore,
+      environmentId: ENV_A,
+      hostName: "comp-a",
+      mode: "synced",
+    });
+    controller.setSyncRoute("route-1", {
+      guidance: { homeEnvironmentId: ENV_HOME, spaceId: "personal", cache },
+      request: async ({ method, spaceId, params }) => {
+        assert.equal(method, "syncSnapshot");
+        const includeManaged = Number(params.guidanceFormat) >= 2;
+        const entries = homeStore.entriesForWorkHost(spaceId, {
+          environmentId: params.environmentId,
+          hostName: params.hostName,
+          includeManaged,
+        }).map(({ managedVersion: _mv, managedOrigin: _mo, ...row }) => row);
+        return {
+          status: 200,
+          data: {
+            value: {
+              revision: homeStore.revision(spaceId),
+              guidanceFormat: includeManaged ? 2 : 1,
+              homeEnvironmentId: ENV_HOME,
+              spaceId,
+              entries,
+            },
+          },
+        };
+      },
+    });
+    const workerClaude = await controller.snapshot({ driver: "claudeAgent" });
+    const workerCodex = await controller.snapshot({ driver: "codex" });
+    assert.equal(workerClaude.rules, homeClaudeA.rules, `worker (cache=${cache}) claudeAgent must match home`);
+    assert.equal(workerCodex.rules, homeCodexA.rules, `worker (cache=${cache}) codex must match home`);
+  }
+
+  // Fault 2: Limited "use" grant (guidanceGrant) and shareableWith enforce effectiveHosts, effectiveHarnesses and managedDetached
+  write("rules/shared-rule.md", "---\nname: shared-rule\nfor: work\n---\nManaged shared v1");
+  homeStore.acceptManaged(await readManagedTree(root), new Date().toISOString());
+  homeStore.edit("personal", null, {
+    action: "save", kind: "instruction", name: "shared-rule", instructions: "Personal shared copy", forRoles: "work",
+  }, homeStore.revision());
+  const sharedEntryId = homeStore.list("personal").find(e => e.name === "shared-rule").id;
+
+  const makeUseGrant = (envId, driver) => {
+    const ac = new AbortController();
+    const tet = {
+      homeEnvironmentId: ENV_HOME,
+      guidance: async ({ method, spaceId, params }) => {
+        assert.equal(method, "getGuidance");
+        const includeManaged = Number(params.guidanceFormat) >= 2;
+        const entries = homeStore.list(spaceId, {
+          environmentId: params.work?.environmentId,
+          excludeForeignLocal: true,
+          excludeForeignManaged: true,
+          includeManaged,
+        });
+        return { status: 200, data: { value: { entries } } };
+      },
+    };
+    return guidanceGrant(tet, {
+      device: "dev-b",
+      guidance: {
+        access: "use",
+        homeEnvironmentId: ENV_HOME,
+        spaceId: "personal",
+        environmentId: envId,
+        driver,
+        instanceId: "inst-1",
+        entryIds: [sharedEntryId],
+      },
+      current: () => true,
+      signal: ac.signal,
+    });
+  };
+
+  const callUse = (grant, envId, driver) => grant({
+    method: "getGuidance",
+    spaceId: "personal",
+    params: { environmentId: envId, threadId: "t-1", driver, instanceId: "inst-1", guidanceFormat: 2 },
+  });
+
+  const grantCodexB = makeUseGrant(ENV_B, "codex");
+  const grantCodexA = makeUseGrant(ENV_A, "codex");
+  const grantClaudeA = makeUseGrant(ENV_A, "claudeAgent");
+
+  // Initially unrestricted -> codex on B gets it
+  assert.equal((await callUse(grantCodexB, ENV_B, "codex")).status, 200);
+
+  // Source narrows to hosts: [ENV_A] -> B is denied (409), A still gets it; shareableWith agrees
+  write("rules/shared-rule.md", `---\nname: shared-rule\nfor: work\nhosts:\n  - ${ENV_A}\n---\nManaged shared v2`);
+  homeStore.acceptManaged(await readManagedTree(root), new Date().toISOString());
+  assert.equal((await callUse(grantCodexB, ENV_B, "codex")).status, 409, "narrowed host B must be refused via use grant");
+  assert.equal((await callUse(grantCodexA, ENV_A, "codex")).status, 200, "allowed host A must still succeed");
+  const sharedRowV2 = homeStore.list("personal").find(e => e.id === sharedEntryId);
+  assert.equal(shareableWith(sharedRowV2, { environmentId: ENV_B, driver: "codex" }), false);
+  assert.equal(shareableWith(sharedRowV2, { environmentId: ENV_A, driver: "codex" }), true);
+
+  // Source narrows to harnesses: ["claudeAgent"] -> codex on A is refused, claudeAgent on A succeeds
+  write("rules/shared-rule.md", `---\nname: shared-rule\nfor: work\nhosts:\n  - ${ENV_A}\nharnesses:\n  - claudeAgent\n---\nManaged shared v3`);
+  homeStore.acceptManaged(await readManagedTree(root), new Date().toISOString());
+  assert.equal((await callUse(grantCodexA, ENV_A, "codex")).status, 409, "narrowed-out harness codex must be refused via use grant");
+  assert.equal((await callUse(grantClaudeA, ENV_A, "claudeAgent")).status, 200, "allowed harness claudeAgent must succeed");
+  const sharedRowV3 = homeStore.list("personal").find(e => e.id === sharedEntryId);
+  assert.equal(shareableWith(sharedRowV3, { environmentId: ENV_A, driver: "codex" }), false);
+  assert.equal(shareableWith(sharedRowV3, { environmentId: ENV_A, driver: "claudeAgent" }), true);
+
+  // Source withdraws -> even claudeAgent on A is refused (managedDetached)
+  rmSync(join(root, "rules/shared-rule.md"));
+  homeStore.acceptManaged(await readManagedTree(root), new Date().toISOString());
+  assert.equal((await callUse(grantClaudeA, ENV_A, "claudeAgent")).status, 409, "withdrawn derived copy must be refused via use grant");
+  const sharedRowWithdrawn = homeStore.list("personal").find(e => e.id === sharedEntryId);
+  assert.equal(shareableWith(sharedRowWithdrawn, { environmentId: ENV_A, driver: "claudeAgent" }), false);
+
+  // Fault 4: Explicit hosts/harnesses list still withdraws hosts/harnesses that were in origin and removed upstream, while keeping added ones
+  write("rules/explicit-ab.md", `---\nname: explicit-ab\nfor: work\nhosts:\n  - ${ENV_A}\n  - ${ENV_B}\n---\nManaged AB`);
+  write("rules/explicit-ac.md", `---\nname: explicit-ac\nfor: work\nhosts:\n  - ${ENV_A}\n---\nManaged A`);
+  write("rules/explicit-h.md", "---\nname: explicit-h\nfor: work\nharnesses:\n  - codex\n---\nManaged codex");
+  homeStore.acceptManaged(await readManagedTree(root), new Date().toISOString());
+
+  homeStore.edit("personal", null, {
+    action: "save", kind: "instruction", name: "explicit-ab", instructions: "Personal A only", forRoles: "work", hosts: [ENV_A],
+  }, homeStore.revision());
+  homeStore.edit("personal", null, {
+    action: "save", kind: "instruction", name: "explicit-ac", instructions: "Personal A+C", forRoles: "work", hosts: [ENV_A, ENV_C],
+  }, homeStore.revision());
+  homeStore.edit("personal", null, {
+    action: "save", kind: "instruction", name: "explicit-h", instructions: "Personal codex+claude", forRoles: "work", harnesses: ["codex", "claudeAgent"],
+  }, homeStore.revision());
+
+  write("rules/explicit-ab.md", `---\nname: explicit-ab\nfor: work\nhosts:\n  - ${ENV_B}\n---\nManaged B only`);
+  write("rules/explicit-ac.md", `---\nname: explicit-ac\nfor: work\nhosts:\n  - ${ENV_B}\n---\nManaged B only`);
+  write("rules/explicit-h.md", "---\nname: explicit-h\nfor: work\nharnesses:\n  - antigravity\n---\nManaged antigravity");
+  homeStore.acceptManaged(await readManagedTree(root), new Date().toISOString());
+
+  assert.doesNotMatch(homeStore.compileForWork({ environmentId: ENV_A, driver: "codex" }).rules, /Personal A only/, "A must lose explicit-ab when removed upstream");
+  assert.doesNotMatch(homeStore.compileForWork({ environmentId: ENV_A, driver: "codex" }).rules, /Personal A\+C/, "A must lose explicit-ac when removed upstream");
+  assert.match(homeStore.compileForWork({ environmentId: ENV_C, driver: "codex" }).rules, /Personal A\+C/, "user-added C must stay on explicit-ac");
+  assert.doesNotMatch(homeStore.compileForWork({ environmentId: ENV_A, driver: "codex" }).rules, /Personal codex\+claude/, "codex must lose explicit-h when removed upstream");
+  assert.match(homeStore.compileForWork({ environmentId: ENV_A, driver: "claudeAgent" }).rules, /Personal codex\+claude/, "user-added claudeAgent must stay on explicit-h");
+
+  // Fault 5: Withdrawn personal copy must NOT hide lower built-in layer, while native disable still silences it
+  write("rules/fall.md", "---\nname: fall\nfor: work\n---\nManaged fall");
+  homeStore.acceptManaged(await readManagedTree(root), new Date().toISOString());
+  homeStore.edit("personal", null, {
+    action: "save", kind: "instruction", name: "fall", instructions: "Personal fall", forRoles: "work",
+  }, homeStore.revision());
+  rmSync(join(root, "rules/fall.md"));
+  homeStore.acceptManaged(await readManagedTree(root), new Date().toISOString());
+
+  assert.match(homeStore.compileForWork({ environmentId: ENV_A, driver: "codex" }).rules, /Bundled fall/, "withdrawn personal copy must fall back to built-in underneath");
+  const fmt1AfterWithdraw = homeStore.entriesForWorkHost("personal", { environmentId: ENV_A, hostName: "comp-a", includeManaged: false });
+  const fmt1Fall = fmt1AfterWithdraw.filter(e => e.name === "fall");
+  assert.equal(fmt1Fall.length, 1, "format 1 must return one row per key");
+  assert.equal(fmt1Fall[0].instructions, "Bundled fall");
+
+  // Native disable must still silence the item even when built-in exists underneath
+  homeStore.edit("personal", null, {
+    action: "disable", kind: "instruction", name: "fall",
+  }, homeStore.revision());
+  assert.doesNotMatch(homeStore.compileForWork({ environmentId: ENV_A, driver: "codex" }).rules, /Bundled fall/, "native disable must still silence the item");
 });

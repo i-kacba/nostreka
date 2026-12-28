@@ -667,10 +667,10 @@ export function createLibraryStore(db, options = {}) {
     let managedDetached = false;
 
     // Hosts narrowing:
-    // - If origin had hosts: withdraw only hosts that were in origin.hosts and are gone now (keep user-added hosts).
+    // - If origin had hosts: always withdraw hosts that were in origin.hosts and are gone now (keep user-added hosts).
     // - If origin had no hosts and current managed now restricts hosts (and user didn't set explicit hosts):
     //   narrow the inherited copy to currentManaged.hosts with strict ID matching.
-    if (!origin.hostsExplicit && currentManaged.hosts?.length) {
+    if (currentManaged.hosts?.length) {
       if (origin.hosts?.length) {
         if (row.hosts?.length) {
           const originSet = new Set(origin.hosts.map(h => h.trim().toLowerCase()));
@@ -687,7 +687,7 @@ export function createLibraryStore(db, options = {}) {
             effectiveHosts = kept;
           }
         }
-      } else if (!row.hosts?.length) {
+      } else if (!origin.hostsExplicit && !row.hosts?.length) {
         managedNarrowed = true;
         effectiveHosts = [...currentManaged.hosts];
         strictHosts = true;
@@ -695,7 +695,7 @@ export function createLibraryStore(db, options = {}) {
     }
 
     // Harnesses narrowing (same semantics as hosts):
-    if (!origin.harnessesExplicit && currentManaged.harnesses?.length) {
+    if (currentManaged.harnesses?.length) {
       if (origin.harnesses?.length) {
         if (row.harnesses?.length) {
           const originSet = new Set(origin.harnesses);
@@ -709,7 +709,7 @@ export function createLibraryStore(db, options = {}) {
             effectiveHarnesses = kept;
           }
         }
-      } else if (!row.harnesses?.length) {
+      } else if (!origin.harnessesExplicit && !row.harnesses?.length) {
         managedNarrowed = true;
         effectiveHarnesses = [...currentManaged.harnesses];
       }
@@ -890,6 +890,11 @@ export function createLibraryStore(db, options = {}) {
     // - On paired hosts with dated cache, `tet_guide_synced_entries` holds synced rows
     //   (including harness alternatives); fall back to `tet_guides` for pre-v2 caches.
     const syncedRows = includeSynced ? rawSyncedEntryRows(s).map(formatNativeOrCachedRow) : [];
+    const syncedCountByKey = new Map();
+    for (const row of syncedRows) {
+      const key = `${row.kind}\0${row.name}`;
+      syncedCountByKey.set(key, (syncedCountByKey.get(key) ?? 0) + 1);
+    }
     const guideRows = includeSynced ? rawNativeOrCachedRows(s).map(formatNativeOrCachedRow) : [];
     const allStored = syncedRows.length ? syncedRows : guideRows;
     const syncedBundled = [];
@@ -982,11 +987,12 @@ export function createLibraryStore(db, options = {}) {
 
     const resolved = [];
     for (const [key, rawLayers] of stacks.entries()) {
-      const hasManagedCandidate = rawLayers.some(item => item.sourceKind === "managed");
+      const hasManagedKey = rawLayers.some(item => item.sourceKind === "managed" || Boolean(item.managedOrigin)) ||
+        (syncedCountByKey.get(key) ?? 0) > 1;
 
       // Preserve main's exact behavior for keys without managed candidates:
       // pick the highest layer first, then apply delivery filters.
-      if (!hasManagedCandidate) {
+      if (!hasManagedKey) {
         const winner = rawLayers[rawLayers.length - 1];
         const lower = rawLayers.slice(0, -1);
         if (role !== null && (winner.enabled === false || !isEligibleForContext(winner, filterOpts))) {
@@ -1158,7 +1164,8 @@ export function createLibraryStore(db, options = {}) {
   function entriesForWorkHost(spaceId = DEFAULT_SPACE, { environmentId, hostName, includeManaged = true } = {}) {
     // Only preserve harness-specific alternatives for format >= 2 workers (includeManaged === true).
     // Format 1 workers insert synced rows into tet_guides keyed by (spaceId, kind, name) and
-    // require at most one row per key.
+    // require at most one row per key. Write effective hosts/harnesses into hosts/harnesses so
+    // format 1 workers enforce narrowing without knowing effectiveHosts/effectiveHarnesses.
     return listEntries(spaceId, {
       environmentId,
       hostName,
@@ -1168,7 +1175,11 @@ export function createLibraryStore(db, options = {}) {
       includeManaged,
       ignoreHarnesses: true,
       preserveHarnessAlternatives: includeManaged,
-    });
+    }).map(row => ({
+      ...row,
+      hosts: row.effectiveHosts ?? row.hosts ?? null,
+      harnesses: row.effectiveHarnesses ?? row.harnesses ?? null,
+    }));
   }
 
   function listForRole(spaceId = DEFAULT_SPACE, role = "tet", { environmentId, hostName, driver, includeManaged = true } = {}) {

@@ -152,13 +152,20 @@ export async function manageGuidance({ view, win }, method, params, call, valid,
   const names = entryIds.map(id => {
     const entry = entries.find(e => e.id === id);
     if (!entry && !removing) denied();
+    if (!removing && entry?.managedDetached) denied();
     if (!removing && entry?.sourceKind === "repo" && entry.repoScope === "local" &&
         entry.sourceHostEnvironmentId !== row.environmentId) {
       denied();
     }
-    if (!removing && (entry?.sourceKind === "managed" || entry?.strictHosts === true) && entry.hosts?.length) {
+    const hosts = entry?.effectiveHosts ?? entry?.hosts;
+    if (!removing && (entry?.sourceKind === "managed" || entry?.strictHosts === true) && hosts?.length) {
       const targetEnv = typeof row.environmentId === "string" ? row.environmentId.trim().toLowerCase() : "";
-      if (!targetEnv || !entry.hosts.some(h => h.trim().toLowerCase() === targetEnv)) denied();
+      if (!targetEnv || !hosts.some(h => h.trim().toLowerCase() === targetEnv)) denied();
+    }
+    const harnesses = entry?.effectiveHarnesses ??
+      (entry?.sourceKind === "managed" || entry?.overridesManaged || entry?.managedOrigin ? entry?.harnesses : null);
+    if (!removing && harnesses?.length && row.driver && !harnesses.includes(row.driver)) {
+      denied();
     }
     return entry ? (entry.kind === "skill" ? "Skill · " : t("Instruction · ", "Instrukcja · ")) + label(entry.name) :
       t("Removed entry", "Usunięty wpis");

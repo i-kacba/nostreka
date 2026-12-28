@@ -108,14 +108,22 @@ export function guidanceGrant(tet, { device, guidance, current, signal, permanen
     if (access === "edit" || access === "sync" || access === "import") return { status, data: { value: data.value } };
     const rows = data.value.entries.filter(row => {
       if (!selected.has(row.id)) return false;
+      if (row.managedDetached) return false;
       // Local-only Git repo entries must never leave their owning host through a `use` grant.
       if (row.sourceKind === "repo" && row.repoScope === "local" && row.sourceHostEnvironmentId !== environmentId) {
         return false;
       }
       // Managed entries (and strict derived overrides) with host restrictions must match exact environmentId.
-      if ((row.sourceKind === "managed" || row.strictHosts === true) && row.hosts?.length) {
+      const effectiveHosts = row.effectiveHosts ?? row.hosts;
+      if ((row.sourceKind === "managed" || row.strictHosts === true) && effectiveHosts?.length) {
         const target = typeof environmentId === "string" ? environmentId.trim().toLowerCase() : "";
-        if (!target || !row.hosts.some(h => h.trim().toLowerCase() === target)) return false;
+        if (!target || !effectiveHosts.some(h => h.trim().toLowerCase() === target)) return false;
+      }
+      // Managed entries and derived overrides narrowed/restricted by harness must match the grant's driver.
+      const effectiveHarnesses = row.effectiveHarnesses ??
+        (row.sourceKind === "managed" || row.overridesManaged || row.managedOrigin ? row.harnesses : null);
+      if (effectiveHarnesses?.length && !effectiveHarnesses.includes(driver)) {
+        return false;
       }
       return true;
     });

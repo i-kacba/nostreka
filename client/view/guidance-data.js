@@ -49,11 +49,18 @@ export function repositoryAddress(value) {
 }
 
 export function shareableWith(row, target) {
+  if (row.managedDetached) return false;
   if (row.sourceKind === "repo" && row.repoScope === "local" &&
       row.sourceHostEnvironmentId !== target.environmentId) return false;
-  if ((row.sourceKind === "managed" || row.strictHosts === true) && row.hosts?.length) {
+  const hosts = row.effectiveHosts ?? row.hosts;
+  if ((row.sourceKind === "managed" || row.strictHosts === true) && hosts?.length) {
     const env = typeof target?.environmentId === "string" ? target.environmentId.trim().toLowerCase() : "";
-    return !!env && row.hosts.some(h => h.trim().toLowerCase() === env);
+    if (!env || !hosts.some(h => h.trim().toLowerCase() === env)) return false;
+  }
+  const harnesses = row.effectiveHarnesses ??
+    (row.sourceKind === "managed" || row.overridesManaged || row.managedOrigin ? row.harnesses : null);
+  if (harnesses?.length && target?.driver && !harnesses.includes(target.driver)) {
+    return false;
   }
   return true;
 }
