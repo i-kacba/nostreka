@@ -477,6 +477,44 @@ test("asking for the index during a pass joins that pass", async t => {
   assert.equal(lists, 2);
 });
 
+// Every restart used to read all conversations again, on a host that restarts several times a day.
+test("a restarted home reads only the conversations that changed", async t => {
+  using db = new DatabaseSync(":memory:");
+  const thread = id => ({ id, title: id, updatedAt: "2026-12-28T08:00:00.000Z", itemCount: 1 });
+  let threads = ["same", "changed", "deleted", "empty"].map(thread), read = [];
+  const home = { ready: true, environmentId: "home", client: { threads: {
+    list: async () => threads,
+    async getSnapshot(id) {
+      read.push(id);
+      return { projection: { thread: thread(id), messages: [], runs: [],
+        visibleTurnItems: id === "empty" ? [] : [{ sourceThreadId: id, item: { type: "user_message", messageId: id, text: id } }] } };
+    },
+  } } };
+  const hosts = new Map([["home", home]]);
+  const lib = createLibrary(db, ref => sourceThread(hosts, ref));
+  t.mock.method(globalThis, "fetch", async (_, { body }) => ({ ok: true, json: async () => ({
+    data: JSON.parse(body).input.map((_, index) => ({ index, embedding: Array(1024).fill(1) })) }) }));
+  t.mock.method(console, "warn", () => {});
+  const start = () => createEmbeddings(db, { lib, hosts, home, contact: () => null, config: {} });
+  const rows = table => db.prepare(`SELECT DISTINCT thread->>'threadId' id FROM ${table} ORDER BY id`).all().map(row => row.id);
+  let embeddings = start();
+  t.after(() => embeddings.close());
+  await embeddings.settings({ provider: "openai", apiKey: "test" });
+  await embeddings.sync();
+  assert.deepEqual(read, ["same", "changed", "deleted", "empty"]);
+  await embeddings.close();
+
+  read = [];
+  threads = [thread("same"), { ...thread("changed"), itemCount: 2 }, thread("empty")];
+  embeddings = start();
+  await embeddings.sync();
+  assert.deepEqual(read, ["changed"]);
+  assert.deepEqual([rows("tet_vectors"), rows("tet_indexed")], [["changed", "same"], ["changed", "empty", "same"]]);
+  // Vectors of another model are useless, so everything has to be read for the new one.
+  await embeddings.settings({ provider: "local" });
+  assert.deepEqual([rows("tet_vectors"), rows("tet_indexed")], [[], []]);
+});
+
 // A full snapshot of a very large thread can exhaust Tet's memory. Older messages, and the post that
 // started a reply's run, must come from history pages.
 test("a Tet thread is indexed from its bounded snapshot and older history pages", async t => {
