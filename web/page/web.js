@@ -3,7 +3,7 @@ import { applyViewDelta, bind, forgetGuidance, publish } from "./bridge.js";
 import { fileDraft, fileDraftKey, forgetSessionDrafts, savedTheme } from "./profile.js";
 import { snoozeChoices, allSpaces, freshNotices, groupOpenThreads, isWorkingMoveError, jobKey, jobRequest, moveByPlan, moveChangesAccess, movedNote, moveReviewLines, noticeDefault, noticeKinds, noticeText, pageNeed, pageRequestOf, saidLine, sees, spaceActivity, spaceFoldSummary, spaceLabel, tetOfflineMoveNote, threadLines, waitingAction, waitingBySpace, waitingCount, workingMoveNote } from "./integration.js";
 import { continuationDeleted, jobPages, normalize, remoteAddress, searchTerms, waitingRows, waitingTabs } from "./exchange.js";
-import { button, confirm, dialog, el, field, flash, icon, locale, noBrowserAccess, noConfirmation, notice, notSent, openSpaceButton, report, reset, t, tool } from "./ui.js";
+import { button, confirm, dialog, el, field, flash, icon, locale, noBrowserAccess, noConfirmation, notice, notSent, openSpaceButton, passphraseField, report, reset, t, tool } from "./ui.js";
 
 const query = new URLSearchParams(location.search);
 const callback = query.has("state") && (query.has("code") || query.has("error"));
@@ -2410,23 +2410,27 @@ function guidanceChanged() {
   if (opened) publish({ type: "state", state: current });
 }
 
-function manageGuidance(active, grant) {
+async function manageGuidance(active, grant) {
   const state = current;
   const access = state.guidanceAccess;
   if (!portal || !access || access.direct || grant !== access.grant) throw new Error(t("Access changed.", "Dostęp się zmienił."));
-  const label = t("Encryption passphrase", "Fraza szyfrująca");
-  const input = !grant && Object.assign(el("input"), { type: "password", autocomplete: "off", placeholder: label, ariaLabel: label });
+  const phrase = !grant && passphraseField({ submit: () => accept.click(), manager: true });
+  if (phrase) {
+    phrase.show(await portal.phraseKind());
+    if (active !== view) return;
+  }
   const title = grant ? t("End editing access?", "Cofnąć dostęp do edycji?") :
     t("Rules & Skills", "Zasady i umiejętności");
   const accept = button(grant ? t("End editing access", "Cofnij dostęp do edycji") : t("Allow editing", "Zezwól na edycję"), async () => {
     if (active !== view || access.spaceId !== current.guidanceAccess?.spaceId || !box.open) return;
-    if (input && !input.value) return input.focus();
-    const pending = portal.changeGuidance(active, state, input?.value);
-    if (input) input.value = "";
-    try { await pending; }
+    if (phrase?.problem) {
+      phrase.focus();
+      throw new Error(phrase.problem);
+    }
+    try { await portal.changeGuidance(active, state, phrase?.value); }
     catch {
       if (!box.open) return;
-      input && input.focus();
+      phrase && phrase.focus();
       throw new Error(grant ? t("Couldn’t confirm removal. Check the connection and try again.",
         "Nie udało się potwierdzić cofnięcia. Sprawdź połączenie i spróbuj ponownie.") :
         t("Couldn’t enable editing. Check your passphrase and connection.", "Nie udało się włączyć edycji. Sprawdź frazę i połączenie."));
@@ -2437,12 +2441,11 @@ function manageGuidance(active, grant) {
     el("p", "muted", grant ? t("You can still talk to Tet in this tab.", "Nadal możesz rozmawiać z Tetem w tej karcie.") :
       t("Only this tab can read and change entries in this Space for up to 30 minutes. Your passphrase stays here.",
         "Tylko ta karta będzie mogła czytać i zmieniać wpisy w tym Space przez maksymalnie 30 minut. Hasło zostaje tutaj.")),
-    input, el("div", "row end", button(t("Cancel", "Anuluj"), () => box.close()), accept));
+    phrase?.node, el("div", "row end", button(t("Cancel", "Anuluj"), () => box.close()), accept));
   box.className = "guidance";
-  if (input) {
-    input.onkeydown = event => { if (!event.isComposing && event.key === "Enter") accept.click(); };
-    box.addEventListener("close", () => { input.value = ""; }, { once: true });
-    input.focus();
+  if (phrase) {
+    box.addEventListener("close", () => phrase.clear(), { once: true });
+    phrase.focus();
   }
 }
 

@@ -222,10 +222,15 @@ test("a terminal-created Fleet keeps its owner and host when the terminal is off
   await expect(/Trust this host.*yes\/no/, "yes");
   await expect(/Host ID: /, "");
   await expect(/Seal this list.*yes\/no/, "yes");
-  const phrase = randomBytes(32).toString("base64url");
-  await expect(/Fleet passphrase.*: /, phrase);
-  await expect(/Repeat passphrase: /, phrase);
+  const words = [];
+  for (let i = 1; i <= 6; i++) words.push(await expect(new RegExp(`^  ${i}  ([a-z]+)\\r?$`, "m")));
+  await expect(/type own: /, "");
+  for (let i = 0; i < 2; i++) {
+    const asked = await expect(/Word (\d) from your saved copy: /);
+    terminal.stdin.write(words[asked - 1].toUpperCase() + "\n");
+  }
   assert.equal(await done, 0);
+  const phrase = words.map((word, i) => `${i + 1}. ${word}`).join("\n");
 
   const desktop = await Connect.begin(srv.origin, "Laptop");
   await identify(desktop.id);
@@ -1580,6 +1585,30 @@ test("an older Fleet vault cannot undo a newer choice", async t => {
   setup.setBox(latest);
   const { hosts } = await owner.unlockFleet(phrase);
   assert.equal(hosts.find(h => h.id === worker.id).roles.agents, false);
+});
+
+// Existing passphrases open their Fleet only as they were typed. Suggested words open it however they were copied.
+test("suggested words have one spelling and a person's own passphrase is literal", async t => {
+  const { origin, owner, host, pins, phrase, setBox } = await fleet(t);
+  const enter = async phrase => {
+    const client = await Connect.begin(origin, "Laptop");
+    await client.unlockFleet(phrase);
+  };
+  const probe = await Connect.begin(origin, "New");
+  assert.equal(await probe.phraseKind(), "own");
+  for (const changed of [phrase + " ", phrase.toUpperCase(), " " + phrase]) await assert.rejects(enter(changed), { status: 403 });
+
+  setBox(null);
+  const unsealed = await Connect.restore({ ...owner.credentials(), sealed: false }, { originalOwner: true });
+  await unsealed.createFleetVault("acid acorn acre acts afar affix", pins, {}, "words");
+  assert.equal(await probe.phraseKind(), "words");
+  for (const typed of ["acid acorn acre acts afar affix", "1. Acid\n2. Acorn\n3. Acre\n4. Acts\n5. Afar\n6. Affix\n",
+    " ACID-acorn, acre  acts afar affix ", "ａｃｉｄ acorn acre acts afar affix"]) await enter(typed);
+  await assert.rejects(enter("acorn acid acre acts afar affix"), { status: 403 });
+  // A change of Fleet keeps the kind.
+  await owner.unlockFleet("acid acorn acre acts afar affix");
+  await owner.setFleetDevice(host.id, { name: "Renamed", kind: "host" });
+  assert.equal(await probe.phraseKind(), "words");
 });
 
 // A stolen computer that opens Fleet by itself must not be able to act as the owner, even with its own checks removed.
