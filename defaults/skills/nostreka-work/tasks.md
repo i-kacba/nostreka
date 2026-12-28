@@ -61,6 +61,8 @@ ntsk --project <project> meta set <ref> nostreka.now --json-value \
   `accept` (ready for the person to try).
 - `text` says in one to three sentences what works, what does not and since
   when. `next` says what comes next.
+- A tool that merges or releases signs its own update with `by`. Leave that
+  out of yours.
 - When a wait has a known time to check again, set `state` to `waiting`
   and include `"wakeAt":"2026-12-27T03:00:00Z"` with the actual UTC time.
   Keep `at` as the time of the update. The caretaker reads `wakeAt` from

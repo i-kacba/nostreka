@@ -450,7 +450,7 @@ export function createPullHandovers(db, { kata, getSpace, findProject, discoverP
           const accepted = now?.state === "accept" && !ownAccept;
           if (spoken && ((!held(issue) && !accepted) || ours)) {
             if (spoken.onlyFromWaiting && now?.state && now.state !== "waiting") return patch;
-            if (!more || ours) patch["nostreka.now"] = { state: more ? "waiting" : spoken.state, at: entry.at, ...spoken.say(issue.title, now?.text) };
+            if (!more || ours) patch["nostreka.now"] = { state: more ? "waiting" : spoken.state, at: entry.at, by: "nostreka", ...spoken.say(issue.title, now?.text) };
             if (spoken.state === "decide" && spoken.questions) spoken.questions[link.uid] = patch["nostreka.now"];
             if (spoken.state === "accept" && spoken.ownAccept) spoken.ownAccept[link.uid] = patch["nostreka.now"];
           }

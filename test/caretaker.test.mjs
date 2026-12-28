@@ -39,6 +39,7 @@ async function openSpace(t, titles) {
   handovers = receipts();
   const open = () => createCaretaker(db, {
     handovers, problems: async () => world.problems?.() ?? [],
+    callbacks: async () => world.callbacks?.() ?? [], acknowledge: async id => world.acknowledged(id),
     kata: { ...kata, async board(...args) {
       const board = await kata.board(...args);
       return { ...board, tasks: board.tasks.filter(task => !world.elsewhere?.includes(task.ref)) };
@@ -1196,6 +1197,86 @@ test("work builds on a result that only waits for the person", { timeout: 30000 
   await set(refs[2], { involve: "report" });
   await pass(minute);
   assert.deepEqual(work(), [[refs[1]], [refs[3]]]);
+});
+
+// Catches a check that a long turn holds although a tool put the task down after that turn began.
+test("a tool that hands a task over ends the hold of an older turn", { timeout: 30000 }, async t => {
+  const { refs, clock, say, join, mode, pass, work } = await openSpace(t, ["Released by a tool", "Put down by its agent", "Taken up after that"]);
+  const at = ms => new Date(clock.now + ms).toISOString();
+  for (const [i, by] of [[0, "ship"], [1, undefined], [2, "ship"]]) {
+    await say(refs[i], { state: "check", at: at(0), by });
+    // The third turn began later and has written on the task since.
+    const began = at(i === 2 ? 1 : -hour);
+    await join(refs[i], "turn " + i, { activeRunId: "active", latestRunStartedAt: began, activityRunStartedAt: began });
+  }
+  await mode("care");
+  await pass(minute);
+  assert.deepEqual(work(), [[refs[0]]]);
+});
+
+// Catches a blocker that was linked and closed while the caretaker did not look, and its news lost with a held thread.
+test("the end of a blocker is noticed after a break and survives a held message", { timeout: 30000 }, async t => {
+  const { refs, sent, threads, say, block, end, mode, pass, stop, work } = await openSpace(t, ["Blocker", "Waits until later", "Done before the wait", "Waits for something else"]);
+  const [blocker, waits, before, other] = refs;
+  await block(waits, blocker);
+  await block(other, before);
+  await say(waits, { state: "waiting", wakeAt: "2099-01-01T00:00:00Z", at: new Date(Date.now() - minute).toISOString() });
+  await end(blocker);
+  await end(before);
+  await new Promise(resolve => setTimeout(resolve, 5));
+  await say(other, { state: "waiting", at: new Date().toISOString() });
+  await mode("care");
+  assert.deepEqual(work(), [[waits]]);
+  const hold = id => { Object.assign(threads.get(id).shell, { activeRunId: null, status: "idle" }); threads.get(id).result = { status: "working", runId: "run", held: true }; };
+  hold(sent[0].id);
+  await pass(minute);
+  await pass(10 * minute);
+  assert.deepEqual([sent.length, sent[1].nudge, work()], [2, undefined, [[waits]]]);
+  assert.ok(sent[1].text.includes("#" + waits) && sent[1].text.includes(sent[0].id));
+  // Somebody has looked, so the same news starts nobody again.
+  await say(waits, { state: "waiting", wakeAt: "2099-01-01T00:00:00Z", text: "Still waits.", at: new Date(Date.now() - minute).toISOString() });
+  stop(sent[1].id, "completed");
+  for (let i = 0; i < 4; i++) await pass(hour);
+  assert.equal(sent.length, 2);
+});
+
+// Catches a callback taken for delivered although the caretaker's thread never read it.
+test("a held callback reaches another thread before it is acknowledged", { timeout: 30000 }, async t => {
+  for (const always of [false, true]) {
+    const { refs, sent, threads, world, say, set, stop, mode, pass, work, board } = await openSpace(t, ["Release"]);
+    const [ref] = refs, hold = id => { Object.assign(threads.get(id).shell, { activeRunId: null, status: "idle" }); threads.get(id).result = { status: "working", runId: "run", held: true }; };
+    await set(ref, { priority: 0 });
+    await mode("care");
+    const author = sent[0].id, [task] = await board(), done = [];
+    await say(ref, { state: "waiting" });
+    stop(author, "completed");
+    await pass(minute);
+    const back = { id: "back:1", spaceId: "work", task, text: "It is live. Try the upload.", why: "Try the upload.", at: new Date().toISOString(),
+      pull: { url: pull(1), head: sha("a"), at: new Date().toISOString(), thread: author } };
+    world.callbacks = () => done.length ? [] : [back];
+    world.acknowledged = id => done.push(id);
+    await pass(minute);
+    assert.deepEqual([sent[1].id, sent[1].text], [author, back.text]);
+    for (let i = 1; i <= (always ? 4 : 1); i++) {
+      hold(sent.at(-1).id);
+      await pass(minute);
+      assert.deepEqual(done, []);
+      await pass(10 * minute);
+    }
+    if (always) {
+      // No thread there ever begins, so the message becomes a task instead of being lost.
+      await pass(minute);
+      assert.deepEqual([sent.length, done], [6, ["back:1"]]);
+      assert.equal(sent[5].title, "Follow-up after delivery: Release");
+      continue;
+    }
+    assert.deepEqual([sent.length, sent[2].nudge, work()], [3, undefined, [[ref]]]);
+    assert.ok(sent[2].id !== author && sent[2].text.includes(back.text));
+    stop(sent[2].id, "completed");
+    await pass(minute);
+    await pass(minute);
+    assert.deepEqual([sent.length, done], [3, ["back:1"]]);
+  }
 });
 
 // Catches finished threads that pile up on the computer, and a thread closed while it waits with its task or belongs to the person.

@@ -48,8 +48,10 @@ const unfinished = new Set(["working", "review", "answered", "check", "assigned"
 // Whoever worked on it has put it down.
 const resting = new Set(["waiting", "check", "release", "live"]);
 // A turn that works on a task writes on it. One that began after the last word on a resting task is about something else,
-// so a long conversation does not hold every task it ever wrote on.
-const elsewhere = (task, state) => resting.has(task.stage) && state.began > instant(task.updatedAt);
+// so a long conversation does not hold every task it ever wrote on. Nor does a turn from before a tool put the task down:
+// had it gone on with the task, its own word would stand there.
+const elsewhere = (task, state) => resting.has(task.stage) &&
+  (state.began > instant(task.updatedAt) || (!!task.by && state.began > 0 && state.began < instant(task.at)));
 const busyWith = (task, state) => !!state?.active && !elsewhere(task, state);
 
 // What to start, the most important first. `left(task, ms)` tells that nobody has worked on it for so long,
@@ -202,7 +204,7 @@ export function createCaretaker(db, { kata, handovers, problems = async () => []
       PRIMARY KEY (environmentId,threadId));
     CREATE TABLE IF NOT EXISTS tet_care_settings (spaceId TEXT NOT NULL, at INTEGER NOT NULL, mode TEXT NOT NULL, threads INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS tet_care_lost (url TEXT PRIMARY KEY, at INTEGER NOT NULL);
-    CREATE TABLE IF NOT EXISTS tet_care_waits (uid TEXT PRIMARY KEY);
+    CREATE TABLE IF NOT EXISTS tet_care_waits (uid TEXT PRIMARY KEY, freed TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS tet_care_work (id TEXT PRIMARY KEY, spaceId TEXT NOT NULL, ended INTEGER, data TEXT NOT NULL)`);
   const sql = db.createTagStore();
   // Since when agents' pull requests are reviewed here, whatever the mode. 0 when they are not.
@@ -248,6 +250,9 @@ export function createCaretaker(db, { kata, handovers, problems = async () => []
   }
   function end(job, status) {
     sql.run`UPDATE tet_care_work SET ended=${now()} WHERE id=${job.id}`;
+    // The news that a blocker is done has reached somebody. A thread that never began does not count.
+    if (job.ref && status !== "held") for (const { uid, freedAt } of job.tasks)
+      if (freedAt) sql.run`INSERT INTO tet_care_waits VALUES (${uid},${freedAt}) ON CONFLICT(uid) DO UPDATE SET freed=excluded.freed`;
     // A visit the person ended counts too, or it would start again at once.
     if (job.reason !== "review" || !["completed", "cancelled", "deleted"].includes(status)) return;
     for (const { uid } of job.tasks) sql.run`INSERT INTO tet_care_reviews VALUES (${uid},${now()}) ON CONFLICT(uid) DO UPDATE SET at=excluded.at`;
@@ -275,11 +280,13 @@ export function createCaretaker(db, { kata, handovers, problems = async () => []
         if (job.answer) job.delivered = true;
         else own(job.ref);
         job.sent.push(job.message.id);
+        // In case the computer holds it back.
+        if (returned(job.id)) job.said = job.message.text;
         job.message = undefined;
       } else {
-        const { ref, messageId } = await start(job.spaceId, { environmentId: job.environmentId, title: threadTitle(job.reason, job.tasks), text: job.text, commandId: job.id, onReserved: own }, signal);
+        const { ref, messageId } = await start(job.spaceId, { environmentId: job.environmentId, title: threadTitle(job.reason, job.tasks), text: job.text, commandId: job.startId ?? job.id, onReserved: own }, signal);
         own(ref);
-        Object.assign(job, { ref, messageId, sent: [messageId], text: undefined });
+        Object.assign(job, { ref, messageId, sent: [messageId], text: undefined, said: job.unheard?.text, unheard: undefined });
       }
       job.refused = undefined;
       save(job);
@@ -290,12 +297,38 @@ export function createCaretaker(db, { kata, handovers, problems = async () => []
       // The computer may be away for a while, or its models are at their limits. A refusal, or a day without it, gives the tasks back.
       if ((error.status >= 400 && error.status < 500) || now() - job.startedAt > day) {
         console.warn("The caretaker could not start work:", error.status ?? error.name);
+        // What a held thread never read is still undelivered, and whoever sent it finds another way.
+        if (job.unheard) save(Object.assign(job, { message: job.unheard, unheard: undefined }));
         end(job);
         // A thread that takes no more messages is no reason to hold the others up. The task gets a new one.
         if (!job.message) rest(job.spaceId);
       } else if (!job.refused) save(Object.assign(job, { refused: true }));
       return false;
     }
+  }
+
+  // Gives work whose message is held back to a new thread, in the same place and under the same ID, so that whoever waits for
+  // this job does not take it for done. Returns whether it goes on.
+  async function startOver(job, tasks, said) {
+    if (job.held >= TRIES) return false;
+    let environmentId;
+    try { environmentId = taskHost(); } catch { return true; }
+    const { name } = spaces().find(space => space.id === job.spaceId) ?? {};
+    // The thread that never began is closed like any other.
+    const old = { ...job, id: randomUUID(), lost: true };
+    save(old);
+    sql.run`UPDATE tet_care_work SET ended=${now()} WHERE id=${old.id}`;
+    const earlier = [...new Set([...tasks.flatMap(task => task.threadIds ?? []), job.ref.threadId])].slice(-5).map(id => `t3-thread://v1/${id}`);
+    // Somebody had begun before the message that was held.
+    const reason = ["first", "next"].includes(job.reason) && job.sent.length > 1 ? "resume" : job.reason;
+    const listed = job.tasks.filter(({ uid }) => tasks.some(task => task.uid === uid));
+    Object.assign(job, { held: (job.held ?? 0) + 1, startId: randomUUID(), environmentId, startedAt: now(), tasks: listed, ref: undefined, messageId: undefined, sent: [],
+      quiet: undefined, nudged: undefined, failures: undefined, unheard: said && { id: randomUUID(), text: said }, said: undefined,
+      text: brief({ reason, tasks: listed, earlier }, { space: name }) + (said ? "\n\nThe earlier thread never got this message. It is yours now:\n\n" + said : "") });
+    save(job);
+    await dispatch(job);
+    changed();
+    return true;
   }
 
   async function ask(project, task, board) {
@@ -356,8 +389,17 @@ export function createCaretaker(db, { kata, handovers, problems = async () => []
     // The person wrote there and leads the work now.
     const theirs = found.inputs?.some(input => !job.sent.includes(input.id));
     if (status === "completed" && !open.length && !theirs) save(Object.assign(job, { settled: true }));
-    // Another thread takes over from one whose message is held.
-    if (!open.length || theirs || status === "held" || off(job.spaceId)) return void end(job, status);
+    if (status === "held") {
+      const message = returned(job.id), able = job.id.startsWith("faults:") ? !off(job.spaceId) || reviews(job.spaceId) : message || !off(job.spaceId);
+      // A message goes to somebody whatever its task says by now. Other work only while the task still needs it.
+      const left = tasks.filter((task, i) => task && (message || open.includes(task) || (moved(task) === job.tasks[i].moved && !task.blocked && !alone(task) &&
+        !["paused", "decide", "accept", "done"].includes(task.stage) && !task.threadIds?.some(id => id !== job.ref.threadId && busyWith(task, states.get(id))))));
+      if (able && !theirs && left.length && await startOver(job, left, message ? job.said : undefined)) return true;
+      // Unread, it goes back to whoever sent it.
+      if (message && able && !theirs && job.said) save(Object.assign(job, { message: { id: randomUUID(), text: job.said } }));
+      return void end(job, status);
+    }
+    if (!open.length || theirs || off(job.spaceId)) return void end(job, status);
     if (status === "cancelled") {
       // Stopped by the person, so it waits until they resume the task.
       const { failed } = await kata.change(projects, open.map(({ project, ref }) => ({ project, ref, set: { paused: true } })), signal);
@@ -411,7 +453,7 @@ export function createCaretaker(db, { kata, handovers, problems = async () => []
     for (const { data, ended } of sql.all`SELECT data,ended FROM tet_care_work WHERE spaceId=${spaceId} AND data->'$.ref' IS NOT NULL ORDER BY rowid`) {
       const job = JSON.parse(data), { threadId } = job.ref;
       // A look through old tasks takes none of them up, and neither does a review.
-      if (!["review", "pull"].includes(job.reason)) for (const { uid } of job.tasks) last.set(uid, threadId);
+      if (!["review", "pull"].includes(job.reason) && !job.lost) for (const { uid } of job.tasks) last.set(uid, threadId);
       found.get(threadId)?.jobs.push({ ...job, ended });
     }
     return [...found.values()].filter(({ jobs }) => jobs.length).map(({ ref, closed, jobs }) => ({ ref, closed, jobs,
@@ -714,13 +756,8 @@ export function createCaretaker(db, { kata, handovers, problems = async () => []
       return !states.get(last)?.stopped && of(task).every(state => elsewhere(task, state) || now() - state.at > time);
     }
     const reviewed = task => !!sql.get`SELECT 1 FROM tet_care_reviews WHERE uid=${task.uid} AND at>${now() - REVIEW}`;
-    // Remembers which tasks wait for another one, because the ledger does not tell when a blocker went away.
-    const waited = new Set(sql.all`SELECT uid FROM tet_care_waits`.map(row => row.uid));
-    for (const task of board.tasks) {
-      if (task.stage === "waiting" && task.blocked) sql.run`INSERT OR IGNORE INTO tet_care_waits VALUES (${task.uid})`;
-      else if (task.stage !== "waiting" && waited.has(task.uid)) sql.run`DELETE FROM tet_care_waits WHERE uid=${task.uid}`;
-    }
-    const freed = task => task.stage === "waiting" && !task.blocked && waited.has(task.uid);
+    // Each time that the last blocker went away is one reason to look, until somebody has.
+    const freed = task => !!task.freedAt && !sql.get`SELECT 1 FROM tet_care_waits WHERE uid=${task.uid} AND freed>=${task.freedAt}`;
     const plan = planWork(board.tasks, { mode: setting.mode, now: now(), taken, left, reviewed, handed: isHanded, freed, active });
     for (const { reason, project, tasks } of plan) {
       const current = settings(space.id);
@@ -750,7 +787,7 @@ export function createCaretaker(db, { kata, handovers, problems = async () => []
         await ask(owner, first, board);
         continue;
       }
-      const listed = tasks.map(task => ({ project, name: owner.kataProject, uid: task.uid, ref: task.ref, title: task.title, moved: moved(task), ahead: task.ahead }));
+      const listed = tasks.map(task => ({ project, name: owner.kataProject, uid: task.uid, ref: task.ref, title: task.title, moved: moved(task), ahead: task.ahead, freedAt: task.freedAt }));
       const job = { id: randomUUID(), spaceId: space.id, reason, tasks: listed, startedAt: now() };
       // The thread that asked knows the matter best.
       const asker = reason === "answered" && !lead && previous(space.id, first.uid);
@@ -765,7 +802,6 @@ export function createCaretaker(db, { kata, handovers, problems = async () => []
         job.text = brief({ reason, tasks: listed, earlier }, { space: space.name });
       }
       save(job);
-      for (const task of tasks) if (freed(task)) sql.run`DELETE FROM tet_care_waits WHERE uid=${task.uid}`;
       if (counted) sql.run`INSERT INTO tet_care_starts VALUES (${first.uid},1,${reason === "answered" ? first.at ?? null : null})
         ON CONFLICT(uid) DO UPDATE SET starts=starts+1,answer=COALESCE(excluded.answer,answer)`;
       running.push(job);
@@ -846,7 +882,7 @@ export function createCaretaker(db, { kata, handovers, problems = async () => []
     // For the report of a Space: its settings over time, the threads that only checked, released or looked through tasks, those that
     // reviewed pull requests, and the tasks whose stopped work was started again. Older work than `since` is forgotten.
     past(spaceId, since, until) {
-      const jobs = sql.all`SELECT id,data FROM tet_care_work WHERE spaceId=${spaceId} AND data->'$.ref' IS NOT NULL`.map(row => ({ ...JSON.parse(row.data), id: row.id }));
+      const jobs = sql.all`SELECT id,data FROM tet_care_work WHERE spaceId=${spaceId} AND data->'$.ref' IS NOT NULL AND data->'$.lost' IS NULL`.map(row => ({ ...JSON.parse(row.data), id: row.id }));
       const threads = wanted => new Set(jobs.filter(wanted).map(job => job.ref.threadId));
       return { limits: sql.all`SELECT at,mode,threads FROM tet_care_settings WHERE spaceId=${spaceId} ORDER BY rowid`,
         visits: threads(job => visits.includes(job.reason)).difference(threads(job => !visits.includes(job.reason))), reviews: threads(job => job.reason === "pull"),

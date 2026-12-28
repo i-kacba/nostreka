@@ -35,6 +35,8 @@ function now(value) {
     ? Date.parse(value.wakeAt) : NaN;
   return { stage: reported.has(value.state) ? value.state : undefined, text: line(value.text), next: line(value.next),
     ...(value.state === "decide" && { options: answers(value.options) }), ...(Number.isFinite(wake) && { wakeAt: new Date(wake).toISOString() }),
+    // The tool that wrote this after a merge or a release. What an agent writes over it has none.
+    ...(line(value.by) && { by: line(value.by) }),
     at: Number.isNaN(Date.parse(value.at)) ? undefined : new Date(value.at).toISOString() };
 }
 
