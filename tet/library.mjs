@@ -868,18 +868,41 @@ export function createLibrary(db, sourceThread = ref => ref, options = {}) {
           const { entries } = spaceFiles.list(sp, '');
           return entries
             .filter(entry => entry.kind === 'file' && !entry.conflict && documentType(entry.name))
-            .map(({ name, revisionId }) => ({ name, revisionId }))
+            .map(({ name, revisionId, itemId }) => ({ name, ...(itemId ? { itemId } : {}), revisionId }))
             .sort((a, b) => Number(b.name === 'decisions.md') - Number(a.name === 'decisions.md')
               || a.name.localeCompare(b.name));
         },
-        read(name, revisionId) {
+        read(name, revisionId, { itemId } = {}) {
           const sp = requireProjectSpace();
+          const cleanItemId = itemId !== undefined && itemId !== null ? String(itemId).trim() : null;
+          if (cleanItemId !== null) {
+            check(valid(itemId) && cleanItemId.length <= 128);
+            const result = spaceFiles.read(sp, undefined, { itemId: cleanItemId, revisionId: revisionId ?? null, allowHydrate: false });
+            found(result.itemId === cleanItemId);
+            const mime = documentType(result.name);
+            found(mime);
+            const binary = !mime.startsWith('text/');
+            const docName = result.path ?? result.name;
+            const versionMeta = result.currentRevisionId !== undefined
+              ? { currentRevisionId: result.currentRevisionId, isCurrent: result.isCurrent ?? (result.revisionId === result.currentRevisionId) }
+              : {};
+            if (binary) {
+              const base64 = typeof result.base64 === 'string' ? result.base64 : Buffer.from(result.text ?? '', 'utf8').toString('base64');
+              return { name: docName, itemId: result.itemId, revisionId: result.revisionId, ...versionMeta, mime, base64 };
+            }
+            const text = result.text ?? (typeof result.base64 === 'string' ? Buffer.from(result.base64, 'base64').toString('utf8') : '');
+            return { name: docName, itemId: result.itemId, revisionId: result.revisionId, ...versionMeta, text };
+          }
           check(valid(name) && documentType(name));
           const mime = documentType(name);
           const binary = !mime.startsWith('text/');
           const result = spaceFiles.read(sp, name, { revisionId: revisionId ?? null, allowHydrate: false, asBase64: binary });
-          if (binary) return { name, revisionId: result.revisionId, mime, base64: result.base64 };
-          return { name, revisionId: result.revisionId, text: result.text };
+          const identity = typeof result.itemId === 'string' && result.itemId ? { itemId: result.itemId } : {};
+          const versionMeta = result.currentRevisionId !== undefined
+            ? { currentRevisionId: result.currentRevisionId, isCurrent: result.isCurrent ?? (result.revisionId === result.currentRevisionId) }
+            : {};
+          if (binary) return { name, ...identity, revisionId: result.revisionId, ...versionMeta, mime, base64: result.base64 };
+          return { name, ...identity, revisionId: result.revisionId, ...versionMeta, text: result.text };
         },
         write({ name, text, base64, baseRevisionId }) {
           const sp = requireProjectSpace();
@@ -889,7 +912,7 @@ export function createLibrary(db, sourceThread = ref => ref, options = {}) {
           check(binary ? typeof base64 === 'string' && text === undefined : typeof text === 'string' && base64 === undefined,
             400, binary ? 'Provide base64 only for this file.' : 'Provide text only for this document.');
           const written = spaceFiles.writeSync(sp, name, { text, base64, baseRevisionId });
-          return { name, revisionId: written.revisionId };
+          return { name, ...(written.itemId ? { itemId: written.itemId } : {}), revisionId: written.revisionId };
         },
       };
     }
@@ -897,7 +920,7 @@ export function createLibrary(db, sourceThread = ref => ref, options = {}) {
       found(projects.has(s));
       return items(s, s).filter(projectDocument);
     }
-    const info = ({ name, revisionId }) => ({ name, revisionId });
+    const info = ({ id, name, revisionId }) => ({ name, ...(id ? { itemId: id } : {}), revisionId });
     function lookup(name) {
       check(valid(name) && documentType(name));
       const matches = rows().filter(row => row.name === name);
@@ -909,14 +932,25 @@ export function createLibrary(db, sourceThread = ref => ref, options = {}) {
         return rows().map(info).sort((a, b) => Number(b.name === 'decisions.md') - Number(a.name === 'decisions.md')
           || a.name.localeCompare(b.name));
       },
-      read(name, revisionId) {
-        const current = lookup(name);
+      read(name, revisionId, { itemId } = {}) {
+        const cleanItemId = itemId !== undefined && itemId !== null ? String(itemId).trim() : null;
+        let current;
+        if (cleanItemId !== null) {
+          check(valid(itemId) && cleanItemId.length <= 128);
+          current = rows().find(row => row.id === cleanItemId);
+        } else {
+          current = lookup(name);
+        }
         found(current);
         const entry = item(s, current.id, revisionId);
-        found(entry && entry.name === name && projectDocument(entry));
-        const mime = documentType(name);
-        if (!mime.startsWith('text/')) return { ...info(entry), mime, base64: entry.base64 };
-        return { ...info(entry), text: entry.text ?? Buffer.from(entry.base64, 'base64').toString('utf8') };
+        found(entry && projectDocument(entry) && (cleanItemId !== null || entry.name === name));
+        const mime = documentType(current.name);
+        const versionMeta = revisionId
+          ? { currentRevisionId: current.revisionId, isCurrent: entry.revisionId === current.revisionId }
+          : {};
+        const header = info({ ...entry, name: current.name });
+        if (!mime.startsWith('text/')) return { ...header, ...versionMeta, mime, base64: entry.base64 };
+        return { ...header, ...versionMeta, text: entry.text ?? Buffer.from(entry.base64, 'base64').toString('utf8') };
       },
       write({ name, text, base64, baseRevisionId }) {
         const current = lookup(name);
