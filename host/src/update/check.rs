@@ -110,7 +110,9 @@ pub fn spawn(base: PathBuf, root: PathBuf, config: ManagedConfig) {
                 match result {
                     Ok(Armed::Yes) => {
                         // The graceful stop path; systemd or launchd starts the service again.
-                        unsafe { libc::kill(libc::getpid(), libc::SIGTERM) };
+                        if !crate::service::restart_own_unit() {
+                            unsafe { libc::kill(libc::getpid(), libc::SIGTERM) };
+                        }
                         return;
                     }
                     Ok(Armed::Checked) => {
