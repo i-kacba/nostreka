@@ -70,6 +70,7 @@ test("a paired home exports and restores visible history even when an attachment
   db.exec("CREATE TABLE tet_integration_actions(input)");
   db.prepare("INSERT INTO tet_integration_actions VALUES (?)").run(JSON.stringify({ requests: {}, requestState: secret, round: 1 }));
   const rules = createLibraryStore(db, { defaultsDir: null });
+  rules.acceptManaged({ digest: "machine-local", entries: [] }, new Date().toISOString());
   rules.edit("personal", null, { action: "save", kind: "instruction", name: "language", instructions: "Reply in Polish." }, rules.revision());
   const createdAt = new Date().toISOString();
   const fileId = "old-" + randomUUID();
@@ -185,6 +186,7 @@ test("a paired home exports and restores visible history even when an attachment
   using restored = new DatabaseSync(join(fresh, "tet.sqlite"));
   // Catches a restored home whose rules paired computers refuse as older than the ones they saw after the backup.
   const restoredRules = createLibraryStore(restored, { defaultsDir: null });
+  assert.equal(restoredRules.managedSnapshot(), null);
   assert.ok(restoredRules.revision() > rules.revision() + 1000);
   restoredRules.undo("personal", restoredRules.lastChange().revision);
   assert.deepEqual(restoredRules.list("personal"), []);
