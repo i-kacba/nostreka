@@ -590,6 +590,54 @@ test("a running thread is indexed from its newest window until it stops", async 
   assert.equal(pages, 1);
 });
 
+test("embeddings stamp an idle thread with a stale streaming message instead of re-reading history", async t => {
+  using db = new DatabaseSync(":memory:");
+  const thread = { id: "stale", title: "stale", updatedAt: "2026-12-22T09:13:32.528Z", itemCount: 2, activeRunId: null };
+  let stuck = true, pages = 0, snapshots = 0;
+  const home = { ready: true, environmentId: "home", client: { threads: {
+    list: async () => [{ ...thread }],
+    async getSnapshot() {
+      snapshots++;
+      return {
+        projection: {
+          thread,
+          messages: [{ id: "m2", threadId: "stale", role: "user", text: "wiertarka", streaming: false }],
+          runs: [],
+          visibleTurnItems: [{ sourceThreadId: "stale", item: { type: "user_message", messageId: "m2", text: "wiertarka", streaming: false } }],
+        },
+        historyCursor: "older",
+        hasMoreHistory: true,
+      };
+    },
+    async getHistoryPage() {
+      pages++;
+      return {
+        messages: [{ id: "m1", threadId: "stale", role: "assistant", text: "akumulator", streaming: stuck }],
+        items: [{ sourceThreadId: "stale", item: { type: "assistant_message", messageId: "m1", text: "akumulator", streaming: stuck } }],
+        nextCursor: null,
+        hasMoreHistory: false,
+      };
+    },
+  } } };
+  const hosts = new Map([["home", home]]);
+  const lib = createLibrary(db, ref => sourceThread(hosts, ref));
+  mockEmbeddings(t);
+  const embeddings = createEmbeddings(db, { lib, hosts, home, contact: () => null, config: {} });
+  t.after(() => embeddings.close());
+  await embeddings.settings({ provider: "openai", apiKey: "test" });
+  const indexed = () => db.prepare("SELECT messageId FROM tet_vectors ORDER BY messageId").all().map(row => row.messageId);
+  await embeddings.sync();
+  assert.deepEqual([snapshots, pages, indexed()], [1, 1, ["m2"]]);
+  // Subsequent passes must not re-fetch bounded snapshot or history pages for the unchanged thread.
+  await embeddings.sync();
+  assert.deepEqual([snapshots, pages], [1, 1]);
+  // If the message later finishes streaming and updates the thread, the stamp invalidates and indexes it.
+  stuck = false;
+  thread.updatedAt = "2026-12-22T09:14:00.000Z";
+  await embeddings.sync();
+  assert.deepEqual([snapshots, pages, indexed()], [2, 2, ["m1", "m2"]]);
+});
+
 // A --tet-only home lists only its own engine. Work hosts join through `readers` as the home's Connect grant pairs them.
 const tetOnlyHome = () => ({ environmentId: "home", name: "Athena", ready: true, tetOnly: true,
   config: { environment: { capabilities: { scopedThreadSearch: true } } },
