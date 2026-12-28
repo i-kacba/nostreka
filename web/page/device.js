@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 import { Connect } from "./connect.mjs";
-import { button, el, t } from "./ui.js";
+import { button, el, passphraseField, t } from "./ui.js";
 import { browserSlot, claimTemporaryTab, clearTemporaryTab, forgetDevice, loadDevice, saveDevice, signInSlot } from "./profile.js";
 
 const service = document.querySelector('meta[name="public-service"]')?.content;
@@ -42,27 +42,35 @@ function signIn(gate, signal) {
   return null;
 }
 
-function chooseAccess(gate, client, signal) {
+async function chooseAccess(gate, client, signal) {
+  const kind = await client.phraseKind(signal).catch(() => "own");
+  signal.throwIfAborted();
   const cancel = button(t("Cancel", "Anuluj"), () => {
     client.lock();
     void client.cancel().catch(() => {});
     void forgetDevice(client.id, false);
     location.replace("/app/");
   });
-  const input = el("input");
-  const label = t("Fleet passphrase", "Fraza Floty");
-  Object.assign(input, { type: "password", autocomplete: "off", placeholder: label, ariaLabel: label });
+  const field = passphraseField({ submit: () => form.requestSubmit(), manager: true });
+  field.show(kind);
   const error = el("p", "warning");
   error.role = "alert";
   const ready = Promise.withResolvers();
-  signal.addEventListener("abort", () => { input.value = ""; ready.reject(signal.reason); }, { once: true });
-  const unlock = button(t("Unlock Fleet", "Odblokuj Flotę"), async () => {
-    error.textContent = "";
-    const pending = client.unlockFleet(input.value, signal);
-    input.value = "";
+  signal.addEventListener("abort", () => { field.clear(); ready.reject(signal.reason); }, { once: true });
+  const unlock = el("button", "primary", t("Unlock Fleet", "Odblokuj Flotę"));
+  const form = el("form", "stack", field.node,
+    el("small", "muted", t("This isn’t your account password.", "To nie jest hasło do konta.")), error, unlock);
+  form.onsubmit = async event => {
+    event.preventDefault();
+    if (unlock.disabled) return;
+    error.textContent = field.problem;
+    if (error.textContent) return field.focus();
+    const { value } = field;
+    unlock.disabled = field.disabled = true;
     try {
-      const { recipient } = await pending;
+      const { recipient } = await client.unlockFleet(value, signal);
       signal.throwIfAborted();
+      field.clear();
       function allow(trusted) {
         gate(t("Connecting…", "Łączenie…"), "");
         ready.resolve({ recipient, trusted });
@@ -94,24 +102,19 @@ function chooseAccess(gate, client, signal) {
       }
     } catch (e) {
       if (e.status !== 403 || e.code === "unauthorized") return ready.reject(e);
-      error.textContent = t("Passphrase doesn’t match. Try again.", "Fraza nie pasuje. Spróbuj ponownie.");
-      input.focus();
+      error.textContent = field.wrong;
+      unlock.disabled = field.disabled = false;
+      field.focus();
     }
-  }, "primary");
-  input.addEventListener("keydown", event => {
-    if (!event.isComposing && !event.repeat && event.key === "Enter") {
-      event.preventDefault();
-      unlock.click();
-    }
-  });
+  };
   gate(t("Unlock Fleet", "Odblokuj Flotę"),
     t("Your passphrase stays here. You can remember access on this browser in the next step.",
-      "Fraza zostaje w tej karcie. W następnym kroku możesz zapamiętać dostęp w tej przeglądarce."), input, error, unlock,
+      "Fraza zostaje w tej karcie. W następnym kroku możesz zapamiętać dostęp w tej przeglądarce."), form,
     button(t("I forgot my passphrase", "Nie pamiętam frazy"), () => {
       error.textContent = t("We cannot retrieve or reset your passphrase or recover your encrypted data.",
         "Nie możemy przypomnieć ani zresetować frazy. Bez niej nie odzyskamy zaszyfrowanych danych.");
     }), cancel);
-  input.focus();
+  field.focus();
   return ready.promise;
 }
 

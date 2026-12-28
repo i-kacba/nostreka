@@ -101,6 +101,15 @@ moz-fieldset.nostreka-rows > setting-control > :is(moz-box-button, moz-box-link,
 moz-fieldset.nostreka-rows > setting-control:first-child > :is(moz-box-button, moz-box-link) { --box-border-radius-start: 9px; }
 moz-fieldset.nostreka-rows > setting-control:last-child > :is(moz-box-button, moz-box-link) { --box-border-radius-end: 9px; }
 
+/* Print only the new passphrase */
+@media print {
+  #preferences-root:has(#fleetPhrase .new-phrase) {
+    visibility: hidden;
+    #fleetPhrase .box { visibility: visible; position: fixed; inset: 0 0 auto; border: 0; }
+    #fleetPhrase .actions { display: none; }
+  }
+}
+
 /* The list of sections */
 #categories {
   --page-nav-button-background-color-selected: var(--nostreka-tint);
@@ -299,9 +308,23 @@ details[open] > summary::before { transform: rotate(45deg); }
 }
 #identity, #computerPair details, #computerPair h2 { margin-top: 15px; }
 #lockTitle[hidden] + p { display: none; }
-#fleetLocked .box:has(#repeat[hidden]) { display: grid; grid-template-columns: 1fr auto; column-gap: 10px; }
-#fleetLocked .box > :not(#passphrase, #unlock) { grid-column: 1 / -1; }
-#fleetLocked .box:has(#repeat[hidden]) #unlock { grid-area: 4 / 2; align-self: center; }
+#fleetPhrase .actions, #phraseReminder .actions, #unlock { margin-top: 14px; }
+#fleetSetup:not([hidden]) ~ #fleetLocked .box { padding: 0; border: 0; background: none; }
+#fleetPhrase h2:focus { outline: 0; }
+#recovery .box { margin-top: 8px; }
+.steps { display: flex; gap: 14px; font-size: 13px; }
+.steps strong { color: var(--blue); }
+.new-phrase { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin: 14px 0; padding: 0; list-style: none; counter-reset: word; }
+.new-phrase li {
+  padding: 10px 12px;
+  border: 0;
+  border-radius: 9px;
+  background: var(--tint);
+  font: 600 16px var(--nostreka-heading);
+  counter-increment: word;
+}
+.new-phrase li::before { content: counter(word) / ""; margin-inline-end: 8px; color: var(--sub); font: 12px system-ui; }
+@container (max-width: 480px) { .new-phrase { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 #serviceStatus {
   display: grid;
   grid-template-columns: 1fr 1fr 1.65fr;

@@ -12,7 +12,7 @@ Use either a [trusted Nostreka profile](README.md#connect-the-first-profile) or 
 
 2. Verify the origin and full terminal ID in the sign-in tab. A new account can start with this terminal as manager without sidebar sync. Protect the local manager file with a long, unique passphrase.
 3. Start each service and run its [pair command](#grant-access-to-an-existing-browser). Check the account and paste the full host ID from the trusted host terminal into the manager. Check the offered services and enter a private name. On the host, paste the full owner ID directly from the manager.
-4. Finish the list and choose a separate Fleet encryption passphrase. **We cannot retrieve, reset or change it or recover encrypted data after its loss.** A browser can then [unlock and request access](README.md#open-a-personal-host-on-the-web) without keeping the first computer online.
+4. Finish the list, save the six suggested words and enter two of them from your copy, or type `own` to use your own Fleet passphrase. **We cannot retrieve, reset or change it or recover encrypted data after its loss.** A browser can then [unlock and request access](README.md#open-a-personal-host-on-the-web) without keeping the first computer online.
 
 Keep a private backup of the encrypted file in `~/.nostreka-connect/` and store the passphrase separately. Keep the manager account, its home directory and its copy of the package outside the reach of agents and work hosts. File permissions and encryption at rest cannot isolate a running terminal from other processes under the same user. Losing the only manager and its backup or forgetting the passphrase cannot be resolved by signing in again.
 
