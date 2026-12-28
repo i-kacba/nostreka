@@ -695,6 +695,22 @@ class SidebarSync {
     const local = this.#local;
     let modified = retiring || local.sidebar !== result.sidebar || local.manager !== result.manager ||
       this.#instance !== result.instance || this.#vaultChanged;
+    // Only the full Fleet listing can confirm that a target has gone away.
+    // A 404 alone could just mean that the server predates signed blocks.
+    if (local.blocks?.length && this.fleet && result.updates) {
+      const current = new Map(result.devices.map(d => [d.id, d]));
+      const remaining = local.blocks.filter(({ block }) => current.has(block.target));
+      if (remaining.length !== local.blocks.length) {
+        local.blocks = remaining;
+        modified = true;
+      }
+      for (const item of remaining) {
+        if (!item.forwarded && current.get(item.block.target).blocked) {
+          item.forwarded = true;
+          modified = true;
+        }
+      }
+    }
     if (local.pair && !local.pair.fleet && this.#roster.some(d => d.id === local.pair.id && !d.pending)) {
       delete local.pair;
       modified = true;

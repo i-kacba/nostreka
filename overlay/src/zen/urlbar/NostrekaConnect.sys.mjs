@@ -782,7 +782,12 @@ export class Connect {
       credentials.instance === instance && credentials.origin === this.origin && Number.isSafeInteger(credentials.vaultRevision) &&
       offlineVault === (c.pendingVault ?? c.offlineVault), 409);
     if (credentials.vaultRevision < (c.vaultRevision ?? 0)) {
-      delete c.pendingVault;
+      // Only a successfully decrypted older revision proves a rollback.
+      // A wrong phrase may mean the owner changed it, so never fall back then.
+      if (c.pendingVault && c.offlineVault) {
+        delete c.pendingVault;
+        return this.openOfflineFleet(passphrase);
+      }
       throw Object.assign(new Error("Connect returned an older Fleet."), { status: 409, code: "stale-fleet" });
     }
     c.vaultRevision = credentials.vaultRevision;

@@ -668,7 +668,8 @@ test("only a separated installed client signs a lost device block offline with a
   const restored = await Connect.restore(desktop.credentials());
   f.setBox(before);
   await restored.cacheFleet({ vaultHash: createHash("sha256").update(before).digest("base64url") });
-  await assert.rejects(restored.openOfflineFleet(phrase), { code: "stale-fleet" });
+  assert.equal((await restored.openOfflineFleet(phrase)).devices[host.id].name, "Den");
+  assert.equal(restored.credentials().pendingVault, undefined);
   let calls = 0;
   t.mock.method(globalThis, "fetch", async (url, options) => {
     calls++;
