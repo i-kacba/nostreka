@@ -292,8 +292,11 @@ try {
   const bridge = join(operatorHome, "userdata/secrets/tasks-bridge.json");
   if (own) {
     await waitFor(async () => (await management("addons.list"))[0].state === "waiting", "the add-on to wait");
-    writeFileSync(bridge, JSON.stringify({ url: "http://127.0.0.1:9/tasks", token: key, pid: process.pid }), { mode: 0o600 });
-    await waitFor(async () => (await management("addons.list"))[0].state === "running" && access(), "the add-on");
+    // The listener removes this file with each refresh of its directory, because this host has no such bridge.
+    await waitFor(async () => {
+      writeFileSync(bridge, JSON.stringify({ url: "http://127.0.0.1:9/tasks", token: key, pid: process.pid }), { mode: 0o600 });
+      return (await management("addons.list"))[0].state === "running" && access();
+    }, "the add-on");
   }
   // A conversation channel ignores the request. Its next reply shows that it was read.
   await channel.send({ id: ++sequence, method: "addons.set", input: { name: "screen", enabled: false } });
@@ -303,7 +306,7 @@ try {
     [{ name: "screen", access: ["tet:read"], enabled: false, state: "off" }]);
   if (own) {
     await waitFor(async () => !access(), "the end of the add-on's access", 5000);
-    rmSync(bridge);
+    rmSync(bridge, { force: true });
   }
   const source = { kind: "http", enabled: false, url: "https://example.org/quota" };
   const transport = { type: "stdio", command: "example", env: [{ name: "TOKEN", sensitive: true, value: key }] };
@@ -483,11 +486,16 @@ try {
     const ownerControl = async () => attachControl(srv.origin, await post("/v2/attach", ownerCredentials.access), {});
     const before = await ownerControl();
     cleanups.push(() => before.close());
+    const openTab = async () => {
+      const control = await webControl();
+      cleanups.push(() => control.close());
+      return open(tab, control);
+    };
     const talk = await grant(owner.id, "host");
     await post("grant", ownerCredentials.access, talk.route);
     const conversation = await waitFor(() => open(talk.device, before), "conversation", 60_000);
     const panel = await waitFor(() => open(next.device, before), "management");
-    const tabs = await waitFor(async () => open(tab, await webControl()), "web page");
+    const tabs = await waitFor(openTab, "web page");
     // The restart above ended the earlier channel.
     work.close();
     const jobs = await waitFor(() => open(tools.device, homeControl), "Tet work", 60_000);
@@ -520,15 +528,15 @@ try {
     const after = await ownerControl();
     cleanups.push(() => after.close());
     // The host is back, and the grant withdrawn locally stays withdrawn.
-    await waitFor(async () => open(tab, await webControl()), "a new channel after the outage", 60_000);
+    await waitFor(openTab, "a new channel after the outage", 60_000);
     assert.equal((await session(conversation)).status, 200);
     assert.equal(conversation.path, "direct");
     await assert.rejects(open(next.device, after));
     await post("revoke", ownerCredentials.access, { id: talk.route.id });
     await waitFor(async () => !conversation.active, "revocation after the outage", 10_000);
-    const { host: bytes } = await waitFor(async () =>
-      Object.values(JSON.parse(readFileSync(saved + ".traffic.json", "utf8"))).at(-1), "the traffic record", 65_000);
-    assert.ok(bytes.direct > 0 && bytes.relay > 0);
+    // Written once a minute. A listener killed above takes its last minute with it.
+    await waitFor(async () => Object.values(JSON.parse(readFileSync(saved + ".traffic.json", "utf8"))).at(-1).host.direct > 0,
+      "the traffic record", 65_000);
   }
   console.error("✓ listener end to end");
 } finally {
