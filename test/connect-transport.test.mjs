@@ -33,6 +33,25 @@ async function pair(t, deviceOptions, service = "host") {
   return { host, device };
 }
 
+test("a direct block waits for the host to persist the target before acknowledging", { timeout: 3000 }, async t => {
+  const { device, host } = await pair(t);
+  const block = { target: random() };
+  assert.equal(await device.channel.blockDevice(block), false);
+  device.independent = () => true;
+  const received = Promise.withResolvers(), stored = Promise.withResolvers();
+  host.channel.onOwnerBlock = async value => {
+    received.resolve(value);
+    return stored.promise;
+  };
+  let acknowledged = false;
+  const result = device.channel.blockDevice(block).then(ok => acknowledged = ok);
+  assert.deepEqual(await received.promise, block);
+  await host.channel.send({ type: "owner-blocked", target: random() });
+  assert.equal(acknowledged, false);
+  stored.resolve(true);
+  assert.equal(await result, true);
+});
+
 function clock(t) {
   t.mock.timers.enable({ apis: ["Date", "setInterval", "setTimeout"] });
   t.mock.method(performance, "now", Date.now);

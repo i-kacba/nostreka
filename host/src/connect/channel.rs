@@ -1079,6 +1079,9 @@ impl Channel {
         }
         let side = if self.0.route.host_side { "host" } else { "device" };
         let mut hello = json!({ "hello": side, "window": SMALL_WINDOW, "bulk": true });
+        if self.0.route.host_side {
+            hello["ownerBlock"] = json!(true);
+        }
         if self.receives_images() {
             hello["imageWindow"] = json!(IMAGE_WINDOW);
         }

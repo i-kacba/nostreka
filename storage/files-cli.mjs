@@ -219,6 +219,9 @@ async function runStdioMcp(env = process.env) {
   const space = z.string().min(1).describe("Space ID, Tasks project name, or unique Space display name (e.g. 'personal', 'nostreka').");
   const pathOpt = z.string().optional().describe("Optional subfolder path inside the Space.");
   const name = z.string().min(1).describe("File path inside the Space (e.g. 'decisions.md' or 'notes/plan.md').");
+  const nameOpt = z.string().min(1).optional().describe("File path inside the Space (e.g. 'decisions.md' or 'notes/plan.md'). Required unless itemId is provided.");
+  const itemIdOpt = z.string().min(1).max(128).optional().describe("Stable document ID returned by list_documents, read_document or write_document. Survives renames and moves made through Nostreka; a rename directly on disk can lose it or leave it with a new file at the old path.");
+  const revisionIdOpt = z.string().min(1).max(128).optional().describe("Optional revision ID to read and verify against the document's current revision.");
 
   const failed = text => ({ isError: true, content: [{ type: "text", text }] });
 
@@ -266,7 +269,7 @@ async function runStdioMcp(env = process.env) {
   server.registerTool(
     "list_documents",
     {
-      description: "List files and folders with current revision IDs in any permitted Space (excluding .partial and *-safeBackup-* files).",
+      description: "List files and folders with current revision IDs and stable itemIds (when provided by storage) in any permitted Space (excluding .partial and *-safeBackup-* files).",
       inputSchema: z.strictObject({ space, path: pathOpt }),
       annotations: { readOnlyHint: true },
     },
@@ -275,8 +278,8 @@ async function runStdioMcp(env = process.env) {
   server.registerTool(
     "read_document",
     {
-      description: "Read a text or small file (<= 4 MiB) and its revision ID from any permitted Space. For larger files, use `nostreka-ai files get`.",
-      inputSchema: z.strictObject({ space, name }),
+      description: "Read a text or small file (<= 4 MiB), its stable itemId (when available) and revision ID from any permitted Space by path or itemId. Pass revisionId to read a specific version and compare against currentRevisionId. For larger files, use `nostreka-ai files get`.",
+      inputSchema: z.strictObject({ space, name: nameOpt, itemId: itemIdOpt, revisionId: revisionIdOpt }),
       annotations: { readOnlyHint: true },
     },
     args => callMcpTool("read_document", args),

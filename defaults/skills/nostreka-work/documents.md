@@ -11,12 +11,13 @@ a `project` field. A Space and a project can share a name, and the exact
 project name selects the project's folder. The `nostreka-documents` server
 can only address project documents.
 
-- `list_documents({space})` — document names and revision IDs.
-- `read_document({space, name})` — the text and its current `revisionId`.
+- `list_documents({space})` — document names, stable `itemId`s (when provided by storage) and revision IDs.
+- `read_document({space, name?, itemId?, revisionId?})` — reads by path or stable `itemId` (surviving renames and moves made through Nostreka; renaming directly on disk outside Nostreka can lose `itemId` or leave it with a new file at the old path) and returns the text, `itemId` and `revisionId`. With `revisionId`, verifies that version belongs to the document and also returns `currentRevisionId` and `isCurrent`.
 - `write_document({space, name, text, baseRevisionId})` — saves the full
-  text. Pass `null` to create a document, otherwise the `revisionId` you
-  read. On conflict, read again, merge both edits and write against the new
-  revision. Never overwrite a document you have not read.
+  text and returns `name`, `itemId` (when available) and `revisionId`. Pass
+  `null` to create a document, otherwise the `revisionId` you read. On
+  conflict, read again, merge both edits and write against the new revision.
+  Never overwrite a document you have not read.
 
 Refer to a project document as `<project>/<name>`, such as `myapp/decisions.md`.
 Follow the project's existing organization. For new topics, prefer stable

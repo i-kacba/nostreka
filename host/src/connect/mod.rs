@@ -124,3 +124,9 @@ pub struct Route {
     #[serde(default)]
     pub fleet_unlocked: bool,
 }
+
+impl Route {
+    pub(super) fn installed(&self) -> bool {
+        self.web != Some(true) && self.expires.is_none()
+    }
+}

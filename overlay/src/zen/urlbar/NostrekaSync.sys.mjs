@@ -80,6 +80,8 @@ class SidebarSync {
   #fleet;
   #remembered;
   #vaultRevision;
+  #offlineVault;
+  #separateOwner;
   #localGrant;
   #desktopHosts = new Map();
   desktopHost(id) {
@@ -347,6 +349,8 @@ class SidebarSync {
     }
     this.#instance = credentials.instance;
     this.#vaultRevision = credentials.vaultRevision;
+    this.#offlineVault = credentials.pendingVault ?? credentials.offlineVault;
+    this.#separateOwner = credentials.separateOwner;
     this.#local = local;
     this.#changes = new Set(collections);
     if (this.connected) {
@@ -376,10 +380,15 @@ class SidebarSync {
     await this.#write(file, { value });
     this.#instance = credentials.instance;
     this.#vaultRevision = credentials.vaultRevision;
+    this.#offlineVault = credentials.pendingVault ?? credentials.offlineVault;
+    this.#separateOwner = credentials.separateOwner;
   }
 
   get #vaultChanged() {
-    return !!this.#client && !!this.#local && this.#client.credentials().vaultRevision !== this.#vaultRevision;
+    if (!this.#client || !this.#local) return false;
+    const c = this.#client.credentials();
+    return c.vaultRevision !== this.#vaultRevision || (c.pendingVault ?? c.offlineVault) !== this.#offlineVault ||
+      c.separateOwner !== this.#separateOwner;
   }
 
   // A device approval, key rotation and the sidebar merge all update one
@@ -644,6 +653,8 @@ class SidebarSync {
   async #members(result) {
     if (result.status !== "connected") throw new Error("Expected an approved device");
     if (this.#stopping) return;
+    const salt = await this.#client.cacheFleet(result, this.#attempt()).catch(() => {});
+    if (salt && this.#client.fleetSalt && salt !== this.#client.fleetSalt) this.#noticeChange();
     if (this.#local.localGrant && !result.routes?.some(r => r.id === this.#local.localGrant.id &&
         r.service === "host" && !r.pending && r.device === this.#client.id)) {
       this.#localGrant = null;
@@ -688,6 +699,22 @@ class SidebarSync {
     const local = this.#local;
     let modified = retiring || local.sidebar !== result.sidebar || local.manager !== result.manager ||
       this.#instance !== result.instance || this.#vaultChanged;
+    // Only the full Fleet listing can confirm that a target has gone away.
+    // A 404 alone could just mean that the server predates signed blocks.
+    if (local.blocks?.length && this.fleet && result.updates) {
+      const current = new Map(result.devices.map(d => [d.id, d]));
+      const remaining = local.blocks.filter(({ block }) => current.has(block.target));
+      if (remaining.length !== local.blocks.length) {
+        local.blocks = remaining;
+        modified = true;
+      }
+      for (const item of remaining) {
+        if (!item.forwarded && current.get(item.block.target).blocked) {
+          item.forwarded = true;
+          modified = true;
+        }
+      }
+    }
     if (local.pair && !local.pair.fleet && this.#roster.some(d => d.id === local.pair.id && !d.pending)) {
       delete local.pair;
       modified = true;
@@ -724,7 +751,8 @@ class SidebarSync {
     if (!managed) {
       try {
         const fleet = this.fleet;
-        const routes = await this.#client.routes(result);
+        const routes = (await this.#client.routes(result)).filter(route =>
+          !local.blocks?.some(item => item.block.target === route.host));
         if (this.#stopping || this.fleet !== fleet) return;
         // Only the opened envelope attests a desktop. The directory cannot add this permission.
         this.#desktopHosts.clear();
@@ -1454,6 +1482,67 @@ class SidebarSync {
     return Promise.all([forget, lock]);
   }
 
+  get offlinePhraseKind() {
+    return this.connected && !this.#local.denied && this.#client.offlinePhraseKind;
+  }
+
+  get directBlocks() {
+    return (this.#local?.blocks ?? []).map(({ block, confirmed, forwarded }) =>
+      ({ target: block.target, confirmed, forwarded }));
+  }
+
+  offlineDevices(passphrase) {
+    return this.#run(() => this.#offlineDevices(passphrase));
+  }
+
+  async #offlineDevices(passphrase) {
+    const client = this.#client;
+    const { hosts, devices } = await client.openOfflineFleet(passphrase);
+    if (client !== this.#client || !this.offlinePhraseKind) throw new Error("Fleet changed.");
+    const names = new Map(hosts.map(h => [h.id, h.name]));
+    for (const [id, device] of Object.entries(devices)) names.set(id, device.name || names.get(id));
+    return [...names].filter(([id]) => id !== client.id && id !== client.credentials().owner)
+      .map(([id, name]) => ({ id, name, kind: devices[id]?.kind ?? "host" }));
+  }
+
+  blockDirectly(passphrase, target) {
+    const client = this.#client;
+    return this.#run(async () => {
+      if (!this.offlinePhraseKind || client !== this.#client) throw new Error("Fleet changed.");
+      const { hosts, sign } = await client.openOfflineFleet(passphrase);
+      const block = await sign(target);
+      const blocks = this.#local.blocks ??= [];
+      let item = blocks.find(b => b.block.target === target);
+      if (!item) {
+        item = { block, confirmed: [], forwarded: false };
+        blocks.push(item);
+      }
+      // A restart after a host has acted must not lose the request for Connect.
+      await this.#save();
+      this.#schedule(0);
+      const confirmed = await broker("ownerBlock", { block, hosts: hosts.map(h => h.id) }).catch(() => []);
+      item.confirmed = [...new Set([...item.confirmed, ...confirmed])];
+      await this.#save();
+      this.#status(this.status);
+    });
+  }
+
+  async #forwardBlocks() {
+    let changed = false;
+    for (const item of this.#local.blocks ?? []) {
+      if (item.forwarded) continue;
+      try {
+        await this.#client.forwardBlock(item.block, this.#attempt());
+        item.forwarded = true;
+        changed = true;
+      } catch (error) {
+        // Do not wait for another timeout for every target in an outage.
+        if (!error.status || error.status >= 500) break;
+      }
+    }
+    if (changed) await this.#save();
+  }
+
   async fleetStatus() {
     if (this.fleet) return this.#client.fleetStatus();
   }
@@ -1782,6 +1871,7 @@ class SidebarSync {
       }
       if (Services.io.offline) return this.#schedule(0);
       this.#changesPending = false;
+      await this.#forwardBlocks();
       if (this.#local.next) await this.#resumeHandOver();
       // An unfinished move must not hold back tabs, so try again a little later.
       if (this.#local.handingOver && this.#client.authorized && this.fleet) {
@@ -1802,7 +1892,8 @@ class SidebarSync {
         delay = 15000;
       }
       this.#failures = 0;
-      if (this.#attached && !this.#dirty && !this.#changesPending && !this.pendingRevocations && !moving) return;
+      if (this.#local.blocks?.some(b => !b.forwarded)) delay = 30000;
+      else if (this.#attached && !this.#dirty && !this.#changesPending && !this.pendingRevocations && !moving) return;
       if (this.#changesPending) delay = 60;
       else if (this.pendingRevocations || moving) delay = 5000;
       else if (this.routeError) delay = 3000;
@@ -1921,7 +2012,8 @@ class SidebarSync {
     // of one for every page opened there. Access was checked before this, and changes made here never wait.
     this.#behind = this.#resting && this.#attached && !!this.#latest && !this.#dirty;
     if (this.#behind) return;
-    const wait = !this.#attached && !this.routeError && this.#latest && !this.#dirty && !this.#queued;
+    const wait = !this.#attached && !this.routeError && this.#latest && !this.#dirty && !this.#queued &&
+      !this.#local.blocks?.some(b => !b.forwarded);
     this.#dirty = false;
     if (wait) this.#watch = new AbortController();
     const update = await this.#client.read(this.#latest?.revision ?? 0, this.#watch?.signal);

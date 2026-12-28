@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+import { createHash } from "node:crypto";
 import { existsSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
@@ -7,6 +8,22 @@ import { keepTraffic } from "../shared/traffic.mjs";
 import { linkRoute } from "../shared/link-keys.mjs";
 import { connectRoute } from "../shared/transport.mjs";
 import { binding, checkOperator, requireBinding } from "./pair.mjs";
+
+async function verifyOwnerBlock(block, saved) {
+  const { instance, owner, target, publicKey, signature } = block ?? {};
+  if (instance !== saved.credentials.instance || owner !== saved.managerId || owner === target ||
+      typeof target !== "string" || !/^[\w-]{43}$/.test(target) ||
+      typeof publicKey !== "string" || publicKey.length !== 87 ||
+      typeof signature !== "string" || signature.length !== 86 ||
+      createHash("sha256").update(publicKey).digest("base64url") !== owner) return false;
+  const raw = Buffer.from(publicKey, "base64url"), bytes = Buffer.from(signature, "base64url");
+  if (raw.toString("base64url") !== publicKey || bytes.toString("base64url") !== signature) return false;
+  try {
+    const key = await crypto.subtle.importKey("raw", raw, { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"]);
+    const message = Buffer.from(JSON.stringify(["nostreka/owner-block/1", instance, owner, target]));
+    return await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, key, bytes, message);
+  } catch { return false; }
+}
 
 // A directory can withdraw authority, never restore it. Record withdrawals
 // before acknowledging retire or opening a channel, including after a crash.
@@ -94,7 +111,7 @@ export function operator(saved, client, update, { file, services, select, reconc
   const lifetime = new AbortController();
   const stopped = AbortSignal.any([lifetime.signal, signal]);
   let control, version, dirty = true, task, terminal, retryAt = 0, backoff = 500;
-  let peer, stun;
+  let peer, stun, vaulted = false;
   const watchers = new Map();
   let generation = 0, requested = [], allowed = [], checked = 0, mono = 0, lastSubscribed = "", marked = -Infinity;
   let attemptController = new AbortController();
@@ -152,6 +169,7 @@ export function operator(saved, client, update, { file, services, select, reconc
   function reset() {
     const old = control;
     disconnect();
+    vaulted = false;
     allowed = [];
     update([]);
     old?.close();
@@ -178,6 +196,29 @@ export function operator(saved, client, update, { file, services, select, reconc
     dirty = true;
     retryAt = 0;
     queueMicrotask(() => { void tick()?.catch(() => {}); });
+  }
+  async function onOwnerBlock(block) {
+    if (!vaulted || !await verifyOwnerBlock(block, saved)) return false;
+    // The operator may have been reset or closed while WebCrypto was verifying.
+    if (stopped.aborted || !vaulted) return false;
+    try {
+      checkBinding();
+      // Discard any snapshot selected before this write, even if its version still matches.
+      if (local.block(block.target).changes) dirty = true;
+      if (block.target === client.id) {
+        // Guest links and people use this operator outside the grant list.
+        terminal = Object.assign(new Error("Blocked operator or owner."), { status: 403 });
+        reset();
+        return true;
+      }
+      applyWithdrawals();
+      watchAllowed();
+      return true;
+    } catch (error) {
+      terminal = error;
+      reset();
+      return false;
+    }
   }
   function revoked(id) {
     if (stopped.aborted) return;
@@ -346,7 +387,9 @@ export function operator(saved, client, update, { file, services, select, reconc
         lastSubscribed = subKey;
         control.subscribe(subscriptions);
       }
-      update(wanted, control, { authorized, revoked });
+      // Keep the last confirmed key separation on channels that outlive Connect.
+      vaulted = status.devices.find(d => d.id === saved.managerId).vaulted === true;
+      update(wanted, control, { authorized, revoked, onOwnerBlock });
       if (people) {
         const active = pairs.filter(p => local.allow({ id: "person/" + p.id, host: client.id, device: p.peer.id }));
         people(active, client, authorized);
@@ -356,14 +399,17 @@ export function operator(saved, client, update, { file, services, select, reconc
       backoff = 500;
     }
   }
+  function applyWithdrawals() {
+    const kept = allowed.filter(r => !local.withdrawn(r));
+    if (kept.length === allowed.length) return;
+    allowed = kept;
+    update.prune(allowed);
+  }
   // Another process can unpair this computer, block a device or withdraw a grant while Connect is away.
   function checkLocal() {
     try {
       checkBinding();
-      const kept = allowed.filter(r => !local.withdrawn(r));
-      if (kept.length === allowed.length) return;
-      allowed = kept;
-      update.prune(allowed);
+      applyWithdrawals();
     } catch (error) {
       reset();
       throw error;

@@ -154,11 +154,13 @@ export function createTasksBridge({ home, author = "seszat", environmentId = nul
       }
       return null;
     },
-    homeOp: ({ space, op, path, from, to, text, base64, baseRevisionId, asBase64, includeConflicts, recursive, receive, expires, link, ctx, signal }) =>
+    homeOp: ({ space, op, path, itemId, revisionId, from, to, text, base64, baseRevisionId, asBase64, includeConflicts, recursive, receive, expires, link, ctx, signal }) =>
       callHomeSync("spaceFilesHomeOp", {
         space,
         op,
         ...(path !== undefined ? { path } : {}),
+        ...(itemId !== undefined ? { itemId } : {}),
+        ...(revisionId !== undefined ? { revisionId } : {}),
         ...(from !== undefined ? { from } : {}),
         ...(to !== undefined ? { to } : {}),
         ...(text !== undefined ? { text } : {}),

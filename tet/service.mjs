@@ -467,15 +467,45 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
         };
         if (op === "list") {
           return (await documentFiles(sp, signal))
-            .map(({ name, revisionId }) => ({ name, revisionId }))
+            .map(({ name, revisionId, itemId }) => ({ name, ...(itemId ? { itemId } : {}), revisionId }))
             .sort((a, b) => Number(b.name === "decisions.md") - Number(a.name === "decisions.md")
               || a.name.localeCompare(b.name));
         }
-        const name = args.name;
-        const mime = typeof name === "string" && name.trim() && !name.includes("\0") ? documentType(name) : null;
-        if (!mime) fail(400, "Invalid library input");
-        const binary = !mime.startsWith("text/");
         if (op === "read") {
+          const cleanItemId = typeof args.itemId === "string" && args.itemId.trim() ? args.itemId.trim() : null;
+          if (cleanItemId) {
+            if (cleanItemId.length > 128 || cleanItemId.includes("\0")) fail(400, "Invalid library input");
+            const result = await work.storage.call(
+              binding.storageHostId,
+              client => {
+                recheck?.();
+                return client.read(spaceRef, undefined, {
+                  itemId: cleanItemId,
+                  revisionId: args.revisionId ?? null,
+                  allowHydrate: false,
+                }, signal);
+              },
+            );
+            if (result.itemId !== cleanItemId) fail(404, "Library entry unavailable");
+            if (args.revisionId && result.revisionId !== args.revisionId) fail(404, "Revision not found.");
+            const docName = result.path ?? result.name;
+            const mime = typeof result.name === "string" ? documentType(result.name) : null;
+            if (!mime) fail(404, "Library entry unavailable");
+            const binary = !mime.startsWith("text/");
+            const versionMeta = result.currentRevisionId !== undefined
+              ? { currentRevisionId: result.currentRevisionId, isCurrent: result.isCurrent ?? (result.revisionId === result.currentRevisionId) }
+              : {};
+            if (binary) {
+              const base64 = typeof result.base64 === "string" ? result.base64 : Buffer.from(result.text ?? "", "utf8").toString("base64");
+              return { name: docName, itemId: result.itemId, revisionId: result.revisionId, ...versionMeta, mime, base64 };
+            }
+            const text = result.text ?? (typeof result.base64 === "string" ? Buffer.from(result.base64, "base64").toString("utf8") : "");
+            return { name: docName, itemId: result.itemId, revisionId: result.revisionId, ...versionMeta, text };
+          }
+          const name = args.name;
+          const mime = typeof name === "string" && name.trim() && !name.includes("\0") ? documentType(name) : null;
+          if (!mime) fail(400, "Invalid library input");
+          const binary = !mime.startsWith("text/");
           const result = await work.storage.call(
             binding.storageHostId,
             client => {
@@ -487,10 +517,19 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
               }, signal);
             },
           );
-          if (binary) return { name, revisionId: result.revisionId, mime, base64: result.base64 };
+          if (args.revisionId && result.revisionId !== args.revisionId) fail(404, "Revision not found.");
+          const identity = typeof result.itemId === "string" && result.itemId ? { itemId: result.itemId } : {};
+          const versionMeta = result.currentRevisionId !== undefined
+            ? { currentRevisionId: result.currentRevisionId, isCurrent: result.isCurrent ?? (result.revisionId === result.currentRevisionId) }
+            : {};
+          if (binary) return { name, ...identity, revisionId: result.revisionId, ...versionMeta, mime, base64: result.base64 };
           const text = result.text ?? (typeof result.base64 === "string" ? Buffer.from(result.base64, "base64").toString("utf8") : "");
-          return { name, revisionId: result.revisionId, text };
+          return { name, ...identity, revisionId: result.revisionId, ...versionMeta, text };
         }
+        const name = args.name;
+        const mime = typeof name === "string" && name.trim() && !name.includes("\0") ? documentType(name) : null;
+        if (!mime) fail(400, "Invalid library input");
+        const binary = !mime.startsWith("text/");
         if (op === "write") {
           const { text, base64, baseRevisionId } = args;
           if (binary ? typeof base64 !== "string" || text !== undefined : typeof text !== "string" || base64 !== undefined) {
@@ -507,14 +546,14 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
             },
           );
           scheduleStorageSync(binding.storageHostId);
-          return modified({ name, revisionId: written.revisionId });
+          return modified({ name, ...(written.itemId ? { itemId: written.itemId } : {}), revisionId: written.revisionId });
         }
         fail(400, "Unknown document tool.");
       }
     }
     const documents = lib.documents(sp.id);
     if (op === "list") return documents.list();
-    if (op === "read") return documents.read(args.name, args.revisionId);
+    if (op === "read") return documents.read(args.name, args.revisionId, { itemId: args.itemId });
     if (op === "write") return modified(documents.write(args));
     fail(400, "Unknown document tool.");
   }
@@ -878,12 +917,18 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
         entries: filterAgentEntries(res.entries, { includeConflicts: p.includeConflicts === true }),
       };
     }
-    if (op === "stat") return sf.stat(row, p.path);
+    if (op === "stat") return sf.stat(row, p.path, { itemId: p.itemId ?? null });
     if (op === "links") return sf.links.list(row);
     if (op === "createLink") return sf.links.create(row, p);
     if (op === "withdrawLink") return sf.links.withdraw(row, p.link);
     if (op === "read") {
-      return sf.read(row, p.path, { allowHydrate: true, asBase64: p.asBase64 === true, maxBytes: 10 * 1024 * 1024 });
+      return sf.read(row, p.path, {
+        itemId: p.itemId ?? null,
+        revisionId: p.revisionId ?? null,
+        allowHydrate: true,
+        asBase64: p.asBase64 === true,
+        maxBytes: 10 * 1024 * 1024,
+      });
     }
     if (op === "write") {
       if (typeof p.base64 === "string" && Buffer.byteLength(p.base64, "base64") > 10 * 1024 * 1024) {
@@ -1176,7 +1221,7 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
       }
       case "identity": return { owner, homeEnvironmentId: contactId };
       case "projectDocuments": {
-        return projectDocumentOp(space, p.name === undefined ? "list" : "read", p, signal);
+        return projectDocumentOp(space, p.name === undefined && p.itemId === undefined ? "list" : "read", p, signal);
       }
       case "spaceStorageBindings": return lib.storageBindings(s);
       case "recreateSpaceFolder": {
