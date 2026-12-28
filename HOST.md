@@ -857,7 +857,7 @@ In the files of a Space, choose **Share by link** on a file or **Receive files b
 
 A link lasts 7 days unless you choose between 1 hour and 30 days. Received files can have up to 2 GiB each and 10 GiB per link, and always leave 1 GiB free on the disk. The computer that keeps the files serves the link, so it has to be on and connected to Nostreka Connect. The files travel encrypted between that computer and the guest's browser. Connect cannot read them. When the two connect directly, each can see the other's network address. Turn off STUN in Fleet to avoid that outside your network. Through the relay, guests can use at most half of your daily allowance.
 
-Withdraw links yourself when you archive a Space. Moving a Space to another computer ends its links. A home restored from a backup starts without any.
+Links keep working when you archive a Space, and you can still withdraw them there. Deleting the Space ends them. If the computer with its files is off at that moment, they end at their deadline. A home restored from a backup starts without any.
 
 `nostreka-ai mcp` (also started by `nostreka-ai files mcp`) is the stdio `nostreka` MCP server for those agents. On those hosts, Seszat starts it for owner turns and same-owner subagents with no setup. A thread can switch it off in its tool settings. Guest, shared, linked-sender, Tet application and remote work threads never get it. If you configured a server named `nostreka` yourself, Seszat uses yours instead. The server reaches the home through the same bridge, and its tool list never changes:
 

@@ -162,6 +162,12 @@ test("a link ends at its deadline and when it is withdrawn", async t => {
   assert.deepEqual(fs.readdirSync(join(dir, "inbox")), ["cv.pdf"]);
   assert.deepEqual(links.announced(), []);
 
+  // Deleting a Space keeps its files on this computer. Its links must not outlive it.
+  const orphan = await links.create(space, { path: "photo.jpg" });
+  store.spaceFiles.cleanupSpaceBlobs(space.id, { deleteRows: true });
+  assert.equal(links.find(orphan.id), undefined);
+  assert.equal(heard, 4);
+
   links.connected(null);
   await assert.rejects(links.create(space, { path: "photo.jpg" }), refused(503));
 });

@@ -145,8 +145,14 @@ export function createFileLinks(db, files, { now }) {
     } };
   }
 
+  // The files of a deleted Space stay on disk, but nobody could withdraw its links any more.
+  function forget(spaceId) {
+    sql.run`DELETE FROM lib_file_links WHERE spaceId=${spaceId}`;
+    changed();
+  }
+
   return {
-    list, create, withdraw, guest,
+    list, create, withdraw, forget, guest,
     // The operator serves these to guests and hears about every change.
     find: id => live(id),
     announced: () => sql.all`SELECT id, token, expires FROM lib_file_links WHERE expires>${now()}`

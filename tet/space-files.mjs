@@ -2758,6 +2758,7 @@ export function createSpaceFiles(db, options = {}) {
       }
     }
     if (deleteRows) {
+      links.forget(spaceId);
       sql.run`DELETE FROM lib_space_undo WHERE spaceId=${spaceId}`;
       sql.run`DELETE FROM lib_space_archive WHERE spaceId=${spaceId}`;
       sql.run`DELETE FROM lib_space_files WHERE spaceId=${spaceId}`;
