@@ -146,13 +146,20 @@ export function menu(state, focus, more = []) {
     if (blocked) b.title = blocked;
     actions.append(b);
   };
+  const threadItems = state.threadActions?.(state, {
+    move: () => chooseSpace(state),
+    handoff: state.moveAction && !state.helper && (() => openHandoff(state)),
+    blocked: moveBlock(state),
+  });
+  const threadMenu = !!threadItems?.length;
+  if (threadMenu) for (const item of threadItems) add(...item);
   add(t("New thread", "Nowy wątek"), "add", () => request("newThread"));
   for (const { label, symbol, action, blocked } of more) add(label, symbol, action, blocked);
   if (state.helper?.matterId && !state.helper.added && !state.helper.adopted && !state.offline && !state.readOnly) {
     add(addToChatsLabel, "add", () => request("respond", { addToChats: true, matterId: state.helper.matterId,
       threadId: state.threadId, commandId: crypto.randomUUID() }));
   }
-  if (state.moveAction && !state.helper && !state.recordKind && !state.offline) {
+  if (!threadMenu && state.moveAction && !state.helper && !state.recordKind && !state.offline) {
     const reason = moveBlock(state);
     add(reason ? `${moveTitle} · ${reason}` : moveTitle + "…", "panel", () => openHandoff(state), reason);
   }
@@ -173,11 +180,11 @@ export function menu(state, focus, more = []) {
     if (!state.offline && !state.readOnly) {
       if (!active && state.threadId) add(t("Ask memory", "Zapytaj pamięć"), "search", () => task(t("Ask memory", "Zapytaj pamięć"), t("Search", "Szukaj"), "askMemory"));
       if (tet && state.workHosts?.length) add(t("Start a task in a thread", "Zacznij zadanie w wątku"), "add", () => task(t("New task", "Nowe zadanie"), t("Start task", "Zacznij"), "startWork", null, state.workHosts));
-      if (!tet && !(state.threadId && state.parentThreadId)) {
+      if (!threadMenu && !tet && !(state.threadId && state.parentThreadId)) {
         add(!state.threadId ? t("Choose or create a Space", "Wybierz lub utwórz Space") : t("Move to…", "Przenieś do…"), "spaces", () => chooseSpace(state));
       }
     }
-  } else if (state.spaceMove && !tet && !state.offline && !state.readOnly && !state.parentThreadId &&
+  } else if (!threadMenu && state.spaceMove && !tet && !state.offline && !state.readOnly && !state.parentThreadId &&
       (!state.threadId || onlySpaces(state.spaceMove.spaces).length > 1)) {
     add(!state.threadId ? t("Choose or create a Space", "Wybierz lub utwórz Space") : t("Move to…", "Przenieś do…"), "spaces", () => chooseSpace(state));
   }
