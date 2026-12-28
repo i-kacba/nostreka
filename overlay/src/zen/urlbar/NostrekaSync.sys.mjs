@@ -1124,6 +1124,8 @@ class SidebarSync {
       const { signal } = this.#unlock;
       const fleet = await this.#client.unlockFleet(undefined, signal, { remembered, localOperators, installed: true, system });
       const status = await this.#enroll(fleet, signal, true);
+      // Older profiles recorded this choice only by saving the unlock key.
+      this.#local.autoUnlock ??= true;
       this.#remembered = null;
       if (!this.#local.phrase) await this.#recordPhrase().catch(error => { console.error(error); });
       return status;
@@ -1318,6 +1320,9 @@ class SidebarSync {
         throw error;
       }
       if (result === "unsure" || signal.aborted) return result;
+      // A concurrent edit can leave the passphrase intact but change the
+      // revision we must replace when retrying with the same saved words.
+      if (result === "unchanged") await this.#refreshFleet().catch(() => {});
       const { after } = local.phraseChange;
       delete local.phraseChange;
       // Saving the profile cannot undo a confirmed server write.
