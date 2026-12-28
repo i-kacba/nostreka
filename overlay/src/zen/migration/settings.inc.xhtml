@@ -72,6 +72,16 @@
   </section>
   <section id="computerPair" class="box" hidden="hidden"></section>
   <div id="roster">
+    <section id="phraseReminder" class="note" hidden="hidden">
+      <h2 data-pl="Sprawdź frazę Floty">Check your Fleet passphrase</h2>
+      <p data-pl="Wpisz ją ze swojego zapisu. Bez niej nie dodasz nowego urządzenia.">Enter it from your saved copy. You need it to add a new device.</p>
+      <div id="reminderField"></div>
+      <p id="reminderError" class="error" role="alert"></p>
+      <div class="actions">
+        <button class="primary" id="checkPhrase" data-pl="Sprawdź">Check</button>
+        <button class="plain" id="dismissPhrase" data-pl="Nie pytaj więcej">Don’t ask again</button>
+      </div>
+    </section>
     <section id="add" class="note" hidden="hidden">
       <h2 data-pl="Prośba o zaufanie operatorowi">Incoming operator request</h2>
       <label for="request" data-pl="Komputer proszący o dostęp">Computer requesting access</label>
@@ -88,22 +98,18 @@
     </section>
     <section id="fleetSetup" class="note" hidden="hidden">
       <h2 data-pl="Skonfiguruj Flotę">Set up Fleet</h2>
-      <p data-pl="Nie możemy odzyskać, zresetować ani zmienić frazy. Jeśli ją zgubisz, nie odzyskamy zaszyfrowanych danych.">We cannot retrieve, reset or change your passphrase or recover encrypted data if you lose it.</p>
       <p data-pl="Sprawdź komputery, które dodajesz do Floty, ich role i prywatne nazwy. Kolejne komputery dodasz później.">Review the computers you want in Fleet, their roles and private names. You can add more computers later.</p>
       <div id="fleetHosts"></div>
       <button data-go="computer" id="setupHost" data-pl="Połącz ten komputer">Link this computer</button>
     </section>
+    <section id="fleetPhrase" hidden="hidden"></section>
     <section id="fleetLocked" hidden="hidden">
       <div class="box">
         <h2 id="lockTitle" data-pl="Odblokuj Flotę">Unlock Fleet</h2>
         <p data-pl="Odblokuj Flotę, aby zobaczyć nazwy komputerów, role i sesje.">Unlock to see computer names, roles and sessions.</p>
-        <label for="passphrase" data-pl="Fraza Floty">Fleet passphrase</label>
-        <input type="password" id="passphrase" autocomplete="off" spellcheck="false"/>
-        <div id="repeat" hidden="hidden">
-          <label for="repeatPhrase" data-pl="Powtórz frazę (co najmniej 15 znaków)">Repeat passphrase (at least 15 characters)</label>
-          <input type="password" id="repeatPhrase" autocomplete="off" spellcheck="false"/>
-        </div>
-        <label class="choice"><input type="checkbox" id="rememberFleet" checked="checked" aria-describedby="rememberHint"/><span data-pl="Odblokowuj Flotę automatycznie na tym komputerze">Unlock Fleet automatically on this computer</span></label>
+        <div id="unlockField"></div>
+        <p id="unlockError" class="error" role="alert"></p>
+        <label class="choice" id="rememberChoice"><input type="checkbox" id="rememberFleet" checked="checked" aria-describedby="rememberHint"/><span data-pl="Odblokowuj Flotę automatycznie na tym komputerze">Unlock Fleet automatically on this computer</span></label>
         <p id="rememberHint" data-pl="Każdy, kto używa tego profilu, otworzy Teta, wątki i pliki. O frazę zapytamy ponownie przy zmianie dostępu. „Zablokuj Flotę” czyści zapisane odblokowanie, a Synchronizacja wstrzymuje się osobno.">Anyone using this profile can open Tet, threads and files. We’ll ask for the passphrase again when access changes. Lock Fleet clears the saved unlock; Browser Sync pauses separately.</p>
         <button class="primary" id="unlock"></button>
       </div>
@@ -149,6 +155,14 @@
       <div id="sessionList"></div>
     </section>
     <div id="missingHosts"></div>
+    <section id="recovery" hidden="hidden">
+      <h2 data-pl="Odzyskiwanie dostępu">Getting back in</h2>
+      <div class="box">
+        <strong data-pl="Fraza">Passphrase</strong>
+        <small id="phraseChecked" class="working"></small>
+        <small data-pl="Otworzysz nią Flotę na nowym urządzeniu. Nie możemy jej odzyskać.">You’ll need it to open Fleet on a new device. We can’t recover it.</small>
+      </div>
+    </section>
     <section id="contacts" hidden="hidden">
       <div class="row">
         <h2 data-pl="Kontakty z Tetami innych osób">Contacts with other people’s Tets</h2>
@@ -363,8 +377,7 @@
   <form id="confirmForm">
     <h2 id="confirmTitle" data-pl="Potwierdź zmianę dostępu">Confirm the access change</h2>
     <p id="confirmHint" data-pl="Wpisz frazę Floty. Przez kolejne 30 minut nie zapytamy o nią ponownie.">Enter your Fleet passphrase. We won’t ask again for the next 30 minutes.</p>
-    <label for="confirmPhrase" data-pl="Fraza Floty">Fleet passphrase</label>
-    <input type="password" id="confirmPhrase" autocomplete="off" spellcheck="false"/>
+    <div id="confirmField"></div>
     <p id="confirmStatus" role="status"></p>
     <div class="actions">
       <button type="button" id="cancelConfirm" data-pl="Anuluj">Cancel</button>

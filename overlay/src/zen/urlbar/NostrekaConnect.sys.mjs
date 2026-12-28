@@ -276,9 +276,19 @@ async function vaultKey(passphrase, salt, extractable = false) {
     material, { name: "AES-GCM", length: 256 }, extractable, ["encrypt", "decrypt"]);
 }
 
+// A vault says in its salt that the passphrase is the suggested words, so a new
+// device shows the right fields. Older clients keep the mark as ordinary salt.
+const wordsMark = utf8.encode("6 words:");
+export const phraseKind = salt => wordsMark.every((byte, i) => byte === salt[i]) ? "words" : "own";
+export const phraseWords = text => text.normalize("NFKC").toLowerCase().split(/[^\p{L}]+/u).filter(Boolean);
+// Only words have one spelling. A person's own passphrase is taken literally.
+const phraseText = (passphrase, salt) => typeof passphrase === "string" && phraseKind(salt) === "words"
+  ? phraseWords(passphrase).join(" ") : passphrase;
+
 // The second key opens the owner's own credentials. It is never saved, and the
 // saved key for automatic unlock cannot be turned into it.
-async function vaultKeys(passphrase, salt, extractable) {
+async function vaultKeys(typed, salt, extractable) {
+  const passphrase = phraseText(typed, salt);
   const owner = new Uint8Array(await crypto.subtle.digest("SHA-256", new Uint8Array([...utf8.encode("owner"), ...salt])));
   return Promise.all([vaultKey(passphrase, salt, extractable), vaultKey(passphrase, owner)]);
 }
@@ -535,11 +545,12 @@ export class Connect {
     requireValid(credentials.sealed && !credentials.web && !credentials.mobile && validId(credentials.owner), 403);
     if (remembered) requireValid(remembered.owner === credentials.owner && remembered.recipient === this.id &&
       remembered.context === this.#vaultContext() && remembered.salt === salt && validId(remembered.key), 403);
-    const key = remembered ? await aes(remembered.key) : await vaultKey(passphrase, decode(salt));
+    const bytes = decode(salt);
+    const key = remembered ? await aes(remembered.key) : await vaultKey(phraseText(passphrase, bytes), bytes);
     return open(key, this.#localContext(), box);
   }
 
-  async createFleetVault(passphrase, hosts, devices = {}) {
+  async createFleetVault(passphrase, hosts, devices = {}, kind = "own") {
     const status = await this.status();
     requireValid(status.manager && !this.#credentials.sealed && this.#credentials.owner === this.id && hosts.length, 403);
     const pins = hosts.map(({ id, name, services, roles }) => {
@@ -569,6 +580,7 @@ export class Connect {
       initial[this.id] = { name: this.name.trim().slice(0, 60), kind: "browser" };
     }
     const salt = crypto.getRandomValues(new Uint8Array(32));
+    if (kind === "words") salt.set(wordsMark);
     const [key, ownerKey] = await vaultKeys(passphrase, salt);
     this.#ownerKey = ownerKey;
     try {
@@ -691,6 +703,10 @@ export class Connect {
         delete device.kind;
       }
     }
+  }
+
+  async phraseKind(signal) {
+    return phraseKind(this.#vault?.salt ?? decode((await this.#request("vault", {}, signal)).box).slice(0, 32));
   }
 
   async #openVault(passphrase, signal, { remembered, remember, keys } = {}) {

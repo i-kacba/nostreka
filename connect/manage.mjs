@@ -9,7 +9,8 @@ import { createInterface } from "node:readline/promises";
 import { Writable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import { parseArgs } from "node:util";
-import { Connect, fleetWarning } from "../overlay/src/zen/urlbar/NostrekaConnect.sys.mjs";
+import { Connect, fleetWarning, phraseWords } from "../overlay/src/zen/urlbar/NostrekaConnect.sys.mjs";
+import { askedWords, suggestPhrase } from "../shared/fleet-words.mjs";
 
 class SetupError extends Error {}
 function check(ok, message) {
@@ -152,6 +153,31 @@ async function person(origin) {
   }
 }
 
+async function newPhrase() {
+  console.log("You’ll need the Fleet passphrase to open Fleet on a new device. We can’t recover it.");
+  const words = suggestPhrase();
+  for (;;) {
+    const lines = words.split(" ").map((word, i) => `  ${i + 1}  ${word}`);
+    process.stdout.write(lines.join("\n") + "\n");
+    const answer = (await terminal.question("Save these words, then press Enter. To use your own passphrase, type own: ")).trim();
+    // The check must come from the saved copy, not from this screen.
+    process.stdout.write(`\x1b[${lines.length + 1}A\x1b[J`);
+    if (answer === "own") {
+      const phrase = await password("Your own passphrase (at least 15 characters): ");
+      check(phrase.trim().length >= 15 && phrase === await password("Repeat passphrase: "),
+        "Passphrases must match and be at least 15 characters.");
+      return [phrase, "own"];
+    }
+    let right = true;
+    for (const i of askedWords()) {
+      const typed = phraseWords(await terminal.question(`Word ${i + 1} from your saved copy: `));
+      right = typed.join(" ") === words.split(" ")[i] && right;
+    }
+    if (right) return [words, "words"];
+    console.log("The words don’t match. Check your copy.");
+  }
+}
+
 async function manage() {
   check(process.stdin.isTTY && process.stdout.isTTY, "Use a private interactive terminal.");
   const { values } = parseArgs({ options: { origin: { type: "string" }, person: { type: "boolean" } } });
@@ -179,11 +205,8 @@ async function manage() {
     console.log("Verify the owner ID on that host:", client.id);
   }
   check(hosts.length && await confirm("Seal this list of verified hosts for your other devices?"), "Cancelled.");
-  console.log(fleetWarning);
-  const phrase = await password("Fleet passphrase (at least 15 characters): ");
-  check(phrase.trim().length >= 15 && phrase === await password("Repeat passphrase: "),
-    "Passphrases must match and be at least 15 characters.");
-  await client.createFleetVault(phrase, hosts);
+  const [phrase, kind] = await newPhrase();
+  await client.createFleetVault(phrase, hosts, {}, kind);
   console.log("Verified the encrypted vault. Sign in from the client to grant access.");
 }
 

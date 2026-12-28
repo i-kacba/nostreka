@@ -4,7 +4,7 @@ import {
   allHosts, broker, canSwitch, chooseAfterRestart, connectRoutes, ensureClient, draftOperators, host, localOperator, localOperators,
   managed, protectLocal, readLocal, usingConnect, withdrawHost,
 } from "./NostrekaHost.sys.mjs";
-import { Connect, fleetHosts } from "./NostrekaConnect.sys.mjs";
+import { Connect, fleetHosts, phraseKind } from "./NostrekaConnect.sys.mjs";
 import {
   apply, checkedItems, checkSidebar, collect, hasProtectedSidebar, isEmpty, merge,
 } from "./NostrekaSidebar.sys.mjs";
@@ -1014,14 +1014,38 @@ class SidebarSync {
     return credentials.owner ? this.#client : Connect.restore(credentials, { originalOwner: true, checkSidebar });
   }
 
-  setupFleet(passphrase, hosts, remember = false) {
+  // Which fields to show for the passphrase. The single field opens a Fleet with suggested words too.
+  async phraseKind() {
+    const client = this.#client, saved = this.#local?.localGrant?.salt;
+    return client?.phraseKind(this.#unlock.signal).catch(() =>
+      saved ? phraseKind(Uint8Array.fromBase64(saved, { alphabet: "base64url" })) : "own");
+  }
+
+  // What this computer knows about the passphrase, never the passphrase itself. A week without typing it
+  // asks for it once.
+  get phraseCheck() {
+    const { since, checked, typed, dismissed } = this.#local?.phrase ?? {};
+    return { checked, due: !!this.fleet && !!since && !typed && !dismissed && Date.now() - since >= 7 * 24 * 60 * 60_000 };
+  }
+
+  async #recordPhrase(change) {
+    if (!this.#local) return;
+    this.#local.phrase = { since: Date.now(), ...this.#local.phrase, ...change };
+    await this.#save();
+  }
+
+  dismissPhraseCheck() {
+    return this.#run(() => this.#recordPhrase({ dismissed: true }));
+  }
+
+  setupFleet(passphrase, hosts, remember = false, kind = "own") {
     const { signal } = this.#unlock;
     return this.#run(async () => {
       signal.throwIfAborted();
       const owner = await this.#setupClient();
-      await owner.createFleetVault(passphrase, hosts);
+      await owner.createFleetVault(passphrase, hosts, {}, kind);
       this.#client = owner;
-      await this.#save();
+      await this.#recordPhrase({ since: Date.now(), checked: Date.now(), typed: false, dismissed: false });
       return this.#unlockFleet(passphrase, remember, signal);
     });
   }
@@ -1039,6 +1063,7 @@ class SidebarSync {
       const fleet = await this.#client.unlockFleet(undefined, signal, { remembered, localOperators, installed: true, system });
       const status = await this.#enroll(fleet, signal, true);
       this.#remembered = null;
+      if (!this.#local.phrase) await this.#recordPhrase().catch(error => { console.error(error); });
       return status;
     } catch (error) {
       this.#client.lock();
@@ -1149,7 +1174,11 @@ class SidebarSync {
 
   unlockFleet(passphrase, remember = false) {
     const { signal } = this.#unlock;
-    return this.#run(() => this.#unlockFleet(passphrase, remember, signal));
+    return this.#run(async () => {
+      const fleet = await this.#unlockFleet(passphrase, remember, signal);
+      await this.#recordPhrase({ checked: Date.now(), typed: true });
+      return fleet;
+    });
   }
 
   // Keep the same Fleet object, so a choice waiting for the passphrase stays valid.
@@ -1158,12 +1187,16 @@ class SidebarSync {
     return this.#run(async () => {
       signal.throwIfAborted();
       const fleet = this.fleet;
-      if (!fleet) return this.#unlockFleet(passphrase, remember, signal);
+      if (!fleet) {
+        await this.#unlockFleet(passphrase, remember, signal);
+        return this.#recordPhrase({ checked: Date.now(), typed: true });
+      }
       let saved;
       const { changed, ...pins } = await this.#client.confirmFleet(passphrase, signal, {
         remember: remember ? key => { saved = key; } : undefined,
       });
       Object.assign(fleet, pins);
+      await this.#recordPhrase({ checked: Date.now(), typed: true });
       if (remember && saved) {
         this.#local.autoUnlock = true;
         this.#remembered = protectLocal(saved);
