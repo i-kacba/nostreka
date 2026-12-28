@@ -39,7 +39,7 @@ export async function deliveryTargets(client, { repository } = {}, signal) {
   const [host, ...path] = row.repository.split("/");
   const [{ accountId, viewer }, { refs }] = await Promise.all([
     client.rpc("pullRequests.routingIdentity", { host, repository: path.join("/") }, signal),
-    client.rpc("vcs.listRefs", { cwd: row.cwd, refKind: "remote", limit: 200 }, signal),
+    client.rpc("vcs.listRefs", { cwd: row.cwd, refKind: "remote", includeMatchingRemoteRefs: true, limit: 200 }, signal),
   ]);
   if (!accountId || !viewer) fail(403, "No GitHub account is signed in on that computer.");
   const branches = new Map();
