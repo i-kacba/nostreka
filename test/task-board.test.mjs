@@ -205,6 +205,30 @@ test("a plan worked on only with the person covers everything under it", { timeo
   assert.deepEqual(Object.values(await together()).filter(value => value !== undefined), []);
 });
 
+// Catches a task that stays blocked by a result in another project which is out, and one shown differently on the board and by itself.
+test("a blocker that only waits for the person blocks nothing, in any project", { timeout: 30000 }, async t => {
+  const { id, issues, refs: [ref], ledger, ask, tasks } = await openHome(t, ["Change the phrase"]);
+  const { project } = (await tasks.request("POST", "/api/v1/projects", { body: { name: "garden", actor: "agent" } })).data;
+  const elsewhere = `/api/v1/projects/${project.id}/issues`;
+  const far = (await ledger("POST", elsewhere, { title: "Suggest a phrase", links: [{ type: "blocks", to_ref: "studio#" + ref }] })).data.issue.short_id;
+  const say = patch => ledger("POST", `${elsewhere}/${far}/metadata`, { patch });
+  const seen = async () => [(await ask("taskBoard")).tasks[0], await ask("projectTasks", { issue: ref }, id)].map(({ stage, blocked, ahead }) => [stage, blocked, ahead]);
+  const blocked = ["blocked", true, undefined], open = ["ready", undefined, true];
+  assert.deepEqual(await seen(), [blocked, blocked]);
+  await say({ "nostreka.now": { state: "accept", text: "Works." } });
+  assert.deepEqual(await seen(), [open, open]);
+  await say({ "nostreka.involve": "accept" });
+  assert.deepEqual(await seen(), [blocked, blocked]);
+  await say({ "nostreka.involve": null });
+  // The label asks for a decision, whatever the agent says.
+  await ledger("POST", `${elsewhere}/${far}/labels`, { label: "needs-decision" });
+  assert.deepEqual(await seen(), [blocked, blocked]);
+  // Its agent can take it up and finish it while the other one is still open.
+  assert.equal((await ledger("POST", `${issues}/${ref}/actions/claim`, {})).status, 200);
+  assert.equal((await ledger("POST", `${issues}/${ref}/actions/close`, { reason: "done", message: "Everything works and was checked on production.",
+    evidence: [{ type: "external", account: "Checked by hand on production." }] })).status, 200);
+});
+
 // Catches an agent closing what the person wanted to accept, a stale screen accepting it, a repeat, and words of the person that no agent will find.
 test("a task to accept closes only with the person", { timeout: 30000 }, async t => {
   const { id, issues, refs, ledger, ask } = await openHome(t, ["Drag with the mouse"]);

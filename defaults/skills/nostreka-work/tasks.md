@@ -25,7 +25,10 @@ actual blockers separately from the links that group the work.
 
 ## Taking and closing work
 
-The `ready` view shows open tickets whose blockers are closed. Claim the
+The `ready` view shows open tickets whose blockers are closed. A blocker in
+`accept` or `live` is out and only waits for the person or the last look, so
+work that builds on it can start too. It holds the work back only when its
+`nostreka.involve` is `accept`, because the person asked to see it first. Claim the
 ticket before work so concurrent sessions skip it. Resolve an existing
 claim with its owner before taking over.
 
@@ -63,6 +66,12 @@ ntsk --project <project> meta set <ref> nostreka.now --json-value \
   Keep `at` as the time of the update. The caretaker reads `wakeAt` from
   the task, never from the prose. Remove or replace it when the wait changes.
   Leave it out for a release that will report back on its own.
+- When a ticket waits for another one, link that as its blocker with
+  `ntsk edit <ref> --blocked-by <other>`, also across projects. The caretaker
+  takes the ticket up as soon as the blocker is done. It doesn't read
+  references in `text` or `next`, so a wait that stands only there lasts at
+  least a day too long. Every other wait needs `wakeAt` or a pull request on
+  its way.
 - For `decide` write one question in `next` with your recommendation, and give
   the answers in `options`, the one you recommend first. The person picks one
   with a single tap and can add a note or answer in their own words. Give two
@@ -176,7 +185,7 @@ person. Change them only when they ask for it.
   tell you so and you leave the work to somebody else.
 - `nostreka.involve` is `accept`: finish the work, set `accept` in
   `nostreka.now` and leave the ticket open. Closing it is refused until the
-  person accepts the result.
+  person accepts the result, and what it blocks waits for that too.
 - `nostreka.involve` is `decide`: bring the important choices to the person
   as `decide` before you build on them. Without this key make them yourself
   and report the result.

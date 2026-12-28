@@ -16,7 +16,7 @@ const stages = {
 };
 const involvements = {
   report: [t("When it’s done", "Po zakończeniu"), t("You get a summary once everything works.", "Gdy wszystko zadziała, dostaniesz podsumowanie.")],
-  accept: [t("To accept the result", "Przy odbiorze"), t("The task closes only after you accept it.", "Zadanie zamkniemy dopiero po Twojej akceptacji.")],
+  accept: [t("To accept the result", "Przy odbiorze"), t("The task closes only after you accept it. Tasks that build on it wait for that too.", "Zadanie zamkniemy dopiero po Twojej akceptacji. Poczekają na nią też zadania, które od niego zależą.")],
   decide: [t("For important decisions", "Przy ważnych decyzjach"), t("Agents bring options and wait for your choice.", "Agenci przedstawią opcje i poczekają na Twój wybór.")],
   together: [t("Only with me", "Tylko ze mną"), t("Agents work on it only in a conversation with you. The caretaker leaves it and its subtasks alone.",
     "Agenci pracują nad tym tylko w rozmowie z Tobą. Opiekun nie rusza ani tego, ani podzadań.")],

@@ -108,6 +108,7 @@ async function openSpace(t, titles) {
       const { threadIds = [] } = (await kata.board([studio], t.signal)).tasks.find(task => task.ref === ref);
       await tasks.request("POST", `${issues}/${ref}/metadata`, { body: { actor: "agent", patch: { "seszat.threads": [...threadIds, id] } } });
     },
+    block: (ref, blocker) => tasks.request("POST", `${issues}/${blocker}/links`, { body: { actor: "agent", type: "blocks", to_ref: ref } }),
     // The thread's turn ends.
     stop(id, status) {
       const row = threads.get(id);
@@ -1090,6 +1091,111 @@ test("ready checks share the Space limit, oldest first, without starting any twi
   await pass(minute);
   assert.deepEqual(work(), [refs.slice(5, 10), refs.slice(10)]);
   assert.equal(sent.length, 3);
+});
+
+// Catches a message that a restart of the computer held back. Its turn never starts, and it kept a place and its task for good.
+test("work whose message is held back goes to another thread", { timeout: 30000 }, async t => {
+  const { refs, sent, threads, say, hand, verdict, judge, mode, most, reviews, pass, work, restart, closed } = await openSpace(t, ["Build", "Review me"]);
+  const hold = id => {
+    const row = threads.get(id);
+    Object.assign(row.shell, { activeRunId: null, status: "idle" });
+    row.result = { status: "working", runId: "run", held: true };
+  };
+  await say(refs[1], { state: "working" });
+  await most(1);
+  await mode("act");
+  const [{ id: first }] = sent;
+  assert.deepEqual(work(), [[refs[0]]]);
+  hold(first);
+  await pass(minute);
+  await restart();
+  await pass(8 * minute);
+  assert.equal(sent.length, 1);
+  await pass(2 * minute);
+  await pass(minute);
+  assert.deepEqual([sent.length, sent[1].nudge, work()], [2, undefined, [[refs[0]]]]);
+  assert.equal(closed(first), true);
+  // The person may send it after all before that. Then it is at work like any other.
+  hold(sent[1].id);
+  await pass(minute);
+  Object.assign(threads.get(sent[1].id), { result: { status: "working", runId: "run" } }).shell.activeRunId = "run";
+  await pass(hour);
+  assert.equal(sent.length, 2);
+  await reviews(true);
+  await hand(refs[1], pull(1), sha("a"), { merges: "ship" });
+  await pass(minute);
+  const reviewers = () => sent.filter(row => row.text.includes("record_review"));
+  hold(reviewers()[0].id);
+  await pass(minute);
+  await pass(11 * minute);
+  await pass(minute);
+  assert.equal(reviewers().length, 2);
+  await judge(pull(1), sha("a"), "ok");
+  assert.equal(await verdict(refs[1], pull(1)), "ok");
+});
+
+// Catches finished work that nobody checks because a conversation that once wrote on it goes on about other things.
+test("a long conversation holds only the tasks that its turn works on", { timeout: 30000 }, async t => {
+  const { refs, clock, say, join, mode, pass, work } = await openSpace(t, ["Released", "Waiting", "Written on now", "Building", "Old computer"]);
+  const at = ms => new Date(clock.now + ms).toISOString();
+  await say(refs[0], { state: "check" });
+  await say(refs[1], { state: "waiting", at: at(-25 * hour) });
+  await say(refs[2], { state: "check" });
+  await say(refs[3], { state: "working", at: at(-25 * hour) });
+  await say(refs[4], { state: "check" });
+  const turn = began => ({ activeRunId: "active", latestRunStartedAt: at(began), activityRunStartedAt: at(began) });
+  await join(refs[0], "long", turn(minute));
+  await join(refs[1], "long too", turn(minute));
+  await join(refs[2], "same turn", turn(-hour));
+  await join(refs[3], "building", turn(minute));
+  // It does not tell when a turn began.
+  await join(refs[4], "old", { activeRunId: "active" });
+  await mode("care");
+  await pass(2 * minute);
+  assert.deepEqual(work().flat().sort(), [refs[0], refs[1]].sort());
+});
+
+// Catches a wait for another task that goes on for a day after that one is done, and a second visit for the same news.
+test("what waits for another task is taken up once that is done", { timeout: 30000 }, async t => {
+  const { refs, sent, say, block, end, mode, pass, restart, stop, work } = await openSpace(t, ["Blocker", "Waits", "Waits until later", "Unlinked"]);
+  const [blocker, waits, later, unlinked] = refs;
+  await say(blocker, { state: "decide", next: "Which one?" });
+  await block(waits, blocker);
+  await block(later, blocker);
+  await say(waits, { state: "waiting" });
+  await say(later, { state: "waiting", wakeAt: "2099-01-01T00:00:00Z" });
+  await say(unlinked, { state: "waiting" });
+  await mode("care");
+  await pass(minute);
+  assert.deepEqual(work(), []);
+  await end(blocker);
+  await restart();
+  await pass(minute);
+  assert.deepEqual(work().map(row => row.sort()), [[waits, later].sort()]);
+  // Now they wait for something else.
+  await say(waits, { state: "waiting", at: new Date(Date.now() + 2 * minute).toISOString() });
+  await say(later, { state: "waiting", wakeAt: "2099-01-01T00:00:00Z", at: new Date(Date.now() + 2 * minute).toISOString() });
+  stop(sent[0].id, "completed");
+  for (let i = 0; i < 5; i++) await pass(hour);
+  assert.equal(sent.length, 1);
+});
+
+// Catches a chain of work that stands still behind a result the person has not tried yet, and one that overtakes the person's word.
+test("work builds on a result that only waits for the person", { timeout: 30000 }, async t => {
+  const { refs, sent, say, set, block, mode, pass, work } = await openSpace(t, ["Released", "Next step", "Asked first", "Behind that", "Open question", "Behind the question"]);
+  for (const [i, state] of [[0, "accept"], [2, "accept"], [4, "decide"]]) {
+    await say(refs[i], { state, next: "Try it." });
+    await block(refs[i + 1], refs[i]);
+  }
+  await set(refs[2], { involve: "accept" });
+  await mode("act");
+  await pass(minute);
+  assert.deepEqual(work(), [[refs[1]]]);
+  assert.match(sent[0].text, /still open, but what it built is out[^]*don't wait for that/);
+  // The person no longer needs to see it first.
+  await set(refs[2], { involve: "report" });
+  await pass(minute);
+  assert.deepEqual(work(), [[refs[1]], [refs[3]]]);
 });
 
 // Catches finished threads that pile up on the computer, and a thread closed while it waits with its task or belongs to the person.
