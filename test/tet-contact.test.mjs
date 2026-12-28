@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { remote, serveRemote } from "../build/seszat/shared/remote.mjs";
 import { createAssistant } from "../build/seszat/tet/assistant.mjs";
 import { createCatalog } from "../build/seszat/tet/catalog.mjs";
@@ -476,6 +477,55 @@ test("a question and its answer are announced at once, also during a stream of c
   presence.sync();
   for (let i = 0; i < 50 && seen.length < 2; i++) await new Promise(resolve => setTimeout(resolve, 10));
   assert.deepEqual(seen, [true, false]);
+});
+
+// Every open client started a subscription, with a whole snapshot of the conversation, every 20 seconds.
+test("clients waiting for Tet's next change share one subscription, which ends some time after them", async t => {
+  const thread = { id: "tet", title: "Tet", modelSelection: { model: "gpt-5" } };
+  const state = title => ({ projection: { thread: { ...thread, title }, messages: [], runs: [], turnItems: [], visibleTurnItems: [], runtimeRequests: [] } });
+  const opened = [];
+  let failure;
+  const home = { ready: true, generation: 1, environmentId: "home", client: { threads: { async *subscribe(_, { signal }) {
+    const feed = { signal, show: Promise.withResolvers() };
+    opened.push(feed);
+    signal.addEventListener("abort", () => feed.show.resolve(), { once: true });
+    let next = "first";
+    while (!signal.aborted) {
+      if (failure) throw failure;
+      yield { state: state(next) };
+      next = await feed.show.promise;
+      feed.show = Promise.withResolvers();
+    }
+  } } } };
+  let ref = { environmentId: "home", threadId: "tet" };
+  const read = createContactReader({ home, rest: 50, assistant: {}, lib: {}, conversation: { contact: () => ref, hasPost: () => true } });
+  const contact = (after, signal = t.signal) => read("contact", { id: "personal" }, { after }, signal);
+  const { version, title } = await contact();
+  assert.equal(title, "first");
+  const waiting = [contact(version), contact(version)];
+  const left = new AbortController(), gone = contact(version, left.signal);
+  left.abort();
+  await assert.rejects(gone);
+  opened[0].show.resolve("second");
+  const [a, b] = await Promise.all(waiting);
+  assert.deepEqual([a.title, b.version, opened.length], ["second", a.version, 1]);
+  assert.equal((await contact(version)).version, a.version);
+  assert.equal(opened.length, 1);
+  await delay(120);
+  assert.equal(opened[0].signal.aborted, true);
+  // Another connection, and a subscription that failed, start again.
+  await contact();
+  home.generation = 2;
+  assert.equal((await contact()).title, "first");
+  assert.deepEqual([opened.length, opened[1].signal.aborted], [3, true]);
+  const lost = contact((await contact()).version);
+  failure = new Error("lost");
+  opened[2].show.resolve("third");
+  await assert.rejects(lost, /lost/);
+  failure = undefined;
+  assert.equal((await contact()).title, "first");
+  ref = null;
+  assert.equal((await contact()).version, "empty");
 });
 
 // Interruption during the first message must never leave Tet permanently unreachable, and retries must deliver once.

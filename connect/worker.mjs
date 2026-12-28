@@ -25,6 +25,7 @@ let ownerLibraryDb;
 let ownerLibraryClient;
 let ownerLibraryHost;
 let ownerLibraryRetry = null;
+let ownerLibraryRefused = null; // The local host session that may not register the library.
 let repositoryWatch;
 let ownerGitSources;
 let tasksBridge;
@@ -203,6 +204,7 @@ async function syncOwnerLibraryAttachment() {
     return;
   }
   const host = pendingLocalHost;
+  if (host === ownerLibraryRefused) return;
   if (init.saved?.person && (!host.person || host.person.subject !== init.saved.person.subject)) {
     return;
   }
@@ -229,8 +231,11 @@ async function syncOwnerLibraryAttachment() {
       return;
     }
     await controller.attach(client);
-  } catch {
-    retryOwnerLibrary();
+  } catch (error) {
+    // Seszat answers by who the session belongs to. Beside a Tet home, only that home may register. Another try
+    // needs another session.
+    if (error?._tag === "ApplicationAgentError") ownerLibraryRefused = host;
+    else retryOwnerLibrary();
     await client.close().catch(() => {});
     return;
   }
