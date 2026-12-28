@@ -68,8 +68,9 @@ function Header({ state, details, select, canDetail, preview, toggle, focus, pan
     state.running ? t("Working…", "Pracuję…") : t("Available", "Dostępny") : [source || host,
     details && state.readOnly && state.model,
     state.archived && t("Archived", "Archiwum")].filter(Boolean).join(" · ");
-  const space = !tet && state.threadId && (state.libraryAvailable || !!state.spaceMove) &&
-    (currentSpace(state)?.archived || onlySpaces(state.spaceMove?.spaces ?? state.spaces).filter(s => !s.archived).length > 1) && currentSpace(state);
+  const space = !tet && state.threadId && (state.libraryAvailable || !!state.spaceMove) && currentSpace(state);
+  // Beside no other Space it is named only on a narrow page, like on the phone.
+  const lone = !!space && !space.archived && onlySpaces(state.spaceMove?.spaces ?? state.spaces).filter(s => !s.archived).length < 2;
   const busy = state.running || state.requests.length > 0;
   const attention = state.threadTabs?.some(tab => tab.attention) &&
     <span className="tab-attention" aria-label={t("Waiting for you", "Czeka na Ciebie")} />;
@@ -109,7 +110,7 @@ function Header({ state, details, select, canDetail, preview, toggle, focus, pan
           </select>
         </label> : null}
         {(!chooseHost || lost) && <span className="truncate" title={subtitle} role={lost ? "status" : undefined}>{subtitle}</span>}
-        {!lost && space && <button title={t("Open ", "Otwórz ") + spaceLabel(space, t)}
+        {!lost && space && (web || !lone) && <button className={"thread-space" + (lone ? " lone" : "")} title={t("Open ", "Otwórz ") + spaceLabel(space, t)}
           disabled={offline}
           onClick={e => run(e.currentTarget, () => request("openSpace", { spaceId: space.id }))}>
           <Layers /><span className="truncate">{spaceLabel(space, t)}</span>
