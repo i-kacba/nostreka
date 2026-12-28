@@ -221,6 +221,12 @@ export function waitingAction(action, link, el, t, decide, selected, report, loc
   return box;
 }
 
+// The list of threads is for coming back to a conversation, so it shows only open ones. A settled thread returns when it
+// works or waits for the person. One at rest in an archived Space leaves with the Space, unless the filter names that
+// Space (`chosen`). Search with an empty field lists the rest. `test/thread-list.cases.mjs` holds the cases for every client.
+export const isListedThread = (row, chosen = false) => !row.hiddenHelper && (!!(row.waiting || row.running || row.background) ||
+  (!row.archived && !row.settled && (chosen || !row.space?.archived || !!row.pinned || !!row.unread)));
+
 // Variant 2a: Spaces with at least two unpinned open threads get headings in catalog order;
 // single-thread Spaces follow below a separator with inline names. A thread without a verified Space stays unlabelled.
 // When every thread is in one Space, a heading names it once, except for Personal, the default.

@@ -3,8 +3,9 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
-import { groupOpenThreads, isWorkingMoveError, moveByPlan, moveChangesAccess, movedNote, moveReviewLines, pageRequestOf, saidLine, spaceFoldSummary, spaceLabel, tetOfflineMoveNote, threadLines, waitingBySpace, waitingCount, workingMoveNote } from "../client/view/integration.js";
+import { groupOpenThreads, isListedThread, isWorkingMoveError, moveByPlan, moveChangesAccess, movedNote, moveReviewLines, pageRequestOf, saidLine, spaceFoldSummary, spaceLabel, tetOfflineMoveNote, threadLines, waitingBySpace, waitingCount, workingMoveNote } from "../client/view/integration.js";
 import { threadNavigation } from "../build/seszat/web/host.mjs";
+import { CASES } from "./thread-list.cases.mjs";
 
 const chrome = name => readFileSync(new URL("../overlay/src/zen/urlbar/Nostreka" + name + ".sys.mjs", import.meta.url), "utf8")
   .replace(/^import [\s\S]*?;$/gm, "").replace(/^export /gm, "");
@@ -78,6 +79,17 @@ test("groups open threads by Space with variant 2a rules and counts projects and
     ["x1", null],
   ]);
   assert.equal(multi.showSingleSpace, true);
+});
+
+for (const { name, spaces, threads, chosen = [], list } of CASES) test("the list of threads " + name, () => {
+  const byId = new Map(spaces.map(space => [space.id, space]));
+  const holder = id => byId.get(id).parentId ?? id;
+  const rows = threads.map(({ hidden, ...row }) => ({ ...row, space: byId.get(row.spaceId), hiddenHelper: hidden }))
+    .sort((a, b) => a.days - b.days)
+    .filter(row => (!chosen.length || chosen.includes(holder(row.spaceId))) && isListedThread(row, chosen.includes(holder(row.spaceId))));
+  const { pinned, groups, singles } = groupOpenThreads(rows, spaces);
+  const ids = found => found.map(row => row.id);
+  assert.deepEqual({ pinned: ids(pinned), groups: Object.fromEntries(groups.map(({ space, rows }) => [space.id, ids(rows)])), singles: ids(singles) }, list);
 });
 
 // Catches a count on the wrong Space, an expired request that still counts, and a project counted apart from its Space.
@@ -410,8 +422,8 @@ test("web list drags rows on portal through the home, refuses drops when Tet is 
       clearList: () => recentEl.replaceChildren(), selectedSpaces: new Set(), search: null, clearSearch() {}, showSearch() {},
       current: { mode: "thread" }, view: { id: "v1", route: {} }, document: { activeElement: null, documentElement: { lang: "en" } },
       threads: "Threads", included: () => true, groupOpenThreads, lastTopSpaces: spaces,
-      foldedSpaces: new Set(), listLimits: new Map(), groupVisibility: new Map(),
-      shownGroupHeadIds: new Set(), currentTopSpaces: [], settledLabel: "Settled", archived: "Archived",
+      foldedSpaces: new Set(), listLimits: new Map(), searching: false, holder: id => id, isListedThread,
+      shownGroupHeadIds: new Set(), currentTopSpaces: [], archived: "Archived",
       el: mkEl, field: () => mkEl("input"), drawing: () => mkEl("svg"), icon: () => mkEl("svg"),
       button: (label, fn, cls = "") => Object.assign(mkEl("button", cls, ...(label ? [label] : [])), { onclick: fn }),
       tool: (title, _ic, fn) => Object.assign(mkEl("button"), { title, onclick: fn }),
@@ -538,22 +550,22 @@ test("web list drags rows on portal through the home, refuses drops when Tet is 
   assert.equal(buttons()[0].textContent, "OfferClient AWhich one??");
   assert.deepEqual(rows.map(b => !!b.disabled), [false, false, false, true, false]);
 
-  // Threads at rest in an archived Space fold away. One that needs the person stays, marked, and so does a waiting decision.
+  // Threads at rest in an archived Space leave the list for search. One that needs the person stays, marked, and so does a waiting decision.
   const f = makeHarness(true), old = { id: "old", name: "Flat", archived: true };
   f.ctx.nav.spaces = [...f.ctx.nav.spaces, old];
   const filed = more => ({ environmentId: "h1", spaceId: "old", space: old, ...more });
   f.ctx.nav.threads = [{ environmentId: "h1", threadId: "p1", spaceId: "personal", space: f.ctx.nav.spaces[1], title: "Lease" },
     filed({ threadId: "rest", title: "Paint" }), filed({ threadId: "asks", title: "Tiles", waiting: true })];
   f.api.recent();
-  const [fold] = f.recentEl.children.filter(node => node.tagName === "DETAILS");
   assert.deepEqual(f.recentEl.children.filter(node => node.tagName === "BUTTON").map(b => b.textContent), ["Tiles?Flat · Archived", "LeasePersonal"]);
-  assert.match(fold.textContent, /Archived.*Paint/);
-  assert.ok(!fold.textContent.includes("Tiles"));
-  // The person asked for that Space, so nothing of it hides in a fold.
+  f.ctx.searching = true;
+  f.api.recent();
+  assert.deepEqual(f.recentEl.children.filter(node => node.tagName === "BUTTON").map(b => b.textContent.slice(0, 5)), ["Lease", "Paint", "Tiles"]);
+  f.ctx.searching = false;
+  // The person asked for that Space, so nothing of it is missing.
   f.ctx.selectedSpaces.add("old");
   f.ctx.included = row => row.spaceId === "old";
   f.api.recent();
-  assert.ok(!f.recentEl.children.some(node => node.tagName === "DETAILS"));
   assert.match(f.recentEl.textContent, /Flat · Archived.*Paint/);
   f.ctx.selectedSpaces.clear();
   f.ctx.included = () => true;

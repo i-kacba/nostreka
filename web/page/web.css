@@ -129,13 +129,15 @@ dialog.invite .choices { max-height:44dvh; overflow:auto }
 #side .brand { height:60px; padding-inline:9px; flex:none }
 #side .brand span { display:flex; align-items:center; gap:7px; padding-left:4px; font:800 27px/1 var(--heading); letter-spacing:-.06em }
 #side .brand span::before { content:""; width:18px; height:18px; border:5px solid var(--blue); box-sizing:border-box; transform:rotate(45deg) }
-#side .brand button, #outside, #find { display:none }
+#side .brand button, #outside, #find, #search:not(.open) #leave-search { display:none }
 #search { display:flex; align-items:center; gap:10px; height:36px; flex:none; margin-bottom:11px; padding:0 9px 0 11px; background:var(--glass); border:1px solid transparent; border-radius:10px; color:var(--muted); font-size:13px; font-weight:450 }
 #search:focus-within { border-color:var(--blue) }
 #search svg { width:16px; height:16px }
 #search input { flex:1; padding:0; border:0; outline:0; color:var(--ink); background:transparent }
 #search kbd { font:inherit }
-#search:focus-within kbd, #search:has(input:not(:placeholder-shown)) kbd { display:none }
+#search input::-webkit-search-cancel-button { display:none }
+#side #leave-search { margin-right:-6px; min-height:28px; width:28px; height:28px }
+#search.open kbd, #search:focus-within kbd, #search:has(input:not(:placeholder-shown)) kbd { display:none }
 #recent button.search-hit { display:grid; grid-template-columns:minmax(0,1fr); gap:1px; min-height:40px; padding-block:7px }
 #recent .search-hit small { margin:0 }
 #recent .passage { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:3; overflow:hidden; white-space:normal; overflow-wrap:anywhere; color:var(--muted); font-size:12px; margin-top:3px }
@@ -174,7 +176,7 @@ dialog.invite .choices { max-height:44dvh; overflow:auto }
 #thread-head .tool[aria-pressed=true] { color:var(--blue); background:var(--tint); width:auto; padding-inline:6px; gap:4px }
 #recent small .space-marker { display:inline }
 .space-marker::before { content:""; display:inline-block; width:7px; height:7px; border-radius:50%; margin-inline-end:5px; background:hsl(var(--hue) 62% 52%) }
-#recent { order:1; overflow:auto; overscroll-behavior:contain; flex:1; padding-bottom:10px }
+#recent { order:1; outline:0; overflow:auto; overscroll-behavior:contain; flex:1; padding-bottom:10px }
 #recent p { padding:15px 10px }
 #recent button { width:100%; min-height:36px; padding:7px 10px; gap:7px; font-size:13px; font-weight:460 }
 #recent button small { font-size:11px; color:var(--muted); margin-top:2px }
@@ -218,11 +220,6 @@ dialog.invite .choices { max-height:44dvh; overflow:auto }
 .space-tray div { display:flex; flex-wrap:wrap; gap:5px }
 .space-tray span { padding:4px 9px; border-radius:8px; background:color-mix(in srgb,var(--ink) 6%,transparent); font-size:12.5px; font-weight:560; max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
 .space-tray span.drop { background:var(--tint) !important }
-#recent summary { display:flex; align-items:center; gap:5px; cursor:pointer; font-size:12px; font-weight:520; color:var(--muted); padding:7px 8px }
-#recent summary::-webkit-details-marker { display:none }
-#recent summary:focus-visible { outline-offset:-2px }
-#recent summary svg { width:13px; height:13px }
-#recent details:not([open]) summary svg { transform:rotate(-90deg) }
 #session { order:2; margin-top:9px; gap:0; border-radius:11px; background:color-mix(in srgb,var(--paper) 68%,transparent) }
 #session small { font-size:11px; color:var(--warning) }
 #side .tool { padding:0; justify-content:center }
@@ -246,6 +243,7 @@ dialog.invite .choices { max-height:44dvh; overflow:auto }
 @media(prefers-color-scheme:dark) { .brand img { outline:1px solid var(--line) } }
 @media (width < 670px) {
   #search { height:44px }
+  #side #leave-search { width:40px; height:40px; margin-right:-8px }
   #recent button.search-hit { min-height:44px; font-size:14px }
   #recent .passage { font-size:13px }
   #collapse { display:none }
