@@ -63,3 +63,26 @@
   .fleet-summary { flex-direction: column; gap: 6px; }
   .fleet-summary-meta, .fleet-reading { align-items: flex-start; text-align: left; }
 }
+/* The Fleet passphrase, on the web and in the desktop Settings */
+.passphrase { display: grid; gap: 8px; width: 100%; min-width: 0; position: relative; }
+.passphrase-label { font-size: 13px; font-weight: 600; }
+.passphrase-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.passphrase .plain { flex: none; margin: 0; min-height: 28px; padding: 3px 10px; font-size: 13px; color: var(--blue); }
+.passphrase-words { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.passphrase-words:has(> :last-child:nth-child(2)) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.passphrase .passphrase-own, .passphrase .passphrase-words label {
+  display: flex; align-items: center; min-width: 0; margin: 0;
+  border: 1px solid var(--edge, var(--border-color-interactive)); border-radius: 9px; background: var(--raised, var(--background-color-box));
+}
+.passphrase .passphrase-own:focus-within, .passphrase .passphrase-words label:focus-within { outline: 2px solid var(--blue); outline-offset: 1px; }
+.passphrase-words span { flex: none; width: 24px; text-align: right; font-size: 12px; font-variant-numeric: tabular-nums; color: var(--muted, var(--sub)); }
+.passphrase .passphrase-own input, .passphrase .passphrase-words input {
+  flex: 1; min-width: 0; width: 100%; margin: 0; padding: 9px 10px; border: 0; outline: 0; background: none; box-shadow: none;
+}
+.passphrase .passphrase-words input { padding-inline-start: 8px; font-weight: 600; }
+/* We have our own Show button. */
+.passphrase .passphrase-own input[type=password] { appearance: textfield; }
+.passphrase-own input::-ms-reveal { display: none; }
+/* Password managers skip hidden fields, so this one is there but takes no room. */
+.passphrase input.passphrase-whole { position: absolute; bottom: 0; left: 0; width: 1px; height: 1px; min-height: 0; padding: 0; border: 0; opacity: .01; pointer-events: none; }
+@media (max-width: 480px) { .passphrase-words { grid-template-columns: repeat(2, minmax(0, 1fr)); } }

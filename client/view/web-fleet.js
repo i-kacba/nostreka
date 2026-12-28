@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-import { button, date, dialog, el, icon, locale, t } from "./ui.js";
+import { button, date, dialog, el, icon, locale, passphraseField, phraseUnchecked, t } from "./ui.js";
 import { addonText } from "./computer-settings.js";
 import { webAddons } from "./web-addons.js";
 
@@ -60,13 +60,11 @@ function confirmModal(parent, signal, { title, body, confirmLabel, cancelLabel =
   }).catch(() => false);
 }
 
-function passphraseModal(fleet, parent, signal, { title, target, description }) {
+async function passphraseModal(fleet, parent, signal, { title, target, description }) {
+  const kind = await fleet.phraseKind(signal);
   return showModal(parent, signal, ({ box, stop, resolve }) => {
-    const input = Object.assign(el("input"), {
-      type: "password", required: true, autocomplete: "off",
-      placeholder: t("Fleet passphrase", "Fraza Floty"),
-      ariaLabel: t("Fleet passphrase", "Fraza Floty"),
-    });
+    const field = passphraseField({ submit: () => form.requestSubmit(), manager: true });
+    field.show(kind);
     const error = el("p", "warning");
     error.role = "alert";
     const submit = el("button", "primary", t("Confirm", "Potwierdź"));
@@ -75,32 +73,29 @@ function passphraseModal(fleet, parent, signal, { title, target, description }) 
       el("h3", "", title),
       target && el("p", "fleet-target", target),
       el("p", "", description),
-      el("label", "", t("Fleet passphrase", "Fraza Floty"), input),
+      field.node,
       error,
       el("div", "row end", cancel, submit));
     form.onsubmit = async event => {
       event.preventDefault();
       if (submit.disabled) return;
-      submit.disabled = true;
-      input.disabled = true;
-      error.textContent = "";
+      error.textContent = field.problem;
+      if (error.textContent) return field.focus();
+      const { value } = field;
+      submit.disabled = field.disabled = true;
       try {
-        const res = await fleet.unlock(input.value, stop);
-        input.value = "";
+        const res = await fleet.unlock(value, stop);
+        field.clear();
         resolve(res);
       } catch (e) {
         if (stop.aborted) return;
-        error.textContent = e.status === 403
-          ? t("Passphrase doesn’t match. Try again.", "Fraza nie pasuje. Spróbuj ponownie.")
-          : t("Couldn’t check the passphrase. Check your connection and try again.",
-            "Nie udało się sprawdzić frazy. Sprawdź połączenie i spróbuj ponownie.");
-        submit.disabled = false;
-        input.disabled = false;
-        input.select();
+        error.textContent = e.status === 403 ? field.wrong : phraseUnchecked;
+        submit.disabled = field.disabled = false;
+        field.focus();
       }
     };
     box.append(form);
-    queueMicrotask(() => input.focus());
+    queueMicrotask(() => field.focus());
   }).catch(() => null);
 }
 
@@ -1087,6 +1082,12 @@ export function webFleet({ fleet, computers: managed, openComputerSettings, init
       sessDetails.append(sessList);
       content.append(sessDetails);
     }
+
+    if (unlocked) content.append(el("section", "stack",
+      el("h3", "", t("Getting back in", "Odzyskiwanie dostępu")),
+      el("div", "", el("strong", "", t("Passphrase", "Fraza")),
+        el("p", "muted", t("You’ll need it to open Fleet on a new device. We can’t recover it.",
+          "Otworzysz nią Flotę na nowym urządzeniu. Nie możemy jej odzyskać.")))));
 
     // Missing from Connect
     if (unlocked && unlistedHosts.length) {

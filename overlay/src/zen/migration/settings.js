@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 // Nostreka's sections of about:preferences. The page decides which one is visible.
 import { addonText, computerSettings } from "./computer-settings.js";
+import { askedWords, suggestPhrase } from "./fleet-words.mjs";
 import { showNotifications } from "./notifications.js";
+import { passphraseField, phraseUnchecked } from "./ui.js";
 
 const { phrase } = ChromeUtils.importESModule("resource:///modules/NostrekaConnect.sys.mjs");
 const { guidanceAccess, manageGuidance } = ChromeUtils.importESModule("resource:///modules/NostrekaGuidance.sys.mjs");
@@ -156,6 +158,7 @@ export function start(mark) {
     for (const panel of panels) panel.inert = value;
   }
   let error = "";
+  let done = "";
   let pollError = "";
   let timer;
   let polling;
@@ -198,11 +201,13 @@ export function start(mark) {
   // Changing who has access needs a recently typed passphrase. Ask for it here,
   // then finish the same choice.
   const confirming = get("confirmAccess");
-  const confirmPhrase = get("confirmPhrase");
+  const confirmPhrase = passphraseField({ submit: () => get("confirm").click() });
+  get("confirmField").append(confirmPhrase.node);
   let confirmation, confirmRemember = false;
-  function askPassphrase(remember = false) {
+  async function askPassphrase(remember = false) {
+    confirmPhrase.show(await sync.phraseKind());
+    if (controller.signal.aborted) return "";
     confirmRemember = remember;
-    confirmPhrase.value = "";
     message("confirmStatus", "");
     confirmation = Promise.withResolvers();
     confirming.showModal();
@@ -211,28 +216,28 @@ export function start(mark) {
   }
   confirming.addEventListener("close", () => {
     confirmRemember = false;
-    confirmPhrase.value = "";
+    confirmPhrase.clear();
     confirmation?.resolve(confirming.returnValue);
     confirming.returnValue = "";
   });
   get("cancelConfirm").addEventListener("click", () => confirming.close());
   get("confirmForm").addEventListener("submit", async event => {
     event.preventDefault();
-    const passphrase = confirmPhrase.value;
     const confirm = get("confirm");
-    if (!passphrase.trim() || confirm.disabled) return confirmPhrase.focus();
+    if (confirm.disabled) return;
+    if (confirmPhrase.problem) {
+      message("confirmStatus", confirmPhrase.problem, true);
+      return confirmPhrase.focus();
+    }
     confirm.disabled = true;
     message("confirmStatus", t("Checking…", "Sprawdzam…"));
     try {
-      await sync.confirmFleet(passphrase, { remember: confirmRemember });
+      await sync.confirmFleet(confirmPhrase.value, { remember: confirmRemember });
       confirming.close("confirmed");
     } catch (e) {
       if (e.code === "fleet-changed") return confirming.close("changed");
-      message("confirmStatus", e.status === 403 && e.code !== "unauthorized"
-        ? t("Passphrase doesn’t match. Try again.", "Fraza nie pasuje. Spróbuj ponownie.")
-        : t("Couldn’t check the passphrase. Check your connection and try again.",
-          "Nie udało się sprawdzić frazy. Sprawdź połączenie i spróbuj ponownie."), true);
-      confirmPhrase.select();
+      message("confirmStatus", e.status === 403 && e.code !== "unauthorized" ? confirmPhrase.wrong : phraseUnchecked, true);
+      confirmPhrase.focus();
     } finally {
       confirm.disabled = false;
     }
@@ -255,7 +260,7 @@ export function start(mark) {
     if (busy) return;
     clearTimeout(timer);
     setBusy(true);
-    error = pollError = "";
+    error = done = pollError = "";
     message("status", progress);
     try {
       // Finish the in-flight roster read before applying the user’s choice.
@@ -388,9 +393,184 @@ export function start(mark) {
     return compact ? name : `${name} · ${id}`;
   }
 
-  function clearPassphrase() {
-    get("passphrase").value = get("repeatPhrase").value = "";
+  const unlockPhrase = passphraseField({ submit: () => get("unlock").click() });
+  get("unlockField").append(unlockPhrase.node);
+  const reminder = passphraseField({ submit: () => get("checkPhrase").click() });
+  get("reminderField").append(reminder.node);
+
+  // Older Fleets and people's own passphrases have one field, so start with it while Connect answers.
+  async function showPhraseFields(field) {
+    field.show();
+    const kind = await sync.phraseKind();
+    if (kind === field.kind || !field.empty) return;
+    const focused = field.node.contains(document.activeElement);
+    field.show(kind);
+    if (focused) field.focus();
   }
+
+  // The passphrase of a Fleet that does not exist yet. The suggested words stay the same until it does,
+  // because the person may have written them down already.
+  const newFleet = { page: "", words: "", own: "", hosts: [] };
+  function forgetNewFleet() {
+    Object.assign(newFleet, { page: "", words: "", own: "", hosts: [] });
+    get("fleetPhrase").replaceChildren();
+  }
+  function showNewFleet(page) {
+    newFleet.page = page;
+    const root = get("fleetPhrase");
+    root.hidden = !page;
+    get("fleetSetup").hidden = get("fleetLocked").hidden = !!page;
+    if (!page) return root.replaceChildren();
+    newFleet.words ||= suggestPhrase();
+    const { words, own } = newFleet;
+    const wrong = element("p");
+    wrong.className = "error";
+    wrong.role = "alert";
+    const say = text => { wrong.textContent = text; };
+    const plain = (label, action) => Object.assign(button(label, action), { className: "plain" });
+    const actions = (...items) => {
+      const row = element("div");
+      row.className = "actions";
+      row.append(...items);
+      return row;
+    };
+    const steps = element("p");
+    steps.className = "steps";
+    steps.append(element("span", "✓ " + t("Computers", "Komputery")), element("strong", t("Passphrase", "Fraza")),
+      element("span", t("Done", "Gotowe")));
+    const box = element("div");
+    box.className = "box";
+    root.replaceChildren(steps, box);
+    if (page === "save") {
+      newFleet.own = "";
+      const list = element("ol");
+      list.className = "new-phrase";
+      list.translate = false;
+      list.append(...words.split(" ").map(word => element("li", word)));
+      const copy = button(t("Copy", "Kopiuj"), () => {
+        const clipboard = Cc["@mozilla.org/widget/clipboardhelper;1"].getService(Ci.nsIClipboardHelper);
+        // Keep it out of the clipboard history of the system.
+        clipboard.copyString(words, window.browsingContext.currentWindowContext, Ci.nsIClipboardHelper.Sensitive);
+        copy.textContent = t("Copied", "Skopiowano");
+      });
+      const next = button(t("I’ve saved it", "Mam ją zapisaną"), () => showNewFleet("check"));
+      next.className = "primary";
+      const title = element("h2", t("Save your Fleet passphrase", "Zapisz frazę Floty"));
+      title.tabIndex = -1;
+      box.append(title,
+        element("p", t("You’ll need it to open Fleet on a new device. We can’t recover it.",
+          "Otworzysz nią Flotę na nowym urządzeniu. Nie możemy jej odzyskać.")),
+        list, actions(copy, button(t("Print", "Drukuj"), () => window.print()),
+          plain(t("Use your own", "Użyj własnej"), () => showNewFleet("own"))),
+        element("p", t("Don’t keep it only on this computer.", "Nie trzymaj jej tylko na tym komputerze.")), actions(next));
+      return title.focus();
+    }
+    const accept = button("", submit);
+    accept.className = "primary";
+    const field = passphraseField({ submit });
+    if (page === "own") {
+      accept.textContent = t("Continue", "Dalej");
+      box.append(element("h2", t("Your own passphrase", "Własna fraza")),
+        element("p", t("At least 15 characters. Don’t reuse a password.", "Co najmniej 15 znaków. Nie używaj hasła z innego miejsca.")),
+        field.node, wrong, actions(accept, plain(t("Use six words", "Użyj sześciu słów"), () => showNewFleet("save"))));
+    } else {
+      const asked = own ? undefined : askedWords();
+      if (asked) field.show("words", asked);
+      accept.textContent = t("Create Fleet", "Załóż Flotę");
+      const remember = element("label");
+      remember.className = "choice";
+      const check = element("input");
+      check.type = "checkbox";
+      check.checked = get("rememberFleet").checked;
+      check.addEventListener("change", () => { get("rememberFleet").checked = check.checked; });
+      const text = element("span", t("Unlock Fleet automatically on this computer", "Odblokowuj Flotę automatycznie na tym komputerze"));
+      text.append(element("small", t("Anyone using this profile will have access.", "Dostęp będzie miał każdy, kto używa tego profilu.")));
+      remember.append(check, text);
+      box.append(element("h2", own ? t("Repeat your passphrase", "Powtórz frazę") : t("Check your copy", "Sprawdź zapis")),
+        element("p", own ? t("Enter it from your saved copy.", "Wpisz ją ze swojego zapisu.")
+          : t("Enter two words from your saved copy.", "Wpisz dwa słowa ze swojego zapisu.")),
+        field.node, wrong, remember, actions(accept, plain(own ? t("Back", "Wróć") : t("Show passphrase", "Pokaż frazę"),
+          () => showNewFleet(own ? "own" : "save"))));
+      field.expected = own || asked.map(i => words.split(" ")[i]).join(" ");
+    }
+    field.focus();
+    function submit() {
+      say(field.problem);
+      if (field.problem) return field.focus();
+      const { value } = field;
+      if (page === "own") {
+        const missing = 15 - value.trim().length;
+        if (missing > 0) {
+          say(t(`Too short. Characters missing: ${missing}.`, `Za krótka. Brakujące znaki: ${missing}.`));
+          return field.focus();
+        }
+        newFleet.own = value;
+        return showNewFleet("check");
+      }
+      if (value !== field.expected) {
+        say(field.wrong);
+        return field.focus();
+      }
+      createFleet(own || words, own ? "own" : "words");
+    }
+  }
+
+  function createFleet(passphrase, kind) {
+    const key = fleetKey, { hosts } = newFleet;
+    return run(async () => {
+      renderFleet();
+      if (key !== fleetKey || pollError || sync.fleet) return;
+      const remember = get("rememberFleet").checked;
+      await sync.setupFleet(passphrase, hosts, remember, kind);
+      forgetNewFleet();
+      done = t("Fleet is ready.", "Flota gotowa.");
+      if (remember && sync.moving) error = stillMoving;
+    }, t("Setting up Fleet…", "Konfiguruję Flotę…"), e => unlockProblem(e) ??
+      t("Couldn’t set up Fleet. Check your computers and connection.", "Nie udało się skonfigurować Floty. Sprawdź komputery i połączenie."));
+  }
+
+  const stillMoving = t("Fleet is open, but this computer isn’t fully set up yet. If you restart it now, we’ll ask for the passphrase again.",
+    "Flota jest otwarta, ale konfiguracja tego komputera jeszcze trwa. Jeśli teraz uruchomisz przeglądarkę ponownie, zapytamy o frazę jeszcze raz.");
+  function unlockProblem(e) {
+    if (e.code === "no-fleet-host") return t("No computer to connect yet", "Nie ma jeszcze komputera do połączenia");
+    if (e.code === "stale-fleet") return t("Connect returned older Fleet settings than this browser last used. Your access hasn’t changed. Try again later.",
+      "Connect zwrócił starsze ustawienia Floty niż ostatnio używane w tej przeglądarce. Dostęp się nie zmienił. Spróbuj ponownie później.");
+  }
+
+  let remindedFleet;
+  function renderPhraseCheck(fleet) {
+    const { checked, due } = sync.phraseCheck;
+    get("recovery").hidden = !fleet;
+    get("phraseReminder").hidden = !fleet || !due;
+    const days = checked && Math.round((new Date(checked).setHours(12, 0, 0, 0) - new Date().setHours(12, 0, 0, 0)) / 86_400_000);
+    message("phraseChecked", checked ? t("Checked ", "Sprawdzona ") +
+      new Intl.RelativeTimeFormat(locale, { numeric: "auto" }).format(Math.min(days, 0), "day") : "");
+    const asked = fleet && due ? fleet : null;
+    if (asked === remindedFleet) return;
+    remindedFleet = asked;
+    message("reminderError", "");
+    if (asked) showPhraseFields(reminder);
+    else reminder.clear();
+  }
+  get("checkPhrase").addEventListener("click", async () => {
+    const accept = get("checkPhrase");
+    if (accept.disabled) return;
+    message("reminderError", reminder.problem, true);
+    if (reminder.problem) return reminder.focus();
+    accept.disabled = reminder.disabled = true;
+    try {
+      // Another computer's change of Fleet does not matter here. The passphrase opened it.
+      await sync.confirmFleet(reminder.value).catch(e => { if (e.code !== "fleet-changed") throw e; });
+      done = t("Your passphrase is correct.", "Fraza się zgadza.");
+      update();
+    } catch (e) {
+      message("reminderError", e.status === 403 && e.code !== "unauthorized" ? reminder.wrong : phraseUnchecked, true);
+    } finally {
+      accept.disabled = reminder.disabled = false;
+    }
+    if (!get("phraseReminder").hidden) reminder.focus();
+  });
+  get("dismissPhrase").addEventListener("click", () => run(() => sync.dismissPhraseCheck()));
 
   // The new computer advertises sync only after pairing and connecting its tools to Tet.
   // Never infer support from the advertised services at the start of pairing.
@@ -508,6 +688,7 @@ export function start(mark) {
     const id = pending ? sync.signIn.id : signedIn() ? sync.identity.id : null;
     const fleet = id && sync.fleet?.recipient === id ? sync.fleet : null;
     renderPairing(fleet);
+    renderPhraseCheck(fleet);
     renderGuidance(!pending && shown === "guidance" ? fleet : null);
     const setup = !!id && !pending && !fleet && sync.needsFleetSetup;
     const operators = setup ? sync.devices.filter(d => d.operator && !d.blocked && d.approvedBy === id && d.services?.length)
@@ -520,14 +701,20 @@ export function start(mark) {
     }
     if (key !== fleetKey) {
       fleetKey = key;
-      clearPassphrase();
+      message("unlockError", "");
+      if (id && !fleet && !setup) showPhraseFields(unlockPhrase);
+      else unlockPhrase.clear();
+      if (setup) showNewFleet("");
+      else forgetNewFleet();
       renderServers();
       get("lockTitle").hidden = get("blockHint").hidden = setup;
       get("setupHost").hidden = !!operators.length || Hosts.managed;
-      get("fleetSetup").hidden = get("repeat").hidden = !setup;
+      get("fleetSetup").hidden = !setup;
+      get("fleetPhrase").hidden = true;
+      for (const part of ["unlockField", "rememberChoice", "rememberHint"]) get(part).hidden = setup;
       get("fleetLocked").hidden = !id || !!fleet || (setup && !operators.length);
       get("addComputer").hidden = !fleet || pending;
-      message("unlock", setup ? t("Set up Fleet", "Skonfiguruj Flotę") : t("Unlock Fleet", "Odblokuj Flotę"));
+      message("unlock", setup ? t("Continue", "Dalej") : t("Unlock Fleet", "Odblokuj Flotę"));
       get("fleetHosts").replaceChildren();
       pins.length = 0;
       setupHome = null;
@@ -580,15 +767,8 @@ export function start(mark) {
 
   get("unlock").addEventListener("click", async () => {
     const setup = !get("fleetSetup").hidden;
-    const passphrase = get("passphrase").value;
-    const repeat = get("repeatPhrase").value;
-    if (!passphrase.trim()) return get("passphrase").focus();
-    const remember = get("rememberFleet").checked;
-    const hosts = [];
     if (setup) {
-      if (passphrase.trim().length < 15 || passphrase !== repeat) {
-        return message("status", t("Use matching passphrases of at least 15 characters.", "Wpisz dwukrotnie tę samą frazę o długości co najmniej 15 znaków."), true);
-      }
+      const hosts = [];
       for (const { id, services, verified, check, name, agents } of pins) {
         if (!name.value.trim() && (verified || !check.value)) continue;
         if ((!verified && check.value.trim() !== id) || !name.value.trim()) {
@@ -606,23 +786,32 @@ export function start(mark) {
         : addedTet.some(h => h.id === selectedHome) ? selectedHome
         : addedTet.length === 1 ? addedTet[0].id : null;
       for (const host of hosts) host.roles.home = host.id === chosenHome;
+      newFleet.hosts = hosts;
+      message("status", "");
+      return showNewFleet("save");
     }
+    message("unlockError", unlockPhrase.problem, true);
+    if (unlockPhrase.problem) return unlockPhrase.focus();
+    const passphrase = unlockPhrase.value, remember = get("rememberFleet").checked;
     const key = fleetKey;
+    let wrong = false;
     await run(async () => {
       renderFleet();
       if (key !== fleetKey || get("unlock").disabled || sync.fleet) return;
-      await (setup ? sync.setupFleet(passphrase, hosts, remember) : sync.unlockFleet(passphrase, remember));
-      clearPassphrase();
-      if (remember && sync.moving) error = t("Fleet is open, but this computer isn’t fully set up yet. If you restart it now, we’ll ask for the passphrase again.",
-        "Flota jest otwarta, ale konfiguracja tego komputera jeszcze trwa. Jeśli teraz uruchomisz przeglądarkę ponownie, zapytamy o frazę jeszcze raz.");
-    }, setup ? t("Setting up Fleet…", "Konfiguruję Flotę…") : t("Unlocking Fleet…", "Odblokowuję Flotę…"), e => {
-      if (e.code === "no-fleet-host") return t("No computer to connect yet", "Nie ma jeszcze komputera do połączenia");
-      if (e.code === "stale-fleet") return t("Connect returned older Fleet settings than this browser last used. Your access hasn’t changed. Try again later.",
-        "Connect zwrócił starsze ustawienia Floty niż ostatnio używane w tej przeglądarce. Dostęp się nie zmienił. Spróbuj ponownie później.");
-      return setup ? t("Couldn’t set up Fleet. Check your computers and connection.", "Nie udało się skonfigurować Floty. Sprawdź komputery i połączenie.")
-        : t("Couldn’t unlock Fleet. Check your passphrase and connection.", "Nie udało się odblokować Floty. Sprawdź frazę i połączenie.");
+      await sync.unlockFleet(passphrase, remember);
+      unlockPhrase.clear();
+      if (remember && sync.moving) error = stillMoving;
+    }, t("Unlocking Fleet…", "Odblokowuję Flotę…"), e => {
+      wrong = e.status === 403 && e.code !== "unauthorized";
+      return unlockProblem(e) ??
+        t("Couldn’t unlock Fleet. Check your passphrase and connection.", "Nie udało się odblokować Floty. Sprawdź frazę i połączenie.");
     });
-    if (get("passphrase").value) get("passphrase").select();
+    if (wrong) {
+      error = "";
+      message("unlockError", unlockPhrase.wrong, true);
+      update();
+    }
+    if (!unlockPhrase.empty) unlockPhrase.focus();
   });
   get("autoUnlock").addEventListener("change", () => {
     const enabled = get("autoUnlock").checked;
@@ -2371,7 +2560,7 @@ export function start(mark) {
     if (event.detail > 1 || current !== syncStep()) return;
     if (["devices", "unlock", "assignments"].includes(current)) {
       show("fleet");
-      if (current === "unlock" && !get("fleetLocked").hidden) get("passphrase").focus();
+      if (current === "unlock" && !get("unlockField").hidden && !get("fleetLocked").hidden) unlockPhrase.focus();
       if (current === "assignments") get("assignments").scrollIntoView({ block: "nearest" });
       return;
     }
@@ -2455,7 +2644,7 @@ export function start(mark) {
       if (locked) {
         access.append(button(t("Unlock Fleet", "Odblokuj Flotę"), () => {
           show("fleet");
-          get("passphrase").focus();
+          unlockPhrase.focus();
         }));
         if (fleetOnly) return message("managementHint", t("Unlock Fleet to manage this computer.",
           "Odblokuj Flotę, żeby zarządzać tym komputerem."));
@@ -3533,6 +3722,7 @@ export function start(mark) {
       if (!get("add").hidden) return t("A computer asks for access", "Komputer prosi o dostęp");
       if (signedIn() && !pairFleet && sync.needsFleetSetup) return t("Finish setting up Fleet", "Dokończ konfigurację Floty");
       if (pairFleet && !get("hostRoles").hidden) return get("hostRoles").querySelector("h2, p")?.textContent;
+      if (pairFleet && sync.phraseCheck.due) return t("Check your Fleet passphrase", "Sprawdź frazę Floty");
     },
     integrations() {
       const rows = modelAccess()?.homeEnvironmentId ? Hosts.catalog?.integrationSignIns ?? [] : [];
@@ -3576,7 +3766,7 @@ export function start(mark) {
       ? t("A computer couldn’t connect. Check its address and access in Connect.", "Nie udało się połączyć z komputerem. Sprawdź jego adres i dostęp w Connect.") : "");
     const local = sync.localUnlocked && t("Only access to this computer is unlocked. Fleet management needs Connect.",
       "Odblokowano tylko dostęp do tego komputera. Zarządzanie Flotą wymaga Connect.");
-    if (!busy) message("status", warning || local || messages[sync.status] || "", !!warning);
+    if (!busy) message("status", warning || done || local || messages[sync.status] || "", !!warning);
   }
   function refreshHosts() {
     renderServers();
@@ -3586,12 +3776,14 @@ export function start(mark) {
     for (const root of [...panels, confirming]) {
       for (const field of root.querySelectorAll('input[type="password"]')) field.value = "";
     }
+    for (const field of [confirmPhrase, unlockPhrase, reminder]) field.clear();
+    forgetNewFleet();
   }
   function open(panel) {
     shown = panel;
     if (panel) get("panel-" + panel).prepend(get("status"));
     get("account").open = false;
-    if (!busy) error = "";
+    if (!busy) error = done = "";
     if (panel === "integrations") {
       signInsKey = undefined;
       if (!holdsSecret(get("integrationList"))) integrationKey = undefined;
@@ -3673,10 +3865,6 @@ export function start(mark) {
   });
   document.addEventListener("keydown", event => {
     if (event.key === "Escape") get("account").open = false;
-    if (event.key === "Enter" && !event.isComposing && ["passphrase", "repeatPhrase"].includes(event.target.id)) {
-      event.preventDefault();
-      get("unlock").click();
-    }
   });
   const observers = [[refreshHosts, Hosts.hostsTopic], [update, Hosts.catalogTopic],
     [update, statusTopic], [revoked, guidanceRevokedTopic]];
