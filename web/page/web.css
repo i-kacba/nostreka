@@ -279,7 +279,7 @@ dialog.invite .choices { max-height:44dvh; overflow:auto }
   .subtitle:has(> .thread-space) > span.truncate { flex:1 1 44px; max-width:max-content }
   .subtitle > .thread-space { position:relative; max-width:100% }
   .subtitle > .thread-space .truncate { white-space:normal; overflow-wrap:anywhere; text-align:start }
-  .subtitle > .thread-space::after { content:""; position:absolute; inset:-3px -4px -14px }
+  .subtitle > .thread-space::after { content:""; position:absolute; inset:0 -4px -8px }
 }
 .conversation .views { background:var(--glass) }
 .conversation .views button[aria-pressed=true] { background:var(--selected); box-shadow:none }

@@ -259,6 +259,8 @@ function spaceRoute() {
 // The page of all Spaces belongs to Personal, but has an address of its own.
 const pageOf = id => id === allSpaces ? { mode: "space", spaceId: "personal", all: true } : { mode: "space", spaceId: id };
 const spaceHash = ({ all, spaceId }) => "#space/" + (all ? allSpaces : spaceId);
+// Threads that a Space opened over, by the history entry each one left. Only a random key goes into the entry.
+const leftThreads = new Map();
 
 function savedRoute() {
   const space = spaceRoute();
@@ -2521,7 +2523,12 @@ async function open({ follow, show, ...route }, { reconnect = false, background 
   if (portal || changeTetSpace) storeDraft(draft());
   if (view.pending && !view.pending.checkpoint) saveSend(view, null);
   sessionStorage.setItem(slot + ".route", JSON.stringify(route));
-  if (route.mode === "space" || location.hash.startsWith("#space/")) {
+  if (route.mode === "space" && last?.route.threadId && location.hash !== spaceHash(route)) {
+    const left = crypto.randomUUID();
+    leftThreads.set(left, last.route);
+    history.replaceState({ left }, "");
+    history.pushState(null, "", location.pathname + location.search + spaceHash(route));
+  } else if (route.mode === "space" || location.hash.startsWith("#space/")) {
     history.replaceState(null, "", location.pathname + location.search + (route.mode === "space" ? spaceHash(route) : ""));
   }
   get("gate").hidden = true;
@@ -3204,7 +3211,12 @@ document.addEventListener("contextmenu", event => {
   linkMenu(link, url, event);
 });
 document.addEventListener("visibilitychange", () => { if (!document.hidden) { lines.refresh(); void readTabs(false); } });
+window.addEventListener("popstate", () => {
+  const route = view && leftThreads.get(history.state?.left);
+  if (route) open({ ...route }).catch(report);
+});
 window.addEventListener("hashchange", () => {
+  if (leftThreads.has(history.state?.left)) return;
   if (tabLink() && portal?.remoteTabs()) return void showTabs();
   if (!view) return;
   const route = spaceRoute();
