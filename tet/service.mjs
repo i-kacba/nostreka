@@ -22,6 +22,7 @@ import { createContactReader } from "./contact.mjs";
 import { createConversations, memoryContext } from "./conversations.mjs";
 import { watchRepositories } from "../connect/thread-repositories.mjs";
 import { parallel } from "../shared/parallel.mjs";
+import { changedParts } from "../shared/parts.mjs";
 import { heldProjects } from "../shared/spaces.mjs";
 import { createLibrary, documentType, MAX_DESCRIPTION, OWNER, projectDocument, sees } from "./library.mjs";
 import { listed, listThreads, loadThreads, ownsThread, sourceThread } from "./lineage.mjs";
@@ -1495,7 +1496,7 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
           return [{ spaceId, issue: ref, title: shown(spaceId) ? title : undefined, ...(threadIds && { threadIds }),
             ...(closed && { closed }), ...(accept && { accept }) }];
         };
-        return { owner, homeEnvironmentId: contactId, tetOnly: contactOnly, postCheckpoints: true, tetQuestions: true, continuationsFollow: true, spaces, handoffs, assignments, history, files,
+        return changedParts({ owner, homeEnvironmentId: contactId, tetOnly: contactOnly, postCheckpoints: true, tetQuestions: true, continuationsFollow: true, spaces, handoffs, assignments, history, files,
           defaultStorageHostId: lib.spaceFiles?.getDefaultBinding().storageHostId,
           canManageStorage: ownerRequest, guidanceSync: ownerRequest && work.syncOptions()
             ? { ...work.syncOptions(), synced: assistant.hostSyncs() } : undefined,
@@ -1512,7 +1513,7 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
           notices: p.notices === true ? notifier.notices() : undefined,
           contactPresence: { ...presence.value, job: assistant.background.workingTopic(visibleMatter) },
           pageRevision: ownerRequest ? assistant.pages.update : undefined,
-          unreadEvents: watches.unreadEvents(), memoryRevisions, feeds: watches.feeds, available: home.ready };
+          unreadEvents: watches.unreadEvents(), memoryRevisions, feeds: watches.feeds, available: home.ready }, p.have);
       }
       // Installed phones list every row of this as a reminder, so watches have a request of their own.
       case "reminders": return reminders();
@@ -1793,6 +1794,7 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
 
   return {
     db,
+    managedGuidance: assistant.managedGuidance,
     // A native contact can make owner requests without holding a host grant. Only
     // Tet and its caretaker use the internal dispatcher to run work on this engine.
     call: (method, space, params, signal, ownerRequest) =>

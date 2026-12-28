@@ -521,7 +521,12 @@ export function createLibraryStore(db, options = {}) {
    * host are filtered out BEFORE collision resolution so they never shadow synced entries
    * or leak repo URLs in `shadowed` metadata.
    */
-  function listEntries(s = DEFAULT_SPACE, { environmentId = null, excludeForeignLocal = false, includeSynced = true } = {}) {
+  function listEntries(s = DEFAULT_SPACE, options = {}) {
+    return resolveEntries(s, options, []);
+  }
+
+  // Managed entries stay local until clients negotiate support for this layer.
+  function resolveEntries(s, { environmentId = null, excludeForeignLocal = false, includeSynced = true }, managed) {
     const stacks = new Map();
     const pushLayer = entry => {
       const key = `${entry.kind}\0${entry.name}`;
@@ -562,6 +567,7 @@ export function createLibraryStore(db, options = {}) {
     }
 
     for (const row of syncedBundled) pushLayer(row);
+    for (const row of managed) pushLayer(row);
     for (const row of syncedCachedRepos) pushLayer(row);
 
     // 2. Attached Git repository layers strictly ordered: synced repo:* < local repo:*
@@ -726,8 +732,64 @@ export function createLibraryStore(db, options = {}) {
     });
   }
 
-  function checkBudgets(spaceId) {
-    const all = listEntries(spaceId);
+  function managedSnapshot() {
+    const value = getMeta("managed_snapshot");
+    return value ? JSON.parse(value) : null;
+  }
+
+  function acceptManaged({ digest, entries }, acceptedAt) {
+    // Read the latest personal and Git layers only after acquiring the write lock.
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const previous = managedSnapshot();
+      if (previous?.digest === digest) {
+        db.exec("COMMIT");
+        return previous;
+      }
+      const skills = new Map();
+      for (const entry of entries) {
+        if (conflictsWithBuiltInProcedure(entry.kind, entry.name, entry.forRoles)) {
+          throw Object.assign(new Error("Reserved procedure"), { code: "invalid_entry" });
+        }
+        for (const role of ["tet", "work"]) {
+          if (effectiveRoleMode(entry, role) !== "skill") continue;
+          const key = role + ":" + entry.name;
+          const other = skills.get(key);
+          const overlaps = field => !other[field]?.length || !entry[field]?.length ||
+            other[field].some(value => entry[field].includes(value));
+          if (other && (role === "tet" || (overlaps("hosts") && overlaps("harnesses")))) {
+            throw Object.assign(new Error("Duplicate procedure"), { code: "duplicate_key" });
+          }
+          skills.set(key, entry);
+        }
+      }
+      const old = new Map(previous?.entries.map(entry => [entry.id, entry]));
+      const revision = bumpRevision(DEFAULT_SPACE);
+      const next = entries.map(entry => {
+        const prior = old.get(entry.id);
+        const item = { ...entry, sourceKind: "managed", revision: prior?.revision };
+        if (prior && JSON.stringify(item) === JSON.stringify(prior)) return prior;
+        return { ...item, revision };
+      });
+      if (next.length) {
+        try {
+          checkBudgets(DEFAULT_SPACE, resolveEntries(DEFAULT_SPACE, {}, next));
+        } catch (error) {
+          if (error.status === 409) error.code = "budget_exceeded";
+          throw error;
+        }
+      }
+      const snapshot = { digest, entries: next, acceptedAt, revision };
+      setMeta("managed_snapshot", JSON.stringify(snapshot));
+      db.exec("COMMIT");
+      return snapshot;
+    } catch (error) {
+      if (db.isTransaction) db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  function checkBudgets(spaceId, all = listEntries(spaceId)) {
     if (all.length > MAX_ENTRIES) {
       fail(409, "Maximum Rules & Skills entry limit reached.");
     }
@@ -1773,6 +1835,8 @@ export function createLibraryStore(db, options = {}) {
   return {
     revision,
     list: listEntries,
+    managedSnapshot,
+    acceptManaged,
     entriesForWorkHost,
     listForRole,
     snapshot,

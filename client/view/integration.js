@@ -463,3 +463,35 @@ export function saidLine({ question, line } = {}, t) {
   if (question?.page) return pageNeed({ step: question.page.step, site: pageSite(question.page.origin) }, t);
   return (question?.kind === "approval" ? question.prompt : question?.questions?.[0]?.question) ?? line;
 }
+
+export function snoozeChoices(presets, locale, pl) {
+  const now = new Date();
+  const days = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
+  const choices = new Map();
+  for (const { minutes, day, time } of presets) {
+    const wake = new Date(now);
+    let label;
+    if (minutes) {
+      wake.setTime(now.getTime() + minutes * 60000);
+      const hours = minutes % 60 === 0;
+      const unit = hours ? "hour" : "minute";
+      label = new Intl.RelativeTimeFormat(locale).format(hours ? minutes / 60 : minutes, unit);
+      label = label[0].toLocaleUpperCase(locale) + label.slice(1);
+    } else {
+      const ahead = day === "today" ? 0 : day === "tomorrow" ? 1 : (days.indexOf(day) - now.getDay() + 7) % 7 || 7;
+      const [hour, minute] = time.split(":").map(Number);
+      wake.setDate(now.getDate() + ahead);
+      wake.setHours(hour, minute, 0, 0);
+      if (wake <= now) continue;
+      if (!ahead) label = hour < 12 ? (pl ? "Dziś rano" : "This morning")
+        : hour < 17 ? (pl ? "Dziś po południu" : "This afternoon") : (pl ? "Dziś wieczorem" : "This evening");
+      else if (ahead === 1) label = pl ? "Jutro" : "Tomorrow";
+      else if (day === "monday") label = pl ? "W przyszłym tygodniu" : "Next week";
+      else label = wake.toLocaleDateString(locale, { weekday: "long" });
+    }
+    const key = Math.floor(wake.getTime() / 60000);
+    const when = wake.toLocaleTimeString(locale, { hour: "numeric", minute: "2-digit" });
+    if (!choices.has(key)) choices.set(key, { label: label + " · " + when, minutes, wake });
+  }
+  return [...choices.values()].sort((a, b) => a.wake - b.wake);
+}

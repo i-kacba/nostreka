@@ -116,8 +116,8 @@ dialog a.devices { display:block; text-align:center; color:var(--ink); text-unde
 :root:fullscreen #desk.remote-tabs { grid-template-columns:minmax(0,1fr) }
 :root:fullscreen #desk.remote-tabs #side { display:none }
 dialog.invite .choices { max-height:44dvh; overflow:auto }
-.link-menu { position:fixed; inset:auto; margin:0; padding:5px; border:1px solid var(--line); border-radius:12px; background:var(--raised); color:var(--ink); box-shadow:0 12px 30px -10px #0a1c4066 }
-.link-menu button { width:100%; justify-content:start; min-height:36px }
+.link-menu { position:fixed; max-width:calc(100vw - 16px); max-height:calc(100dvh - 16px); overflow:auto; inset:auto; margin:0; padding:5px; border:1px solid var(--line); border-radius:12px; background:var(--raised); color:var(--ink); box-shadow:0 12px 30px -10px #0a1c4066 }
+.link-menu button { display:flex; white-space:normal; text-align:start; width:100%; justify-content:start; min-height:36px }
 @media (width < 670px) {
   #remote-tabs header button.secondary span { display:none }
   .link-menu button { min-height:44px }

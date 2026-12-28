@@ -96,6 +96,11 @@ function migrate(db, oldId, engineId) {
   checkMoves(db, has, oldId, engineId);
   checkGuidance(db, has, oldId);
 
+  // Only the destination installation can supply managed guidance.
+  if (tables.has("tet_guide_meta")) db.exec(`
+    UPDATE tet_guide_meta SET value=CAST(value AS INTEGER)+1
+      WHERE key='rev:personal' AND EXISTS (SELECT 1 FROM tet_guide_meta WHERE key='managed_snapshot');
+    DELETE FROM tet_guide_meta WHERE key='managed_snapshot'`);
   const changed = {};
   const count = (table, rows) => { if (rows) changed[table] = (changed[table] ?? 0) + rows; };
   // The engine is no longer a remote computer.

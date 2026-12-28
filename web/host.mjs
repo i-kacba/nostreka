@@ -12,6 +12,7 @@ import { workspace } from "../client/workspace.mjs";
 import { canonicalBase64 } from "../client/transcript.mjs";
 import { busy, fail, granted, online } from "../shared/seszat.mjs";
 import { openMedia } from "../shared/media.mjs";
+import { changedParts } from "../shared/parts.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 
@@ -92,6 +93,51 @@ function viewDelta(base, { messages, ...state }) {
   return delta;
 }
 
+function menuOptions(host, row) {
+  if (!host?.ready || !granted(host) || !host.threadMenu?.operate || !row || row.nested || row.readOnly) return;
+  const idle = !busy(row) && !row.runningSubagentCount;
+  const stop = !!row.pendingBackgroundTasks?.length && !row.activeRunId && !row.pendingRuntimeRequest &&
+    row.holdsCompletion === false && !row.runningSubagentCount && !row.workState;
+  return { edit: !row.recipient, idle, stop, snoozedUntil: row.snoozedUntil, canSnooze: row.canSnooze,
+    mark: idle && (row.unread ? !!host.config?.environment.capabilities.threadVisitedTracking : row.canMarkUnread),
+    handoff: host.threadMenu.handoff && !row.fenced, agents: row.subagentsWorking, blocked: row.handoffBlocked };
+}
+
+// Build the command from the current view and shell. Never forward a client-supplied command or thread ID.
+export function threadMenuCommand(host, state, params) {
+  const { threadId } = state;
+  const row = host?.threads.get(threadId);
+  const menu = menuOptions(host, row);
+  if (!menu || state.mode !== "thread" || state.parentThreadId || state.readOnly || state.recordKind ||
+      state.loading || state.error || state.environmentId !== host.environmentId) fail(409, "This thread changed.");
+  const command = (type, fields) => ({ type, commandId: randomUUID(), threadId, ...fields });
+  const { action } = params;
+  if (row.archivedAt) {
+    if (menu.edit && action === "unarchive") return command("thread.unarchive");
+    fail(409, "This thread is archived.");
+  }
+  const sleeping = Date.parse(row.snoozedUntil) > Date.now();
+  if (action === "pin" && !row.pinned) return command("thread.pin");
+  if (action === "unpin" && row.pinned) return command("thread.unpin");
+  if (action === "wake" && sleeping) return command("thread.unsnooze", { reason: "user" });
+  if (action === "snooze" && !sleeping && menu.canSnooze && typeof params.until === "string" && Date.parse(params.until) > Date.now())
+    return command("thread.snooze", { snoozedUntil: new Date(params.until).toISOString() });
+  if (menu.mark && row.unread && action === "read" && state.reading?.at)
+    return command("thread.visit", { visitedAt: state.reading.at });
+  if (menu.mark && !row.unread && action === "unread") return command("thread.mark-unread");
+  if (menu.edit) {
+    if (action === "rename" && typeof params.title === "string" && params.title.trim())
+      return command("thread.metadata.update", { title: params.title.trim() });
+    if (action === "unsettle" && row.settledAt) return command("thread.unsettle", { reason: "user" });
+    if (!row.settledAt && !state.running) {
+      if (action === "settle" && menu.idle) return command("thread.settle", { onlyIfIdle: true });
+      if (action === "settleAndStop" && menu.stop) return command("thread.settle");
+    }
+    if (action === "archive" && menu.idle && !state.running) return command("thread.archive");
+  }
+  fail(409, "This thread changed.");
+}
+
 export function threadNavigation(hosts, primary, catalog, hasHome) {
   const threads = [], environments = [];
   const home = !!catalog && !hosts.get(primary)?.denied;
@@ -121,7 +167,9 @@ export function threadNavigation(hosts, primary, catalog, hasHome) {
     if (host.denied) continue;
     const { name, environmentId, ready } = host;
     const projects = host.projects.filter(p => !p.archivedAt).map(({ id, title }) => ({ id, title }));
-    environments.push({ name, environmentId, ready, projects, ...(host.peerStatus && { peerStatus: host.peerStatus }),
+    environments.push({ name, environmentId, ready, projects,
+      threadMenu: { presets: host.threadMenu?.operate ? host.threadMenu.presets : undefined },
+      ...(host.peerStatus && { peerStatus: host.peerStatus }),
       ...(host.dictates && { dictation: true }) });
     if (hasHome && !home) continue;
     const linked = new Set(history.filter(row => row.live?.environmentId === environmentId).map(row => row.live.threadId));
@@ -142,7 +190,7 @@ export function threadNavigation(hosts, primary, catalog, hasHome) {
         ? [...liveAgents, ...extraAgents.filter(extra => !liveAgents.some(live => live.threadId === extra.threadId))]
         : liveAgents.length ? liveAgents : undefined;
       add({ environmentId, threadId: row.id, spaceId, hiddenHelper: catalog?.hiddenHelpers?.[key], title: row.title, date: row.lastMessageAt,
-        agents,
+        agents, menu: menuOptions(host, row),
         ...activity(row, byId.get(spaceId)),
         ...(row.handoff && { handoff: { ...row.handoff, lastError: undefined } }), ...(row.arrived && { arrived: true }),
         unread: row.unread, notices: row.notices, archived: !!row.archivedAt,
@@ -295,10 +343,10 @@ export function connect({ hosts, tet, storageHosts, standaloneLibrary, remote = 
     if (state.focusId) v.focus = { id: state.focusId, version: v.version };
     v.state = state;
   }
-  function snapshot(v, after, seen, delta) {
+  function snapshot(v, after, seen, delta, have) {
     check(v);
     const reply = { id: v.id, version: v.version, revision,
-      navigation: seen === revision ? undefined : navigation() };
+      navigation: seen === revision ? undefined : changedParts(navigation(), have) };
     if (after !== v.version) {
       const state = { ...v.state, focusId: v.focus?.id };
       if (!v.pagesOnly && delta && v.base && after === v.base.version) reply.delta = viewDelta(v.base, state);
@@ -308,7 +356,7 @@ export function connect({ hosts, tet, storageHosts, standaloneLibrary, remote = 
     return reply;
   }
   async function open(client, { mode = "thread", environmentId, threadId, parentThreadId, spaceId = "personal", originRef,
-    focusId, section, all, show, projectId, choice, runtimeMode, chatModes, autoTiers, seen, pagesOnly }, signal) {
+    focusId, section, all, show, projectId, choice, runtimeMode, chatModes, autoTiers, seen, have, pagesOnly }, signal) {
     if (!authorized(client)) fail(401, "Access ended.");
     if (homeOnly && (threadId || parentThreadId || projectId || (environmentId && environmentId !== primary) ||
         (mode === "thread" && !["chatgpt", "backup"].includes(originRef?.source)) || (["spaces", "space"].includes(mode) && originRef) ||
@@ -354,7 +402,7 @@ export function connect({ hosts, tet, storageHosts, standaloneLibrary, remote = 
       // A caller that left during open never receives the view ID to close it.
       signal?.throwIfAborted();
       const checkpoint = (v.state.mode === "thread" && !originRef) || catalog?.postCheckpoints === true;
-      return { ...snapshot(v, undefined, seen), checkpoint };
+      return { ...snapshot(v, undefined, seen, false, have), checkpoint };
     } catch (error) {
       close(v);
       throw error;
@@ -426,7 +474,7 @@ export function connect({ hosts, tet, storageHosts, standaloneLibrary, remote = 
       if (after === v.version && seen === revision && !signal.aborted) {
         await wait(v, signal, 20_000);
       }
-      return snapshot(v, after, seen, data.delta === true);
+      return snapshot(v, after, seen, data.delta === true, data.have);
     }
     if (action !== "call") fail(404, "Unknown request.");
     const { spaceId, threadId, mode, readOnly, environmentId } = v.state;
@@ -487,6 +535,12 @@ export function connect({ hosts, tet, storageHosts, standaloneLibrary, remote = 
         if (!threadId) return app.update({ id, projectId });
         const target = projectId ? { type: "project", projectId } : { type: "scratch" };
         return pool.dispatch({ environmentId, command: { type: "threads.moveWorkspace", threadId, target } }).then(() => null);
+      }
+      case "threadMenu": {
+        if (homeOnly) fail(403, "Access to this computer is unavailable.");
+        const command = threadMenuCommand(host, v.state, params);
+        if (command.type === "thread.visit") return call("visit", { threadId, at: command.visitedAt });
+        return pool.dispatch({ environmentId, command }).then(() => null);
       }
       // The person is done with this thread, or wants it back. The computer itself refuses while anything still runs.
       case "settleThread": {

@@ -6,7 +6,7 @@ import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { runInNewContext } from "node:vm";
 import { workspace } from "../build/seszat/client/workspace.mjs";
-import { reconcileHandoffs } from "../build/seszat/shared/transport.mjs";
+import { joinParts, reconcileHandoffs } from "../build/seszat/shared/transport.mjs";
 import { homeGrant } from "../build/seszat/shared/remote.mjs";
 import { createLibrary } from "../build/seszat/tet/library.mjs";
 import { createHome } from "../build/seszat/tet/service.mjs";
@@ -142,7 +142,7 @@ async function openPortal(t, { tet, work }) {
   }
   const source = readFileSync(new URL("../build/seszat/web/page/portal.js", import.meta.url), "utf8");
   const connectPortal = runInNewContext(source.replace(/^import .*$/gm, "").replace("export function", "function") + "\nconnectPortal",
-    { ...exchanges, reconcileHandoffs, binaryExchange: channel => channel.invoke, connectRoute, attachControl: async () => ({ close() {}, subscribe() {} }),
+    { ...exchanges, joinParts, reconcileHandoffs, binaryExchange: channel => channel.invoke, connectRoute, attachControl: async () => ({ close() {}, subscribe() {} }),
       document: Object.assign(new EventTarget(), { hidden: false }), window, crypto, AbortController, AbortSignal, Blob,
       BroadcastChannel: class { close() {} }, isSecureContext: true, location: {}, setTimeout, clearTimeout, setInterval, clearInterval,
       localStorage: { getItem() {} }, choices: { getItem() {} }, defaultHost: () => null, forgetDevice() {}, t: en => en, button() {},
@@ -563,7 +563,7 @@ test("a continued chat can be moved and deleted once its home follows the thread
     const view = { threadId: "live", environmentId: "laptop", originRef };
     runInNewContext(source.match(/^function installThreadMenu\([\s\S]*?^}/m)[0] + "\ninstallThreadMenu", { pl: false, Services: { prompt: {} }, Cc: { "@mozilla.org/widget/clipboardhelper;1": { getService() {} } }, Ci: {},
       viewFor: () => view, ownerOf: () => owner, isContactThread: () => false, closing: new Set(), catalog, spaceOf: () => "personal",
-      busy: () => false, canStopOnSettle: () => false, snoozeChoices: () => [] })({ document: { getElementById: () => menu, createDocumentFragment: element, createXULElement: element },
+      busy: () => false, canStopOnSettle: () => false, locale: "en", snoozeChoices: () => [] })({ document: { getElementById: () => menu, createDocumentFragment: element, createXULElement: element },
       TabContextMenu: { contextTab: tab } });
     menu.popupshowing({ target: menu });
     return menu.children[0].children.map(item => item.label).filter(Boolean);

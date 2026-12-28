@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 import { applyViewDelta, bind, forgetGuidance, publish } from "./bridge.js";
 import { fileDraft, fileDraftKey, forgetSessionDrafts, savedTheme } from "./profile.js";
-import { allSpaces, freshNotices, groupOpenThreads, isListedThread, isWorkingMoveError, jobKey, jobRequest, moveByPlan, moveChangesAccess, movedNote, moveReviewLines, noticeDefault, noticeKinds, noticeText, pageNeed, pageRequestOf, saidLine, sees, spaceActivity, spaceFoldSummary, spaceLabel, tetOfflineMoveNote, threadLines, waitingAction, waitingBySpace, waitingCount, workingMoveNote } from "./integration.js";
+import { snoozeChoices, allSpaces, freshNotices, groupOpenThreads, isListedThread, isWorkingMoveError, jobKey, jobRequest, moveByPlan, moveChangesAccess, movedNote, moveReviewLines, noticeDefault, noticeKinds, noticeText, pageNeed, pageRequestOf, saidLine, sees, spaceActivity, spaceFoldSummary, spaceLabel, tetOfflineMoveNote, threadLines, waitingAction, waitingBySpace, waitingCount, workingMoveNote } from "./integration.js";
 import { continuationDeleted, jobPages, normalize, remoteAddress, searchTerms, waitingRows, waitingTabs } from "./exchange.js";
-import { button, confirm, dialog, el, field, flash, icon, locale, noBrowserAccess, noConfirmation, notice, notSent, openSpaceButton, report, reset, t, tool } from "./ui.js";
+import { button, confirm, dialog, el, field, flash, icon, locale, noBrowserAccess, noConfirmation, notice, notSent, openSpaceButton, passphraseField, report, reset, t, tool } from "./ui.js";
 
 const query = new URLSearchParams(location.search);
 const callback = query.has("state") && (query.has("code") || query.has("error"));
@@ -581,7 +581,7 @@ function rowMover(row) {
 // `drag` holds the plans read while the row passed over each Space, and which of them the person has seen.
 async function moveRowToSpace(row, targetSpaceId, drag) {
   const mover = drag?.mover ?? rowMover(row);
-  const target = currentTopSpaces.find(s => s.id === targetSpaceId);
+  const target = nav.spaces.find(s => !s.parentId && s.id === targetSpaceId);
   const workingNote = workingMoveNote(t);
   const explain = error => isWorkingMoveError(error) ? new Error(workingNote) :
     error?.status === 503 && /tet/i.test(error.message || "") ? new Error(tetOfflineMoveNote(t)) : error;
@@ -1254,18 +1254,26 @@ async function openRemotely(url, thread) {
 // A menu by `anchor`, where there is room, or at the pointer. An item is [label, symbol, action].
 function openMenu(anchor, items, { clientX, clientY }) {
   document.querySelector(".link-menu")?.remove();
-  const menu = el("div", "link-menu", ...items.filter(Boolean).map(([label, symbol, action]) => {
+  const menu = el("div", "link-menu", ...items.filter(Boolean).map(([label, symbol, action, reason]) => {
     const node = button(label, () => { menu.hidePopover(); return action(); }, "", symbol);
     node.role = "menuitem";
+    node.disabled = !!reason;
     return node;
   }));
   menu.role = "menu";
   menu.popover = "auto";
   menu.addEventListener("toggle", event => { if (event.newState === "closed") menu.remove(); });
   menu.onkeydown = event => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      menu.hidePopover();
+      anchor.focus();
+      return;
+    }
     if (!["ArrowDown", "ArrowUp"].includes(event.key)) return;
     event.preventDefault();
-    const nodes = [...menu.children];
+    const nodes = [...menu.querySelectorAll("button:enabled")];
     nodes.at((nodes.indexOf(document.activeElement) + (event.key === "ArrowDown" ? 1 : -1)) % nodes.length).focus();
   };
   document.body.append(menu);
@@ -1275,7 +1283,7 @@ function openMenu(anchor, items, { clientX, clientY }) {
   const below = bottom + menu.offsetHeight + 8 <= innerHeight ? bottom : top - menu.offsetHeight;
   menu.style.left = Math.max(8, Math.min(pointer ? clientX : left, innerWidth - menu.offsetWidth - 8)) + "px";
   menu.style.top = Math.max(8, Math.min(pointer ? clientY : below, innerHeight - menu.offsetHeight - 8)) + "px";
-  menu.firstChild.focus();
+  menu.querySelector("button:enabled").focus();
 }
 
 function linkMenu(link, url, event) {
@@ -1303,6 +1311,138 @@ function openRow(row) {
   return open({ ...rowRoute(row), ...(follow && { follow, show: true }) });
 }
 
+function listedThread({ environmentId, threadId }) {
+  return nav?.threads.find(row => row.threadId === threadId && row.environmentId === environmentId);
+}
+
+function threadActions(ref, conversation) {
+  const row = listedThread(ref);
+  if (!row || row.originRef || row.parentThreadId) return [];
+  const { threadId, environmentId } = row;
+  const host = nav.environments.find(h => h.environmentId === environmentId);
+  // Older computers still supply the original move actions in the conversation.
+  if (conversation && !host?.threadMenu) return [];
+  const menu = host?.ready && !ref.readOnly && !ref.offline && row.menu;
+  const items = [];
+  const add = (name, symbol, run, reason) => items.push([reason ? name + " · " + reason : name, symbol, run, reason]);
+  const send = async (action, fields) => {
+    const active = current.environmentId === environmentId && current.threadId === threadId ? view : undefined;
+    if (active && action === "unread") active.keepUnread = current.latestRun?.id;
+    try {
+      const params = { action, ...fields };
+      if (active) await post("call", { id: active.id, method: "threadMenu", params }, active.controller.signal);
+      else await inThread(row, call => call("threadMenu", params));
+    } catch (error) {
+      if (active && action === "unread") delete active.keepUnread;
+      throw error;
+    }
+    if (active && action === "read") delete active.keepUnread;
+  };
+  const undoable = async (action, message, undo) => {
+    await send(action);
+    notice(message, button(t("Undo", "Cofnij"), async () => { await send(undo); notice(); }, "accent"));
+  };
+  const busy = menu && !menu.idle && t("Thread is busy", "Wątek pracuje");
+  if (menu && !row.archived) {
+    if (row.pinned) add(t("Unpin thread", "Odepnij wątek"), "bookmark", () => send("unpin"));
+    else add(t("Pin thread", "Przypnij wątek"), "bookmark", () => send("pin"));
+    if (menu.edit) {
+      if (row.settled) add(t("Un-settle thread", "Cofnij dokończenie wątku"), "back", () => send("unsettle"));
+      else add(menu.stop ? t("Settle thread and stop its command", "Dokończ wątek i zatrzymaj polecenie") :
+        t("Settle thread", "Dokończ wątek"), "done", () => undoable(menu.stop ? "settleAndStop" : "settle",
+        t("Thread settled", "Dokończono wątek"), "unsettle"), !menu.stop && busy);
+    }
+    if (Date.parse(menu.snoozedUntil) > Date.now()) add(t("Wake thread", "Wybudź wątek"), "sun", () => send("wake"));
+    else add(t("Snooze", "Uśpij"), "moon", () => snoozeDialog(host.threadMenu?.presets, until => send("snooze", { until })),
+      !menu.canSnooze && t("Thread needs attention or is starting", "Wątek wymaga uwagi lub się uruchamia"));
+    if (menu.edit) add(t("Rename thread", "Zmień nazwę wątku"), "file", () => {
+      const title = window.prompt(t("Thread title", "Tytuł wątku"), row.title)?.trim();
+      if (title && title !== row.title) return send("rename", { title });
+    });
+    if (menu.mark) add(row.unread ? t("Mark read", "Oznacz jako przeczytane") :
+      t("Mark unread", "Oznacz jako nieprzeczytane"), "threads", () => send(row.unread ? "read" : "unread"));
+  }
+  add(t("Copy link", "Kopiuj link"), "attach", async () => {
+    const segment = id => encodeURIComponent(id).replace(/[.!~*'()]/g, c => "%" + c.charCodeAt(0).toString(16).toUpperCase());
+    await navigator.clipboard.writeText("seszat://threads/" + segment(environmentId) + "/" + segment(threadId));
+    flash(t("Copied", "Skopiowano"));
+  });
+  if (menu?.edit && !row.archived) {
+    const targets = nav.spaces.filter(space => !space.parentId && space.id !== (row.space?.parentId ?? row.spaceId));
+    if (nav.home && targets.length) add(t("Move to…", "Przenieś do…"), "spaces", conversation?.move ?? (() => {
+      const box = dialog(t("Move to…", "Przenieś do…"), el("div", "choices", ...targets.map(space =>
+        button(spaceLabel(space, t), () => { box.close(); return moveRowToSpace(row, space.id); }, "choice", "spaces"))));
+    }), busy);
+    if (menu.handoff && !row.hiddenHelper && !threadHelper(nav, { ...row, mode: "thread" }) && (!conversation || conversation.handoff)) {
+      const reason = conversation?.blocked || (menu.agents ? t("Subagents are working", "Podagenci pracują") :
+        (busy || menu.blocked) && t("Thread is busy", "Wątek pracuje"));
+      add(t("Move to another computer", "Przenieś na inny komputer") + (reason ? "" : "…"), "panel", conversation?.handoff ?? (async () => {
+        if (current.environmentId !== environmentId || current.threadId !== threadId) await openRow(row);
+        if (current.threadId !== threadId || current.environmentId !== environmentId) return;
+        if (!current.loading && !current.moveAction) throw new Error(t("Cannot move this thread", "Nie można przenieść tego wątku"));
+        publish({ type: "handoff" });
+      }), reason);
+    }
+    add(t("Archive thread", "Zarchiwizuj wątek"), "closed", () => undoable("archive",
+      t("Thread archived", "Zarchiwizowano wątek"), "unarchive"), busy);
+  } else if (menu?.edit) add(t("Unarchive thread", "Przywróć wątek z archiwum"), "back", () => send("unarchive"));
+  return items;
+}
+
+function snoozeDialog(presets, send) {
+  const choices = el("div", "choices");
+  const until = date => { box.close(); return send(date.toISOString()); };
+  for (const { label, minutes, wake } of snoozeChoices(presets ?? [], locale, document.documentElement.lang === "pl"))
+    choices.append(button(label, () => until(minutes ? new Date(Date.now() + minutes * 60000) : wake), "choice"));
+  choices.append(button(t("Indefinitely", "Bezterminowo"), () => until(new Date("9999-12-31T23:59:59Z")), "choice"));
+  const input = field(t("Snooze until", "Uśpij do"));
+  input.type = "datetime-local";
+  const custom = button(t("Snooze until", "Uśpij do"), () => {
+    const wake = new Date(input.value);
+    if (!(wake > new Date())) throw new Error(t("Choose a future time.", "Wybierz przyszłą datę."));
+    return until(wake);
+  }, "primary");
+  const box = dialog(t("Snooze", "Uśpij"), choices, input, custom);
+}
+
+function bindThreadMenu(node, row) {
+  let timer, start, held = false;
+  const cancel = () => { clearTimeout(timer); start = undefined; };
+  const show = event => {
+    cancel();
+    const items = threadActions(row);
+    if (items.length) openMenu(node, items, event);
+  };
+  node.addEventListener("contextmenu", event => {
+    event.preventDefault();
+    if (!held && !draggedRow) show(event);
+  });
+  node.addEventListener("keydown", event => {
+    if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
+      event.preventDefault();
+      show({});
+    }
+  });
+  node.addEventListener("pointerdown", event => {
+    held = false;
+    if (event.pointerType !== "touch") return;
+    start = event;
+    timer = setTimeout(() => {
+      if (!node.isConnected) return;
+      held = true;
+      show(event);
+    }, 500);
+  });
+  node.addEventListener("pointermove", event => {
+    if (start && Math.hypot(event.clientX - start.clientX, event.clientY - start.clientY) > 8) cancel();
+  });
+  for (const type of ["pointercancel", "pointerup", "dragstart"]) node.addEventListener(type, cancel);
+  node.addEventListener("click", event => {
+    if (held && event.detail) event.stopImmediatePropagation();
+    held = false;
+  }, true);
+}
+
 function appendThreads(list, rows, { grouped = false, inlineSpace = false, spaceOfRow, key } = {}) {
   let offset = 0;
   const initial = key ? listLimits.get(key) || 40 : 40;
@@ -1328,6 +1468,7 @@ function appendThreads(list, rows, { grouped = false, inlineSpace = false, space
         row.issue ? open({ mode: "space", spaceId, section: { issue: row.issue } }) : openRow(row));
       if ((threadId && threadId === (current.parentThreadId || current.threadId) && environmentId === current.environmentId) ||
           (originRef && originRef.threadId === view.route.originRef?.threadId)) b.ariaCurrent = "page";
+      if (threadId && !originRef && !row.tet && !row.issue && !row.integration) bindThreadMenu(b, row);
       if (currentTopSpaces.length > 1 && !waiting && !row.tet && !row.issue && !row.integration && (threadId || originRef)) {
         b.draggable = true;
         b.addEventListener("dragstart", event => startRowDrag(event, row));
@@ -2267,23 +2408,27 @@ function guidanceChanged() {
   if (opened) publish({ type: "state", state: current });
 }
 
-function manageGuidance(active, grant) {
+async function manageGuidance(active, grant) {
   const state = current;
   const access = state.guidanceAccess;
   if (!portal || !access || access.direct || grant !== access.grant) throw new Error(t("Access changed.", "Dostęp się zmienił."));
-  const label = t("Encryption passphrase", "Fraza szyfrująca");
-  const input = !grant && Object.assign(el("input"), { type: "password", autocomplete: "off", placeholder: label, ariaLabel: label });
+  const phrase = !grant && passphraseField({ submit: () => accept.click(), manager: true });
+  if (phrase) {
+    phrase.show(await portal.phraseKind());
+    if (active !== view) return;
+  }
   const title = grant ? t("End editing access?", "Cofnąć dostęp do edycji?") :
     t("Rules & Skills", "Zasady i umiejętności");
   const accept = button(grant ? t("End editing access", "Cofnij dostęp do edycji") : t("Allow editing", "Zezwól na edycję"), async () => {
     if (active !== view || access.spaceId !== current.guidanceAccess?.spaceId || !box.open) return;
-    if (input && !input.value) return input.focus();
-    const pending = portal.changeGuidance(active, state, input?.value);
-    if (input) input.value = "";
-    try { await pending; }
+    if (phrase?.problem) {
+      phrase.focus();
+      throw new Error(phrase.problem);
+    }
+    try { await portal.changeGuidance(active, state, phrase?.value); }
     catch {
       if (!box.open) return;
-      input && input.focus();
+      phrase && phrase.focus();
       throw new Error(grant ? t("Couldn’t confirm removal. Check the connection and try again.",
         "Nie udało się potwierdzić cofnięcia. Sprawdź połączenie i spróbuj ponownie.") :
         t("Couldn’t enable editing. Check your passphrase and connection.", "Nie udało się włączyć edycji. Sprawdź frazę i połączenie."));
@@ -2294,12 +2439,11 @@ function manageGuidance(active, grant) {
     el("p", "muted", grant ? t("You can still talk to Tet in this tab.", "Nadal możesz rozmawiać z Tetem w tej karcie.") :
       t("Only this tab can read and change entries in this Space for up to 30 minutes. Your passphrase stays here.",
         "Tylko ta karta będzie mogła czytać i zmieniać wpisy w tym Space przez maksymalnie 30 minut. Hasło zostaje tutaj.")),
-    input, el("div", "row end", button(t("Cancel", "Anuluj"), () => box.close()), accept));
+    phrase?.node, el("div", "row end", button(t("Cancel", "Anuluj"), () => box.close()), accept));
   box.className = "guidance";
-  if (input) {
-    input.onkeydown = event => { if (!event.isComposing && event.key === "Enter") accept.click(); };
-    box.addEventListener("close", () => { input.value = ""; }, { once: true });
-    input.focus();
+  if (phrase) {
+    box.addEventListener("close", () => phrase.clear(), { once: true });
+    phrase.focus();
   }
 }
 
@@ -2320,6 +2464,7 @@ function update(data, opening) {
     rememberThread(current);
     current.draftScope = view.draft;
     if (current.mode === "thread") {
+      if (current.threadId && !current.parentThreadId && !current.recordKind) current.threadActions = threadActions;
       if (portal) current.timelineDetails = portal.threadView(current.threadId);
       else {
         const chosen = current.threadId ? localStorage.getItem(view.draft + ".timelineDetails") : null;
@@ -2823,6 +2968,7 @@ bind(async (method, params) => {
       if (portal && current.mode === "thread") return portal.contactGuidance(active, current, method, params);
       return call(method, params);
     case "visit":
+      if (active.keepUnread && active.keepUnread === current.latestRun?.id) return;
       if (!document.hidden && opening.hidden && !get("desk").hidden && !document.querySelector("main").inert) {
         return call(method, params);
       }
@@ -3046,7 +3192,7 @@ get("filter").oninput = get("filter").onclick = get("filter").onfocus = () => {
 get("filter").onblur = () => { if (!search) wake(false); };
 // Without words there is nothing to keep, so the open threads return once the person turns to something else.
 for (const type of ["pointerdown", "focusin"]) document.addEventListener(type, event => {
-  if (searching && !search && !event.target.closest?.("#shelf, dialog")) leaveSearch();
+  if (searching && !search && !event.target.closest?.("#shelf, dialog, .link-menu")) leaveSearch();
 });
 get("thread-head").append(spaceFilter, tool(compose, "add", () => newConversation()));
 const account = t("Account", "Konto");

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // SPDX-License-Identifier: MPL-2.0
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import { chmodSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { rmSync } from "node:fs";
 import { createServer } from "node:http";
 import { dirname, join, resolve } from "node:path";
 import { once } from "node:events";
@@ -13,16 +13,11 @@ import { createAgentFilesBackend, handleAgentFilesHttp, isPreferencesRoute } fro
 import { credential } from "./credentials.mjs";
 import { grantDigest, openDevices, readConfig } from "./devices.mjs";
 import { serveDocuments } from "./documents.mjs";
+import { writePrivateJsonAtomic } from "./private-json.mjs";
+import { startManagedGuidance } from "./managed-guidance.mjs";
 import { createHome } from "./service.mjs";
 import { handleFilesHttpRequest } from "./space-files.mjs";
 import { proxyTasksRequest, startTasksDaemon } from "./tasks.mjs";
-
-function writePrivateJsonAtomic(path, data) {
-  const temp = `${path}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`;
-  writeFileSync(temp, JSON.stringify(data), { mode: 0o600 });
-  chmodSync(temp, 0o600);
-  renameSync(temp, path);
-}
 
 async function main(path) {
   process.umask(0o077);
@@ -101,7 +96,7 @@ async function main(path) {
   const owner = new DatabaseSync(database + ".lock", { timeout: 0 });
   owner.exec("BEGIN EXCLUSIVE");
 
-  let home, tasksDaemon, localTasksFile;
+  let home, tasksDaemon, localTasksFile, stopManaged;
   const servers = [];
   let closing;
   async function close() {
@@ -113,6 +108,7 @@ async function main(path) {
         server.closeAllConnections();
       }
       changed();
+      await stopManaged?.();
       if (home) await home.close();
       if (tasksDaemon) await tasksDaemon.close();
       owner.close();
@@ -146,6 +142,7 @@ async function main(path) {
 
     tasksDaemon = await startTasksDaemon({ dir: tetDir });
     home = createHome(database, config, changed, tasksDaemon);
+    stopManaged = await startManagedGuidance(home.managedGuidance, tetDir, changed);
     const connectGrants = config.connect === true ? openDevices(path, home.db) : null;
     if (documentGrant && connectGrants?.has(documentGrant)) fail(400, "Use a separate document grant.");
     if (tasksGrant && connectGrants?.has(tasksGrant)) fail(400, "Use a separate tasks grant.");
