@@ -537,7 +537,8 @@
   .meta .tool, .composer .context .tool { width: 36px; min-height: 36px; }
 }
 .outbox { max-height: min(154px, 24cqh); overflow-y: auto; margin: 0 5px 5px; }
-.outbox .row { font-size: 12px; gap: 5px; }
+.outbox .row { font-size: 12px; gap: 5px; min-height: 31px; }
+.outbox span.grow { padding: 3px 5px; }
 .outbox button { text-align: start; padding: 3px 5px; min-height: 31px; font-size: 12px; }
 .outbox .grow { font-weight: 450; }
 .outbox .wrap .grow { min-width: 6em; }

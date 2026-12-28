@@ -325,6 +325,7 @@ function Conversation({ ref, state }) {
     return () => observer.disconnect();
   }, []);
   const queue = state.inspectable && !state.archived && !state.readOnly ? messages.filter(m => m.queuedRunId) : [];
+  const unread = messages.filter(m => m.waitsForAgent);
   const remaining = [];
   const events = new Map(state.unreadEvents?.map(n => [n.eventId, n.id]));
   for (const n of state.notifications ?? []) {
@@ -340,7 +341,8 @@ function Conversation({ ref, state }) {
   const focusId = state.focusId ?? (resume && !resume.earlier ? news?.id : undefined);
   const annotated = state.inspectable ? withTurnChanges(history, state.workLog, state.threadId) : history;
   const combined = showWork ? withWorkLog(annotated, state.workLog) : annotated;
-  const allRows = queue.length ? combined.filter(m => !m.queuedRunId) : combined;
+  const allRows = queue.length || unread.length ?
+    combined.filter(m => !m.waitsForAgent && !(queue.length && m.queuedRunId)) : combined;
   const [lastFocus, setLastFocus] = useState();
   if (lastFocus !== focusId) {
     setLastFocus(focusId);
@@ -766,7 +768,7 @@ function Conversation({ ref, state }) {
         <footer className="column" inert={helpersOpen}>
           <Status state={state} focus={focusComposer} isDocument={isDocument} live={liveWork && !preview} />
           <ThreadStatus state={state} />
-          <Queue key={"queue-" + state.accessRevision} messages={queue} state={state} composer={composer} />
+          <Queue key={"queue-" + state.accessRevision} messages={queue} unread={unread} state={state} composer={composer} />
           <Requests ref={requestList} key={state.accessRevision} state={state} composer={composer} preview={preview} links={links}
             visible={visible && !helpersOpen} showThread={() => {
               setAddress(null);

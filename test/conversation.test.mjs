@@ -289,6 +289,48 @@ test("a held message leaves the thread idle and stays in the owner's queue", () 
   assert.equal(show(true, "guest").messages[0].queuedRunId, undefined);
 });
 
+// A message sent into a running turn stood in the conversation at once and jumped down when the agent read it.
+test("an unread message waits by the composer, ahead of the queue, until the agent reads it", () => {
+  const thread = { id: "thread", modelSelection: { model: "test" } };
+  const at = second => `2026-01-01T00:00:0${second}Z`;
+  const sent = (id, second, runId, inputIntent, status, ordinal, extra) => ({ id: "item-" + id, messageId: id, type: "user_message",
+    threadId: "thread", runId, ordinal, text: id, attachments: [], createdBy: "user", creationSource: "web",
+    startedAt: at(second), updatedAt: at(second), inputIntent, status, ...extra });
+  const reply = { id: "item-reply", messageId: "reply", type: "assistant_message", threadId: "thread", runId: "work", ordinal: 3,
+    text: "Reply", attachments: [], startedAt: at(4), updatedAt: at(4), status: "completed", streaming: false };
+  const show = ({ steer = "pending", run = "running", visible = true, later = [], extra, arrived = true } = {}) => {
+    const items = [sent("ask", 1, "work", "turn_start", "completed", 1), reply,
+      sent("second", 3, "work", "steer", steer, steer === "pending" ? 2.5 : 5, extra), sent("first", 2, "work", "steer", steer, steer === "pending" ? 2 : 4, extra)]
+      .sort((a, b) => a.ordinal - b.ordinal);
+    const messages = [...items.map(item => ({ id: item.messageId, threadId: "thread", role: item === reply ? "assistant" : "user", text: item.text,
+      attachments: [], createdBy: item.createdBy ?? "assistant", createdAt: item.startedAt })),
+      { id: "queued", threadId: "thread", role: "user", createdBy: "user", text: "queued", attachments: [], createdAt: at(1) }];
+    if (!arrived) messages.push({ ...messages[0], id: "third", text: "third", runId: "work", createdAt: at(6) });
+    const view = transcript({ thread, messages, runtimeRequests: [], turnItems: items,
+      visibleTurnItems: items.filter(item => visible || item.status !== "pending").map(item => ({ item, sourceThreadId: "thread", sourceItemId: item.id, visibility: "local" })),
+      runs: [{ id: "work", ordinal: 1, threadId: "thread", status: run, userMessageId: "ask", startedAt: at(1) }, ...later,
+        { id: "next", ordinal: 9, threadId: "thread", status: "queued", userMessageId: "queued" }] }, "home", null);
+    const waiting = view.messages.filter(m => m.waitsForAgent);
+    assert.ok(waiting.every(m => !m.queuedRunId && !m.promoteToRunId && !m.rewind && !m.retryRunId));
+    return [view.messages.filter(m => !m.waitsForAgent && !m.queuedRunId).map(m => m.id), waiting.map(m => m.id)];
+  };
+  const waits = [["ask", "reply"], ["first", "second"]];
+  assert.deepEqual(show(), waits);
+  // A long wait pushes the message out of the loaded history.
+  assert.deepEqual(show({ visible: false }), waits);
+  // A message can come one update before its item. It must not flash in the conversation.
+  assert.deepEqual(show({ arrived: false }), waits);
+  // The run ended; the host has yet to send the message on or say that Stop dropped it.
+  for (const run of ["completed", "interrupted", "failed"]) assert.deepEqual(show({ run }), waits);
+  assert.deepEqual(show({ steer: "completed" }), [["ask", "reply", "first", "second"], []]);
+  assert.deepEqual(show({ steer: "cancelled", run: "interrupted" }), [["ask", "reply", "first", "second"], []]);
+  // It never waits for ever: once the thread went on, it is history.
+  const later = [{ id: "later", ordinal: 2, threadId: "thread", status: "completed", userMessageId: "x", startedAt: at(5) }];
+  assert.deepEqual(show({ run: "failed", later }), [["ask", "first", "second", "reply"], []]);
+  // Another agent's message keeps its place in the conversation.
+  assert.deepEqual(show({ extra: { createdBy: "agent" } }), [["ask", "first", "second", "reply"], []]);
+});
+
 test("Send now targets the active provider turn and never skips compaction", () => {
   const thread = { id: "thread", modelSelection: { model: "test" } };
   const active = { id: "run", threadId: thread.id, status: "running", activeAttemptId: "attempt", rootNodeId: "root", userMessageId: "ask" };
