@@ -1327,7 +1327,8 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
     reconcileMoves();
     publishCatalog(threads);
     keepCatalog = () => saved?.saveHome("catalog", { owner: next.owner, homeEnvironmentId: next.homeEnvironmentId, routeId: homeConfig.routeId, operator: homeConfig.operator,
-      catalog: { ...next, notices: undefined }, threads });
+      // Without its digest, the home sends this list whole again.
+      catalog: { ...next, notices: undefined, marks: { ...next.marks, notices: undefined } }, threads });
     if (homeConfig.remote) keepCatalog();
     for (const v of views.values()) {
       resolveContact(v);

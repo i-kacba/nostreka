@@ -360,13 +360,15 @@ test("Tet's conversation opens from its copy and sends a waiting message once", 
   // A restarted app reads the long lists from its copy, not again from the home.
   const whole = [], assignments = Array.from({ length: 40 }, (_, i) =>
     ({ ref: { source: "seszat", environmentId: "home", threadId: "thread-" + i }, spaceId: "personal" }));
+  // The copy on disk leaves the notices out.
+  const notices = Array.from({ length: 20 }, (_, i) => ({ id: "notice-" + i, title: "Something waits for you", body: "Thread " + i }));
   let online = true, lost = 0;
   const reply = value => ({ status: 200, data: { value } });
   const home = () => ({ owner: "me", homeEnvironmentId: "home", remote: true, routeId: "tet-route", operator: "tet-operator", async request({ method, params }, signal) {
     if (!online) throw new Error("fetch failed");
     if (method === "changes" || params.after) return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason)));
     if (method === "catalog") {
-      const answer = changedParts({ owner: "me", homeEnvironmentId: "home", available: true, tetOnly: true, assignments, contact: ref,
+      const answer = changedParts({ owner: "me", homeEnvironmentId: "home", available: true, tetOnly: true, assignments, notices, contact: ref,
         spaces: [{ id: "personal" }] }, params.have);
       whole.push("assignments" in answer);
       return reply(JSON.parse(JSON.stringify(answer)));
@@ -411,6 +413,7 @@ test("Tet's conversation opens from its copy and sends a waiting message once", 
   assert.equal(whole.shift(), true);
   assert.ok(whole.length && !whole.includes(true));
   assert.equal(Object.keys(next.events.findLast(e => e.type === "catalog" && e.catalog).catalog.assignments).length, assignments.length);
+  assert.deepEqual(next.events.findLast(e => e.type === "catalog" && e.catalog).catalog.notices, notices);
 
   // Fleet is locked, and then the grant is withdrawn.
   next.app.suspendHome();
