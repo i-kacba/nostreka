@@ -262,6 +262,11 @@ test("a waiting sign-in request holds later occurrences until answered, and a fa
   const waitingCard = cards().at(-1);
   assert.equal(waitingCard.state, "takeover");
   assert.equal(matters.waitingJobs().length, 1);
+  // The pending run has no report yet. Tet can still inspect the sign-in request from the schedule.
+  const task = matters.read("personal", id);
+  assert.equal(task.task, "Check the extranet.");
+  assert.equal(task.waitingMatterId, waitingCard.id);
+  assert.equal(matters.read("personal", task.waitingMatterId).request.questions[0].question, "Sign in to the extranet.");
   const firstCardAt = waitingCard.cardAt;
   assert.equal(started.size, 3);
 
@@ -286,6 +291,7 @@ test("a waiting sign-in request holds later occurrences until answered, and a fa
   stateByThread.set(waitingThread, { status: "completed", report: report({ summary: "One new announcement posted today." }) });
   await tick("2026-05-11T07:00:00Z");
   assert.equal(matters.waitingJobs().length, 0);
+  assert.equal(matters.read("personal", id).waitingMatterId, undefined);
   assert.equal(cards().at(-1).state, "done");
   assert.equal(cards().at(-1).replies.at(-1).text, "One new announcement posted today.");
 
