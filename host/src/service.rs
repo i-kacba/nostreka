@@ -1119,6 +1119,33 @@ pub(crate) fn systemctl(args: &[&str]) -> AppResult<bool> {
     Ok(cmd.status()?.success())
 }
 
+/// The systemd service whose cgroup this is.
+#[cfg(target_os = "linux")]
+fn cgroup_unit(cgroup: &str) -> Option<&str> {
+    cgroup.trim_end().rsplit('/').next().filter(|unit| unit.ends_with(".service"))
+}
+
+/// Ask systemd to restart the service this process runs. After a plain exit it waits `RestartSec`,
+/// a pause meant for crashes that keeps the host offline for ten more seconds at every update.
+/// False when this process is not the main one of a user service, such as an agent's shell in its cgroup.
+#[cfg(target_os = "linux")]
+pub(crate) fn restart_own_unit() -> bool {
+    let cgroup = fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    let Some(unit) = cgroup_unit(&cgroup) else {
+        return false;
+    };
+    let main = Command::new("systemctl")
+        .args(["--user", "show", unit, "--property=MainPID", "--value"])
+        .output();
+    main.is_ok_and(|out| String::from_utf8_lossy(&out.stdout).trim() == std::process::id().to_string())
+        && systemctl(&["--no-block", "restart", unit]).unwrap_or(false)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn restart_own_unit() -> bool {
+    false
+}
+
 #[cfg(target_os = "macos")]
 fn agent_loaded() -> AppResult<bool> {
     Ok(Command::new("launchctl")
@@ -1949,6 +1976,16 @@ mod tests {
             fs::read(tmp.path().join("supervisor.log.1")).unwrap(),
             b"old line\n"
         );
+    }
+
+    /// An update falls back to the slow restart when the unit is not recognized.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cgroup_names_only_a_service() {
+        let slice = "0::/user.slice/user-1000.slice/user@1000.service/app.slice";
+        assert_eq!(cgroup_unit(&format!("{slice}/nostreka-ai.service\n")), Some("nostreka-ai.service"));
+        assert_eq!(cgroup_unit(&format!("{slice}/run-u1.scope\n")), None);
+        assert_eq!(cgroup_unit("0::/\n"), None);
     }
 
     /// Catches regressions in matching known legacy service.py units versus current

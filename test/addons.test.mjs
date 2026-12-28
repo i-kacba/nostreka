@@ -489,6 +489,22 @@ test("a computer updated while its channel rests leaves away, and its old result
   assert.equal(listed(), "waiting");
 });
 
+// A home merged onto its work host dialled itself every eight seconds, and the host opened a session each time.
+test("a grant that leads back to the home itself rests instead of being dialled again", async t => {
+  const home = { environmentId: "home", name: "Home", ready: true }, readers = new Map([["home", home]]), parked = [];
+  let open;
+  const work = workHosts(null, home, () => {}, null, null, null, null,
+    up => { open = up; return Object.assign(() => {}, { park: id => parked.push(id) }); }, { readers });
+  t.after(() => work.close());
+  let closed = 0;
+  const connect = (id, environmentId) => open({ id, host: id, side: "device", service: "tools" }, { close() { closed++; },
+    send({ id, action }) { if (action === "hello") this.onmessage({ id, value: { environmentId, name: environmentId, result: 3 } }); } }, () => true);
+  await connect("self", "home");
+  assert.deepEqual([parked, closed], [["self"], 1]);
+  await connect("other", "work");
+  assert.deepEqual([parked, closed, work.list().map(row => row.environmentId)], [["self"], 1, ["home", "work"]]);
+});
+
 test("Tet's face follows the order of its avatar", () => {
   const faces = [{ offline: true, waiting: true }, { waiting: true, running: true }, { running: true, topic: "🔎" }, { running: true }, { job: "🛠️" },
     { failed: "run", unread: 2 }, { unread: 2 }, {}].map(tetFace);

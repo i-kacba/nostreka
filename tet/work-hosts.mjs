@@ -252,7 +252,13 @@ export function workHosts(file, home, changed, tet, people, onImportGrants, onSt
     // An older computer names nothing it can do on a pull request.
     const actions = Array.isArray(pullActions) ? pullActions.filter(action => typeof action === "string") : [];
     if (!current()) return;
-    if (!environmentId || environmentId === home.environmentId ||
+    // A home that moved onto its work host still holds the grant to it. Only closing the channel would dial it again
+    // every few seconds for good, and each time the host prepares a whole session.
+    if (environmentId === home.environmentId) {
+      update.park(route.id);
+      return channel.close();
+    }
+    if (!environmentId ||
         [...targets].some(([id, t]) => id !== route.id && t.environmentId === environmentId)) return channel.close();
     const target = targets.get(route.id) ?? { id: route.id, environmentId, device: route.host, users: 0 };
     if (target.environmentId !== environmentId) return channel.close();
