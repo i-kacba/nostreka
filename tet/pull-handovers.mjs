@@ -254,6 +254,17 @@ export function createPullHandovers(db, { kata, getSpace, findProject, discoverP
     const target = await kata.pullTask(project, ref, signal);
     if (target.stage === "done") fail(409, "This task is closed. Name an open one, or give a title for a new one.");
     if (target.pulls.some(item => item.merges && keyOf(pullLink(item.url)) === id)) return elsewhere;
+    // Where the home merges, it also reports on the task. Two tools that report on one task would contradict each other.
+    if (enrolled(owner.id, parsed.repository)) {
+      const linked = op ? openTasks(op).filter(link => link.uid !== target.uid) : [];
+      for (const row of [target, ...await Promise.all(linked.map(link => kata.pullTask(space(link.project), link.ref, signal)))]) {
+        const other = row.delivery?.pulls.find(item => {
+          const key = keyOf(pullLink(item.url)), known = read(key);
+          return key !== id && ["queued", "stopped", "merged"].includes(item.state) && (!known || known.external);
+        });
+        if (other) fail(409, `${space(row.project).kataProject}#${row.ref} waits for ${other.url}, which another tool delivers. Name another task, or hand this over again once that one is out.`);
+      }
+    }
     if (repair) {
       // The caretaker can start the repair before the new thread appears on the task.
       const assigned = work.some(job => job.environmentId === environmentId && job.threadId === entry.thread &&

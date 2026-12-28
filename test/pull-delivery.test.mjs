@@ -154,6 +154,28 @@ test("what somebody writes on the task allows nothing", wait, async t => {
   assert.equal((await metadata())["nostreka.reviews"]?.[url], undefined);
 });
 
+// Catches two tools that deliver for one task and overwrite each other's reports.
+test("a task that another tool delivers takes no change that the home would merge", wait, async t => {
+  const { hand, round, allow, world, say, metadata } = await open(t);
+  const other = "https://github.com/studio/server/pull/3", at = new Date().toISOString();
+  await allow();
+  for (const patch of [
+    { "nostreka.pulls": { [other]: { head: next, thread: "someone", merges: "ship", at } } },
+    { "nostreka.pulls": null, "nostreka.delivery": { pulls: [{ url: other, head: next, state: "merged", at }] } },
+  ]) {
+    await say(patch);
+    const before = await metadata();
+    await assert.rejects(hand(), { status: 409, message: /server\/pull\/3/ });
+    await round();
+    assert.deepEqual([await metadata(), world.looks], [before, undefined]);
+  }
+  // Once that one is out, the task is free, and its result stays.
+  await say({ "nostreka.delivery": { pulls: [{ url: other, head: next, state: "done", at }] } });
+  await hand();
+  await round();
+  assert.deepEqual((await metadata())["nostreka.delivery"].pulls.map(pull => pull.url), [other, url]);
+});
+
 // Catches a merge while the task is on hold, and one that goes on after the consent was taken back or the account changed.
 test("a hold, a withdrawn consent, another account and an offline computer stop the merge", wait, async t => {
   const { hand, judge, round, allow, world, grants, space, say, shown, clock } = await open(t);
