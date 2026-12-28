@@ -25,6 +25,9 @@ const unlockFile = PathUtils.join(PathUtils.profileDir, "nostreka-fleet-unlock.j
 // A server this profile left keeps its enrollment and saved unlock together, in a file under its address.
 const leftFile = origin => file.replace(/json$/, encodeURIComponent(origin) + ".json");
 
+const idleService = Cc["@mozilla.org/widget/useridleservice;1"].getService(Ci.nsIUserIdleService);
+const restAfter = 5 * 60;
+
 const system = Services.appinfo.OS === "Darwin" ? "macOS" : "Linux";
 
 function statusKey({ version, instance, status, devices, routes, sidebar, manager, stun }) {
@@ -63,6 +66,8 @@ class SidebarSync {
   #statusKey;
   #refreshing;
   #stopPlaces;
+  #resting = false;
+  #behind = false;
   #stopSettings;
   #applyingCollection;
   #watchingNetwork = false;
@@ -261,6 +266,11 @@ class SidebarSync {
     this.changed();
   };
 
+  #presence = { observe: (subject, topic) => {
+    this.#resting = topic === "idle";
+    if (!this.#resting && this.#behind) this.#schedule(0);
+  } };
+
   #observe() {
     const active = this.connected && !this.#stopping && this.status !== "denied";
     // Pausing the sidebar leaves device grants active. While offline the
@@ -287,10 +297,13 @@ class SidebarSync {
     }
     if (sharing && !this.#stopPlaces) {
       this.#stopPlaces = observePlaces(this.#collectionChanged);
+      idleService.addIdleObserver(this.#presence, restAfter);
       Services.obs.addObserver(this.#sidebarChanged, "zen-sidebar-data-collected");
     } else if (!sharing && this.#stopPlaces) {
       this.#stopPlaces();
       this.#stopPlaces = null;
+      idleService.removeIdleObserver(this.#presence, restAfter);
+      this.#resting = false;
       Services.obs.removeObserver(this.#sidebarChanged, "zen-sidebar-data-collected");
     }
   }
@@ -1782,6 +1795,10 @@ class SidebarSync {
   }
 
   async #exchange() {
+    // What another computer changed can wait until somebody is here to see it. One read then brings all of it, instead
+    // of one for every page opened there. Access was checked before this, and changes made here never wait.
+    this.#behind = this.#resting && this.#attached && !!this.#latest && !this.#dirty;
+    if (this.#behind) return;
     const wait = !this.#attached && !this.routeError && this.#latest && !this.#dirty && !this.#queued;
     this.#dirty = false;
     if (wait) this.#watch = new AbortController();
