@@ -190,19 +190,34 @@ index b2de2d9..5cb5e11 100644
    <toolbarbutton removable="true" class="chromeclass-toolbar-additional toolbarbutton-1 zen-sidebar-action-button" id="zen-create-new-button" context="zenCreateNewPopup" data-l10n-id="sidebar-zen-create-new"></toolbarbutton>
  </toolbar>
 diff --git a/src/browser/components/BrowserContentHandler-sys-mjs.patch b/src/browser/components/BrowserContentHandler-sys-mjs.patch
-index 5fe68f8..4394232 100644
+index 5fe68f8..d865611 100644
 --- a/src/browser/components/BrowserContentHandler-sys-mjs.patch
 +++ b/src/browser/components/BrowserContentHandler-sys-mjs.patch
-@@ -12,5 +12,5 @@ index 17f9d8e8905bc2c71150af26c19da4f118c6d8b5..a0299e823362c553990df2be3577b192
+@@ -3,5 +3,5 @@ index 17f9d8e8905bc2c71150af26c19da4f118c6d8b5..a0299e823362c553990df2be3577b192
+ --- a/browser/components/BrowserContentHandler.sys.mjs
+ +++ b/browser/components/BrowserContentHandler.sys.mjs
+-@@ -27,6 +27,8 @@ ChromeUtils.defineESModuleGetters(lazy, {
++@@ -27,6 +27,9 @@ ChromeUtils.defineESModuleGetters(lazy, {
+    ShellService: "moz-src:///browser/components/shell/ShellService.sys.mjs",
+    SpecialMessageActions:
+@@ -9,8 +9,9 @@ index 17f9d8e8905bc2c71150af26c19da4f118c6d8b5..a0299e823362c553990df2be3577b192
+ +  gZenSpaceRoutingManager:
+ +    "resource:///modules/zen/spacerouting/ZenSpaceRoutingManager.sys.mjs",
+++  takePromptLinks: "resource:///modules/NostrekaLinks.sys.mjs",
+  });
   
   /**
 -@@ -672,6 +674,61 @@ nsBrowserContentHandler.prototype = {
-+@@ -672,6 +674,36 @@ nsBrowserContentHandler.prototype = {
++@@ -672,6 +675,40 @@ nsBrowserContentHandler.prototype = {
         }
       }
-@@ -37,32 +37,7 @@ index 17f9d8e8905bc2c71150af26c19da4f118c6d8b5..a0299e823362c553990df2be3577b192
+@@ -37,32 +38,11 @@ index 17f9d8e8905bc2c71150af26c19da4f118c6d8b5..a0299e823362c553990df2be3577b192
  +    }
  +
+++    if (lazy.takePromptLinks(cmdLine) && !cmdLine.length) {
+++      cmdLine.preventDefault = true;
+++    }
+++
 ++    // Discard the old flag and its argument, which must not become a URL.
  +    try {
 -+      let zenWorkspaceParam = cmdLine.handleFlagWithParam("space", false);
@@ -235,11 +250,11 @@ index 5fe68f8..4394232 100644
 ++      cmdLine.handleFlagWithParam("space", false);
  +    } catch (e) {
  +      if (e.result != Cr.NS_ERROR_INVALID_ARG) {
-@@ -74,14 +49,13 @@ index 17f9d8e8905bc2c71150af26c19da4f118c6d8b5..a0299e823362c553990df2be3577b192
+@@ -74,14 +54,13 @@ index 17f9d8e8905bc2c71150af26c19da4f118c6d8b5..a0299e823362c553990df2be3577b192
       if (searchParam) {
         doSearch(searchParam, cmdLine);
 -@@ -743,6 +800,8 @@ nsBrowserContentHandler.prototype = {
-+@@ -743,6 +775,7 @@ nsBrowserContentHandler.prototype = {
++@@ -743,6 +780,7 @@ nsBrowserContentHandler.prototype = {
         "  --url-background <url> Open <url> in a background tab.\n" +
         "  --data <data-URL>  Open a data: URL.\n" +
         "  --private-window [<url>] Open <url> in a new private window.\n";
@@ -249,16 +264,16 @@ index 5fe68f8..4394232 100644
         info += "  --preferences      Open Options dialog.\n";
       } else {
 -@@ -1329,15 +1388,43 @@ function handURIToExistingBrowser(
-+@@ -1329,15 +1362,41 @@ function handURIToExistingBrowser(
++@@ -1329,15 +1367,41 @@ function handURIToExistingBrowser(
     let navWin = lazy.BrowserWindowTracker.getTopWindow({
       private: allowPrivate,
-@@ -92,5 +66,4 @@ index 17f9d8e8905bc2c71150af26c19da4f118c6d8b5..a0299e823362c553990df2be3577b192
+@@ -92,5 +71,4 @@ index 17f9d8e8905bc2c71150af26c19da4f118c6d8b5..a0299e823362c553990df2be3577b192
   
     if (navWin) {
 --    openInWindow(navWin);
  +    if (
  +      !forceAllowDataURI &&
-@@ -103,7 +76,5 @@ index 17f9d8e8905bc2c71150af26c19da4f118c6d8b5..a0299e823362c553990df2be3577b192
+@@ -103,7 +81,5 @@ index 17f9d8e8905bc2c71150af26c19da4f118c6d8b5..a0299e823362c553990df2be3577b192
  +      return;
  +    }
 -+    openInWindow(
@@ -267,25 +282,25 @@ index 5fe68f8..4394232 100644
 +     openInWindow(navWin);
       return;
     }
-@@ -128,5 +99,5 @@ index 17f9d8e8905bc2c71150af26c19da4f118c6d8b5..a0299e823362c553990df2be3577b192
+@@ -128,5 +104,5 @@ index 17f9d8e8905bc2c71150af26c19da4f118c6d8b5..a0299e823362c553990df2be3577b192
       // Note that we cannot make this function async as some callers rely on
       // catching exceptions it can throw in some cases and some of those callers
 -@@ -1828,6 +1915,7 @@ nsDefaultCommandLineHandler.prototype = {
-+@@ -1828,6 +1887,7 @@ nsDefaultCommandLineHandler.prototype = {
++@@ -1828,6 +1892,7 @@ nsDefaultCommandLineHandler.prototype = {
             ({ where }) => where == Ci.nsIBrowserDOMWindow.OPEN_DEFAULTWINDOW
           ).length <= 1;
-@@ -136,5 +107,5 @@ index 17f9d8e8905bc2c71150af26c19da4f118c6d8b5..a0299e823362c553990df2be3577b192
+@@ -136,5 +112,5 @@ index 17f9d8e8905bc2c71150af26c19da4f118c6d8b5..a0299e823362c553990df2be3577b192
           if (
             shouldOpenInExistingWindow ||
 -@@ -1843,6 +1931,10 @@ nsDefaultCommandLineHandler.prototype = {
-+@@ -1843,6 +1903,10 @@ nsDefaultCommandLineHandler.prototype = {
++@@ -1843,6 +1908,10 @@ nsDefaultCommandLineHandler.prototype = {
               }
             }
-@@ -147,5 +118,5 @@ index 17f9d8e8905bc2c71150af26c19da4f118c6d8b5..a0299e823362c553990df2be3577b192
+@@ -147,5 +123,5 @@ index 17f9d8e8905bc2c71150af26c19da4f118c6d8b5..a0299e823362c553990df2be3577b192
         }
   
 -@@ -1850,6 +1942,17 @@ nsDefaultCommandLineHandler.prototype = {
-+@@ -1850,6 +1914,17 @@ nsDefaultCommandLineHandler.prototype = {
++@@ -1850,6 +1919,17 @@ nsDefaultCommandLineHandler.prototype = {
         if (windowURLs.length) {
           openBrowserWindow(cmdLine, lazy.gSystemPrincipal, windowURLs);
 diff --git a/src/browser/components/places/content/editBookmarkPanel-inc-xhtml.patch b/src/browser/components/places/content/editBookmarkPanel-inc-xhtml.patch
