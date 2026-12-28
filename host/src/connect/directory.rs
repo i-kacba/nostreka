@@ -15,10 +15,10 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 use tokio::sync::mpsc;
 
-use super::api::{ApiError, ConnectClient};
+use super::api::{ApiError, ConnectClient, owner_block_target};
 use super::binding::{check_operator, read_binding, require_binding};
 use super::control::{CanOpen, Control, ControlEvent};
-use super::routes::Routes;
+use super::routes::{OwnerBlock, Routes};
 use super::{Route, Stop, now_ms, valid_id};
 
 fn error(status: u16, message: &str) -> ApiError {
@@ -49,8 +49,8 @@ impl History {
         Ok(Self { db, operator: operator.to_owned() })
     }
 
-    fn block(&self, id: &str) -> rusqlite::Result<()> {
-        self.db.execute("INSERT OR IGNORE INTO blocked VALUES (?)", [id]).map(|_| ())
+    fn block(&self, id: &str) -> rusqlite::Result<usize> {
+        self.db.execute("INSERT OR IGNORE INTO blocked VALUES (?)", [id])
     }
 
     fn blocked(&self, id: &str) -> rusqlite::Result<bool> {
@@ -106,12 +106,11 @@ impl History {
             }
             Ok(())
         })();
-        match result {
-            Ok(()) => self.db.execute_batch("COMMIT").map_err(failed)?,
-            Err(_) => {
-                let _ = self.db.execute_batch("ROLLBACK");
-                return Err(internal("Cannot update the Fleet history."));
-            }
+        // A failed COMMIT can leave the transaction open. A later owner block
+        // must never appear successful inside an uncommitted snapshot.
+        if let Err(e) = result.and_then(|()| self.db.execute_batch("COMMIT")) {
+            let _ = self.db.execute_batch("ROLLBACK");
+            return Err(failed(e));
         }
         if self.blocked(&self.operator).map_err(failed)? || self.blocked(manager).map_err(failed)? {
             return Err(error(403, "Blocked operator or owner."));
@@ -311,7 +310,7 @@ impl Directory {
     pub fn reset(&self) {
         let old = self.disconnect();
         self.0.state.lock().unwrap().allowed.clear();
-        self.0.routes.update(Vec::new(), None, None, None);
+        self.0.routes.update(Vec::new(), None, None, None, None);
         self.watch(Vec::new());
         if let Some(old) = old {
             old.close_intentionally();
@@ -394,6 +393,47 @@ impl Directory {
                 .collect()
         };
         self.watch(requested);
+    }
+
+    // Only a confirmed listing can enable direct blocks. pause() retains
+    // this policy on surviving channels while Connect is unavailable.
+    fn owner_block_policy(&self, status: &Value) -> Option<OwnerBlock> {
+        let manager = status["devices"].as_array()?.iter().find(|d| d["id"] == self.0.saved["managerId"])?;
+        if manager["vaulted"] != true {
+            return None;
+        }
+        let directory = Arc::downgrade(&self.0);
+        Some(Arc::new(move |block| directory.upgrade().is_some_and(|d| Directory(d).owner_block(block))))
+    }
+
+    fn owner_block(&self, block: &Value) -> bool {
+        let Some(target) = owner_block_target(block, &self.0.saved) else { return false };
+        if self.stopped() {
+            return false;
+        }
+        if self.check_binding().is_err() {
+            self.reset();
+            return false;
+        }
+        {
+            let local = self.0.local.lock().unwrap();
+            match local.block(target) {
+                // A refresh may have selected the old grants before waiting on Connect.
+                Ok(1) => self.0.state.lock().unwrap().dirty = true,
+                Ok(_) => {}
+                Err(_) => {
+                    self.0.state.lock().unwrap().terminal = Some(internal("Cannot record a withdrawal."));
+                    self.reset();
+                    return false;
+                }
+            }
+        }
+        if self.apply_withdrawals().is_err() {
+            self.reset();
+            return false;
+        }
+        self.watch_allowed();
+        true
     }
 
     fn revoked(&self, id: &str) {
@@ -739,6 +779,8 @@ impl Directory {
             if !control.active() {
                 return Err(internal("Connect disconnected."));
             }
+            // Serialize publication with owner_block, including its dirty check.
+            let _local = self.0.local.lock().unwrap();
             if self.0.state.lock().unwrap().dirty {
                 continue;
             }
@@ -794,10 +836,11 @@ impl Directory {
                     }
                 })
             };
+            let owner_block = self.owner_block_policy(&status);
             let subscriptions: Vec<_> = wanted.iter().filter(|r| r.side == "device" && r.service == "browser")
                 .map(|r| r.id.as_str()).collect();
             control.subscribe(&subscriptions);
-            self.0.routes.update(wanted, Some(control), Some(authorized), Some(revoked));
+            self.0.routes.update(wanted, Some(control), Some(authorized), Some(revoked), owner_block);
             self.watch_allowed();
             self.0.state.lock().unwrap().backoff = 500;
         }
@@ -831,6 +874,99 @@ mod tests {
             "origin": "https://connect.invalid", "secret": id, "token": id, "tetRouteId": tet,
         }))
         .unwrap()
+    }
+
+    /// A WebCrypto signature must work without a control socket, and no
+    /// channel may outlive a durable withdrawal of either endpoint.
+    #[test]
+    fn owner_block_needs_a_vaulted_pin_and_survives_restart() {
+        use crate::connect::channel::{Channel, ChannelEvent};
+        use crate::connect::routes::{Current, Service};
+        use p256::pkcs8::EncodePrivateKey;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        #[derive(Default)]
+        struct Served(Mutex<Vec<String>>);
+        impl Service for Served {
+            fn open(&self, _: Route, _: Channel, _: mpsc::UnboundedReceiver<ChannelEvent>, _: Current) -> BoxFuture<'static, bool> {
+                unreachable!("no control socket")
+            }
+            fn down(&self, route: &Route, removed: bool) {
+                assert!(removed);
+                self.0.lock().unwrap().push(route.id.clone());
+            }
+        }
+
+        // Signed with crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, ...).
+        let block = json!({
+            "instance": "test-instance",
+            "owner": "LOojdw3ExBuIAFqtBDZ67Erj-DNp9hF6AEc-Dr9XHI4",
+            "target": "iGEzOYwmBjVZExN2veIvUKZF5nCMNTy3VFT3L3sQMjM",
+            "publicKey": "BBaF-uyzwgSn3q6dIZiOohKdsYphfLsUUIRmswDPGytyUCHkUBIrU_YjGX01YQWnS8wruSKyL7mhLAvAwNdEHgI",
+            "signature": "CMbgZEfmCe-doOB5owqwfgQAFAyOFlTG_qeaHb_dRbVaL_cSIbKBX24uSrmObc4WXys4qS3qIXg5AvAdK4EqOQ",
+        });
+        let dir = std::env::temp_dir().join(format!("nostreka-block-{}", id()));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("connect.json");
+        let origin = "https://connect.invalid";
+        let secret = p256::SecretKey::from_slice(&[2; 32]).unwrap();
+        let saved = json!({
+            "managerId": block["owner"],
+            "credentials": {
+                "instance": block["instance"], "origin": origin, "pinnedOrigin": origin, "salt": origin,
+                "access": id(), "publicKey": id(),
+                "privateKey": super::super::encode(secret.to_pkcs8_der().unwrap().as_bytes()),
+            },
+        });
+        let writer = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&file).unwrap();
+        serde_json::to_writer(writer, &saved).unwrap();
+        let client = ConnectClient::restore(&saved["credentials"]).unwrap();
+        let me = client.id.clone();
+        let served = Arc::new(Served::default());
+        let routes = Routes::new(served.clone());
+        let directory = Directory::new(saved, &file, client, routes.clone(), Options {
+            services: vec![], peer: Arc::default(), select: Arc::new(|_| true), reconcile: None, observer: None,
+        }).unwrap();
+        let policy = |vaulted: Value| directory.owner_block_policy(&json!({
+            "devices": [{ "id": block["owner"], "manager": true, "vaulted": vaulted }, { "id": id(), "vaulted": true }],
+        }));
+        assert!(policy(Value::Null).is_none());
+        assert!(policy(json!(1)).is_none());
+        let apply = policy(json!(true)).unwrap();
+        let target = block["target"].as_str().unwrap();
+        let lost = route(&id(), &me, target, "host", "host", None);
+        let other = route(&id(), target, &me, "device", "guidance", None);
+        let safe = route(&id(), &me, &id(), "host", "host", None);
+        let allowed = vec![lost.clone(), other.clone(), safe.clone()];
+        directory.0.state.lock().unwrap().allowed = allowed.clone();
+        routes.update(allowed, None, None, None, Some(apply.clone()));
+        for field in ["instance", "owner", "target", "publicKey", "signature"] {
+            let mut invalid = block.clone();
+            invalid[field] = json!(id());
+            assert!(!apply(&invalid));
+        }
+        assert!(served.0.lock().unwrap().is_empty());
+        // A concurrent reader prevents a snapshot from committing. The next
+        // write must commit independently, even on this same connection.
+        {
+            let local = directory.0.local.lock().unwrap();
+            let reader = History::open(&file, &me).unwrap();
+            reader.db.execute_batch("BEGIN").unwrap();
+            assert!(!reader.blocked(target).unwrap());
+            local.db.busy_timeout(Duration::ZERO).unwrap();
+            let status = json!({ "devices": [{ "id": id(), "blocked": true }] });
+            assert!(local.observe(&status, block["owner"].as_str().unwrap()).is_err());
+        }
+        assert!(apply(&block));
+        assert!(apply(&block));
+        assert_eq!(directory.0.state.lock().unwrap().allowed, [safe.clone()]);
+        assert_eq!(served.0.lock().unwrap().len(), 2);
+        directory.close();
+        drop(directory);
+        let history = History::open(&file, &me).unwrap();
+        assert!(!history.allow(&lost).unwrap() && !history.allow(&other).unwrap());
+        assert!(history.allow(&safe).unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Catches a rolled-back directory reviving deleted, retired or blocked grants after a restart.

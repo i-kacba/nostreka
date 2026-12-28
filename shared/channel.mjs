@@ -98,7 +98,26 @@ export function encryptedChannel(route, link, { Peer = globalThis.RTCPeerConnect
       else link.useRelay(true);
     },
   });
+  // Acknowledgements are bound to this authenticated channel and target.
+  const blocks = new Map();
+  let acceptsBlocks = false;
   const channel = {
+    onOwnerBlock: null,
+    async blockDevice(block) {
+      if (!acceptsBlocks || !channel.independent || route.side !== "device") return false;
+      const { target } = block;
+      if (blocks.has(target)) return blocks.get(target).promise;
+      const ack = Promise.withResolvers();
+      blocks.set(target, ack);
+      const timer = setTimeout(() => ack.resolve(false), 5000);
+      try {
+        channel.send({ type: "owner-block", block }).catch(() => ack.resolve(false));
+        return await ack.promise;
+      } finally {
+        clearTimeout(timer);
+        blocks.delete(target);
+      }
+    },
     binary: true, onmessage: null, onbinary: null, onclose: null,
     get path() { return path; },
     get limitedUntil() { return limitedUntil; },
@@ -314,7 +333,18 @@ export function encryptedChannel(route, link, { Peer = globalThis.RTCPeerConnect
     for (const piece of state.parts) { full.set(piece, offset); offset += piece.length; }
     state.size = 0;
     state.parts = [];
-    channel.onmessage?.(JSON.parse(text.decode(full)));
+    const message = JSON.parse(text.decode(full));
+    if (message?.type === "owner-block" && route.side === "host") {
+      if (await channel.onOwnerBlock?.(message.block)) {
+        void channel.send({ type: "owner-blocked", target: message.block.target }).catch(() => {});
+      }
+      return;
+    }
+    if (message?.type === "owner-blocked" && route.side === "device") {
+      blocks.get(message.target)?.resolve(true);
+      return;
+    }
+    channel.onmessage?.(message);
   }
 
   async function accept(packet) {
@@ -365,7 +395,7 @@ export function encryptedChannel(route, link, { Peer = globalThis.RTCPeerConnect
   link.connected = nonce => {
     signaling = signaling.then(async () => {
       [encrypt, decrypt] = await keys(route, link, nonce);
-      await signal({ hello: route.side, window: smallWindow, bulk: true, ...(viewer && { imageWindow }) });
+      await signal({ hello: route.side, ...(route.side === "host" && { ownerBlock: true }), window: smallWindow, bulk: true, ...(viewer && { imageWindow }) });
     }).catch(() => link.stop());
   };
   link.signaled = data => {
@@ -381,6 +411,7 @@ export function encryptedChannel(route, link, { Peer = globalThis.RTCPeerConnect
         if (route.service === "browser" && route.side === "host" && message.imageWindow === imageWindow)
           binaryWindow = imageWindow;
         if (message.window === smallWindow) messageWindow = smallWindow;
+        acceptsBlocks = message.ownerBlock === true;
         if (message.bulk === true) bulkMessages = true;
         ready = true;
         link.useRelay(true);

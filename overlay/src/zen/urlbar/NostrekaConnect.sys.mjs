@@ -376,6 +376,7 @@ export class Connect {
       const binary = body instanceof Uint8Array;
       const headers = { "Content-Type": binary ? "application/octet-stream" : "application/json",
         Authorization: "Bearer " + this.#credentials.access };
+      if (action === "owner-block") delete headers.Authorization;
       if (action === "read") headers.Accept = "application/octet-stream, application/json";
       if (revision !== undefined) headers["X-Connect-Revision"] = String(revision);
       const path = action.startsWith("/") ? action : "/v1/" + action;
@@ -396,6 +397,7 @@ export class Connect {
       }
       requireValid(response.ok, response.status);
       if (response.status === 204) return null;
+      requireValid(action !== "owner-block", 502);
       const octets = response.headers.get("content-type")?.startsWith("application/octet-stream");
       if (action === "/v2/sync/block") {
         requireValid(octets);
@@ -608,9 +610,13 @@ export class Connect {
   // withdrawn.
   #vaultReader;
   get #nextVault() { return (this.#credentials.vaultRevision ?? 0) + 1; }
-  #sealedVault() {
+  #sealedVault(box) {
     this.#credentials.vaultRevision = this.#nextVault;
-    if (this.#vaultReader) this.#vaultReader.#credentials.vaultRevision = this.#credentials.vaultRevision;
+    const reader = this.#vaultReader;
+    if (reader) {
+      reader.#credentials.vaultRevision = this.#credentials.vaultRevision;
+      if (reader.#overview && reader.id !== this.id) reader.#cacheVerified(box);
+    }
   }
 
   // A computer that opens Fleet by itself reads only the names and hosts. A lost
@@ -642,7 +648,7 @@ export class Connect {
     check?.();
     await this.#request("vault", { box, previous, generation: this.#directory?.browser?.generation });
     requireValid((await this.#request("vault", {})).box === box, 409);
-    this.#sealedVault();
+    this.#sealedVault(box);
     return fingerprint(box);
   }
 
@@ -717,6 +723,93 @@ export class Connect {
     }
   }
 
+  // Only an installed profile with a separate device key may use the owner
+  // signature. A legacy manager still has that private key on disk.
+  #noteFleetOwner(status) {
+    const c = this.#credentials;
+    if (!c.sealed || c.web || c.mobile || !c.owner || c.owner === this.id) return;
+    const row = status?.devices?.find(d => d.id === c.owner);
+    if (row) c.separateOwner = row.vaulted === true && !!row.manager && !row.blocked;
+    else if (status?.ownerVaulted === true && status.devices.some(d => d.id === this.id && d.approvedBy === c.owner)) {
+      c.separateOwner = true;
+    }
+  }
+
+  #cacheVerified(box) {
+    this.#credentials.offlineVault = box;
+    delete this.#credentials.pendingVault;
+  }
+
+  // With the profile locked the revision is encrypted. Keep the last
+  // verified copy until the new one can be authenticated with the phrase.
+  async cacheFleet(status, signal) {
+    const c = this.#credentials;
+    this.#noteFleetOwner(status);
+    if (!c.separateOwner || !validId(status.vaultHash) || c.web || c.mobile || !c.sealed || this.id === c.owner) return;
+    const known = c.pendingVault ?? c.offlineVault;
+    if (known && await fingerprint(known) === status.vaultHash) return;
+    const { box } = await this.#request("vault", {}, signal);
+    requireValid(typeof box === "string" && box.length <= 65536 && decode(box).length > 60 &&
+      encode(decode(box)) === box && await fingerprint(box) === status.vaultHash, 409);
+    if (known !== (c.pendingVault ?? c.offlineVault)) return;
+    if (box === c.offlineVault) delete c.pendingVault;
+    else c.pendingVault = box;
+  }
+
+  get offlinePhraseKind() {
+    const c = this.#credentials;
+    const copy = c.pendingVault ?? c.offlineVault;
+    if (c.separateOwner && copy && c.sealed && !c.web && !c.mobile && c.owner !== this.id) {
+      return phraseKind(decode(copy).slice(0, 32));
+    }
+  }
+
+  // Never reuse automatic unlock or the 30-minute management window.
+  async openOfflineFleet(passphrase) {
+    requireValid(this.offlinePhraseKind && typeof passphrase === "string" && passphrase, 403);
+    const c = this.#credentials;
+    const { owner, instance } = c;
+    const offlineVault = c.pendingVault ?? c.offlineVault;
+    const bytes = decode(offlineVault), context = this.#vaultContext();
+    const [key, ownerKey] = await vaultKeys(passphrase, bytes.slice(0, 32));
+    const wrong = () => requireValid(false, 403);
+    const { sealed } = await open(key, context, bytes.subarray(32)).catch(wrong);
+    const value = await open(ownerKey, context + "/owner", sealed).catch(wrong);
+    const { credentials, hosts } = value;
+    const devices = normalizeFleetDevices(value.devices, hosts, { allowUnknownKind: true });
+    const { publicKey, privateKey } = credentials;
+    requireValid(credentials.owner === owner && await fingerprint(publicKey) === owner &&
+      credentials.instance === instance && credentials.origin === this.origin && Number.isSafeInteger(credentials.vaultRevision) &&
+      offlineVault === (c.pendingVault ?? c.offlineVault), 409);
+    if (credentials.vaultRevision < (c.vaultRevision ?? 0)) {
+      // Only a successfully decrypted older revision proves a rollback.
+      // A wrong phrase may mean the owner changed it, so never fall back then.
+      if (c.pendingVault && c.offlineVault) {
+        delete c.pendingVault;
+        return this.openOfflineFleet(passphrase);
+      }
+      throw Object.assign(new Error("Connect returned an older Fleet."), { status: 409, code: "stale-fleet" });
+    }
+    c.vaultRevision = credentials.vaultRevision;
+    this.#cacheVerified(offlineVault);
+    const targets = new Set([...Object.keys(devices), ...hosts.map(h => h.id)]);
+    const sign = async target => {
+      requireValid(this.offlinePhraseKind && (c.pendingVault ?? c.offlineVault) === offlineVault &&
+        validId(target) && target !== owner && target !== this.id && targets.has(target), 403);
+      const signer = await crypto.subtle.importKey("pkcs8", decode(privateKey),
+        { name: "ECDSA", namedCurve: "P-256" }, false, ["sign"]);
+      const payload = utf8.encode(JSON.stringify(["nostreka/owner-block/1", instance, owner, target]));
+      const signature = encode(await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, signer, payload));
+      return { instance, owner, target, publicKey, signature };
+    };
+    return { hosts, devices, sign };
+  }
+
+  async forwardBlock(block, signal) {
+    requireValid(block.owner === this.#credentials.owner && block.instance === this.#credentials.instance, 403);
+    await this.#request("owner-block", block, signal);
+  }
+
   async phraseKind(signal) {
     return phraseKind(this.#vault?.salt ?? decode((await this.#request("vault", {}, signal)).box).slice(0, 32));
   }
@@ -760,6 +853,7 @@ export class Connect {
       throw Object.assign(new Error("Connect returned an older Fleet."), { status: 409, code: "stale-fleet" });
     }
     this.#credentials.vaultRevision = vaultRevision;
+    if (this.#overview && !legacy && this.id !== owner) this.#cacheVerified(box);
     const status = await (manager ?? this).status(signal);
     const previous = await fingerprint(box);
     signal?.throwIfAborted();
@@ -810,6 +904,7 @@ export class Connect {
     }
     this.#credentials.owner = owner;
     this.#credentials.sealed = true;
+    if (installed) this.#noteFleetOwner(status);
     // A pre-Fleet sidebar reader has no saved issuer pin. Trust the issuer
     // recovered from the vault, never the one named by the status response.
     if (status.devices.some(d => d.id === this.id && d.sidebar && !d.pending && !d.blocked)) {
@@ -1261,6 +1356,7 @@ export class Connect {
     Object.assign(next.#credentials, { vaultRevision, revision, epoch, format });
     next.#fleet = this.#fleet && { ...this.#fleet, proven: false };
     next.#overview = this.#overview;
+    next.#noteFleetOwner(next.#directory);
     if (this.authorized) next.#authorize(this.#authority);
     this.lock();
   }
@@ -1583,7 +1679,7 @@ export class Connect {
     check();
     const response = await manager.#request("browser", { previous, generation, box, grants, withdraw });
     requireValid(response.generation === generation + 1, 409);
-    if (box) manager.#sealedVault();
+    if (box) manager.#sealedVault(box);
     const digest = box ? await fingerprint(box) : previous;
     check();
     manager.#directory.browser = { version: 1, generation: response.generation };
