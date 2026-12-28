@@ -68,9 +68,10 @@ meaning belongs there.
 
 ## Respond to discovery
 
-When new evidence invalidates an assumption, revise the affected decision.
-Resolve implementation details within existing intent; ask when the change
-requires an unresolved product choice, different scope or missing authority.
-Update affected plans and open tickets within the authorized scope so later
-agents see one current direction. Reconsider completed work only where the
-new requirement changes it.
+When new evidence invalidates an assumption, revise the choices that rest on
+it. If the person confirmed one of them, propose the change and keep theirs
+until they agree. Resolve implementation details within existing intent; ask
+when the change requires an unresolved product choice, different scope or
+missing authority. Update affected plans and open tickets within the authorized
+scope so later agents see one current direction. Reconsider completed work only
+where the new requirement changes it.

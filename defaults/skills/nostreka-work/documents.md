@@ -27,9 +27,44 @@ Rewrite the affected section to keep one coherent, current account. The
 revision history preserves older versions. Keep session logs, progress
 updates and dated corrections out of living documents.
 
-- **Decisions.** In `decisions.md`, briefly explain the choice and why it
-  was made. Keep decisions that are hard to reverse, surprising without
-  context and involve a real trade-off. Rewrite superseded entries.
+- **Decisions.** `decisions.md` holds what the person has confirmed, as
+  described [below](#decisions).
 - **Research.** Update the relevant topic document when a durable record
   is in scope. Cite primary sources and link the document from the
   requesting ticket when authorized.
+
+## Decisions
+
+A decision is something the person has personally confirmed. It stays in
+force until they change it. Record one when missing it could change future
+work, however small it is. "Keep the export button on this one page" counts
+if the next agent would otherwise remove it.
+
+Make technical choices within your authority without asking. Describe them
+and the reason where that work is documented, outside `decisions.md`. A later
+agent may change them. Finding such a choice in a document or in code doesn't
+make it a decision.
+
+Record or change a decision only when the person has confirmed it, also when
+you want your own choice to bind future work. When something important
+conflicts with a decision, give the reason and propose the change. Follow the
+existing decision until they confirm the new one.
+
+- What they clearly said in the conversation is enough. Record it without
+  asking again.
+- If your current work depends on the answer, ask as you would about that work.
+- Otherwise put the question on a task of its own with `decide` in
+  `nostreka.now`, as [Tasks](tasks.md#show-how-the-work-stands) describes, and
+  carry on. On the current task it would hold up that work.
+
+An entry says what was decided, where it applies, why, and where the person
+confirmed it, such as a link to the conversation or task. If they gave no
+reason, don't invent one. Rewrite the entry when they change the decision.
+
+A decision belongs to a project or to a Space. Keep it in `decisions.md` in
+that folder. A Space decision also applies to the projects in the Space.
+Instructions for agents everywhere belong in Rules & Skills.
+
+Entries already in `decisions.md` stay in force, even when they don't say who
+confirmed them. Leave the source unknown. Don't guess it or ask the person to
+confirm the entry again.
