@@ -1695,6 +1695,7 @@ export function createAssistant(db, { home, hosts, readers = hosts, lib, helpers
   return {
     kata, taskReviews, jobResult, inspectModelRouting, modelPolicy, updateModelRouting, integrations,
     memoryRevision: skills.revision,
+    managedGuidance: { snapshot: skills.managedSnapshot, accept: skills.acceptManaged },
     // Pending integration actions and recent receipts for clients. One from a Space that this client may not see shows
     // only that something waits.
     integrationActions(visible) {

@@ -85,6 +85,14 @@ function refuses(fill, message) {
   assert.deepEqual(dump(path), before);
 }
 
+test("a moved home forgets the old installation's managed set", () => {
+  const { after } = move(add => {
+    add("tet_guide_meta", { key: "rev:personal", value: "9" });
+    add("tet_guide_meta", { key: "managed_snapshot", value: "old" });
+  });
+  assert.deepEqual(after.tet_guide_meta, [{ key: "rev:personal", value: "10" }]);
+});
+
 // Catches a live reference that still names the closed engine, a key with another spelling and a changed grant.
 test("live references move to the new engine, and the home keeps its identity and grants", () => {
   const key = json(ref(OLD, "tet")), child = json(ref(OLD, "child")), far = json(ref(LAPTOP, "far"));

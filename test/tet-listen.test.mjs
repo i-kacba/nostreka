@@ -85,7 +85,7 @@ function launch(t, { listen, tetOnly, files = false, config: extra, threads = []
     } else credentials[key] = value;
   }
   const child = spawn(process.execPath, ["--import", "data:text/javascript," + encodeURIComponent(engine), main, file], {
-    env: { PATH: process.env.PATH, HOME: root, TEST_THREADS: JSON.stringify(threads), NOSTREKA_HOME: root, ...credentials,
+    env: { PATH: process.env.PATH, HOME: root, TEST_THREADS: JSON.stringify(threads), NOSTREKA_HOME: root, NOSTREKA_TET_DATA_ROOT: root, ...credentials,
       ...(listen !== undefined && { NOSTREKA_TET_LISTEN: listen }) },
     stdio: ["ignore", "pipe", "pipe", ...(extra?.mergedEngineId ? ["ipc"] : [])],
   });
@@ -127,6 +127,17 @@ const tools = (target, token) => send(target, token, "POST", "/mcp", {
 const ledger = (target, token, headers) => send(target, token, "GET", "/tasks/api/v1/projects", { headers });
 
 for (const tetOnly of [false, true]) {
+  test(`a ${tetOnly ? "dedicated" : "combined"} home checks its installed guidance before listening`, { timeout: 60_000 }, async t => {
+    const root = mkdtempSync("/tmp/managed-listen-");
+    for (const dir of ["rules", "skills"]) mkdirSync(join(root, "managed", dir), { recursive: true });
+    writeFileSync(join(root, "managed/rules/test.md"), "Installed");
+    const home = launch(t, { tetOnly, root });
+    assert.ok(await home.started, home.errors());
+    const status = JSON.parse(readFileSync(join(root, "managed-status.json")));
+    assert.equal(status.state, "accepted");
+    assert.equal(status.entryCount, 1);
+  });
+
   // Catches a listener that gives a device the owner's rights on the socket, a token accepted on another route,
   // and a local bridge that stops or starts taking the tokens of the listener.
   test(`the listener of a ${tetOnly ? "dedicated" : "combined"} home keeps each grant to its own route`, { timeout: 60_000 }, async t => {
