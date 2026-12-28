@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 import assert from "node:assert/strict";
 import test from "node:test";
+import { readFileSync } from "node:fs";
+import { runInNewContext } from "node:vm";
 import { acceptPromptLinks, retryPromptLinks, takePromptLinks } from "../overlay/src/zen/urlbar/NostrekaLinks.sys.mjs";
 
 const command = (...list) => ({ list, get length() { return list.length; }, getArgument: i => list[i],
@@ -31,4 +33,28 @@ test("a prompt loses the characters that its reader can't see", () => {
   acceptPromptLinks(links => { prompt = links.pop()?.prompt; return true; });
   takePromptLinks(command(link("a\u200Bb\u{E0041}\u202E 👩‍💻 👩🏽‍💻\u200Dc\r\nżółć")));
   assert.equal(prompt, "ab 👩‍💻 👩🏽‍💻c\nżółć");
+});
+
+test("a personal host still starting does not hide this computer on Connect", () => {
+  const chrome = readFileSync(new URL("../overlay/src/zen/urlbar/Nostreka.sys.mjs", import.meta.url), "utf8");
+  const win = { focus() {} };
+  const host = { enabled: true, ready: false };
+  const other = { ready: true, routeId: "other" };
+  const local = { ready: false, routeId: "local" };
+  const opened = [];
+  const open = runInNewContext(chrome.match(/^let promptTimer[\s\S]*?^}/m)[0] + "\nopenPrompts", {
+    BrowserWindowTracker: { orderedWindows: [win] }, windows: new Set([win]), host,
+    allHosts: () => [host, other, local], defaultHost: () => other, sync: { hasLocalHost: id => id === "local" },
+    canDraft: owner => owner?.ready && !owner.denied, setTimeout: () => 1, clearTimeout() {}, maxPrompt: 8000,
+    async openDraft(win, text, selection, space, owner) { opened.push([text, owner]); }, unavailable: assert.fail,
+  });
+  const links = [{ prompt: "żółć & 1", here: true }];
+  open(links);
+  assert.equal(opened.length, 0);
+  local.ready = true;
+  open(links);
+  assert.deepEqual(opened, [["żółć & 1", local]]);
+  local.loopback = true;
+  open([{ prompt: "", here: true }, { prompt: "ordinary", here: false }]);
+  assert.deepEqual(opened.slice(1), [["", local], ["ordinary", other]]);
 });
