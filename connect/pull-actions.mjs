@@ -20,13 +20,18 @@ export function createPullActions(db, writer) {
 
   // `lookup` only says what became of an earlier request: null means that it was never sent. `confirm` asks the home once
   // more whether the person still agrees, right before the request leaves.
-  return async ({ commandId: id, lookup, action, repository, number, accountId, base, head, checkUrl, confirm }, signal) => {
-    if (!uuid.test(id ?? "") || !["merge", "update", "retry"].includes(action) || !/^github\.com(\/[\w.-]+){2}$/i.test(repository ?? "") ||
+  return async ({ commandId: id, lookup, action, repository, number, accountId, base, head, checkUrl, release, confirm }, signal) => {
+    if (!uuid.test(id ?? "") || !["merge", "update", "retry", "release"].includes(action) || !/^github\.com(\/[\w.-]+){2}$/i.test(repository ?? "") ||
         !Number.isSafeInteger(number) || number < 1 || !validId(accountId) || !validId(base, 250) || !commit.test(head ?? "") ||
         (action === "retry") !== validId(checkUrl, 2048)) fail(400, "Invalid pull request action.");
-    const request = JSON.stringify([action, repository.toLowerCase(), number, accountId, base, head, checkUrl ?? null]);
+    if (action === "release" && (!Number.isSafeInteger(release?.workflowId) || !commit.test(release.expectedSha ?? "") ||
+        !release.inputs || typeof release.inputs !== "object" || Array.isArray(release.inputs) ||
+        Object.values(release.inputs).some(value => typeof value !== "string"))) fail(400, "Invalid release.");
+    const request = JSON.stringify([action, repository.toLowerCase(), number, accountId, base, head, checkUrl ?? null,
+      ...(action === "release" ? [release] : [])]);
     const sent = sql.get`SELECT request, state FROM pull_actions WHERE id=${id}`;
     if (sent && sent.request !== request) fail(409, "This request was already used for another action.");
+    if (sent?.state.startsWith("run:")) return { state: "done", runId: Number(sent.state.slice(4)) };
     if (sent?.state === "done") return { state: "done" };
     if (!sent && lookup) return null;
 
@@ -45,7 +50,7 @@ export function createPullActions(db, writer) {
       // The engine may have changed since this computer said what it can do.
       if (!deliveryActions(await client.getConfig()).includes(action)) fail(426, "Update Nostreka AI on this computer.");
       const before = await read(signal);
-      if (before.state !== "open" || before.isDraft || before.headSha !== head || before.baseBranch !== base)
+      if (action === "release" ? !merged(before) : before.state !== "open" || before.isDraft || before.headSha !== head || before.baseBranch !== base)
         fail(409, "The pull request changed.");
       if (await confirm?.() !== true) fail(403, "The person's consent could not be confirmed.");
       signal?.throwIfAborted();
@@ -54,6 +59,15 @@ export function createPullActions(db, writer) {
       const stop = AbortSignal.timeout(120_000);
       try {
         // From here on the caller's signal no longer counts: GitHub may already be acting.
+        if (action === "release") {
+          const { workflowId, inputs, expectedSha } = release;
+          const { runId } = await client.rpc("pullRequests.dispatchRelease", {
+            projectId, host, repository: pull.repository, expectedAccountId: accountId, base, workflowId, inputs, expectedSha,
+          }, stop);
+          if (!Number.isSafeInteger(runId)) return outcome();
+          sql.run`UPDATE pull_actions SET state=${"run:" + runId} WHERE id=${id}`;
+          return { state: "done", runId };
+        }
         if (action === "retry") await client.rpc("pullRequests.rerunChecks", { ...guard, checkUrl }, stop);
         else await client.rpc("pullRequests.runAction", { ...guard, action: action === "merge" ? "merge" : "update-branch" }, stop);
       } catch { return outcome(); }

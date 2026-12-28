@@ -39,7 +39,8 @@ async function open(t, { reviews = true, actions = ["merge", "update", "retry"],
     handovers = createPullHandovers(db, { kata, getSpace: id => [app, work].find(row => row.id === id), findProject: () => app, now: () => clock.now,
       care: () => ({ reviews, work: [] }), automatic: op => grants.automatic(op), enrolled: (...args) => grants.enrolled(...args) });
     const task = (link, signal) => kata.pullTask(app, link.ref, signal);
-    grants = createDeliveryGrants(db, { handovers, task, now: () => clock.now, hosts: () => [{ environmentId: "host", name: "Desk", ready: !world.offline, actions: ["merge", "update", "retry"] }],
+    grants = createDeliveryGrants(db, { handovers, task, now: () => clock.now, hosts: () => [{ environmentId: "host", name: "Desk", ready: !world.offline, actions: ["merge", "update", "retry", "release"] }],
+      releases: (_, input) => input.selection ? world.observe(input) : examples,
       active: () => true, targets: async () => ({ repository, accountId: "1", account: "ada", base: "main", branches: ["main", "next"] }),
       // As connect/pull-actions.mjs answers: once per request, and only for the account, commit and branch it names.
       async perform(environmentId, { commandId, action, accountId, head, base, checkUrl, lookup, confirm }) {
@@ -47,7 +48,7 @@ async function open(t, { reviews = true, actions = ["merge", "update", "retry"],
         const known = world.receipts.get(commandId);
         if (known) return { state: known === "done" || (action === "merge" && github.state === "merged") ? "done" : "unconfirmed" };
         if (lookup) return null;
-        if (accountId !== world.account || github.head !== head || github.branch !== base || github.state !== "open") throw Object.assign(new Error("Changed"), { status: 409 });
+        if (accountId !== world.account || github.head !== head || github.branch !== base || github.state !== (action === "release" ? "merged" : "open")) throw Object.assign(new Error("Changed"), { status: 409 });
         await world.reading?.();
         if (await confirm() !== true) throw Object.assign(new Error("No consent"), { status: 403 });
         world.sent.push(checkUrl ? [action, checkUrl] : [action, head]);
@@ -56,7 +57,7 @@ async function open(t, { reviews = true, actions = ["merge", "update", "retry"],
         if (world.lost) { world.lost = false; throw Object.assign(new Error("Lost"), { status: 503 }); }
         if (world.refused) return { state: "unconfirmed" };
         world.receipts.set(commandId, "done");
-        return { state: "done" };
+        return { state: "done", ...(action === "release" && { runId: world.runId }) };
       } });
     delivery = createPullDelivery(db, { handovers, grants, task, now: () => clock.now, every: 1e9,
       async look(op, { accountId }, { base, since }) {
@@ -85,6 +86,139 @@ async function open(t, { reviews = true, actions = ["merge", "update", "retry"],
       return { task: data["nostreka.now"]?.state, state, ci, reason, released: !!releasedAt, handed: !!Object.keys(data["nostreka.pulls"] ?? {}).length };
     } };
 }
+const examples = { runs: [{ runId: 10, workflowId: 20, name: "Publish", steps: [{ job: "build", step: "Upload" }], assets: ["app.zip"] }],
+  environments: ["prod"] };
+const published = { state: "published", runId: 11, sha: next, releaseId: 12, assetId: 13 };
+
+async function publishing(t, options = {}, actions) {
+  const setup = await open(t, { actions });
+  await setup.allow();
+  const { grants, space } = setup;
+  const [{ id, supported, canPublish }] = grants().read(space).grants;
+  assert.equal(canPublish, true);
+  assert(!supported.includes("release"));
+  const choice = { id, runId: 10, job: "build", step: "Upload", asset: "app.zip", ...options };
+  await assert.rejects(grants().configure(space, { ...choice, asset: "other.zip" }), { status: 400 });
+  await assert.rejects(grants().add(space, { environmentId: "host", actions: ["release"], base: "main" }), { status: 400 });
+  await grants().configure(space, choice);
+  await setup.hand();
+  await setup.judge();
+  return { ...setup, revoke: () => grants().configure(space, { id, remove: true }) };
+}
+
+test("a new release setup does not adopt a previously handed over change", wait, async t => {
+  const { allow, space, hand, judge, round, grants, clock, world, shown } = await open(t);
+  await allow();
+  await hand();
+  await judge();
+  clock.now += 1000;
+  const [{ id }] = grants().read(space).grants;
+  await grants().configure(space, { id, runId: 10, job: "build", step: "Upload", asset: "app.zip", inputs: {} });
+  world.observe = () => ({ state: "missing", baseSha: next });
+  await round();
+  assert.equal((await shown()).state, "done");
+  assert.equal((await shown()).released, false);
+  assert.deepEqual(world.sent, [["merge", head]]);
+});
+
+test("after a successful dispatch the selected run and intended source both have to match", wait, async t => {
+  const { world, restart, round, shown } = await publishing(t, { inputs: {} });
+  world.observe = () => ({ state: "missing", baseSha: next });
+  world.runId = 11;
+  await round();
+  restart();
+  let asked;
+  world.observe = query => { asked = query; return { ...published, runId: 22 }; };
+  await round();
+  assert.equal(asked.runId, 11);
+  assert.equal((await shown()).released, false);
+  world.observe = () => ({ ...published, sha: tip });
+  await round();
+  assert.equal((await shown()).released, false);
+  world.observe = () => published;
+  await round();
+  assert.equal((await shown()).released, true);
+  assert.deepEqual(world.sent, [["merge", head], ["release", head]]);
+});
+
+test("a later release covers the merge, but only a separate deployment read finishes a runtime request", wait, async t => {
+  const { round, metadata, restart, world, shown } = await publishing(t, { environment: "prod" });
+  world.observe = ({ mergeSha, selection }) => {
+    assert.equal(mergeSha, landed);
+    assert.deepEqual(selection, { workflowId: 20, job: "build", step: "Upload", asset: "app.zip", environment: "prod" });
+    return published;
+  };
+  await round();
+  assert.equal((await shown()).reason, "deployment_waiting");
+  assert.equal((await shown()).released, false);
+  assert.equal((await metadata())["nostreka.delivery"].pulls[0].publication.assetId, 13);
+  restart();
+  world.observe = () => ({ ...published, live: true, deploymentSha: next });
+  await round();
+  assert.equal((await shown()).reason, "deployed");
+  assert.equal((await shown()).released, true);
+  assert.deepEqual((await metadata())["nostreka.delivery"].pulls[0].places, ["GitHub Releases", "prod"]);
+});
+
+test("observation without merge permission or dispatch consent follows a manual merge", wait, async t => {
+  const { round, world, shown } = await publishing(t, {}, []);
+  world.merge();
+  world.observe = () => ({ state: "missing", baseSha: landed });
+  await round();
+  assert.equal((await shown()).reason, "publication_waiting");
+  world.observe = () => published;
+  await round();
+  assert.equal((await shown()).reason, "published");
+  assert.equal((await shown()).released, true);
+  assert.deepEqual(world.sent, []);
+});
+
+test("a lost dispatch reply survives restart and never sends again, even if the ref moves", wait, async t => {
+  const { round, world, restart, shown, say } = await publishing(t, { inputs: { channel: "stable" } });
+  world.observe = () => ({ state: "missing", baseSha: next });
+  world.release = () => { world.lost = true; };
+  await round();
+  restart();
+  world.observe = () => ({ state: "missing", baseSha: tip });
+  await round();
+  assert.equal((await shown()).reason, "dispatch_unknown");
+  assert.equal((await shown()).task, "decide");
+  await say({ "nostreka.now": { state: "working" } });
+  world.observe = () => ({ ...published, sha: tip });
+  await round();
+  assert.equal((await shown()).released, false);
+  await say({ "nostreka.now": { state: "working" } });
+  world.observe = () => published;
+  await round();
+  assert.equal((await shown()).reason, "published");
+  assert.deepEqual(world.sent, [["merge", head], ["release", head]]);
+});
+
+test("revoking a release while the computer reads the PR prevents dispatch", wait, async t => {
+  const { round, world, revoke, shown } = await publishing(t, { inputs: {} });
+  world.observe = () => {
+    world.reading = revoke;
+    return { state: "missing", baseSha: next };
+  };
+  await round();
+  await round();
+  assert.deepEqual(world.sent, [["merge", head]]);
+  assert.equal((await shown()).reason, "release_revoked");
+  assert.equal((await shown()).released, false);
+});
+
+test("missing source, a failed publication and a revert never count as a release", wait, async t => {
+  const { round, world, shown } = await publishing(t, { inputs: {} });
+  for (const [result, reason] of [[{ ...published, sha: undefined }, "release_unknown"], [{ state: "failed" }, "publication_failed"],
+    [{ state: "superseded" }, "superseded"]]) {
+    world.observe = () => result;
+    await round();
+    assert.equal((await shown()).reason, reason);
+    assert.equal((await shown()).released, false);
+  }
+  assert.deepEqual(world.sent, [["merge", head]]);
+});
+
 const merges = world => world.sent.filter(([action]) => action === "merge").length;
 
 // Catches a merge without the person's consent, without a review or before the checks, and one that is sent twice.

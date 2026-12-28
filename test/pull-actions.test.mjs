@@ -20,7 +20,7 @@ const grant = { getState: async () => ({ phase: "connected", environmentId: "hos
 function engine() {
   const pull = { state: "open", isDraft: false, headSha: head, baseBranch: "main" };
   const world = { pull, sent: [], write() { pull.state = "merged"; }, sessions: 0, capable: true };
-  const client = { ...grant, getConfig: async () => ({ environment: { capabilities: { pullRequestGitHubDelivery: true, pullRequestBaseState: world.capable } } }), shell: { getSnapshot: async () => ({ projects: [{ id: "project", workspaceRoot: "/app", repositoryIdentity: { canonicalKey: repository } }] }) },
+  const client = { ...grant, getConfig: async () => ({ environment: { capabilities: { pullRequestGitHubDelivery: true, pullRequestBaseState: world.capable, pullRequestReleases: world.releases } } }), shell: { getSnapshot: async () => ({ projects: [{ id: "project", workspaceRoot: "/app", repositoryIdentity: { canonicalKey: repository } }] }) },
     async rpc(method, input) {
       if (method === "pullRequests.detail") {
         if (input.expectedAccountId !== "1") throw new Error("Another account.");
@@ -28,7 +28,7 @@ function engine() {
         return { ...pull };
       }
       world.sent.push([method, input]);
-      await world.write();
+      return world.write();
     } };
   world.client = client;
   world.writer = async run => { world.sessions++; return run(client); };
@@ -138,6 +138,41 @@ test("only the owner's channel to a computer that can do it takes an action", as
   assert.equal((await guest("hello")).pullActions, undefined);
   await assert.rejects(guest("pullAction", wire(ask())), refused(400));
   assert.deepEqual(world.sent, []);
+});
+
+test("the work channel reads releases and binds a single dispatch to the chosen account, source and inputs", async t => {
+  const world = engine(), request = channel(t, world, workClient);
+  const release = { workflowId: 40, expectedSha: "b".repeat(40), inputs: { channel: "stable" } };
+  const submit = wire(ask({ action: "release", release }));
+  await assert.rejects(request("pullAction", submit), refused(426));
+  world.releases = true;
+  assert((await request("hello")).pullActions.includes("release"));
+  await assert.rejects(request("pullAction", submit), refused(409));
+  const common = { projectId: "project", host: "github.com", repository: "studio/app", expectedAccountId: "1", base: "main" };
+  world.write = () => ({ runs: [], environments: [] });
+  assert.deepEqual(await request("releaseState", { repository, base: "main", accountId: "1" }), { runs: [], environments: [] });
+  const track = { runId: 12, mergeSha: head, selection: { workflowId: 40, job: "Build", step: "Upload", asset: "app.zip" } };
+  world.write = () => ({ state: "waiting" });
+  await request("releaseState", { repository, base: "main", accountId: "1", ...track });
+  world.pull.state = "merged";
+  world.write = () => ({ runId: 12 });
+  assert.deepEqual(await request("pullAction", submit), { state: "done", runId: 12 });
+  assert.deepEqual(await request("pullAction", { ...submit, lookup: true }), { state: "done", runId: 12 });
+  await assert.rejects(request("pullAction", { ...submit, release: { ...release, inputs: {} } }), refused(409));
+  assert.deepEqual(world.sent, [["pullRequests.releaseState", common], ["pullRequests.releaseState", { ...common, ...track }],
+    ["pullRequests.dispatchRelease", { ...common, ...release }]]);
+});
+
+test("a dispatch with no reply stays unconfirmed across a host restart", async t => {
+  const world = engine(), open = store(t), db = open();
+  world.releases = true;
+  world.pull.state = "merged";
+  world.write = () => { throw new Error("Lost"); };
+  const submit = ask({ action: "release", release: { workflowId: 40, expectedSha: head, inputs: {} } });
+  assert.deepEqual(await createPullActions(db, world.writer)(submit), { state: "unconfirmed" });
+  db.close();
+  assert.deepEqual(await createPullActions(open(), world.writer)(submit), { state: "unconfirmed" });
+  assert.equal(world.sent.length, 1);
 });
 
 // Catches a computer whose actions the home does not see, and a question about the consent lost on the way through it.

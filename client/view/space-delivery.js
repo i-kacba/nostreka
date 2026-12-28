@@ -21,6 +21,11 @@ const noReleases = t("No confirmed releases for these tasks yet.", "Brak potwier
 const incomplete = t("Some projects couldn’t be loaded.", "Nie udało się wczytać części projektów.");
 
 function status(pull) {
+  if (pull.reason === "published" && pull.releasedAt) return [t("Published", "Opublikowano"), "green", "closed"];
+  if (pull.reason === "deployed" && pull.releasedAt) return [t("Deployed", "Wdrożono"), "green", "closed"];
+  if (pull.reason === "superseded") return [t("Reverted", "Wycofano"), "", "stop"];
+  if (pull.reason === "deployment_waiting") return [t("Published", "Opublikowano"), "green", "closed", t("Awaiting deployment", "Czeka na wdrożenie")];
+  if (pull.reason === "publication_failed") return [t("Publication failed", "Błąd publikacji"), "red", "failed"];
   if (merged(pull) && pull.releasedAt) return [t("Released", "Wydano"), "green", "closed"];
   if (pull.state === "stopped") return [t("Stopped", "Wstrzymano"), "red", "pause"];
   if (pull.state === "cancelled") return [t("Cancelled", "Anulowano"), "", "stop"];
@@ -79,6 +84,14 @@ const places = { web: "Web", browser: t("Browser", "Przeglądarka"), tet: "Tet",
   computer: t("Computer", "Komputer"), deployment: t("Deployment", "Wdrożenie") };
 const placeName = key => Object.hasOwn(places, key) ? places[key] : key;
 const reasons = {
+  publication_waiting: t("Waiting for the release file on GitHub.", "Czeka na plik wydania na GitHubie."),
+  publication_failed: t("Check the publishing step in GitHub Actions.", "Sprawdź krok publikacji w GitHub Actions."),
+  release_unavailable: t("Check the computer and GitHub account.", "Sprawdź komputer i konto GitHub."),
+  release_unknown: t("Couldn’t confirm the source and file.", "Nie udało się potwierdzić źródła i pliku."),
+  dispatch_unknown: t("Check GitHub Actions. Nostreka won’t start the workflow again.", "Sprawdź GitHub Actions. Nostreka nie uruchomi workflow ponownie."),
+  release_revoked: t("Release tracking was turned off.", "Śledzenie wydania zostało wyłączone."),
+  deployment_waiting: t("Published on GitHub. Waiting for deployment.", "Opublikowano na GitHubie. Czeka na wdrożenie."),
+  superseded: t("Reverted before release.", "Wycofano przed wydaniem."),
   task_paused: t("The task is paused.", "Zadanie jest wstrzymane."),
   needs_decision: t("Waiting for your decision.", "Czeka na Twoją decyzję."),
   awaiting_answer: t("Waiting for your answer.", "Czeka na Twoją odpowiedź."),
@@ -115,7 +128,7 @@ const reasons = {
 };
 
 function nextStep(pull) {
-  if (merged(pull) && pull.releasedAt) return [t("Released", "Wydano"), pull.version, ...(pull.places ?? []).map(placeName)].filter(Boolean).join(" · ");
+  if (merged(pull) && pull.releasedAt) return [status(pull)[0], pull.version, ...(pull.places ?? []).map(placeName)].filter(Boolean).join(" · ");
   if (Object.hasOwn(reasons, pull.reason)) return reasons[pull.reason];
   if (pull.state === "stopped" || pull.state === "cancelled") return status(pull)[0];
   if (merged(pull)) return t("Merged. No release has been confirmed.", "Scalono. Nie ma jeszcze potwierdzenia wydania.");

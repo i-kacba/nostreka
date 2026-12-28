@@ -3,9 +3,17 @@
 import { fail } from "./seszat.mjs";
 
 // What this computer can carry out on a pull request (connect/pull-actions.mjs). An engine without the guards for account,
-// commit and base branch, or without a look at the base branch, can do nothing. "release" joins them once something performs it.
+// commit and base branch, or without a look at the base branch, can do nothing.
 export const deliveryActions = config =>
-  config?.environment.capabilities?.pullRequestGitHubDelivery === true && config.environment.capabilities.pullRequestBaseState === true ? ["merge", "update", "retry"] : [];
+  config?.environment.capabilities?.pullRequestGitHubDelivery === true && config.environment.capabilities.pullRequestBaseState === true ?
+    ["merge", "update", "retry", ...(config.environment.capabilities.pullRequestReleases === true ? ["release"] : [])] : [];
+
+export async function releaseState(client, { repository, accountId, base, selection, mergeSha, runId }, signal) {
+  const projectId = await projectOf(client, repository, signal);
+  const [host, owner, name] = repository.toLowerCase().split("/");
+  return client.rpc("pullRequests.releaseState", { projectId, host, repository: owner + "/" + name, expectedAccountId: accountId, base,
+    ...(selection && { selection, mergeSha, ...(runId && { runId }) }) }, signal);
+}
 
 const same = (a, b) => a.toLowerCase() === b.toLowerCase();
 

@@ -4,7 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import { PROVIDER_SEND_TURN_MAX_FILE_BYTES as maxFile } from "@seszat/contracts";
 import { publishRouting, routingCatalog, routingDocument, routingSnapshot } from "../client/model-routing.mjs";
 import { outgoing, pendingRequests } from "../client/transcript.mjs";
-import { deliveryActions, deliveryTargets, pullState } from "../shared/delivery-targets.mjs";
+import { deliveryActions, deliveryTargets, pullState, releaseState } from "../shared/delivery-targets.mjs";
 import { receiveFiles, sendFile } from "../shared/remote.mjs";
 import { busy, fail, granted, liveRef, modelChoices, routingTiers, send } from "../shared/seszat.mjs";
 import { readBackup } from "../tet/backup-read.mjs";
@@ -343,6 +343,7 @@ export function serveWork(channel, path, grant, host) {
     }
     if (action === "syncRouting" && routing) return syncRouting(rest);
     if (action === "deliveryTargets" && routing) return deliveryTargets(client, rest, signal);
+    if (action === "releaseState" && routing) return releaseState(client, { ...rest, runId }, signal);
     if (action === "pullState" && routing) return pullState(client, rest, signal);
     // The home has asked the person's consent for exactly this action. Nothing else of the pull request can be changed here.
     if (action === "pullAction" && routing && pullAction) {
@@ -534,7 +535,7 @@ export function workClient(channel, onSettled) {
     const parts = [];
     let size = 0;
     const download = action === "file" || action === "backupFile";
-    const timer = setTimeout(finish, action.startsWith("backup") || action === "pullAction" ? 120_000 : 35_000);
+    const timer = setTimeout(finish, action.startsWith("backup") || action === "pullAction" || action === "releaseState" ? 120_000 : 35_000);
     const abort = () => finish();
     signal?.addEventListener("abort", abort, { once: true });
     function finish(reply) {
