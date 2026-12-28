@@ -120,6 +120,23 @@ test("a signed block over a surviving channel closes every target grant and surv
   assert.deepEqual(listed, [safe]);
 });
 
+test("a block of this host ends control and guest access along with all grants", async t => {
+  const { block, sign, safe, start, socket } = await setup(t);
+  let apply, grants;
+  const update = Object.assign((list, _, policy) => {
+    grants = list;
+    apply = policy?.onOwnerBlock;
+  }, { prune(list) { grants = list; } });
+  const directory = start(update);
+  await directory.tick();
+  assert.equal(await apply(await sign(block.instance, safe.host)), true);
+  assert.deepEqual(grants, []);
+  assert.equal(socket().readyState, 3);
+  await assert.rejects(directory.tick(), { status: 403 });
+  directory.close();
+  await assert.rejects(start(update).tick(), { status: 403 });
+});
+
 test("a refresh already reconciling old grants cannot reopen a blocked device", async t => {
   const { block, safe, start, status, socket } = await setup(t);
   let apply;

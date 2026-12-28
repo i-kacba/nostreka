@@ -205,6 +205,12 @@ export function operator(saved, client, update, { file, services, select, reconc
       checkBinding();
       // Discard any snapshot selected before this write, even if its version still matches.
       if (local.block(block.target).changes) dirty = true;
+      if (block.target === client.id) {
+        // Guest links and people use this operator outside the grant list.
+        terminal = Object.assign(new Error("Blocked operator or owner."), { status: 403 });
+        reset();
+        return true;
+      }
       applyWithdrawals();
       watchAllowed();
       return true;
