@@ -12,6 +12,7 @@ import { date, hostError, locale, request, t } from "./ui.js";
 import { DevicePicker, PanelTabs, ThreadTabs, changesLabel as changes, tabTitle, tabsLabel } from "./thread-tabs.jsx";
 import { ThreadMedia } from "./thread-media.jsx";
 import { HostPreview } from "./artifacts.jsx";
+import { DevLinkPicker, DevLinks } from "./dev-links.jsx";
 
 const locations = t("Locations", "Lokalizacje");
 const closeLabel = t("Close panel", "Zamknij panel");
@@ -607,6 +608,8 @@ export function Panel({ state, active, tab, open, files = [], remove, pin, links
         <strong className="grow truncate" title={title}>{title}</strong>}
       {list && state.inspectable && state.threadTabs && !state.readOnly && !state.archived &&
         <DevicePicker threadId={state.threadId} disabled={state.offline} open={open} />}
+      {list && data?.devLinks && !state.readOnly && !state.archived &&
+        <DevLinkPicker threadId={state.threadId} disabled={state.offline} onChanged={refresh} />}
       <Tool icon={full ? Minimize : Maximize} className="maximize" label={full ? t("Restore split", "Przywróć podział") :
         t("Expand panel", "Powiększ panel")} action={maximize} />
       <Tool icon={X} label={web ? t("Hide panel", "Schowaj panel") : closeLabel} action={close} />
@@ -618,6 +621,7 @@ export function Panel({ state, active, tab, open, files = [], remove, pin, links
         {!tabs.length && !error && <p className="muted">{data ? t("No tabs in this thread.", "W tym wątku nie ma kart.") :
           state.offline ? "Offline" : t("Loading…", "Wczytywanie…")}</p>}
         <ThreadTabs state={state} tabs={tabs} open={open} remove={remove} status={status} />
+        <DevLinks threadId={state.threadId} value={data?.devLinks} disabled={state.offline || state.readOnly} onChanged={refresh} />
         <Plan steps={state.workspace?.plan} />
       </div>
       {list && state.inspectable && <Environment state={state} data={state.offline || error ? {} : data || {}}
