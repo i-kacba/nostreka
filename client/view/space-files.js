@@ -133,7 +133,8 @@ function compare(conflict, entries) {
   void show(right, conflict);
 }
 
-export function spaceFiles(container, space, initial, fileList, refreshStorage) {
+// `projects` gives the projects of this Space. Each keeps its files in a folder of its own, listed above the Space's.
+export function spaceFiles(container, space, initial, fileList, refreshStorage, projects = () => []) {
   const filter = field(t("Filter files", "Filtruj pliki"));
   filter.type = "search";
   filter.value = fileList?.filter ?? "";
@@ -659,10 +660,19 @@ export function spaceFiles(container, space, initial, fileList, refreshStorage) 
     return el("div", "file-row", open, el("small", "", !directory && sizeLabel(entry.size)), modified, menu);
   }
 
+  function projectRow({ id, name }) {
+    const open = button(el("span", "truncate", name), () => request("openSpace", { spaceId: id, show: { tab: "files" } }), "project-file", "folder");
+    open.title = name;
+    return el("div", "file-row", open);
+  }
+
   function render() {
     if (!listing) return;
     const query = filter.value.trim().toLocaleLowerCase();
-    const files = listing.entries.filter(entry => entry.name.toLocaleLowerCase().includes(query));
+    const matches = entry => entry.name.toLocaleLowerCase().includes(query);
+    const files = listing.entries.filter(matches);
+    const held = folder ? [] : projects().filter(matches)
+      .sort((a, b) => (order === "name" ? direction : 1) * compareNames.compare(a.name, b.name));
     files.sort((a, b) => {
       if (a.kind !== b.kind) return a.kind === "directory" ? -1 : 1;
       const delta = order === "name" ? 0 : a[order] - b[order];
@@ -678,8 +688,8 @@ export function spaceFiles(container, space, initial, fileList, refreshStorage) 
       }, active ? "accent" : "muted");
     }
     table.replaceChildren(el("div", "file-row file-sort", heading("name", t("Name", "Nazwa")),
-      heading("size", t("Size", "Rozmiar")), heading("mtimeMs", t("Modified", "Zmieniono"))), ...files.map(row));
-    if (!files.length) table.append(el("p", "muted", query ? t("No matches.", "Brak wyników.") :
+      heading("size", t("Size", "Rozmiar")), heading("mtimeMs", t("Modified", "Zmieniono"))), ...held.map(projectRow), ...files.map(row));
+    if (!files.length && !held.length) table.append(el("p", "muted", query ? t("No matches.", "Brak wyników.") :
       t("This folder is empty.", "Ten folder jest pusty.")));
   }
   filter.oninput = render;

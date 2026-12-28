@@ -695,7 +695,9 @@ export function spacePage(main) {
   // The way to this place: the Space, its project and the part of the page. A task opens on top of it.
   function drawPath() {
     const holder = space.parentId && state.spaces.find(s => s.id === space.parentId);
-    const steps = [holder && [holder.name, () => request("openSpace", { spaceId: holder.id })], showing && nav.hidden && [pageName(), () => browse("")]].filter(Boolean);
+    // From the files of a project the way up is the files of its Space.
+    const up = () => request("openSpace", { spaceId: holder.id, show: showing === "files" ? { tab: "files" } : undefined });
+    const steps = [holder && [holder.name, up], showing && nav.hidden && [pageName(), () => browse("")]].filter(Boolean);
     if (JSON.stringify(steps.map(([name]) => name)) !== JSON.stringify([...crumbs.children].map(step => step.textContent)))
       crumbs.replaceChildren(...steps.map(([name, go]) => button(name, go, "space-crumb")));
     crumbs.hidden = !steps.length;
@@ -714,7 +716,8 @@ export function spacePage(main) {
       // Files belong to one Space, so here it is chosen first.
       files = () => {};
       fileArea.replaceChildren(...state.spaces.filter(s => !s.parentId && !s.archived).map(s => button(el("span", "grow", s.name), () => go(s.id), "space-row", "folder")));
-    } else if (created) files = spaceFiles(fileArea, space, state.folder, state.fileList, storage.refresh);
+    } else if (created) files = spaceFiles(fileArea, space, state.folder, state.fileList, storage.refresh,
+      () => state.spaces.filter(s => s.parentId === space.id && (space.archived || !s.archived)));
     const newBoard = isBoard && !board;
     if (newBoard) {
       board = taskBoard({ keyed, openTask: taskLink, newTask: state.readOnly ? undefined : newTask, place: boardPlace });
