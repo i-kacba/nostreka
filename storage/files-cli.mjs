@@ -448,6 +448,23 @@ async function runStdioMcp(env = process.env) {
         task: z.string().min(1).max(200).optional().describe("The task it belongs to, as project#ref."),
         title: z.string().trim().min(1).max(200).optional()
           .describe("Without a task: what changes for people, in one sentence and in the person's language. It becomes a new task."),
+        after: z.array(z.strictObject({
+          pull: z.string().min(1).max(1000).describe("The prerequisite pull request link."),
+          place: z.string().trim().min(1).max(100).optional()
+            .describe("Required stage or destination: merged, published, installed, deployed, live, or a destination name."),
+          kind: z.enum(["merged", "published", "installed", "deployed"]).optional()
+            .describe("Required confirmation kind when checking a destination."),
+        })).max(20).optional()
+          .describe("Pull requests that must reach their required stage or destination before this one merges. Omit on retry to keep existing dependencies; pass [] to clear."),
+        back: z.strictObject({
+          when: z.enum(["merged", "published", "installed", "deployed", "live"])
+            .describe("When to return to this thread."),
+          places: z.array(z.string().trim().min(1).max(100)).min(1).max(20).optional()
+            .describe("Specific destinations to wait for instead of all required ones."),
+          why: z.string().trim().min(1).max(1000)
+            .describe("What this thread needs to do when it comes back."),
+        }).nullable().optional()
+          .describe("Ask Nostreka to return to this thread once the change reaches the requested outcome. Omit on retry to keep an earlier request; pass null to clear."),
       }),
       annotations: { readOnlyHint: false },
     },

@@ -66,15 +66,20 @@ export function deliveryOf(metadata) {
   const delivery = record(metadata?.["nostreka.delivery"]);
   const pulls = new Map();
   if (Array.isArray(delivery.pulls)) for (const item of delivery.pulls.slice(0, 100)) {
-    const { url, state, head, ci, review, places } = record(item);
+    const { url, state, head, ci, review, places, destinations } = record(item);
     if (!isPullLink(url) || url.length > 1000 || !deliveryStates.has(state) || !instant(item.at)) continue;
     const merged = state === "merged" || state === "done" || !!instant(item.mergedAt);
+    const dests = Array.isArray(destinations) ? destinations.slice(0, 20).flatMap(entry => {
+      const place = short(entry?.place), kind = ["published", "installed", "deployed"].includes(entry?.kind) ? entry.kind : undefined;
+      return place && kind ? [{ place, kind, ...(instant(entry.at) && { at: instant(entry.at) }) }] : [];
+    }) : undefined;
     pulls.set(url, {
       url, state, at: instant(item.at), head: commit.test(head) ? head : undefined,
       ci: ["passed", "pending", "failed"].includes(ci) ? ci : undefined,
       review: verdicts.has(review) ? review : undefined, reviewedAt: instant(item.reviewedAt),
       mergedAt: instant(item.mergedAt), reason: short(item.reason),
       places: Array.isArray(places) ? places.slice(0, 20).map(short).filter(Boolean) : undefined,
+      ...(dests?.length && { destinations: dests }),
       releasedAt: merged ? instant(item.releasedAt) : undefined, version: short(item.version),
     });
   }
@@ -99,13 +104,17 @@ export function deliveryOf(metadata) {
 export const polish = (...texts) => texts.some(text => /[ąćęłńśźż]/i.test(text ?? ""));
 
 export const held = issue => ["paused", "decide", "answered"].includes(taskState(issue).stage);
+const humanAccept = issue => {
+  const now = issue.metadata?.["nostreka.now"];
+  return now?.state === "accept" && !["Przejrzane i gotowe do scalenia.", "Reviewed and ready to merge."].includes(now.text);
+};
 
 // Hands a version over. The same one again changes nothing, so a repeat after a lost answer starts no second review.
 export const handing = (url, entry) => ({ issue, metadata, pulls }) => {
   if (issue.status !== "open") fail(409, "This task is closed. Name an open one, or give a title for a new one.");
   if (pulls.some(pull => pull.url === url && pull.head === entry.head)) return;
   const patch = { "nostreka.pulls": { ...record(metadata["nostreka.pulls"]), [url]: entry } };
-  if (!held(issue)) patch["nostreka.now"] = handedNow(url, entry, issue.title, metadata["nostreka.now"]?.text);
+  if (!held(issue) && !humanAccept(issue)) patch["nostreka.now"] = handedNow(url, entry, issue.title, metadata["nostreka.now"]?.text);
   return patch;
 };
 export const handedNow = (url, { at }, ...texts) => ({ state: "review", at, ...(polish(...texts) ?
@@ -125,7 +134,7 @@ export const judging = (url, review, automatic) => ({ issue, metadata, pulls }) 
   }
   if (!said && pull.review && !(pull.review.verdict === "started" && review.verdict !== "started")) return;
   const patch = { "nostreka.reviews": { ...record(metadata["nostreka.reviews"]), [url]: review } };
-  if (pull.merges || held(issue) || review.verdict === "started") return patch;
+  if (pull.merges || held(issue) || humanAccept(issue) || review.verdict === "started") return patch;
   const pl = polish(issue.title, metadata["nostreka.now"]?.text), { at } = review, links = pulls.map(pull => pull.url).join("\n");
   if (review.verdict === "faults") return { ...patch, "nostreka.now": { state: "working", at,
     text: pl ? "Przegląd znalazł błędy. Autor je poprawia." : "The review found faults. The author repairs them." } };

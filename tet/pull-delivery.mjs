@@ -21,8 +21,15 @@ const words = {
   release_revoked: ["Merged. Release tracking was turned off.", "Scalone. Śledzenie wydania zostało wyłączone."],
   deployment_waiting: ["Published on GitHub. Waiting for deployment confirmation.", "Opublikowano na GitHubie. Czekam na potwierdzenie wdrożenia."],
   published: ["Published on GitHub. No deployment was checked.", "Opublikowano na GitHubie. Wdrożenia nie sprawdzano."],
+  installed: ["Installed on the requested target.", "Zainstalowano w wybranym miejscu."],
   deployed: ["Published on GitHub. GitHub confirmed deployment.", "Opublikowano na GitHubie. GitHub potwierdził wdrożenie."],
   superseded: ["The change was reverted before release.", "Zmianę wycofano przed wydaniem."],
+  waiting_for_prerequisite: ["Waiting for an earlier pull request.", "Czeka na wcześniejszy PR."],
+  prerequisite_stopped: ["An earlier pull request is on hold.", "Wcześniejszy PR jest wstrzymany."],
+  prerequisite_not_live: ["Waiting for an earlier change to be confirmed.", "Czeka na potwierdzenie wcześniejszej zmiany."],
+  prerequisite_cancelled: ["An earlier pull request was cancelled. The author updates the dependency.", "Wcześniejszy PR anulowano. Autor aktualizuje zależność."],
+  prerequisite_superseded: ["An earlier pull request was reverted before release. The author updates the dependency.", "Wcześniejszy PR wycofano przed wydaniem. Autor aktualizuje zależność."],
+  prerequisite_no_rollout: ["An earlier pull request will not reach the required destination. The author updates the dependency.", "Wcześniejszy PR nie trafi do wymaganego miejsca. Autor aktualizuje zależność."],
   ci_failed: ["Checks failed. The author repairs them.", "CI nie przeszło. Autor to poprawia."],
   ci_not_started: ["Checks have not started. The author looks into it.", "CI nie wystartowało. Autor to sprawdza."],
   merge_conflict: ["The change conflicts with the target branch. The author resolves it.", "Zmiana koliduje z gałęzią docelową. Autor to rozwiązuje."],
@@ -48,6 +55,9 @@ const calls = {
   head_changed: head => `It has the newer commit ${head}, which nobody handed over, so nothing is merged. Hand it over with \`hand_over_pull_request\` when it is ready.`,
   main_ci_failed: names => `It is merged, and then these checks failed on the target branch, which was fine before: ${names}. Repair it with a new pull request and hand that over for the same task.`,
   late_overlap: files => `It is merged, but another change got in at the same moment and touches the same: ${files}. Check that both work together. Repair what doesn't with a new pull request for the same task, otherwise say on the task that they do.`,
+  prerequisite_cancelled: detail => `${detail} was closed without a merge. Hand this pull request over again with updated \`after\` prerequisites (or \`after: []\` to clear them).`,
+  prerequisite_superseded: detail => `${detail} was reverted or superseded before confirmation. Hand this pull request over again with updated \`after\` prerequisites.`,
+  prerequisite_no_rollout: detail => `${detail} cannot reach the required destination (no rollout or publication only). Hand this pull request over again with updated \`after\` prerequisites (or \`after: []\` to clear them).`,
 };
 const list = names => names.length ? names.slice(0, 20).join(", ") + (names.length > 20 ? ` and ${names.length - 20} more` : "") : "more files than GitHub lists";
 
@@ -63,21 +73,148 @@ export function createPullDelivery(db, { handovers, grants, look, task, woke = (
   const approved = op => op.pull.review?.verdict === "ok" && op.pull.review.head === op.pull.head;
   const stuckId = row => `stuck:${row.id}@${row.head}:${row.problem.kind}:${row.handedAt}`;
 
+  // One interpretation of release observations for status, --after prerequisites and --back callbacks.
+  function normalizeObservation(grant, seen, observedAt) {
+    if (!seen) return { required: [], confirmed: [], allConfirmed: false, outcome: null };
+    if (seen.state === "superseded") return { state: "superseded", replacement: seen.replacement, required: [], confirmed: [], allConfirmed: false, outcome: "superseded" };
+    if (Array.isArray(seen.destinations)) {
+      const required = seen.destinations.map(({ place, kind }) => ({ place, kind }));
+      const confirmed = seen.destinations.filter(d => d.confirmed === true && !d.stale && /^[0-9a-f]{40}$/.test(d.sha) &&
+        (d.kind !== "published" || (d.runId && d.releaseId && d.assetId)) && (d.kind !== "deployed" || d.deploymentSha || d.sha))
+        .map(d => ({ place: d.place, kind: d.kind, at: d.at ?? observedAt, sha: d.sha, ...(d.deploymentSha && { deploymentSha: d.deploymentSha }) }));
+      const allConfirmed = required.length > 0 && required.every(req => confirmed.some(c => c.place === req.place && c.kind === req.kind));
+      const outcome = allConfirmed ? (required.some(r => r.kind === "deployed") ? "deployed" : required.some(r => r.kind === "installed") ? "installed" : "published")
+        : confirmed.length ? "deployment_waiting" : null;
+      return { required, confirmed, allConfirmed, outcome };
+    }
+    const env = grant?.publication?.environment;
+    const required = [{ place: "GitHub Releases", kind: "published" }, ...(env ? [{ place: env, kind: "deployed" }] : [])];
+    const confirmed = [];
+    if (seen.state === "published" && !seen.stale && /^[0-9a-f]{40}$/.test(seen.sha) && seen.runId && seen.releaseId && seen.assetId) {
+      confirmed.push({ place: "GitHub Releases", kind: "published", at: seen.observedAt ?? observedAt, sha: seen.sha });
+      if (env && seen.live === true && seen.deploymentSha && !seen.deploymentStale)
+        confirmed.push({ place: env, kind: "deployed", at: seen.liveAt ?? observedAt, sha: seen.sha, deploymentSha: seen.deploymentSha });
+    }
+    const allConfirmed = required.length > 0 && required.every(req => confirmed.some(c => c.place === req.place && c.kind === req.kind));
+    const outcome = allConfirmed ? (env ? "deployed" : "published") : confirmed.length ? "deployment_waiting" : null;
+    return { required, confirmed, allConfirmed, outcome };
+  }
+
+  function satisfiesRequirement(req, { required, confirmed }) {
+    if (req.place === "live" && req.kind === "deployed") {
+      const deployed = required.filter(r => r.kind === "deployed");
+      return deployed.length > 0 && deployed.every(r => confirmed.some(c => c.place === r.place && c.kind === "deployed"));
+    }
+    if (req.place === "installed" && req.kind === "installed") {
+      const installed = required.filter(r => r.kind === "installed");
+      return installed.length > 0 && installed.every(r => confirmed.some(c => c.place === r.place && c.kind === "installed"));
+    }
+    return confirmed.some(c => c.place === req.place && c.kind === req.kind);
+  }
+
+  function possibleForGrant(req, grant, seen) {
+    if (req.kind === "merged") return true;
+    if (!grant?.publication) return false;
+    if (Array.isArray(seen?.destinations)) {
+      if (req.place === "live" && req.kind === "deployed") return seen.destinations.some(d => d.kind === "deployed");
+      if (req.place === "installed" && req.kind === "installed") return seen.destinations.some(d => d.kind === "installed");
+      return seen.destinations.some(d => d.place === req.place && d.kind === req.kind);
+    }
+    if (req.kind === "published") return req.place === "GitHub Releases";
+    if (req.kind === "deployed") return !!grant.publication.environment && (req.place === "live" || req.place === grant.publication.environment);
+    return false;
+  }
+
+  function maybeCallback(op, row, trigger) {
+    if (!op.back || row.callback) return;
+    const { when, places, why } = op.back;
+    const fire = (outcome, summary) => {
+      row.callback = { id: `back:${op.id}@${row.handedAt}`, outcome, at: iso(now()), why, done: false,
+        text: `${op.pull.url}: ${summary}\n\nYou wanted to come back for: ${why}` };
+      save(row);
+      woke();
+    };
+    if (trigger.kind === "cancelled") return fire("cancelled", `closed without a merge, so it will not reach ${when}.`);
+    if (trigger.kind === "merged") {
+      if (when === "merged") return fire("merged", `merged at commit ${row.merged.sha}.`);
+      if (trigger.noRollout) return fire("no_rollout", `merged at commit ${row.merged.sha}, with no release tracked here (never reports ${when}).`);
+      return;
+    }
+    if (trigger.kind === "release_revoked") {
+      if (when !== "merged") return fire("release_revoked", `merged, but release tracking was turned off before ${when} was confirmed.`);
+      return;
+    }
+    if (trigger.kind === "superseded") {
+      if (when !== "merged") return fire("superseded", `reverted or superseded before confirmation${trigger.replacement ? ` (replaced by ${trigger.replacement})` : ""}.`);
+      return;
+    }
+    if (trigger.kind === "observed") {
+      if (when === "merged") return fire("merged", `merged at commit ${row.merged.sha}.`);
+      const wantedKind = when === "live" ? "deployed" : when, { obs, final } = trigger;
+      if (places?.length) {
+        if (places.every(place => obs.confirmed.some(c => c.place === place && c.kind === wantedKind)))
+          return fire(wantedKind, `confirmed (${wantedKind}) at ${places.join(", ")} (commit ${row.merged.sha}).`);
+        if (final) return fire(obs.outcome ?? "no_rollout", `release finished as ${obs.outcome ?? "no_rollout"} (${obs.confirmed.map(c => c.place).join(", ") || "no destinations"}), without confirming ${places.join(", ")} as ${wantedKind}.`);
+        return;
+      }
+      const req = { place: when === "published" ? "GitHub Releases" : when, kind: wantedKind };
+      if (satisfiesRequirement(req, obs))
+        return fire(wantedKind, `confirmed (${wantedKind}) at ${obs.confirmed.filter(c => c.kind === wantedKind).map(c => c.place).join(", ")} (commit ${row.merged.sha}).`);
+      if (final) return fire(obs.outcome ?? "no_rollout", `release finished as ${obs.outcome ?? "no_rollout"} (${obs.confirmed.map(c => c.place).join(", ") || "no destinations"}), without ${wantedKind} confirmation.`);
+    }
+  }
+
+  // Freshly verifies every --after prerequisite right before merge. Cached proof or `done` alone never advances rollout.
+  async function checkPrerequisites(op) {
+    if (!op.after?.length) return null;
+    for (const req of op.after) {
+      const depOp = handovers.byId?.(req.id) ?? handovers.current().find(item => item.id === req.id);
+      const depRow = read(req.id);
+      const label = `${req.url} (${req.place})`;
+      if (!depOp || depRow?.cancelled) return { stop: "prerequisite_cancelled", detail: label };
+      if (depRow?.release?.superseded) return { stop: "prerequisite_superseded", detail: depRow.release.replacement ? `${label} (replaced by ${depRow.release.replacement})` : label };
+      if (depRow?.problem && !depRow.merged?.over) return { wait: "prerequisite_stopped" };
+      if (!depRow?.merged?.sha || !depRow.merged.over || depRow.merged.hold || depRow.ci === "failed" || depRow.ci === "pending")
+        return { wait: "waiting_for_prerequisite" };
+      const depGrant = grants.publication(depOp, depRow.release?.base ?? depRow.merged.branch);
+      if (req.kind === "merged") {
+        if (depGrant) {
+          let seen;
+          try { seen = await grants.observe(depGrant, depRow.merged.sha, depRow.release?.runId ?? depRow.release?.observedRun, signal); }
+          catch (error) { if (signal.aborted) throw error; return { wait: "prerequisite_not_live" }; }
+          if (seen.state === "superseded") return { stop: "prerequisite_superseded", detail: seen.replacement ? `${label} (replaced by ${seen.replacement})` : label };
+        }
+        continue;
+      }
+      if (!depGrant) return { stop: "prerequisite_no_rollout", detail: label };
+      let seen;
+      try { seen = await grants.observe(depGrant, depRow.merged.sha, depRow.release?.runId ?? depRow.release?.observedRun, signal); }
+      catch (error) { if (signal.aborted) throw error; return { wait: "prerequisite_not_live" }; }
+      if (seen.state === "superseded") return { stop: "prerequisite_superseded", detail: seen.replacement ? `${label} (replaced by ${seen.replacement})` : label };
+      if (!possibleForGrant(req, depGrant, seen)) return { stop: "prerequisite_no_rollout", detail: label };
+      const obs = normalizeObservation(depGrant, seen, iso(now()));
+      if (!satisfiesRequirement(req, obs)) return { wait: "prerequisite_not_live" };
+    }
+    return null;
+  }
+
   // Writes where this stands to the tasks, and nothing when they say so already.
-  async function show(op, row, { state = "queued", ci = row.ci, reason, waiting }) {
+  async function show(op, row, { state = "queued", ci = row.ci, reason, waiting, onlyFromWaiting = false }) {
     row.ci = ci;
     // Only the result itself speaks for the author or the person. A hold or a closed pull request has a reason of its own.
     const own = ["dispatch_unknown", "dispatch_refused", "publication_failed"].includes(reason) ? "decide" : !reason ? undefined :
       row.problem?.kind === reason ? "working" : row.manual === reason && approved(op) ? "accept" : undefined;
     const proof = row.release?.proof;
-    const shown = JSON.stringify([state, ci, reason, waiting, own, op.pull.review?.verdict, proof?.runId, proof?.assetId, row.release?.failedRun]);
+    const waitingBack = !!(row.callback && !row.callback.done && (op.back?.when !== "merged" || state === "done"));
+    const shown = JSON.stringify([state, ci, reason, waiting, own, waitingBack, op.pull.review?.verdict, proof?.runId, proof?.assetId, proof?.liveAt, proof?.destinations, row.release?.failedRun]);
     if (row.shown === shown) return save(row);
     const { url, head, review } = op.pull, { at: mergedAt, sha } = row.merged ?? {};
     const entry = { url, state, at: iso(now()), head, ci, ...(review && { review: review.verdict, reviewedAt: review.at }), ...(mergedAt && { mergedAt }), ...(sha && { merge: sha }), reason };
     if (proof) {
       entry.publication = proof;
-      entry.places = ["GitHub Releases", ...(proof.liveAt ? [proof.environment] : [])];
-      if (state === "done" && reason !== "release_revoked") entry.releasedAt = proof.liveAt ?? proof.observedAt;
+      entry.places = proof.destinations?.length ? proof.destinations.map(d => d.place) : ["GitHub Releases", ...(proof.liveAt ? [proof.environment] : [])];
+      if (proof.destinations?.length) entry.destinations = proof.destinations;
+      if (state === "done" && reason !== "release_revoked" && proof.allConfirmed !== false) entry.releasedAt = proof.liveAt ?? proof.observedAt;
     }
     const say = ([en, pl], more) => (...texts) => ({ text: polish(...texts) ? pl : en, ...more?.(polish(...texts)) });
     const spoken = row.release && words[reason] ? say(words[reason], pl => ({
@@ -88,6 +225,7 @@ export function createPullDelivery(db, { handovers, grants, look, task, woke = (
         op.pull.url.split("/pull/")[0] + "/actions",
     })) : own === "working" ? say(words[reason]) :
       own === "accept" ? say(words[reason], pl => ({ next: pl ? `Scal ręcznie, a potem odbierz zadanie:\n${url}` : `Merge it yourself, then accept the task:\n${url}` })) :
+      ["waiting_for_prerequisite", "prerequisite_stopped", "prerequisite_not_live"].includes(reason) ? say(words[reason]) :
       state === "done" ? say(["Merged. No release is tracked here.", "Scalone. Wydania Nostreka tu nie śledzi."],
         pl => ({ next: pl ? "Sprawdzić zmianę tam, gdzie ludzie jej używają." : "Check the change where people use it." })) :
       state === "cancelled" ? say(["The pull request was closed without a merge.", "PR został zamknięty bez scalenia."],
@@ -95,9 +233,13 @@ export function createPullDelivery(db, { handovers, grants, look, task, woke = (
       state === "merged" ? say(reason ? ["Merged. Checks on the target branch were failing before it.", "Scalone. CI na gałęzi docelowej nie przechodziło już wcześniej."] :
         ["Merged. Checks on the target branch are running.", "Scalone. Trwa CI na gałęzi docelowej."]) : undefined;
     const questions = row.release && (row.release.questions ??= {});
+    const ownAccept = row.ownAccept ??= {};
+    const taskStage = own ?? (["done", "cancelled", "stopped"].includes(state) ? (waitingBack ? "waiting" : "check") : "waiting");
     await handovers.deliver(op, entry, spoken && {
-      state: own ?? (["done", "cancelled", "stopped"].includes(state) ? "check" : "waiting"), say: spoken, questions,
+      state: taskStage, say: spoken, questions, ownAccept, onlyFromWaiting,
     }, signal);
+    row.lastState = state;
+    row.lastReason = reason;
     row.shown = shown;
     save(row);
   }
@@ -201,6 +343,7 @@ export function createPullDelivery(db, { handovers, grants, look, task, woke = (
     const grant = grants.publication(op, release.base);
     if (grant?.publication.key !== release.key) {
       release.over = true;
+      maybeCallback(op, row, { kind: "release_revoked" });
       return show(op, row, { state: "done", reason: "release_revoked" });
     }
     const { key, workflowId, inputs, environment, asset } = grant.publication;
@@ -242,14 +385,23 @@ export function createPullDelivery(db, { handovers, grants, look, task, woke = (
     const { state, sha, runId, releaseId, assetId, baseSha } = seen;
     delete release.proof;
     delete release.failedRun;
-    if (state === "superseded") return report("superseded", "stopped");
-    if (state === "published" && /^[0-9a-f]{40}$/.test(sha) && runId && releaseId && assetId) {
-      const observedAt = iso(now());
-      release.observedRun = runId;
+    if (state === "superseded") {
+      release.superseded = true;
+      if (seen.replacement) release.replacement = seen.replacement;
+      maybeCallback(op, row, { kind: "superseded", replacement: seen.replacement });
+      return report("superseded", "stopped");
+    }
+    const observedAt = iso(now());
+    const obs = normalizeObservation(grant, seen, observedAt);
+    if (obs.confirmed.length) {
+      if (runId) release.observedRun = runId;
+      const deployed = obs.confirmed.find(d => d.kind === "deployed");
       release.proof = { workflowId, runId, sha, releaseId, assetId, asset, observedAt, environment,
-        ...(environment && seen.live === true && seen.deploymentSha && { liveAt: observedAt, deploymentSha: seen.deploymentSha }) };
-      if (environment && !release.proof.liveAt) return report("deployment_waiting");
-      return report(environment ? "deployed" : "published", "done");
+        destinations: obs.confirmed, required: obs.required, allConfirmed: obs.allConfirmed,
+        ...(deployed && { liveAt: deployed.at, deploymentSha: deployed.deploymentSha ?? deployed.sha }) };
+      maybeCallback(op, row, { kind: "observed", obs, final: obs.allConfirmed });
+      if (!obs.allConfirmed) return report("deployment_waiting");
+      return report(obs.outcome ?? (environment ? "deployed" : "published"), "done");
     }
     if (state === "failed") {
       release.failedRun = runId ?? release.runId;
@@ -321,6 +473,7 @@ export function createPullDelivery(db, { handovers, grants, look, task, woke = (
     row.ci = ci;
     const known = ci !== "failed" && ci !== "pending";
     const grant = known && head === row.head && base.headSha === row.head && grants.publication(op, base.baseBranch);
+    if (known) maybeCallback(op, row, { kind: "merged", noRollout: !grant });
     if (grant) {
       row.release = { key: grant.publication.key, base: grant.base };
       await show(op, row, { state: "merged", reason: "publication_waiting" });
@@ -378,8 +531,10 @@ export function createPullDelivery(db, { handovers, grants, look, task, woke = (
     }
     if (seen.state === "closed") {
       row.merged = { over: true };
+      row.cancelled = true;
       delete row.problem;
       delete row.manual;
+      maybeCallback(op, row, { kind: "cancelled" });
       return show(op, row, { state: "cancelled", reason: "closed" });
     }
     if (seen.head !== op.pull.head) {
@@ -446,6 +601,12 @@ export function createPullDelivery(db, { handovers, grants, look, task, woke = (
       await show(op, row, { ci });
       return later(row, 15 * minute);
     }
+    const prereq = await checkPrerequisites(op);
+    if (prereq?.stop) return stop(op, row, prereq.stop, prereq.detail);
+    if (prereq?.wait) {
+      await show(op, row, { ci, reason: prereq.wait });
+      return later(row, minute);
+    }
     if (!around && await compare()) return;
     if (around.mergeQueue) return leave(op, row, "merge_queue");
     if (around.mergeState === "behind") return refresh(op, row, seen, "it has to contain the newest commit of the target branch");
@@ -501,6 +662,35 @@ export function createPullDelivery(db, { handovers, grants, look, task, woke = (
         catch (error) { if (error.status !== 404) throw error; }
       }
       return found;
+    },
+    // Pending --back callbacks waiting to wake their author thread (or fall back to a task).
+    async callbacks(signal) {
+      const found = [];
+      for (const op of handovers.current()) {
+        const row = read(op.id);
+        if (!row?.callback || row.callback.done || row.handedAt !== op.handedAt) continue;
+        const link = op.tasks.find(item => !item.closed) ?? op.tasks[0];
+        if (!link) continue;
+        try {
+          found.push({ id: row.callback.id, spaceId: op.spaceId, pull: op.pull, text: row.callback.text,
+            why: row.callback.why, outcome: row.callback.outcome, at: row.callback.at, task: await task(link, signal) });
+        } catch (error) { if (error.status !== 404) throw error; }
+      }
+      return found;
+    },
+    // Marks a callback as delivered (or fallen back to a task) and advances the task to `check` if it was only waiting on it.
+    async acknowledge(id) {
+      for (const op of handovers.current()) {
+        const row = read(op.id);
+        if (row?.callback?.id !== id || row.callback.done) continue;
+        row.callback.done = true;
+        save(row);
+        if (row.merged?.over && (!row.release || row.release.over)) {
+          await show(op, row, { state: row.lastState ?? "done", ci: row.ci, reason: row.lastReason, onlyFromWaiting: true });
+        }
+        return true;
+      }
+      return false;
     },
     close() {
       controller.abort();

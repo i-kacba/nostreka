@@ -552,6 +552,7 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
   });
   caretaker = assistant.kata && createCaretaker(db, {
     handovers, problems: signal => delivery.problems(signal),
+    callbacks: signal => delivery.callbacks(signal), acknowledge: id => delivery.acknowledge(id),
     kata: assistant.kata, readers, projectsIn, changed, result: (s, job, signal) => assistant.jobResult(s, job, signal, { inputsOnly: true }), taskHost: () => work.taskHost(), now: config.now,
     spaces: () => granted(home) ? lib.spaces().filter(row => !row.archived && !row.kataProject) : [],
     start: (s, { environmentId, title, text, commandId, onReserved }, signal) =>

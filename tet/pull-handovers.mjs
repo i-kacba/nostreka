@@ -7,6 +7,8 @@ import { handedNow, handing, headOf, held, judging, pullLink, pullsOf, settled }
 
 const keyOf = ({ repository, number }) => `${repository}#${number}`;
 const linkOf = ({ project, ref, uid }) => ({ project, ref, uid });
+const depKinds = new Set(["merged", "published", "installed", "deployed"]);
+const backStages = new Set(["merged", "published", "installed", "deployed", "live"]);
 const matches = (entry, pull) => entry?.head === pull.head && entry.review?.verdict === pull.review?.verdict &&
   entry.review?.at === pull.review?.at && entry.review?.text === pull.review?.text;
 const goOn = "Continue any work already requested in this thread that can proceed without the result, even within the same task. End your turn when no such work remains.";
@@ -36,9 +38,77 @@ export function createPullHandovers(db, { kata, getSpace, findProject, discoverP
     if (!first || !sees(caller, first)) return { owner };
     const { head, review } = op.pull;
     return { owner, head, tasks: openTasks(op).map(link => `${space(link.project).kataProject}#${link.ref}`),
-      ...(review && { verdict: review.verdict }) };
+      ...(review && { verdict: review.verdict }),
+      ...(op.after?.length && { after: op.after.map(({ url, place, kind }) => ({ pull: url, place, kind })) }),
+      ...(op.back && { back: op.back }) };
   }
   const taken = (op, caller) => ({ ...elsewhere, ...stands(op, caller) });
+
+  function normalizeAfter(after, id, caller) {
+    if (!Array.isArray(after) || after.length > 20) fail(400, "Give up to 20 prerequisite pull requests.");
+    const list = [], seen = new Set();
+    for (const item of after) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) fail(400, "Each prerequisite must name a pull request.");
+      const parsed = pullLink(item.pull), depId = keyOf(parsed);
+      if (depId === id) fail(400, "A pull request cannot depend on itself.");
+      const dep = read(depId), first = dep && space(dep.tasks[0]?.project);
+      if (!dep || !first || !sees(caller, first)) fail(400, `Hand over ${parsed.url} first.`);
+      if (dep.external) fail(409, `${parsed.url} is delivered by ${dep.external}, not Nostreka.`);
+      const rawPlace = item.place === undefined ? undefined : typeof item.place === "string" && item.place.trim().length > 0 && item.place.trim().length <= 100 ? item.place.trim() : fail(400, "Invalid prerequisite place.");
+      const rawKind = item.kind === undefined ? undefined : depKinds.has(item.kind) ? item.kind : fail(400, "Invalid prerequisite kind.");
+      let place, kind;
+      if (rawPlace === "merged" || (!rawPlace && rawKind === "merged")) {
+        if (rawKind && rawKind !== "merged") fail(400, "A merged prerequisite cannot require a release kind.");
+        place = "merged"; kind = "merged";
+      } else if (rawPlace === "published" || rawPlace === "GitHub Releases" || (!rawPlace && rawKind === "published")) {
+        if (rawKind && rawKind !== "published") fail(400, "Publication cannot satisfy a non-publication prerequisite.");
+        place = "GitHub Releases"; kind = "published";
+      } else if (rawPlace === "installed" || (!rawPlace && rawKind === "installed")) {
+        if (rawKind && rawKind !== "installed") fail(400, "An installation prerequisite requires kind installed.");
+        place = "installed"; kind = "installed";
+      } else if (!rawPlace || rawPlace === "live" || rawPlace === "deployed") {
+        place = "live"; kind = rawKind ?? "deployed";
+      } else {
+        place = rawPlace; kind = rawKind ?? "deployed";
+      }
+      // Walk existing dependency edges to refuse cycles before saving.
+      const queue = [depId], visited = new Set([depId]);
+      while (queue.length) {
+        const currentId = queue.shift();
+        if (currentId === id) fail(400, `Circular dependency through ${dep.pull.url}.`);
+        for (const edge of read(currentId)?.after ?? []) {
+          if (!visited.has(edge.id)) {
+            visited.add(edge.id);
+            queue.push(edge.id);
+          }
+        }
+      }
+      const key = `${depId}\0${place}\0${kind}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        list.push({ id: depId, url: dep.pull.url, place, kind });
+      }
+    }
+    return list;
+  }
+
+  function normalizeBack(back) {
+    if (back === null) return null;
+    if (!back || typeof back !== "object" || Array.isArray(back)) fail(400, "Invalid callback request.");
+    const when = typeof back.when === "string" ? back.when.trim() : "";
+    if (!backStages.has(when)) fail(400, "Callback when must be merged, published, installed, deployed or live.");
+    const why = typeof back.why === "string" ? back.why.trim().slice(0, 1000) : "";
+    if (!why) fail(400, "Say why this thread needs to come back.");
+    let places;
+    if (back.places !== undefined) {
+      if (when === "merged") fail(400, "A merged callback cannot name release places.");
+      if (!Array.isArray(back.places) || !back.places.length || back.places.length > 20 ||
+          back.places.some(place => typeof place !== "string" || !place.trim() || place.trim().length > 100))
+        fail(400, "Invalid callback places.");
+      places = [...new Set(back.places.map(place => place.trim()))];
+    }
+    return { when, ...(places && { places }), why };
+  }
 
   // One home serves the ledger. Keep a second request out between looking up a project and creating its first task,
   // and a late caretaker note out between a verdict and its projection. Never hold SQLite across a ledger request.
@@ -192,7 +262,7 @@ export function createPullHandovers(db, { kata, getSpace, findProject, discoverP
     return { status: "handed-over", ...stands(op, caller), yours: wrote(op, threadId, parentThreadId) };
   }
 
-  async function handOverPull(caller, { pull, head, base, task, title, merges, threadId, parentThreadId, environmentId }, signal) {
+  async function handOverPull(caller, { pull, head, base, task, title, merges, after, back, threadId, parentThreadId, environmentId }, signal) {
     const parsed = pullLink(pull), id = keyOf(parsed);
     headOf(head);
     if (base !== undefined) headOf(base);
@@ -200,6 +270,9 @@ export function createPullHandovers(db, { kata, getSpace, findProject, discoverP
     if (merges !== undefined && (typeof merges !== "string" || !/^[\w.-]{1,40}$/.test(merges) || merges === "nostreka"))
       fail(400, "Give the name of the tool that merges.");
     if (merges && task === undefined) fail(400, "Name the task as project#ref.");
+    if (merges && (after !== undefined || back !== undefined)) fail(400, "External delivery tools track their own dependencies and callbacks.");
+    const nextAfter = after !== undefined ? normalizeAfter(after, id, caller) : undefined;
+    const nextBack = back !== undefined ? normalizeBack(back) : undefined;
     const rows = (await entries(signal)).get(id) ?? [];
     let op = observe(id, rows);
     if (!op && rows.length) return elsewhere;
@@ -286,6 +359,14 @@ export function createPullHandovers(db, { kata, getSpace, findProject, discoverP
       delete op.undelivered;
       op.base = base;
     }
+    if (nextAfter !== undefined) {
+      if (nextAfter.length) op.after = nextAfter;
+      else delete op.after;
+    }
+    if (nextBack !== undefined) {
+      if (nextBack) op.back = nextBack;
+      else delete op.back;
+    }
     const linked = op.tasks.find(link => link.uid === target.uid);
     if (linked) Object.assign(linked, linkOf(target), { closed: undefined });
     else op.tasks.push(linkOf(target));
@@ -324,6 +405,7 @@ export function createPullHandovers(db, { kata, getSpace, findProject, discoverP
 
   return {
     automatic: pull => { const op = read(keyOf(pullLink(pull.url))); return !!op && automatic(op); },
+    byId: id => read(id),
     // Every handover as of the last look at the tasks.
     current: () => sql.all`SELECT data FROM tet_pull_handovers`.map(row => JSON.parse(row.data)),
     // The home itself brought the base branch into the head. The author handed that over with the change.
@@ -354,13 +436,19 @@ export function createPullHandovers(db, { kata, getSpace, findProject, discoverP
           }
           // The task is over only with its last pull request.
           const more = spoken?.state === "check" && (pulls.some(item => item !== found) || others.some(item => ["queued", "stopped", "merged"].includes(item?.state)));
-          // Only the unchanged question about this release belongs to us. A different question or a pause stays.
+          // Only the unchanged question or manual-merge accept written by us belongs to us.
+          // Human decisions, pauses and human acceptance stay untouched.
           const now = metadata["nostreka.now"];
           const ours = spoken?.questions?.[link.uid] && isDeepStrictEqual(now, spoken.questions[link.uid]) &&
             !metadata["nostreka.paused"] && !held({ ...issue, metadata: { ...metadata, "nostreka.now": undefined } });
-          if (spoken && (!held(issue) || ours)) {
+          const ownAccept = now?.state === "accept" && ((spoken?.ownAccept?.[link.uid] && isDeepStrictEqual(now, spoken.ownAccept[link.uid])) ||
+            ["Przejrzane i gotowe do scalenia.", "Reviewed and ready to merge."].includes(now.text));
+          const accepted = now?.state === "accept" && !ownAccept;
+          if (spoken && ((!held(issue) && !accepted) || ours)) {
+            if (spoken.onlyFromWaiting && now?.state && now.state !== "waiting") return patch;
             if (!more || ours) patch["nostreka.now"] = { state: more ? "waiting" : spoken.state, at: entry.at, ...spoken.say(issue.title, now?.text) };
             if (spoken.state === "decide" && spoken.questions) spoken.questions[link.uid] = patch["nostreka.now"];
+            if (spoken.state === "accept" && spoken.ownAccept) spoken.ownAccept[link.uid] = patch["nostreka.now"];
           }
           return patch;
         }, signal);
