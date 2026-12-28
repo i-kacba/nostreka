@@ -12,7 +12,7 @@ project name selects the project's folder. The `nostreka-documents` server
 can only address project documents.
 
 - `list_documents({space})` — document names, stable `itemId`s (when provided by storage) and revision IDs.
-- `read_document({space, name?, itemId?, revisionId?})` — reads by path or stable `itemId` (surviving renames) and returns the text, `itemId` and `revisionId`. With `revisionId`, verifies that version belongs to the document and also returns `currentRevisionId` and `isCurrent`.
+- `read_document({space, name?, itemId?, revisionId?})` — reads by path or stable `itemId` (surviving renames and moves made through Nostreka; renaming directly on disk outside Nostreka can lose `itemId` or leave it with a new file at the old path) and returns the text, `itemId` and `revisionId`. With `revisionId`, verifies that version belongs to the document and also returns `currentRevisionId` and `isCurrent`.
 - `write_document({space, name, text, baseRevisionId})` — saves the full
   text and returns `name`, `itemId` (when available) and `revisionId`. Pass
   `null` to create a document, otherwise the `revisionId` you read. On

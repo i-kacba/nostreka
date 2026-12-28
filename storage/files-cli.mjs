@@ -220,7 +220,7 @@ async function runStdioMcp(env = process.env) {
   const pathOpt = z.string().optional().describe("Optional subfolder path inside the Space.");
   const name = z.string().min(1).describe("File path inside the Space (e.g. 'decisions.md' or 'notes/plan.md').");
   const nameOpt = z.string().min(1).optional().describe("File path inside the Space (e.g. 'decisions.md' or 'notes/plan.md'). Required unless itemId is provided.");
-  const itemIdOpt = z.string().min(1).max(128).optional().describe("Stable document ID returned by list_documents, read_document or write_document. Finds the document even after rename.");
+  const itemIdOpt = z.string().min(1).max(128).optional().describe("Stable document ID returned by list_documents, read_document or write_document. Survives renames and moves made through Nostreka; a rename directly on disk can lose it or leave it with a new file at the old path.");
   const revisionIdOpt = z.string().min(1).max(128).optional().describe("Optional revision ID to read and verify against the document's current revision.");
 
   const failed = text => ({ isError: true, content: [{ type: "text", text }] });

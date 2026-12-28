@@ -1930,20 +1930,31 @@ export function createSpaceFiles(db, options = {}) {
     const { fullPath, stat: liveStat } = resolveTargetPath(spaceDir, relPath, { mustExist: false });
     const liveFile = Boolean(liveStat && liveStat.isFile());
     const liveName = basename(relPath);
-    const liveRow = liveFile && !isConflictName(liveName) && !isIgnoredName(liveName)
+    const liveIndexable = liveFile && !isConflictName(liveName) && !isIgnoredName(liveName);
+    let liveRow = liveIndexable
       ? sql.get`SELECT itemId, revisionId, diskMtimeNs, diskSize, sha256 FROM lib_space_files
           WHERE spaceId=${space.id} AND relPath=${relPath} AND deleted=0`
       : null;
-    const liveCurrentRevisionId = liveFile
+    let liveCurrentRevisionId = liveFile
       ? (liveRow && liveRow.diskMtimeNs === diskStamp(liveStat) && liveRow.diskSize === Number(liveStat.size)
         ? liveRow.revisionId : extRevision(liveStat))
       : null;
-    const liveItemId = resolvedItem?.itemId ?? liveRow?.itemId ?? null;
+    let liveItemId = resolvedItem?.itemId ?? liveRow?.itemId ?? null;
 
     if (revisionId) {
       check(typeof revisionId === "string" && revisionId.length > 0 && revisionId.length <= 128 && !revisionId.includes("\0"),
         400, "Invalid revision ID.");
       if (resolvedItem) check(liveFile, 404, "File not found.");
+      const stampChanged = !liveRow || liveRow.diskMtimeNs !== diskStamp(liveStat) || liveRow.diskSize !== Number(liveStat.size);
+      if (liveIndexable && stampChanged && !isDataless(fullPath, liveStat) && (maxBytes === null || Number(liveStat.size) <= maxBytes)) {
+        const { bytes: liveBytes, stat: openedLiveStat } = readFileNoFollow(fs, fullPath, { maxBytes });
+        const liveSha = sha256Buffer(liveBytes);
+        refreshSingleFile(space, spaceDir, relPath, { preReadBytes: liveBytes, preReadSha: liveSha, stat: openedLiveStat, fullPath });
+        liveRow = sql.get`SELECT itemId, revisionId, diskMtimeNs, diskSize, sha256 FROM lib_space_files
+          WHERE spaceId=${space.id} AND relPath=${relPath} AND deleted=0`;
+        liveCurrentRevisionId = liveRow?.revisionId ?? extRevision(openedLiveStat);
+        liveItemId = resolvedItem?.itemId ?? liveRow?.itemId ?? null;
+      }
       const sameAsLive = liveFile && revisionId === liveCurrentRevisionId;
       if (!sameAsLive) {
         const undo = readUndoByRevision(space.id, revisionId, liveItemId ? null : relPath, { itemId: liveItemId });

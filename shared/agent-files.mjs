@@ -470,6 +470,14 @@ export function createAgentFilesBackend({
         signal,
       });
     }
+    const returnedBytes = typeof read.size === "number"
+      ? read.size
+      : (typeof read.base64 === "string"
+        ? Buffer.byteLength(read.base64, "base64")
+        : Buffer.byteLength(read.text ?? "", "utf8"));
+    if (returnedBytes > MAX_MCP_FILE_BYTES) {
+      fail(413, "File exceeds MCP size limit (4 MiB). Use `nostreka-ai files get` instead.");
+    }
     const docName = read.path ?? read.name ?? info.path ?? cleanName;
     const docItemId = typeof read.itemId === "string" && read.itemId
       ? read.itemId
@@ -545,7 +553,7 @@ export function createDocumentsMcpServer(backend, { getContext = () => ({}) } = 
   const pathOpt = z.string().optional().describe("Optional subfolder path inside the Space.");
   const name = z.string().min(1).describe("File path inside the Space (e.g. 'decisions.md' or 'notes/plan.md').");
   const nameOpt = z.string().min(1).optional().describe("File path inside the Space (e.g. 'decisions.md' or 'notes/plan.md'). Required unless itemId is provided.");
-  const itemIdOpt = z.string().min(1).max(128).optional().describe("Stable document ID returned by list_documents, read_document or write_document. Finds the document even after rename.");
+  const itemIdOpt = z.string().min(1).max(128).optional().describe("Stable document ID returned by list_documents, read_document or write_document. Survives renames and moves made through Nostreka; a rename directly on disk can lose it or leave it with a new file at the old path.");
   const revisionIdOpt = z.string().min(1).max(128).optional().describe("Optional revision ID to read and verify against the document's current revision.");
 
   const server = new McpServer({ name: "nostreka-documents", version: "2" });

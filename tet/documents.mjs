@@ -6,7 +6,7 @@ import { z } from "zod";
 const space = z.string().min(1).describe("Exact Kata project name.");
 const name = z.string().min(1).describe("Document name ending in .md, .html, .png, .jpg, .jpeg, .svg or .pdf, without a path.");
 const nameOpt = name.optional().describe("Document name, required unless itemId is provided.");
-const itemIdOpt = z.string().min(1).max(128).optional().describe("Stable document ID returned by list_documents, read_document or write_document. Finds the document even after rename.");
+const itemIdOpt = z.string().min(1).max(128).optional().describe("Stable document ID returned by list_documents, read_document or write_document. Survives renames and moves made through Nostreka; a rename directly on disk can lose it or leave it with a new file at the old path.");
 const revisionIdOpt = z.string().min(1).max(128).optional().describe("Optional revision ID to read and compare against currentRevisionId.");
 const tools = {
   list_documents: {

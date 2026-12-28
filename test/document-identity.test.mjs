@@ -303,7 +303,63 @@ test("widened MCP resolves documents by stable itemId across renames, verifies s
     assert.equal(impostorOldRev.isError, true);
   }
 
-  // 7. Access revocation & hidden Space non-leakage: neither title, path nor content leaks.
+  // 7. Disk stamp change (same content) stays isCurrent:true; real disk edit yields stable UUID currentRevisionId.
+  const personalSpace = home.getSpace("personal");
+  const stampDoc = await callMcp(origin, token, "write_document", {
+    space: "personal",
+    name: "stamp-check.md",
+    text: "# Stamp Check\n\nOriginal bytes.",
+    baseRevisionId: null,
+  }, "thread-personal");
+  assert.equal(stampDoc.isError, false, stampDoc.text);
+  const stampDiskPath = join(tetDir, "spaces", personalSpace.folderName, "stamp-check.md");
+  fs.chmodSync(stampDiskPath, 0o644);
+  const afterChmod = await callMcp(origin, token, "read_document", {
+    space: "personal",
+    itemId: stampDoc.data.itemId,
+    revisionId: stampDoc.data.revisionId,
+  }, "thread-personal");
+  assert.equal(afterChmod.isError, false, afterChmod.text);
+  assert.equal(afterChmod.data.isCurrent, true);
+  assert.equal(afterChmod.data.currentRevisionId, stampDoc.data.revisionId);
+  assert.doesNotMatch(afterChmod.data.currentRevisionId, /^ext:/);
+
+  fs.writeFileSync(stampDiskPath, "# Stamp Check\n\nEdited externally on disk.");
+  const afterDiskEdit = await callMcp(origin, token, "read_document", {
+    space: "personal",
+    itemId: stampDoc.data.itemId,
+    revisionId: stampDoc.data.revisionId,
+  }, "thread-personal");
+  assert.equal(afterDiskEdit.isError, false, afterDiskEdit.text);
+  assert.equal(afterDiskEdit.data.isCurrent, false);
+  assert.doesNotMatch(afterDiskEdit.data.currentRevisionId, /^ext:/);
+  const plainAfterEdit = await callMcp(origin, token, "read_document", {
+    space: "personal",
+    itemId: stampDoc.data.itemId,
+  }, "thread-personal");
+  assert.equal(plainAfterEdit.isError, false, plainAfterEdit.text);
+  assert.equal(afterDiskEdit.data.currentRevisionId, plainAfterEdit.data.revisionId);
+
+  // 8. MCP 4 MiB limit is enforced on remote storage even when revisionId is provided.
+  const bigSaved = await remoteStore.spaceFiles.write(remoteRef, "big.md", {
+    text: "x".repeat(5 * 1024 * 1024),
+    baseRevisionId: null,
+  });
+  const bigPlain = await callMcp(origin, token, "read_document", {
+    space: "Workshop",
+    name: "big.md",
+  }, "thread-personal");
+  assert.equal(bigPlain.isError, true);
+  assert.match(bigPlain.text, /4 MiB/);
+  const bigWithRev = await callMcp(origin, token, "read_document", {
+    space: "Workshop",
+    itemId: bigSaved.itemId,
+    revisionId: bigSaved.revisionId,
+  }, "thread-personal");
+  assert.equal(bigWithRev.isError, true);
+  assert.match(bigWithRev.text, /4 MiB/);
+
+  // 9. Access revocation & hidden Space non-leakage: neither title, path nor content leaks.
   const secretSaved = await home.spaceFiles.write(secretSpace, "top-secret-blueprint.md", {
     text: "# Confidential Blueprint\n\nCANARY-SECRET-PAYLOAD-991",
     baseRevisionId: null,
