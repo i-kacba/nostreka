@@ -383,3 +383,50 @@ test("callbacks report revoked release tracking, supersession with replacement, 
   assert.equal(world.messages.length, 3);
   assert.match(world.messages[2].text, /closed without a merge/i);
 });
+
+test("review regressions: back deployed without places, replacement run after failed dispatch, and pending installed prerequisite", wait, async t => {
+  const { world, makeTask, makePr, configure, hand, judge, round, careRound, meta } = await open(t);
+  await configure({ environment: "prod", inputs: {} });
+
+  // 1. back: { when: "deployed" } without `places` confirms deployment on prod (never says "without deployed confirmation").
+  const ref1 = await makeTask("Deployed callback");
+  const pr1 = makePr(1, sha("1"), sha("a"));
+  world.threads.set("author-1", { id: "author-1", status: "idle", active: false, closed: false });
+  await hand(1, ref1, { back: { when: "deployed", why: "Smoke test prod" } }); await judge(1);
+
+  // 2. Dependent PR waiting on custom installed target stays in `prerequisite_not_live` while release is `waiting` without `destinations`.
+  const ref2 = await makeTask("Installed dependent");
+  makePr(2, sha("2"), sha("b"));
+  await hand(2, ref2, { after: [{ pull: prUrl(1), place: "pkg", kind: "installed" }] }); await judge(2);
+
+  // 3. Dependent PR waiting on prod recovers when dispatched runId fails and a replacement run publishes/deploys.
+  const ref3 = await makeTask("Prod dependent");
+  makePr(3, sha("3"), sha("d"));
+  await hand(3, ref3, { after: [{ pull: prUrl(1), place: "prod", kind: "deployed" }] }); await judge(3);
+
+  // First round: PR 1 merges and observes `waiting` (no `destinations` yet). PR 2 must wait, NOT stop with prerequisite_no_rollout!
+  world.observe = () => ({ state: "waiting", baseSha: pr1.mergedSha });
+  await round();
+  assert.equal((await meta(ref2))["nostreka.delivery"].pulls[0].state, "queued");
+  assert.equal((await meta(ref2))["nostreka.delivery"].pulls[0].reason, "prerequisite_not_live");
+
+  // Simulate dispatched runId 101 failing while replacement run 202 succeeds on undefined lookup!
+  world.observe = ({ runId }) => {
+    if (runId === 101) return { state: "failed", runId: 101 };
+    return {
+      state: "published", sha: pr1.mergedSha, runId: 202, releaseId: 22, assetId: 23, live: true, deploymentSha: pr1.mergedSha,
+      destinations: [
+        { place: "GitHub Releases", kind: "published", confirmed: true, sha: pr1.mergedSha, runId: 202, releaseId: 22, assetId: 23 },
+        { place: "pkg", kind: "installed", confirmed: true, sha: pr1.mergedSha },
+        { place: "prod", kind: "deployed", confirmed: true, sha: pr1.mergedSha, deploymentSha: pr1.mergedSha },
+      ],
+    };
+  };
+  await round();
+  await careRound();
+  assert.equal(world.messages.length, 1);
+  assert.match(world.messages[0].text, /confirmed \(deployed\) at prod/i);
+  assert.doesNotMatch(world.messages[0].text, /without deployed confirmation/i);
+  assert.ok(world.sent.some(([action, n]) => action === "merge" && n === 2));
+  assert.ok(world.sent.some(([action, n]) => action === "merge" && n === 3));
+});

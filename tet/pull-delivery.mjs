@@ -101,7 +101,7 @@ export function createPullDelivery(db, { handovers, grants, look, task, woke = (
   }
 
   function satisfiesRequirement(req, { required, confirmed }) {
-    if (req.place === "live" && req.kind === "deployed") {
+    if ((req.place === "live" || req.place === "deployed") && req.kind === "deployed") {
       const deployed = required.filter(r => r.kind === "deployed");
       return deployed.length > 0 && deployed.every(r => confirmed.some(c => c.place === r.place && c.kind === "deployed"));
     }
@@ -157,11 +157,21 @@ export function createPullDelivery(db, { handovers, grants, look, task, woke = (
         if (final) return fire(obs.outcome ?? "no_rollout", `release finished as ${obs.outcome ?? "no_rollout"} (${obs.confirmed.map(c => c.place).join(", ") || "no destinations"}), without confirming ${places.join(", ")} as ${wantedKind}.`);
         return;
       }
-      const req = { place: when === "published" ? "GitHub Releases" : when, kind: wantedKind };
+      const req = { place: when === "published" ? "GitHub Releases" : when === "deployed" ? "live" : when, kind: wantedKind };
       if (satisfiesRequirement(req, obs))
         return fire(wantedKind, `confirmed (${wantedKind}) at ${obs.confirmed.filter(c => c.kind === wantedKind).map(c => c.place).join(", ")} (commit ${row.merged.sha}).`);
       if (final) return fire(obs.outcome ?? "no_rollout", `release finished as ${obs.outcome ?? "no_rollout"} (${obs.confirmed.map(c => c.place).join(", ") || "no destinations"}), without ${wantedKind} confirmation.`);
     }
+  }
+
+  async function observePrerequisite(depGrant, depRow) {
+    const requested = depRow.release?.observedRun ?? depRow.release?.runId;
+    let seen = await grants.observe(depGrant, depRow.merged.sha, requested, signal);
+    if (requested && (seen.state !== "published" || seen.runId !== requested)) {
+      const latest = await grants.observe(depGrant, depRow.merged.sha, undefined, signal);
+      if (["published", "superseded"].includes(latest.state) || seen.state !== "published") seen = latest;
+    }
+    return seen;
   }
 
   // Freshly verifies every --after prerequisite right before merge. Cached proof or `done` alone never advances rollout.
@@ -180,7 +190,7 @@ export function createPullDelivery(db, { handovers, grants, look, task, woke = (
       if (req.kind === "merged") {
         if (depGrant) {
           let seen;
-          try { seen = await grants.observe(depGrant, depRow.merged.sha, depRow.release?.runId ?? depRow.release?.observedRun, signal); }
+          try { seen = await observePrerequisite(depGrant, depRow); }
           catch (error) { if (signal.aborted) throw error; return { wait: "prerequisite_not_live" }; }
           if (seen.state === "superseded") return { stop: "prerequisite_superseded", detail: seen.replacement ? `${label} (replaced by ${seen.replacement})` : label };
         }
@@ -188,10 +198,14 @@ export function createPullDelivery(db, { handovers, grants, look, task, woke = (
       }
       if (!depGrant) return { stop: "prerequisite_no_rollout", detail: label };
       let seen;
-      try { seen = await grants.observe(depGrant, depRow.merged.sha, depRow.release?.runId ?? depRow.release?.observedRun, signal); }
+      try { seen = await observePrerequisite(depGrant, depRow); }
       catch (error) { if (signal.aborted) throw error; return { wait: "prerequisite_not_live" }; }
       if (seen.state === "superseded") return { stop: "prerequisite_superseded", detail: seen.replacement ? `${label} (replaced by ${seen.replacement})` : label };
-      if (!possibleForGrant(req, depGrant, seen)) return { stop: "prerequisite_no_rollout", detail: label };
+      if (Array.isArray(seen.destinations) || seen.state === "published") {
+        if (!possibleForGrant(req, depGrant, seen)) return { stop: "prerequisite_no_rollout", detail: label };
+      } else {
+        return { wait: "prerequisite_not_live" };
+      }
       const obs = normalizeObservation(depGrant, seen, iso(now()));
       if (!satisfiesRequirement(req, obs)) return { wait: "prerequisite_not_live" };
     }
