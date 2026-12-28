@@ -170,12 +170,30 @@ export function createPullDelivery(db, { handovers, grants, look, task, woke = (
 
   // The head of the branch may have moved while this merge was being checked. Only a merge we can
   // identify and check can authorize a dispatch. We can still observe any release GitHub makes itself.
-  function releaseTip(grant, sha) {
-    const branch = rows().filter(row => row.id.startsWith(grant.repository + "#") && row.merged?.sha &&
-      (row.merged.branch ?? row.release?.base) === grant.base);
-    if (branch.some(row => row.merged.hold || row.problem?.kind === "main_ci_failed" || (row.merged.over && row.ci === "failed"))) return;
-    return branch.find(row => row.merged.sha === sha && row.merged.over && !row.problem &&
-      row.ci !== "failed" && row.ci !== "pending");
+  const onBranch = grant => rows().filter(row => row.id.startsWith(grant.repository + "#") && row.merged?.sha &&
+    (row.merged.branch ?? row.release?.base) === grant.base);
+  const checked = row => row.merged.over && !row.merged.hold && !row.problem && row.ci !== "failed" && row.ci !== "pending";
+  const releaseTip = (branch, sha) => branch.find(row => row.merged.sha === sha && checked(row));
+
+  // CI belongs to the commit being released. An overlap, however, needs a follow-up for each affected task.
+  // A closed handover link only says the PR left the review queue. Read the actual task before lifting the hold.
+  async function unresolvedOverlap(branch) {
+    const holds = branch.filter(row => row.merged.hold);
+    if (!holds.length) return false;
+    const owners = new Map(handovers.current().map(op => [op.id, op]));
+    for (const held of holds) {
+      const links = owners.get(held.id)?.tasks;
+      if (!links?.length) return true;
+      for (const link of links) {
+        const repaired = branch.some(row => checked(row) && row.ci === "passed" &&
+          Date.parse(row.handedAt) > Date.parse(held.merged.at) && Date.parse(row.merged.at) > Date.parse(held.merged.at) &&
+          owners.get(row.id)?.tasks.some(other => other.uid === link.uid));
+        if (repaired) continue;
+        const current = await task(link, signal);
+        if (current.uid !== link.uid || current.stage !== "done") return true;
+      }
+    }
+    return false;
   }
 
   async function publish(op, row) {
@@ -245,8 +263,9 @@ export function createPullDelivery(db, { handovers, grants, look, task, woke = (
     if (!inputs || held) return report("publication_waiting");
     if (!baseSha || !approved(op)) return report("release_unknown");
 
-    const tip = releaseTip(grant, baseSha);
-    if (!tip) return report("release_checks");
+    const branch = onBranch(grant);
+    const tip = releaseTip(branch, baseSha);
+    if (!tip || await unresolvedOverlap(branch)) return report("release_checks");
     if (baseSha !== merged.sha) {
       const { base } = await look(tip, grant, { base: true }, signal);
       if (base?.baseBranch !== grant.base || base.mergeCommitSha !== baseSha || ciOf(base.mergeChecks ?? []) !== "passed" ||
@@ -262,7 +281,7 @@ export function createPullDelivery(db, { handovers, grants, look, task, woke = (
     if (first) {
       const result = await grants.run({ commandId, action: "release", pull: op.pull.url, head: row.head, base: release.base,
         release: { key, workflowId, inputs, expectedSha: baseSha },
-        ready: owner => owner.handedAt === row.handedAt && approved(owner) && !!releaseTip(grant, baseSha) }, signal);
+        ready: owner => owner.handedAt === row.handedAt && approved(owner) && !!releaseTip(onBranch(grant), baseSha) }, signal);
       if (result.runId) release.runId = result.runId;
       if (result.state === "refused" && result.reason !== "branch_moved") {
         release.refused = true;

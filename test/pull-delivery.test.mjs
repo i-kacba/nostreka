@@ -80,6 +80,18 @@ async function open(t, { reviews = true, actions = ["merge", "update", "retry"],
       const row = { id: repository + "#8", merged: { sha: next, branch, over, hold }, ci, problem };
       db.prepare("INSERT OR REPLACE INTO tet_pull_delivery VALUES (?,?)").run(row.id, JSON.stringify(row));
     },
+    async earlierOverlap({ sameTask = false } = {}) {
+      const earlier = sameTask ? ref : (await tasks.request("POST", issues, { body: { title: "Earlier change", actor: "agent" } })).data.issue.short_id;
+      const link = await kata.pullTask(app, earlier, t.signal);
+      const id = repository + "#8", at = new Date(clock.now - minute).toISOString();
+      const op = { id, spaceId: work.id, handedAt: at, pull: { url: "https://github.com/studio/app/pull/8", head: tip },
+        tasks: [{ project: app.id, ref: earlier, uid: link.uid, closed: true }] };
+      db.prepare("INSERT INTO tet_pull_handovers VALUES (?,?)").run(id, JSON.stringify(op));
+      const row = { id, head: tip, handedAt: at, merged: { sha: next, branch: "main", at, over: true, hold: ["app.js"] }, problem: { kind: "late_overlap" } };
+      db.prepare("INSERT INTO tet_pull_delivery VALUES (?,?)").run(id, JSON.stringify(row));
+      return () => tasks.request("POST", `${issues}/${earlier}/actions/close`, { body: { actor: "agent", reason: "done",
+        message: "Both changes were verified together on the target branch.", evidence: [{ type: "external", account: "Checked the overlapping changes." }] } });
+    },
     hand(more) { clock.now += 1000; return handovers.handOverPull(work, { pull: url, head: github.head, task: "app#" + ref, environmentId: "host", threadId: "author", ...more }, t.signal); },
     judge: (verdict = "ok", more) => handovers.recordReview(work, { pull: url, head: github.head, verdict, text: "Seen.", threadId: "reviewer", ...more }, t.signal),
     async round(minutes = 16) { clock.now += minutes * minute; await delivery.check(); },
@@ -144,6 +156,40 @@ test("dispatch waits for the later merge and its fresh checks, including holds o
     world.tipCheck = status;
     await round();
   }
+  assert.deepEqual(world.sent, [["merge", head], ["release", head]]);
+});
+
+test("a green repair can ship after an older failed or cancelled check", wait, async t => {
+  for (const problem of [{ kind: "main_ci_failed" }, undefined]) {
+    const { world, round, secondMerge } = await publishing(t, { inputs: {} });
+    secondMerge({ ci: "failed", problem });
+    world.observe = () => ({ state: "missing", baseSha: landed });
+    await round();
+    await round();
+    assert.deepEqual(world.sent, [["merge", head], ["release", head]]);
+  }
+});
+
+test("an older overlap blocks until its task closes, even after the PR leaves the review queue", wait, async t => {
+  const { world, round, earlierOverlap, restart, shown } = await publishing(t, { inputs: {} });
+  const close = await earlierOverlap();
+  world.observe = () => ({ state: "missing", baseSha: landed });
+  await round();
+  assert.equal((await shown()).reason, "release_checks");
+  assert.deepEqual(world.sent, [["merge", head]]);
+  await close();
+  restart();
+  await round();
+  await round();
+  assert.deepEqual(world.sent, [["merge", head], ["release", head]]);
+});
+
+test("a later green repair for the same task resolves its overlap before the task closes", wait, async t => {
+  const { world, round, earlierOverlap } = await publishing(t, { inputs: {} });
+  await earlierOverlap({ sameTask: true });
+  world.observe = () => ({ state: "missing", baseSha: landed });
+  await round();
+  await round();
   assert.deepEqual(world.sent, [["merge", head], ["release", head]]);
 });
 
