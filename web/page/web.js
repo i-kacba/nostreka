@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 import { applyViewDelta, bind, forgetGuidance, publish } from "./bridge.js";
 import { fileDraft, fileDraftKey, forgetSessionDrafts, savedTheme } from "./profile.js";
-import { snoozeChoices, allSpaces, freshNotices, groupOpenThreads, isWorkingMoveError, jobKey, jobRequest, moveByPlan, moveChangesAccess, movedNote, moveReviewLines, noticeDefault, noticeKinds, noticeText, pageNeed, pageRequestOf, saidLine, sees, spaceActivity, spaceFoldSummary, spaceLabel, tetOfflineMoveNote, threadLines, waitingAction, waitingBySpace, waitingCount, workingMoveNote } from "./integration.js";
+import { snoozeChoices, allSpaces, freshNotices, groupOpenThreads, isListedThread, isWorkingMoveError, jobKey, jobRequest, moveByPlan, moveChangesAccess, movedNote, moveReviewLines, noticeDefault, noticeKinds, noticeText, pageNeed, pageRequestOf, saidLine, sees, spaceActivity, spaceFoldSummary, spaceLabel, tetOfflineMoveNote, threadLines, waitingAction, waitingBySpace, waitingCount, workingMoveNote } from "./integration.js";
 import { continuationDeleted, jobPages, normalize, remoteAddress, searchTerms, waitingRows, waitingTabs } from "./exchange.js";
 import { button, confirm, dialog, el, field, flash, icon, locale, noBrowserAccess, noConfirmation, notice, notSent, openSpaceButton, passphraseField, report, reset, t, tool } from "./ui.js";
 
@@ -39,9 +39,7 @@ const loadApp = () => app ??= import("./app.js").catch(error => { app = null; th
 const narrow = matchMedia("(width < 670px)");
 const threads = t("Threads", "Wątki");
 const compose = t("New thread", "Nowy wątek");
-const settledLabel = t("Settled", "Dokończone");
 const archived = t("Archived", "Archiwum");
-const groupVisibility = new Map();
 const listLimits = new Map();
 const foldedSpaces = new Set();
 let lastTopSpaces = [];
@@ -109,6 +107,8 @@ let generation = 0;
 let loginTimer;
 let lastThread;
 let search;
+// The search field is open, so an empty one lists every thread.
+let searching = false;
 const selectedSpaces = new Set();
 let waiting = false;
 const selectedActions = new Set();
@@ -177,7 +177,6 @@ function resetView() {
   document.title = "Nostreka AI";
   clearList();
   lines.restart();
-  groupVisibility.clear();
   listLimits.clear();
   foldedSpaces.clear();
   visited.clear();
@@ -418,20 +417,19 @@ function replyDraft(scope, value) {
   return fileDraftIO;
 }
 
-function browse(show) {
+function browse(show, find = false) {
   const drawer = show && (narrow.matches || get("desk").classList.contains("browse") || !get("side").offsetWidth);
   if (!show && get("desk").classList.contains("browse")) waiting = false;
   get("desk").classList.toggle("browse", drawer);
-  if (!show && search) {
-    clearSearch();
-    if (nav && current) recent();
-  }
+  if (!show) leaveSearch();
   document.querySelector("main").inert = tabsPage.inert = drawer;
   get("shortcuts").inert = drawer && narrow.matches;
   if (show) {
     compact(false);
+    if (!find) return get("recent").focus({ preventScroll: true });
     get("filter").focus();
     get("filter").select();
+    get("filter").onfocus();
   }
 }
 
@@ -485,9 +483,8 @@ function chooseSpaces() {
   }, "accent"));
 }
 
-function included(row) {
-  return (!waiting || row.waiting) && (!selectedSpaces.size || selectedSpaces.has(holder(row.spaceId ?? "personal")));
-}
+const inChosenSpaces = row => !selectedSpaces.size || selectedSpaces.has(holder(row.spaceId ?? "personal"));
+const included = row => (!waiting || row.waiting) && inChosenSpaces(row);
 
 function taskThreads(ids) {
   const reader = current.all || nav.spaces.find(s => s.id === current.spaceId);
@@ -658,10 +655,6 @@ async function undoRowMove(row, spaceId, undo) {
   }
 }
 
-// A thread at rest in an archived Space leaves the everyday list with it, unless the filter names that Space.
-// One that needs the person or still works stays.
-const filedAway = row => !!row.space?.archived && !row.pinned && !row.waiting && !row.running && !row.background && !row.unread;
-
 function recent() {
   const desk = get("desk");
   if (desk.hidden || (narrow.matches ? !desk.classList.contains("browse") : desk.classList.contains("compact"))) {
@@ -675,29 +668,27 @@ function recent() {
   spaceFilter.replaceChildren(icon("filter"), filtered || "");
   const query = get("filter").value.trim();
   if (query) return showSearch(query);
-  if (search) clearSearch();
+  if (search) endSearch();
   const list = get("recent");
   const { loading, offline } = portal?.threadSources() ??
     { offline: nav.environments.filter(host => !host.ready).map(host => host.name) };
-  const signature = JSON.stringify([loading, offline, waiting, [...selectedSpaces], [...foldedSpaces],
+  const signature = JSON.stringify([loading, offline, waiting, searching, [...selectedSpaces], [...foldedSpaces],
     current.mode, current.spaceId, current.all, current.threadId, current.parentThreadId, current.environmentId, view.route.originRef?.threadId]);
   if (listSignature === signature && list.childElementCount) return;
   listSignature = signature;
   const focusedFold = document.activeElement?.closest?.("#recent .space-head .fold")?.dataset.fold;
-  get("thread-head").querySelector("h2").textContent = threads;
+  get("thread-head").querySelector("h2").textContent = list.ariaLabel = searching ? t("All threads", "Wszystkie wątki") : threads;
   clearList();
-  if (waiting) {
+  if (searching) {
+    // Every thread, also while the list behind the search shows only what waits.
+    shownGroupHeadIds = new Set();
+    appendThreads(list, nav.threads.filter(row => inChosenSpaces(row) && !row.hiddenHelper), { key: "all" });
+  } else if (waiting) {
     shownGroupHeadIds = new Set();
     currentTopSpaces = [];
     appendThreads(list, nav.waiting.filter(row => included(row) && (!row.action || row.action.status === "pending" || selectedActions.has(row.action.id))), { key: "waiting" });
   } else {
-    const openRows = [], settledRows = [], archivedRows = [];
-    for (const row of nav.threads.filter(included)) {
-      if (row.hiddenHelper) continue;
-      if (row.archived || (filedAway(row) && !selectedSpaces.has(row.spaceId))) archivedRows.push(row);
-      else if (row.settled && !row.pinned && !row.waiting && !row.running && !row.background && !row.unread) settledRows.push(row);
-      else openRows.push(row);
-    }
+    const openRows = nav.threads.filter(row => included(row) && isListedThread(row, selectedSpaces.has(holder(row.spaceId ?? "personal"))));
     const { topSpaces, pinned, groups, singles, spaceOfRow, showPinnedSpace, showSingleSpace } =
       groupOpenThreads(openRows, nav.spaces?.length ? nav.spaces : lastTopSpaces);
     const groupIds = new Set(groups.map(g => g.space.id));
@@ -730,22 +721,15 @@ function recent() {
     });
     if (groups.length && singles.length) list.append(Object.assign(el("div", "space-gap"), { role: "separator" }));
     if (singles.length) appendThreads(list, singles, { grouped: !showSingleSpace, inlineSpace: showSingleSpace, spaceOfRow, key: "singles" });
-    for (const [label, rows] of [[settledLabel, settledRows], [archived, archivedRows]]) {
-      if (!rows.length) continue;
-      const group = el("details", "", el("summary", "", icon("down"), label));
-      appendThreads(group, rows, { inlineSpace: topSpaces.length > 1, grouped: topSpaces.length <= 1, key: "details:" + label });
-      group.open = groupVisibility.get(label) ?? !!group.querySelector("[aria-current=page]");
-      group.ontoggle = () => { if (group.isConnected) groupVisibility.set(label, group.open); };
-      list.append(group);
-    }
   }
   if (focusedFold) list.querySelector(`.space-head .fold[data-fold="${CSS.escape(focusedFold)}"]`)?.focus({ preventScroll: true });
-  if (waiting && nav.decisionsPartial) list.append(el("p", "muted", t("Some Kata tasks may be missing.", "Może brakować części zadań z Kata.")));
+  const asks = waiting && !searching;
+  if (asks && nav.decisionsPartial) list.append(el("p", "muted", t("Some Kata tasks may be missing.", "Może brakować części zadań z Kata.")));
   if (!list.childElementCount) {
     const note = loading ? t("Loading threads…", "Wczytuję wątki…") :
-      waiting && selectedSpaces.size ? t("Nothing is waiting for you in the chosen Spaces.", "W wybranych Spaces nic na Ciebie nie czeka.") :
-      waiting ? t("Nothing is waiting for you.", "Nic na Ciebie nie czeka.") :
-      !nav.environments.length && !offline.length ? executorHelp() : t("No threads yet.", "Brak wątków.");
+      asks && selectedSpaces.size ? t("Nothing is waiting for you in the chosen Spaces.", "W wybranych Spaces nic na Ciebie nie czeka.") :
+      asks ? t("Nothing is waiting for you.", "Nic na Ciebie nie czeka.") :
+      !nav.environments.length && !offline.length ? executorHelp() : searching ? t("No threads yet.", "Brak wątków.") : t("No open threads.", "Brak otwartych wątków.");
     list.append(el("p", "muted", note + (!loading && offline.length ? " Offline: " + offline.join(", ") + "." : "")));
   }
 }
@@ -1597,14 +1581,29 @@ function wake(on) {
   else { release?.(); release = undefined; }
 }
 
-function clearSearch() {
+function endSearch() {
   if (!search) return;
   wake(false);
   search.abort();
   search = null;
-  get("filter").value = "";
   clearList();
-  get("recent").ariaLabel = threads;
+}
+
+function openSearch(on) {
+  searching = on;
+  get("search").classList.toggle("open", on);
+}
+
+function clearSearch() {
+  openSearch(false);
+  get("filter").value = "";
+  endSearch();
+}
+
+function leaveSearch() {
+  if (!search && !searching) return;
+  clearSearch();
+  if (nav && current) recent();
 }
 
 function resultKey({ source = "seszat", environmentId, threadId, messageId }) {
@@ -3203,9 +3202,17 @@ bind(async (method, params) => {
   }
 }, sessionStorage);
 
-get("filter").oninput = recent;
-get("filter").onfocus = () => { wake(true); recent(); };
+// Escape closes the search and leaves the field in focus, so a click or a key opens it again too.
+get("filter").oninput = get("filter").onclick = get("filter").onfocus = () => {
+  wake(true);
+  openSearch(true);
+  if (nav && current) recent();
+};
 get("filter").onblur = () => { if (!search) wake(false); };
+// Without words there is nothing to keep, so the open threads return once the person turns to something else.
+for (const type of ["pointerdown", "focusin"]) document.addEventListener(type, event => {
+  if (searching && !search && !event.target.closest?.("#shelf, dialog, .link-menu")) leaveSearch();
+});
 get("thread-head").append(spaceFilter, tool(compose, "add", () => newConversation()));
 const account = t("Account", "Konto");
 async function openIntegrations(id) {
@@ -3285,13 +3292,15 @@ get("session").append(profile, Object.assign(el("button", "tool"), { id: "theme"
 compact(false);
 theme();
 systemDark.onchange = theme;
-get("search").before(Object.assign(tool(t("Search", "Szukaj"), "search", () => browse(true)), { id: "find" }));
+get("search").before(Object.assign(tool(t("Search", "Szukaj"), "search", () => browse(true, true)), { id: "find" }));
 get("filter").placeholder = t("Search", "Szukaj");
 get("filter").maxLength = 200;
 get("filter").ariaLabel = t("Search threads and messages", "Szukaj w wątkach i wiadomościach");
 get("filter").setAttribute("aria-controls", "recent");
 get("recent").ariaLabel = threads;
+get("recent").tabIndex = -1;
 get("search").prepend(icon("search"));
+get("search").append(Object.assign(tool(t("Close search", "Zamknij wyszukiwanie"), "close", () => { leaveSearch(); get("recent").focus({ preventScroll: true }); }), { id: "leave-search" }));
 get("search").querySelector("kbd").textContent = /Mac/.test(navigator.platform) ? "⌘ K" : "Ctrl K";
 get("shelf").querySelector(".brand").append(tool(t("Close thread list", "Zamknij listę wątków"), "close", () => browse(false)));
 get("outside").onclick = () => browse(false);
@@ -3337,11 +3346,11 @@ window.addEventListener("keydown", event => {
   if (!nav || alone || event.isComposing || event.defaultPrevented || document.querySelector("dialog[open], .previewing") || get("desk").hidden) return;
   if (event.metaKey !== event.ctrlKey && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "k") {
     event.preventDefault();
-    browse(true);
+    browse(true, true);
   } else if (event.key === "Escape") {
-    if (search && !narrow.matches && get("recent").contains(event.target)) get("filter").focus();
+    if ((search || searching) && !narrow.matches && get("recent").contains(event.target)) get("filter").focus();
     browse(false);
-  } else if (search && (event.target === get("filter") || get("recent").contains(event.target))) {
+  } else if ((search || searching) && (event.target === get("filter") || get("recent").contains(event.target))) {
     if (event.key === "Enter" && event.target === get("filter")) {
       event.preventDefault();
       get("recent").querySelector("button")?.click();
