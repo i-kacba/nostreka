@@ -19,7 +19,7 @@ use tokio::process::Command;
 use tokio::sync::Mutex as AsyncMutex;
 
 use super::{Route, now_ms};
-use crate::session::{MANAGE_SCOPES, SCOPES, VIEW_SCOPES, scopes_match};
+use crate::session::{MANAGE_SCOPES, SCOPES, VIEW_SCOPES, owner_subject, scopes_match};
 use crate::seszat::{SeszatClient, SeszatError, require_personal};
 
 const RENEW_MARGIN: i64 = 60_000;
@@ -52,6 +52,14 @@ pub fn require_work_host(home: &Path) -> Result<(), SessionError> {
         return fail("This host serves Tet only. Pair the Tet contact instead.");
     }
     Ok(())
+}
+
+/// The owner's subject for conversations on this host. Seszat started without the launcher has no
+/// `service.json` and no Tet home.
+fn conversation_owner(home: &Path) -> &'static str {
+    let state = std::fs::read_to_string(home.join("service.json")).ok();
+    let state = state.and_then(|s| serde_json::from_str::<Value>(&s).ok());
+    owner_subject(state.is_some_and(|s| s.get("scopedGuidance") == Some(&Value::Bool(true))))
 }
 
 fn local_addresses() -> Vec<IpAddr> {
@@ -250,7 +258,7 @@ fn person_session(session: &Value, tag: &str) -> bool {
         && !super::truthy(client.get("ipAddress"))
         && !super::truthy(client.get("userAgent"))
         && session.get("method").and_then(Value::as_str) == Some("bearer-access-token")
-        && (subject == "cli-issued-session" || subject == "local-owner" || namespaced)
+        && (["cli-issued-session", "local-owner", "local-home-owner"].contains(&subject) || namespaced)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -615,13 +623,15 @@ impl Existing {
             }));
         }
         // A namespaced subject denotes a person even on a single-user server.
+        // Without a person the session acts for the environment owner. Conversations say so, or Seszat would not take
+        // their messages for the owner's own words. `Tools` never does, because Tet writes those.
         // An owner-library attachment uses `local-owner` so Seszat authorizes owner-scoped registration.
         let (subject, scopes): (Option<&str>, &[&str]) = match mode {
             AttachMode::Manage => {
                 self.probe_owner(&installation, require_personal).await?;
                 (None, &MANAGE_SCOPES)
             }
-            AttachMode::Host => (None, &VIEW_SCOPES),
+            AttachMode::Host => (Some(conversation_owner(&self.home)), &VIEW_SCOPES),
             AttachMode::Tools => (None, &SCOPES),
             AttachMode::OwnerLibrary => (Some("local-owner"), &SCOPES),
         };
@@ -731,10 +741,13 @@ impl Existing {
         };
         let start = now_ms();
         // Seszat maps the environment owner's OIDC subject to `person = null` and requires
-        // `subject = "local-owner"` (or full standard scopes) to authorize guidance/owner-library
-        // on a 2- or 3-scope bearer token. `Tools` grants never get `local-owner` so delegated
+        // an owner subject (or full standard scopes) to authorize guidance/owner-library
+        // on a 2- or 3-scope bearer token. `Tools` grants never get one so delegated
         // Tet briefs cannot count as direct owner turns for `edit_guidance`.
-        let full = if is_env_owner {
+        // Beside a Tet home only that home registers the library, so `OwnerLibrary` keeps `local-owner`.
+        let full = if is_env_owner && mode == AttachMode::Host {
+            conversation_owner(&self.home).to_owned()
+        } else if is_env_owner {
             "local-owner".to_owned()
         } else {
             format!("{prefix}{subject}")
@@ -880,6 +893,33 @@ mod tests {
         people["people"] = json!([other]);
         assert!(!browser_owner(&owner, &people));
         assert!(!browser_owner(&Value::Null, &Value::Null));
+    }
+
+    /// Catches conversations opened under a subject that Seszat does not take for the owner, so that agents could no
+    /// longer edit Rules & Skills when asked.
+    #[test]
+    fn conversations_use_the_owner_that_the_host_expects() {
+        let home = std::env::temp_dir().join(format!("nostreka-owner-{}", crate::sys::token_hex(8).unwrap()));
+        std::fs::create_dir(&home).unwrap();
+        assert_eq!(conversation_owner(&home), "local-owner");
+        for (state, owner) in [
+            (r#"{"scopedGuidance":true}"#, "local-home-owner"),
+            (r#"{"scopedGuidance":false}"#, "local-owner"),
+            ("{}", "local-owner"),
+        ] {
+            std::fs::write(home.join("service.json"), state).unwrap();
+            assert_eq!(conversation_owner(&home), owner, "{state}");
+        }
+        std::fs::remove_dir_all(&home).unwrap();
+        let tag = "0123456789abcdef0123456789abcdef";
+        assert!(person_session(
+            &json!({
+                "method": "bearer-access-token",
+                "subject": "local-home-owner",
+                "client": { "label": format!("Connect person {tag}"), "deviceType": "bot" },
+            }),
+            tag
+        ));
     }
 
     /// Catches session expiries read differently from `Date.parse`, which decides renewal.

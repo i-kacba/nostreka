@@ -98,6 +98,12 @@ pub(crate) fn scopes_match(value: Option<&Value>, scopes: &[&str]) -> bool {
     arr.len() == expected.len() && got == expected
 }
 
+/// The subject under which Seszat takes a message for the owner's own words. With a Tet home beside it,
+/// Seszat accepts only that home's owner.
+pub(crate) fn owner_subject(scoped_guidance: bool) -> &'static str {
+    if scoped_guidance { "local-home-owner" } else { "local-owner" }
+}
+
 fn json_string_field<'a>(value: &'a Value, key: &str) -> AppResult<&'a str> {
     value
         .get(key)
@@ -885,13 +891,8 @@ impl LocalHost {
         // routes — never Connect `tools` routes) carry VIEW_SCOPES + matching owner subject.
         let expected_scopes = management.unwrap_or(if owner_library { &SCOPES } else { &VIEW_SCOPES });
         let mut args: Vec<_> = expected_scopes.iter().flat_map(|s| ["--scope", *s]).collect();
-        let owner_subject = if self.scoped_guidance {
-            "local-home-owner"
-        } else {
-            "local-owner"
-        };
         if owner_library || owner_session || (native && (tet.is_some() || !self.scoped_guidance)) {
-            args.extend_from_slice(&["--subject", owner_subject]);
+            args.extend_from_slice(&["--subject", owner_subject(self.scoped_guidance)]);
         }
         let session = self.issue(&args, if owner_library { "Nostreka Library" } else { "Nostreka" })?;
         let session_id = json_string_field(&session, "sessionId")?.to_string();
