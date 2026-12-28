@@ -34,10 +34,11 @@ const byAttention = (a, b) => (b.priority === 0) - (a.priority === 0) || Date.pa
 
 const blockersOf = (issue, links) => links.filter(link => link.type === "blocks" && link.to?.uid === issue.uid && link.from?.status === "open").map(link => link.from.uid);
 // What the task was for is out, and only the person's look at it is left. Others can build on that, unless the person
-// has asked to accept it first.
+// has asked to accept it first. A task can also wait for the person while its pull request is still on its way.
 function isOut(issue) {
   const { stage, involve } = taskState(issue);
-  return ["accept", "live"].includes(stage) && involve !== "accept";
+  return ["accept", "live"].includes(stage) && involve !== "accept" &&
+    !deliveryOf(issue.metadata)?.pulls.some(pull => ["queued", "stopped", "merged"].includes(pull.state));
 }
 
 function normalizeLink(issueUid, link) {

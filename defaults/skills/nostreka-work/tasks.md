@@ -25,12 +25,12 @@ actual blockers separately from the links that group the work.
 
 ## Taking and closing work
 
-The `ready` view shows open tickets whose blockers are closed. A blocker in
-`accept` or `live` is out and only waits for the person or the last look, so
-work that builds on it can start too. It holds the work back only when its
-`nostreka.involve` is `accept`, because the person asked to see it first. Claim the
-ticket before work so concurrent sessions skip it. Resolve an existing
-claim with its owner before taking over.
+The `ready` view shows open tickets whose blockers are closed. Work can also
+build on a blocker in `accept` or `live` once all its pull requests are
+released, because only the person's look or the last check is left. It still
+waits when the blocker's `nostreka.involve` is `accept`: the person asked to
+see that one first. Claim the ticket before work so concurrent sessions skip
+it. Resolve an existing claim with its owner before taking over.
 
 Close with the delivered outcome and evidence for the agreed acceptance
 criteria. Use typed evidence where useful, such as a test command and its

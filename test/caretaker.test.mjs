@@ -1095,6 +1095,23 @@ test("ready checks share the Space limit, oldest first, without starting any twi
 });
 
 // Catches a message that a restart of the computer held back. Its turn never starts, and it kept a place and its task for good.
+test("an answer goes back to the thread that took held work over", { timeout: 30000 }, async t => {
+  const { refs, sent, threads, set, say, stop, answer, mode, pass } = await openSpace(t, ["Build"]);
+  await set(refs[0], { priority: 0 });
+  await mode("care");
+  Object.assign(threads.get(sent[0].id).shell, { activeRunId: null, status: "idle" });
+  threads.get(sent[0].id).result = { status: "working", runId: "run", held: true };
+  await pass(minute);
+  await pass(10 * minute);
+  assert.equal(sent.length, 2);
+  await say(refs[0], { state: "decide", next: "Which one?" });
+  stop(sent[1].id, "completed");
+  await pass(minute);
+  await answer(refs[0], "The blue one.");
+  await pass(minute);
+  assert.deepEqual([sent.length, sent[2].id, sent[2].nudge], [3, sent[1].id, true]);
+});
+
 test("work whose message is held back goes to another thread", { timeout: 30000 }, async t => {
   const { refs, sent, threads, say, hand, verdict, judge, mode, most, reviews, pass, work, restart, closed } = await openSpace(t, ["Build", "Review me"]);
   const hold = id => {

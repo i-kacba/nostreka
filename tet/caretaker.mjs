@@ -232,7 +232,7 @@ export function createCaretaker(db, { kata, handovers, problems = async () => []
   }
   // The thread that last worked on this task alone, when it came to an end by itself.
   function previous(spaceId, uid) {
-    const row = sql.get`SELECT data FROM tet_care_work WHERE spaceId=${spaceId} AND ended IS NOT NULL AND data->'$.ref' IS NOT NULL
+    const row = sql.get`SELECT data FROM tet_care_work WHERE spaceId=${spaceId} AND ended IS NOT NULL AND data->'$.ref' IS NOT NULL AND data->'$.lost' IS NULL
       AND json_array_length(data,'$.tasks')=1 AND data->>'$.tasks[0].uid'=${uid} ORDER BY rowid DESC`;
     const job = row && JSON.parse(row.data);
     return job?.settled ? job : undefined;

@@ -220,6 +220,14 @@ test("a blocker that only waits for the person blocks nothing, in any project", 
   await say({ "nostreka.involve": "accept" });
   assert.deepEqual(await seen(), [blocked, blocked]);
   await say({ "nostreka.involve": null });
+  // It is ready for the person to merge, or on its way with a tool, and then out.
+  const url = "https://github.com/studio/app/pull/1", head = "a".repeat(40), at = new Date().toISOString();
+  await say({ "nostreka.pulls": { [url]: { head, at } } });
+  assert.deepEqual(await seen(), [blocked, blocked]);
+  for (const [state, expected] of [["merged", blocked], ["done", open]]) {
+    await say({ "nostreka.pulls": {}, "nostreka.delivery": { pulls: [{ url, head, state, at }] } });
+    assert.deepEqual(await seen(), [expected, expected], state);
+  }
   // The label asks for a decision, whatever the agent says.
   await ledger("POST", `${elsewhere}/${far}/labels`, { label: "needs-decision" });
   assert.deepEqual(await seen(), [blocked, blocked]);
