@@ -29,6 +29,7 @@ import { listed, listThreads, loadThreads, ownsThread, sourceThread } from "./li
 import { createEmbeddings } from "./embeddings.mjs";
 import { createMemory } from "./memory.mjs";
 import { createFollowUps } from "./schedules.mjs";
+import { createFrictionReports } from "./friction-reports.mjs";
 import { tetNotifier } from "./notifier.mjs";
 import { followPresence } from "./presence.mjs";
 import { createTetModel } from "./model.mjs";
@@ -574,6 +575,14 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
     care: space => caretaker.read(space), findProject: (caller, name) => findAgentSpace(caller, name, row => row.kataProject),
     automatic: op => grants.automatic(op), enrolled: (...args) => grants.enrolled(...args),
   });
+  const frictionReports = createFrictionReports(db, {
+    lib,
+    sourceThread: ref => sourceThread(readers, ref),
+    kata: assistant.kata,
+    findSpace: (caller, query, wanted) => findAgentSpace(caller, query, wanted),
+    contact: () => conversation.contact(),
+    now: config.now,
+  });
   const grants = handovers && createDeliveryGrants(db, {
     handovers, now: config.now, hosts: () => work.deliveryHosts().map(host => ({ ...host, actions: host.actions.filter(action => automated.includes(action)) })),
     releases: (...args) => work.releaseState(...args),
@@ -1009,11 +1018,11 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
     }
     if ([
       "getGuidance", "editGuidance", "syncSnapshot", "agentEditGuidance", "tasksProxy", "spaceFilesResolve", "spaceFilesHomeOp",
-      "integrationsFind", "integrationsCall", "integrationsTransfer", "agentListSpaces", "agentSpaceStatus", "agentSpaceReport", "agentEditSpace", "agentMoveToSpace", "agentHandOverPull", "agentClaimPull", "agentPullStatus", "agentRecordReview", "agentReadModelPolicy", "agentEditModelPolicy", "placeThread", "addonState", "seszatPreferences", "undoGuidance", "resolveGuidanceProposal",
+      "integrationsFind", "integrationsCall", "integrationsTransfer", "agentListSpaces", "agentSpaceStatus", "agentSpaceReport", "agentEditSpace", "agentMoveToSpace", "agentHandOverPull", "agentClaimPull", "agentPullStatus", "agentRecordReview", "agentReadModelPolicy", "agentEditModelPolicy", "recordFrictionReport", "placeThread", "addonState", "seszatPreferences", "undoGuidance", "resolveGuidanceProposal",
       "importRepoSource", "removeRepoSource", "listGitSources", "attachGitSource", "updateGitSourceScope", "refreshGitSource", "detachGitSource",
     ].includes(method)) {
       if (!ownerRequest) fail(403, "Guidance access unavailable.");
-      if (/^(integrations|spaceFiles|agent\w+Space|agent\w+(Pull|Review)$)/.test(method)) {
+      if (/^(integrations|spaceFiles|agent\w+Space|agent\w+(Pull|Review)$|recordFrictionReport$)/.test(method)) {
         await meetThread(p);
         signal.throwIfAborted();
       }
@@ -1067,6 +1076,21 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
         if (result.recorded || result.review) void caretaker.check();
         if (result.recorded || result.task) void delivery.check();
         return modified(result);
+      }
+      if (method === "recordFrictionReport") {
+        let caller, context;
+        if (p.environmentId !== undefined) {
+          if (s !== "personal") fail(403, "Reports bridge requires the Personal sync scope.");
+          if (typeof p.threadId !== "string" || !p.threadId) fail(400, "Reports need the calling conversation.");
+          caller = agentSpace(p.environmentId, p.threadId, p.parentThreadId);
+          context = { kind: "thread", environmentId: p.environmentId, threadId: p.threadId, parentThreadId: p.parentThreadId };
+        } else {
+          caller = space;
+          context = { kind: "tet" };
+        }
+        const result = await frictionReports.record(caller, p, context, signal);
+        onChanged();
+        return result;
       }
       // Tet asks from its own Space. A host's request names the calling conversation, resolved as for its files.
       if (["agentListSpaces", "agentSpaceStatus", "agentSpaceReport", "agentEditSpace", "agentMoveToSpace"].includes(method)) {
@@ -1413,6 +1437,18 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
         if (p.mode !== undefined || p.threads !== undefined || p.reviews !== undefined) caretaker.set(space, p);
         return caretaker.read(space);
       }
+      case "frictionReports": {
+        if (!ownerRequest) fail(403, "Use your own Tet home.");
+        const reader = p.space === undefined || p.space === null || p.space === ""
+          ? space
+          : findAgentSpace(space, p.space);
+        if (p.remove !== undefined) {
+          const removed = frictionReports.remove(reader, p.remove);
+          onChanged();
+          return { ...removed, ...await frictionReports.list(reader, signal) };
+        }
+        return frictionReports.list(reader, signal);
+      }
       // Where Nostreka may act on pull requests for the person. Only they decide it, so agents have no tool for it.
       case "delivery": {
         if (!ownerRequest) fail(403, "Use your own Tet home.");
@@ -1662,6 +1698,9 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
           remoteAvailable,
           remoteComputer,
         });
+        if (out === true || out?.outcome === "deleted") {
+          frictionReports.purgeSpace(p.id);
+        }
         if (remoteBinding && (out === true || out?.outcome === "deleted")) {
           void work.storage.call(remoteBinding.storageHostId, client => client.cleanupSpace({
             id: sp.id, name: sp.name, folderName: sp.folderName, storageRootId: remoteBinding.storageRootId,
