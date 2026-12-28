@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 import { AuthOrchestrationOperateScope, sessionGrantsScope, WS_METHODS } from "@seszat/contracts";
 import { controls, fail } from "../shared/seszat.mjs";
+import { devLinks } from "./dev-links.mjs";
 import { offeredModes } from "./models.mjs";
 
 export const childOf = (thread, parent) => thread.lineage?.relationshipToParent === "subagent" &&
@@ -92,12 +93,13 @@ export function preferredPrepareSource(expired, active) {
 export async function inspect(host, projection, writable, signal) {
   const { thread } = projection;
   const { client } = host;
-  const [family, resources, attached, modes, session] = await Promise.all([
+  const [family, resources, attached, modes, session, links] = await Promise.all([
     client.threads.getFamily(thread.id).catch(() => null),
     client.rpc(WS_METHODS.serverGetHostResources, {}, signal).catch(() => null),
     client.locations.read(thread.id).catch(() => null),
     writable ? allowedModes(host, thread, signal).catch(() => []) : [],
     writable ? client.getSessionState().catch(() => null) : null,
+    writable ? devLinks(host, thread.id, AbortSignal.any([signal, AbortSignal.timeout(5000)])).catch(() => null) : null,
   ]);
   signal.throwIfAborted();
   const children = new Map(family?.threads.filter(row => childOf(row, thread.id)).map(row => [row.id, row]));
@@ -142,6 +144,6 @@ export async function inspect(host, projection, writable, signal) {
     session && sessionGrantsScope(session, AuthOrchestrationOperateScope));
   const { cpuUtilization, cpuCount, availableMemoryBytes, totalMemoryBytes, diskFreeBytes } = resources ?? {};
   return { agents: agents(host, projection, children), locations, expiredLocations, locationOperations,
-    canPrepareLocations, modes, partial: !family,
+    canPrepareLocations, modes, devLinks: links, partial: !family,
     cpuUtilization, cpuCount, availableMemoryBytes, totalMemoryBytes, diskFreeBytes };
 }

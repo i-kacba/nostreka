@@ -370,6 +370,16 @@ An agent uses tabs on this computer the same way as [remote pages](#work-on-a-re
 
 For a development site, start its HTTP server on the computer running the agent and ask it to open that port. The tab uses a private address for that site. It supports streaming and WebSockets and stays connected between turns. Leaving the site, disconnecting from the host, going private or ending access closes the connection. **Open in my profile** is unavailable for that address. An app with a hardcoded API or hot-reload address may need to use the page’s origin instead.
 
+### Open a local server in any browser
+
+A public link opens a development server in any browser, such as Safari on a phone, without Nostreka and without signing in. In the conversation's panel choose **Create a public link** and enter the port, or ask the agent for a link.
+
+**Anyone with the link can open the page** for 24 hours. The panel lists the conversation's links with the time left. Stop one there at any time. Pages that are open lose their connection at once. Settling, archiving or deleting the conversation also ends its links. When the server on that port stops, the link shows a notice and works again once the server is back.
+
+A link reaches only that port. It opens nothing else on the computer, in Nostreka or in the conversation. The computer dials out to Connect, so no port opens on it. Unlike conversations, Connect can read what passes through a link. The page needs relative addresses for its API and hot reload.
+
+The option appears on computers paired with a Connect server that [offers links](https://github.com/nostreka/connect#links-to-a-local-web-server) to your account. On a shared computer only its owner can create them.
+
 On the web or phone, take over the remote development tab under its conversation. It uses the thread’s isolated storage even if you keep sign-ins for other remote pages. The tunnel reaches one port and expires on disconnection. To reconnect, ask the agent to open the port again.
 
 Pairing another computer or opening the web app does not give it control of your tabs. Browser permissions are separate from the tools and filesystem access you allow on the host.
