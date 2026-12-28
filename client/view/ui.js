@@ -197,6 +197,9 @@ const hostErrors = {
   "File access unavailable.": "Brak dostępu do plików.",
   "Storage access ended.": "Dostęp do plików wygasł.",
   "Space storage is unavailable.": "Pliki tego Space są niedostępne.",
+  "Links need a computer connected to an up-to-date Nostreka Connect.":
+    "Komputer z tymi plikami musi być połączony z aktualnym Nostreka Connect.",
+  "Too many links. Withdraw one first.": "Linków jest już za dużo. Cofnij któryś z nich.",
   "Space unavailable.": "Ten Space jest niedostępny.",
   "Space not found.": "Nie znaleziono tego Space.",
   "Restore this Space to make changes.": "Ten Space jest w archiwum. Przywróć go, żeby wprowadzać zmiany.",

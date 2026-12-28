@@ -22,7 +22,8 @@ export async function attachControl(origin, info, {
 } = {}) {
   signal?.throwIfAborted();
   const base = origin.replace(/^http/, "ws");
-  if (info.wire !== 2 || !/^[\w-]{43}$/.test(info.ticket) || info.relay !== base + "/v2/relay") {
+  // A guest brings the token of a link instead of a ticket.
+  if (info.wire !== 2 || !/^[\w-]{43}$/.test(info.ticket ?? info.link) || info.relay !== base + "/v2/relay") {
     throw new Error("Unsupported Connect endpoint.");
   }
   let socket;
@@ -30,7 +31,7 @@ export async function attachControl(origin, info, {
   const channels = new Map(), pending = new Map(), offers = new Set();
   const challenges = new Map();
   const queues = [[], []];
-  let closed = false, started = false, sequence = 0, version;
+  let closed = false, started = false, sequence = 0, version, stun, links;
   let data, bound = false, requesting = false, ticketTimeout, retry, idle, drain;
   let leaseTimer, previous = 0, queued = 0, quick = 0, failures = 0;
   let resume, resumeMs, waiting, again, ticket, subscribed, spare;
@@ -406,6 +407,11 @@ export async function attachControl(origin, info, {
     // When the connection was lost, while its channels wait for the next one.
     get waiting() { return waiting; },
     get version() { return version; },
+    // Only a guest hears the STUN address here. Others get it with their grants.
+    get stun() { return stun; },
+    // Whether this server lets an operator serve links to people without an account.
+    get links() { return links; },
+    announce: list => send({ type: "links", links: list }),
     hint: service => send({ type: "hint", service }),
     subscribe: ids => send(subscribed = { type: "subscribe", ids }),
     notify(event) {
@@ -423,6 +429,8 @@ export async function attachControl(origin, info, {
       clearTimeout(auth);
       started = true;
       version = v.version;
+      stun = v.stun;
+      links = v.links === 1;
       resume = v.resume;
       resumeMs = v.resumeMs;
       ticket = v.relayTicket && { value: v.relayTicket, until: performance.now() + 25000 };
@@ -515,7 +523,7 @@ export async function attachControl(origin, info, {
   bind(new WebSocket(base + "/v2/control"));
   // A recipient will want the relay as soon as it opens a channel. Connect it meanwhile.
   if (!services.length) spare = new WebSocket(info.relay);
-  socket.onopen = () => send({ ticket: info.ticket, wire: 2, services, sessionManage, browserSessions: 1, peer, resumes: 1,
+  socket.onopen = () => send(info.link ? { link: info.link, wire: 2, resumes: 1, relay: 1 } : { ticket: info.ticket, wire: 2, services, sessionManage, browserSessions: 1, peer, resumes: 1,
     ...(!services.length && { relay: 1 }), ...(web === true && { web: true }) });
   return ready.promise;
 }

@@ -11,7 +11,7 @@ import { attachControl } from "../shared/control.mjs";
 
 const id = () => randomBytes(32).toString("base64url");
 
-function setup(t) {
+function setup(t, greeting = {}) {
   const dir = mkdtempSync(join(tmpdir(), "operator-"));
   t.after(() => rmSync(dir, { recursive: true }));
   const file = join(dir, "connect.json");
@@ -33,7 +33,7 @@ function setup(t) {
     constructor(url) {
       if (!url.endsWith("/v2/control")) return;
       socket = this;
-      const ready = { type: "ready", wire: 2, version: 1, leaseMs: 15000, maxFrame: 65536 };
+      const ready = { type: "ready", wire: 2, version: 1, leaseMs: 15000, maxFrame: 65536, ...greeting };
       queueMicrotask(() => {
         this.onopen();
         this.onmessage({ data: JSON.stringify(ready) });
@@ -300,4 +300,26 @@ test("directory retries preserve only current leases and apply withdrawals immed
   t.mock.timers.tick(6000);
   await assert.rejects(directory.tick(), { status: 403 });
   assert.deepEqual(routes, []);
+});
+
+// An older server closes the connection of an operator that sends it a message it does not know.
+test("an operator announces its links and their withdrawal only to a server that knows them", async t => {
+  for (const greeting of [{ links: 1 }, {}]) {
+    const { file, saved, devices, status, client, socket } = setup(t, greeting);
+    client.status = async () => ({ ...status, devices, routes: [] });
+    const update = Object.assign(() => {}, { prune() {}, incoming() {} });
+    let list = [{ id: id(), auth: id(), expires: Date.now() + 60_000 }], origin, changed;
+    const links = { find() {}, announced: () => list, connected(value) { origin = value; },
+      subscribe(listener) { changed = listener; return () => { changed = null; }; } };
+    const directory = operator(saved, client, update, { file, services: ["tet"], select: () => true, signal: t.signal, links });
+    await directory.tick();
+    const sent = () => socket().sent.filter(m => m.type === "links").map(m => m.links);
+    const first = list;
+    list = [];
+    changed();
+    assert.deepEqual(sent(), greeting.links ? [first, []] : []);
+    assert.equal(origin, greeting.links ? client.origin : null);
+    directory.close();
+    assert.deepEqual([origin, changed], [null, null]);
+  }
 });

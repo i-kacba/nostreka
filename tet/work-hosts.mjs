@@ -23,7 +23,7 @@ import { serveContact } from "../web/channel.mjs";
 // Memory reads the person's own threads on each work host as a reader in `readers`. With `db` the home
 // remembers each reader's grant, so a host asleep after a restart still reports a gap and keeps its vectors.
 export function workHosts(file, home, changed, tet, people, onImportGrants, onStorageEvent, connectRoutes = routes,
-  { readers = new Map(), db, observeHandoffs, jobSettled, onStatus, notifications, contactOnly } = {}) {
+  { readers = new Map(), db, observeHandoffs, jobSettled, onStatus, notifications, contactOnly, links } = {}) {
   const targets = new Map();
   let routingHostVersion = 0;
   // Storage-only and remote storage hosts live in their own registry and NEVER appear in workHosts.list().
@@ -360,7 +360,7 @@ export function workHosts(file, home, changed, tet, people, onImportGrants, onSt
         key = current;
         selfDeviceId = client.id;
         directory = operator(saved, client, update, {
-          file, people, contactOnly, services: local ? ["host", "tet"] : ["tet"], signal: stop.signal, reconcile,
+          file, people, contactOnly, links: links?.(), services: local ? ["host", "tet"] : ["tet"], signal: stop.signal, reconcile,
           peerAvailable: () => local && peerStatus(local, saved) === "ready",
           // Runs only once the listing matches the live control version, unlike `reconcile`.
           onStatus(status, id, routes) {
