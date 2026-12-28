@@ -412,6 +412,73 @@ export function createKata(tasks) {
         state: taskState({ ...issue, labels, ...await blocking(blockersOf(issue, links), signal) }) };
     },
 
+    // Read-only issue lookup for linking and visibility checks, including inherited "together" from ancestor plans.
+    async inspectIssue(query, signal) {
+      let issue, labels = [], links = [], projectUid, projectName;
+      if (typeof query === "string") {
+        if (!/^[a-z0-9]{26}$/i.test(query)) fail(400, "Invalid task reference.");
+        const res = await tasks.request("GET", `/api/v1/issues/${encodeURIComponent(query)}`, { signal });
+        if (res.status === 404 || !res.data?.issue) return null;
+        issue = res.data.issue;
+        labels = Array.isArray(res.data.labels) ? res.data.labels : [];
+        links = Array.isArray(res.data.links) ? res.data.links : [];
+        projectUid = typeof issue.project_uid === "string" && /^[a-z0-9]{26}$/i.test(issue.project_uid) ? issue.project_uid : null;
+        projectName = issue.project_name ?? null;
+        if (!projectUid) {
+          const active = await activeProjects(signal);
+          const match = active.find(p => p.id === issue.project_id || p.name === issue.project_name);
+          projectUid = match?.uid ?? null;
+          projectName = match?.name ?? projectName;
+        }
+      } else if (query?.space && validRef(query.ref)) {
+        const project = await resolveProject(query.space, signal);
+        const res = await tasks.request("GET", `/api/v1/projects/${project.id}/issues/${encodeURIComponent(query.ref)}`, { signal });
+        if (res.status === 404 || !res.data?.issue) return null;
+        issue = res.data.issue;
+        labels = Array.isArray(res.data.labels) ? res.data.labels : [];
+        links = Array.isArray(res.data.links) ? res.data.links : [];
+        projectUid = project.uid;
+        projectName = project.name;
+      } else {
+        fail(400, "Invalid task reference.");
+      }
+      if (!projectUid) return null;
+      const ref = issue.short_id ?? issue.ref;
+      if (!validRef(ref) || typeof issue.title !== "string") fail(502, "Invalid Tasks issue.");
+      const parentUid = links.find(link => link.type === "parent" && link.from?.uid === issue.uid)?.to?.uid;
+      const state = taskState({ ...issue, labels, ...await blocking(blockersOf(issue, links), signal) });
+      const row = { uid: issue.uid, parent: parentUid, together: state.together };
+      await underPlans([row], { id: issue.project_id }, signal);
+      const { threadIds } = task(issue);
+      return {
+        uid: issue.uid,
+        spaceId: spaceId(projectUid),
+        projectName,
+        ref,
+        title: issue.title,
+        status: issue.status,
+        stage: state.stage,
+        paused: state.paused === true,
+        together: row.together !== undefined,
+        threadIds: threadIds ?? [],
+      };
+    },
+
+    // Returns the single open task in `visibleProjectIds` explicitly linked via `seszat.threads` to any of `threadIds`.
+    // Never guesses by title; returns null when zero or multiple open tasks match.
+    async findTaskForThread(threadIds, visibleProjectIds, signal) {
+      const wanted = new Set((threadIds ?? []).filter(id => typeof id === "string" && id));
+      if (!wanted.size || !visibleProjectIds?.size) return null;
+      const active = await activeProjects(signal);
+      const current = await links(active, signal);
+      const matches = [];
+      for (const [uid, link] of current) {
+        if (link.closed || !visibleProjectIds.has(link.spaceId)) continue;
+        if (link.threadIds.some(id => wanted.has(id))) matches.push({ uid, spaceId: link.spaceId, ref: link.ref });
+      }
+      return matches.length === 1 ? matches[0] : null;
+    },
+
     async projects(signal) {
       const active = await activeProjects(signal);
       const rows = active.map(({ uid, name }) => ({ id: spaceId(uid), name }));
