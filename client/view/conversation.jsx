@@ -109,7 +109,7 @@ function Header({ state, details, select, canDetail, preview, toggle, focus, pan
           </select>
         </label> : null}
         {(!chooseHost || lost) && <span className="truncate" title={subtitle} role={lost ? "status" : undefined}>{subtitle}</span>}
-        {!lost && space && <button title={t("Open ", "Otwórz ") + spaceLabel(space, t)}
+        {!lost && space && <button className="thread-space" title={t("Open ", "Otwórz ") + spaceLabel(space, t)}
           disabled={offline}
           onClick={e => run(e.currentTarget, () => request("openSpace", { spaceId: space.id }))}>
           <Layers /><span className="truncate">{spaceLabel(space, t)}</span>
