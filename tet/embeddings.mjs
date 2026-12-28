@@ -567,9 +567,14 @@ export function createEmbeddings(db, { lib, hosts, home, contact, directory, con
     }
   }
 
-  async function sync() {
-    clearTimeout(timer);
+  // One pass per engine. A second pass beside it would read every conversation again and keep its own timer.
+  function sync() {
     const engine = current;
+    return engine.pass ??= runPass(engine).finally(() => { engine.pass = null; });
+  }
+
+  async function runPass(engine) {
+    clearTimeout(timer);
     try {
       if (!resident) {
         await engine.embed(["Tet"]);
