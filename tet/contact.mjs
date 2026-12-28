@@ -12,7 +12,8 @@ import { contactPresence } from "./presence.mjs";
 
 // Resolve Tet's own thread on the home for every request, including attachment reads.
 // Never relay an SDK projection or token.
-export function createContactReader({ home, lib, conversation, assistant }) {
+// `rest` is how long the subscription stays after its last reader.
+export function createContactReader({ home, lib, conversation, assistant, rest = 60_000 }) {
   const { client, environmentId } = home;
   const answering = new Set();
   let seenContact = null;
@@ -31,6 +32,56 @@ export function createContactReader({ home, lib, conversation, assistant }) {
     const exists = list.some(row => row.id === ref.threadId && !row.deletedAt);
     if (exists) seenContact = { threadId: ref.threadId, generation };
     return exists;
+  }
+
+  // Each open client asks for the next change again and again, for up to 20 seconds each time. One subscription
+  // serves them all and stays between their requests, because each new one starts with a whole snapshot.
+  let live;
+  function follow(threadId, generation) {
+    if (live && !live.ended && live.threadId === threadId && live.generation === generation) return live;
+    live?.stop.abort();
+    const current = live = { threadId, generation, stop: new AbortController(), readers: 0, change: Promise.withResolvers() };
+    const wake = () => {
+      const { resolve } = current.change;
+      current.change = Promise.withResolvers();
+      resolve();
+    };
+    void (async () => {
+      for await (const { state } of client.threads.subscribe(threadId, { signal: current.stop.signal, acceptBoundedSnapshot: true })) {
+        if (!state.projection) continue;
+        current.state = state;
+        wake();
+      }
+    })().catch(error => { current.error = error; }).finally(() => {
+      current.ended = true;
+      wake();
+    });
+    return current;
+  }
+  // Yields the latest state, then every newer one until the signal or the subscription ends.
+  async function* states(threadId, generation, signal) {
+    const current = follow(threadId, generation);
+    current.readers++;
+    clearTimeout(current.idle);
+    const aborted = Promise.withResolvers(), abort = () => aborted.resolve();
+    signal.addEventListener("abort", abort, { once: true });
+    try {
+      for (let seen; !signal.aborted;) {
+        const { change, state, ended } = current;
+        if (state !== seen) yield seen = state;
+        else if (ended) {
+          if (current.error) throw current.error;
+          return;
+        } else await Promise.race([change.promise, aborted.promise]);
+      }
+      signal.throwIfAborted();
+    } finally {
+      signal.removeEventListener("abort", abort);
+      if (!--current.readers) current.idle = setTimeout(() => {
+        current.ended = true;
+        current.stop.abort();
+      }, rest).unref();
+    }
   }
 
   // Only a question asked in this contact can be answered with its grant.
@@ -274,8 +325,7 @@ export function createContactReader({ home, lib, conversation, assistant }) {
     const deadline = AbortSignal.timeout(20000);
     const sub = AbortSignal.any([signal, deadline]);
     try {
-      for await (const { state } of client.threads.subscribe(threadId, { signal: sub, acceptBoundedSnapshot: true })) {
-        if (!state.projection) continue;
+      for await (const state of states(threadId, generation, sub)) {
         check();
         const { thread } = state.projection;
         available(thread.id === threadId && !thread.deletedAt);
