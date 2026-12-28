@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
@@ -350,6 +350,78 @@ test("either owner withdraws a contact between two accounts by name, in the brow
   // Before the conversion the first computer owns the consent, so blocking it ends the contact too.
   assert.equal((await session("block", { id: a.owner.id }, a.claims)).status, 204);
   assert.deepEqual([await seen(b), await linked(b)], [[], 0]);
+});
+
+// Computers and phones update later than Connect. b549295a is the last client that seals the vault under the old
+// key, and Connect has to refuse that write.
+// CONNECT_SRC=/path/to/connect node --test --test-name-pattern="older client cannot" test/fleet.test.mjs
+test("an older client cannot destroy the vault after a passphrase change", { skip: !process.env.CONNECT_SRC }, async t => {
+  const { start } = await import(pathToFileURL(join(process.env.CONNECT_SRC, "test/server.mjs")));
+  const srv = await start(t);
+  const dir = mkdtempSync(join(tmpdir(), "older-client-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, "NostrekaConnect.mjs");
+  writeFileSync(file, execFileSync("git", ["show", "b549295a:overlay/src/zen/urlbar/NostrekaConnect.sys.mjs"],
+    { cwd: fileURLToPath(new URL("..", import.meta.url)) }));
+  const { Connect: Older } = await import(pathToFileURL(file));
+  const post = (path, token, body) => fetch(srv.origin + "/v1/" + path, { method: "POST", body: JSON.stringify(body),
+    headers: { Origin: srv.origin, Authorization: "Bearer " + token, "Content-Type": "application/json" } });
+  // With a Browser in Fleet the vault is written through /v1/browser instead of /v1/vault.
+  for (const browser of [false, true]) {
+    const sub = "person-" + browser;
+    const enroll = async (Client, name, options) => {
+      const client = await Client.begin(srv.origin, name, undefined, options);
+      assert.ok((await post("identify", srv.token({ sub }), { id: client.id })).ok);
+      return client;
+    };
+    const first = await enroll(Connect, "First");
+    await first.start(null);
+    const owner = await Connect.restore(first.credentials(), { originalOwner: true });
+    const host = await enroll(Connect, "Host", { operator: true, services: ["host"] });
+    await owner.status();
+    await owner.trustOperator(host.id);
+    const phrase = randomBytes(32).toString("base64url"), next = randomBytes(32).toString("base64url");
+    await owner.createFleetVault(phrase, [{ id: host.id, name: "Host", services: ["host"] }]);
+    if (browser) {
+      const operator = await enroll(Connect, "Browser", { operator: true, services: ["browser"] });
+      await owner.unlockFleet(phrase);
+      await owner.addFleetHost({ id: operator.id, name: "Browser", services: ["browser"] });
+    }
+    const enter = async (Client, name) => {
+      const client = await enroll(Client, name);
+      await client.unlockFleet(phrase, undefined, { installed: true });
+      await client.allowFleet({ recipient: client.id });
+      return client;
+    };
+    const older = await enter(Older, "Older"), current = await enter(Connect, "Current");
+    const rename = (client, name) => client.setFleetDevice(host.id, { name, kind: "host" });
+    const opened = async passphrase => {
+      const client = await enroll(Connect, "Fresh");
+      try { return (await client.unlockFleet(passphrase)).devices[host.id].name; }
+      finally { await client.cancel(); }
+    };
+    // Before the first change the older client works as always.
+    await older.confirmFleet(phrase);
+    await rename(older, "Before");
+    const access = owner.credentials().access;
+    const { box } = await (await post("vault", access, {})).json();
+    const { generation } = (await owner.status()).browser;
+    assert.equal(generation > 0, browser);
+    const changed = await post("vault", access, { box: await changePassphrase(owner, box, phrase, next),
+      previous: createHash("sha256").update(box).digest("base64url"), generation, rekey: true });
+    assert.equal(changed.status, 204);
+    await older.confirmFleet(next);
+    await assert.rejects(rename(older, "Broken"), { status: 409 });
+    assert.equal(await opened(next), "Before");
+    await current.confirmFleet(next);
+    await rename(current, "Current");
+    assert.equal(await opened(next), "Current");
+    await assert.rejects(opened(phrase), { status: 403 });
+    // Opening Fleet again is enough for the older client to write.
+    await older.unlockFleet(next, undefined, { installed: true });
+    await rename(older, "Older");
+    assert.equal(await opened(next), "Older");
+  }
 });
 
 async function fleet(t, services = ["host"], peers = []) {
@@ -1527,6 +1599,44 @@ test("an installed browser records its system in the vault with a typed passphra
   assert.equal(desk.fleetDevices[laptop.id].system, "macOS");
   assert.equal(desk.fleetDevices[host.id].system, undefined);
   assert.ok(!JSON.stringify(setup.devices).includes("macOS"));
+});
+
+// What a client does to change the passphrase: the same vault, sealed under a new salt and the next revision.
+async function changePassphrase(client, box, from, to) {
+  const { origin, instance, salt: site } = client.credentials();
+  const context = JSON.stringify(["nostreka/fleet/1", origin, instance, site]);
+  const keys = async (phrase, salt) => {
+    const material = await crypto.subtle.importKey("raw", Buffer.from(phrase), "PBKDF2", false, ["deriveKey"]);
+    return Promise.all([salt, createHash("sha256").update("owner").update(salt).digest()].map(salt => crypto.subtle.deriveKey(
+      { name: "PBKDF2", salt, iterations: 1_000_000, hash: "SHA-256" }, material, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"])));
+  };
+  const open = async (key, bytes, context) => JSON.parse(Buffer.from(await crypto.subtle.decrypt({ name: "AES-GCM",
+    iv: bytes.subarray(0, 12), additionalData: Buffer.from(context) }, key, bytes.subarray(12))));
+  const seal = async (key, value, context) => {
+    const iv = randomBytes(12);
+    return Buffer.concat([iv, Buffer.from(await crypto.subtle.encrypt({ name: "AES-GCM", iv,
+      additionalData: Buffer.from(context) }, key, Buffer.from(JSON.stringify(value))))]);
+  };
+  const bytes = Buffer.from(box, "base64url"), salt = randomBytes(32);
+  const [[key, ownerKey], [nextKey, nextOwnerKey]] = await Promise.all([keys(from, bytes.subarray(0, 32)), keys(to, salt)]);
+  const vault = await open(key, bytes.subarray(32), context);
+  const own = await open(ownerKey, Buffer.from(vault.sealed, "base64url"), context + "/owner");
+  own.credentials.vaultRevision = ++vault.vaultRevision;
+  vault.sealed = (await seal(nextOwnerKey, own, context + "/owner")).toString("base64url");
+  return Buffer.concat([salt, await seal(nextKey, vault, context)]).toString("base64url");
+}
+
+// Catches an open Fleet that accepts a new passphrase and then seals the vault under the old key.
+test("a computer that was open during a passphrase change writes under the new one", async t => {
+  const setup = await fleet(t);
+  const { owner, host, phrase, origin } = setup, next = randomBytes(32).toString("base64url");
+  await owner.unlockFleet(phrase);
+  setup.setBox(await changePassphrase(owner, setup.box, phrase, next));
+  await assert.rejects(owner.confirmFleet(phrase), { status: 403 });
+  await owner.confirmFleet(next);
+  await owner.setFleetDevice(host.id, { name: "Renamed", kind: "host" });
+  const fresh = await Connect.begin(origin, "Fresh");
+  assert.equal((await fresh.unlockFleet(next)).devices[host.id].name, "Renamed");
 });
 
 // The first computer's profile held the owner's own key, so losing it lost the whole Fleet.
