@@ -12,7 +12,7 @@ import { routingDocument } from "../client/model-routing.mjs";
 import { workClient } from "../connect/work.mjs";
 import { executorBridge, forgetBrowser } from "../connect/gecko.mjs";
 import { routes } from "../shared/routes.mjs";
-import { deliveryActions, deliveryTargets, pullState } from "../shared/delivery-targets.mjs";
+import { deliveryActions, deliveryTargets, pullState, releaseState } from "../shared/delivery-targets.mjs";
 import { storageClient } from "../shared/storage-protocol.mjs";
 import { readHosts } from "../shared/transport.mjs";
 import { fail, liveRef } from "../shared/seszat.mjs";
@@ -473,6 +473,9 @@ export function workHosts(file, home, changed, tet, people, onImportGrants, onSt
     },
     deliveryTargets(environmentId, input, signal) {
       return environmentId === home.environmentId ? deliveryTargets(home.client, input, signal) : this.call(environmentId, "deliveryTargets", input, signal);
+    },
+    releaseState(environmentId, input, signal) {
+      return environmentId === home.environmentId ? releaseState(home.client, input, signal) : this.call(environmentId, "releaseState", input, signal);
     },
     pullState(environmentId, input, signal) {
       return environmentId === home.environmentId ? pullState(home.client, input, signal) : this.call(environmentId, "pullState", input, signal);

@@ -244,7 +244,8 @@ export function createPullHandovers(db, { kata, getSpace, findProject, discoverP
     if (op?.previous.includes(head)) fail(409, "A newer commit was handed over. Check the current head before continuing.");
     if (!owner || owner.archived) return manual;
     const { reviews, work } = care(owner);
-    if (!reviews && !enrolled(owner.id, parsed.repository)) return manual;
+    const tracking = enrolled(owner.id, parsed.repository);
+    if (!reviews && !tracking) return manual;
     if (op?.pull.head === head && ["unavailable", "skipped"].includes(op.pull.review?.verdict))
       return { review: false, next: "The automatic review could not run. Have a fresh subagent review this commit and record its verdict before merging." };
     const url = op?.pull.url ?? parsed.url;
@@ -254,8 +255,8 @@ export function createPullHandovers(db, { kata, getSpace, findProject, discoverP
     const target = await kata.pullTask(project, ref, signal);
     if (target.stage === "done") fail(409, "This task is closed. Name an open one, or give a title for a new one.");
     if (target.pulls.some(item => item.merges && keyOf(pullLink(item.url)) === id)) return elsewhere;
-    // Where the home merges, it also reports on the task. Two tools that report on one task would contradict each other.
-    if (enrolled(owner.id, parsed.repository)) {
+    // Where the home merges or tracks a release, it also reports on the task. Two tools that report on one task would contradict each other.
+    if (tracking) {
       const linked = op ? openTasks(op).filter(link => link.uid !== target.uid) : [];
       for (const row of [target, ...await Promise.all(linked.map(link => kata.pullTask(space(link.project), link.ref, signal)))]) {
         const other = row.delivery?.pulls.find(item => {
@@ -293,6 +294,8 @@ export function createPullHandovers(db, { kata, getSpace, findProject, discoverP
       const row = rows.find(row => row.task.uid === link.uid);
       if (!link.closed && !matches(row?.pull, op.pull)) await projectToTask(op, link, signal);
     }
+    if (!reviews && !automatic(op)) return { review: false, task: `${project.kataProject}#${ref}`,
+      next: "Nostreka will follow the release after a manual merge on the configured branch. " + manual.next };
     if (!reviews) return { review: false, task: `${project.kataProject}#${ref}`, next: "Nostreka merges it once the checks pass and an independent review is recorded, " +
       "but nobody reviews here by itself. Have a fresh subagent review this commit and record its verdict with `record_review`. Don't merge it yourself. " + goOn };
     return { review: true, task: `${project.kataProject}#${ref}`, next: "A fresh agent reviews it. You get a message only if it finds a real fault. " +
@@ -351,7 +354,14 @@ export function createPullHandovers(db, { kata, getSpace, findProject, discoverP
           }
           // The task is over only with its last pull request.
           const more = spoken?.state === "check" && (pulls.some(item => item !== found) || others.some(item => ["queued", "stopped", "merged"].includes(item?.state)));
-          if (spoken && !more && !held(issue)) patch["nostreka.now"] = { state: spoken.state, at: entry.at, ...spoken.say(issue.title, metadata["nostreka.now"]?.text) };
+          // Only the unchanged question about this release belongs to us. A different question or a pause stays.
+          const now = metadata["nostreka.now"];
+          const ours = spoken?.questions?.[link.uid] && isDeepStrictEqual(now, spoken.questions[link.uid]) &&
+            !metadata["nostreka.paused"] && !held({ ...issue, metadata: { ...metadata, "nostreka.now": undefined } });
+          if (spoken && (!held(issue) || ours)) {
+            if (!more || ours) patch["nostreka.now"] = { state: more ? "waiting" : spoken.state, at: entry.at, ...spoken.say(issue.title, now?.text) };
+            if (spoken.state === "decide" && spoken.questions) spoken.questions[link.uid] = patch["nostreka.now"];
+          }
           return patch;
         }, signal);
       }

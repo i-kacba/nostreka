@@ -79,6 +79,13 @@
 .delivery-grants > button { margin-inline-start: -9px; }
 .grant-field { display: grid; gap: 4px; margin-bottom: 10px; color: var(--muted); font-size: 13px; }
 .grant-field select { width: 100%; font-size: 14px; color: var(--ink); }
+.grant-release { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--line); outline: none; }
+.grant-release .grow { min-width: 0; overflow-wrap: anywhere; }
+.grant-release > .accent { margin-inline-start: -9px; }
+.grant-release .grant-field:first-child { margin-top: 12px; }
+.grant-inputs .row { margin-top: 8px; }
+.grant-inputs .row input { flex: 1; min-width: 0; font-size: 14px; }
+.grant-inputs > .accent { margin: 4px 0 0 -9px; }
 .space-most { display: flex; align-items: center; gap: 8px; width: fit-content; margin-top: 4px; color: var(--muted); font-size: 14px; }
 .space-most select { width: auto; padding: 5px 8px; font-size: 14px; color: var(--ink); }
 .space-pair { display: grid; column-gap: 34px; align-items: start; }

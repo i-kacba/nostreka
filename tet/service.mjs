@@ -42,7 +42,7 @@ import { workHosts } from "./work-hosts.mjs";
 
 const imported = ref => ["chatgpt", "backup"].includes(ref?.source);
 // What the home does on a pull request by itself once the person agrees (pull-delivery.mjs). The settings offer only these.
-const automated = ["merge", "update", "retry"];
+const automated = ["merge", "update", "retry", "release"];
 
 // A home serves one person. The database, SDK credentials and schedules never
 // change owners when another browser signs in.
@@ -538,6 +538,7 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
   });
   const grants = handovers && createDeliveryGrants(db, {
     handovers, now: config.now, hosts: () => work.deliveryHosts().map(host => ({ ...host, actions: host.actions.filter(action => automated.includes(action)) })),
+    releases: (...args) => work.releaseState(...args),
     perform: (...args) => work.pullAction(...args), targets: (...args) => work.deliveryTargets(...args),
     task: (link, signal) => assistant.kata.pullTask(lib.space(link.project), link.ref, signal),
     active: id => granted(home) && lib.spaces().some(row => row.id === id && !row.archived),
@@ -1370,10 +1371,12 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
         if (contactOnly && (p.look?.environmentId === homeEnvironmentId || p.add?.environmentId === homeEnvironmentId))
           fail(403, "Choose a remote work host.");
         if (p.look) return work.deliveryTargets(p.look.environmentId, { repository: p.look.repository }, signal);
-        if (p.add) await grants.add(space, p.add, signal);
+        if (p.examples) return grants.examples(space, p.examples, excludedHost, signal);
+        if (p.publication) await grants.configure(space, p.publication, excludedHost, signal);
+        else if (p.add) await grants.add(space, p.add, signal);
         else if (p.change) grants.change(space, p.change, excludedHost);
         else if (p.remove) grants.remove(space, p.remove);
-        if (p.add || p.change || p.remove) void delivery.check();
+        if (p.publication || p.add || p.change || p.remove) void delivery.check();
         return grants.read(space, excludedHost);
       }
       case "projectTasks":
