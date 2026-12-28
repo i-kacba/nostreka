@@ -77,7 +77,7 @@ function directory(t, serve, format = () => 2) {
 
 // Run the desktop exchange with separate profile stores and clocks. Connect
 // wraps and opens real collection keys. Only the outer sidebar store is local.
-async function profile(client, devices, store) {
+async function profile(client, devices, store, extra = {}) {
   const values = new Map(), observers = new Map();
   const prefs = {
     prefIsLocked: () => false, prefHasUserValue: name => values.has(name),
@@ -90,7 +90,14 @@ async function profile(client, devices, store) {
   const credentials = { ...client.credentials(), owner: devices[0].id };
   client.credentials = () => credentials;
   client.status = () => ({ status: "connected", manager: true, sidebar: true, devices, instance: "test" });
-  client.read = revision => revision === store.revision ? null : structuredClone(store);
+  let reads = 0, presence;
+  client.read = revision => {
+    if (revision === store.revision) return null;
+    reads++;
+    return structuredClone(store);
+  };
+  client.attach = async () => ({});
+  client.routes = async () => [];
   client.write = (revision, state) => {
     assert.equal(revision, store.revision);
     store.state = structuredClone(state);
@@ -113,6 +120,9 @@ async function profile(client, devices, store) {
       writeJSON: (_, { value }) => { local = structuredClone(value.local); }, setPermissions() {},
     },
     setTimeout: fn => { timer = fn; }, clearTimeout() {},
+    Ci: {}, Cc: { "@mozilla.org/widget/useridleservice;1": { getService: () => ({
+      addIdleObserver(observer) { presence = observer; }, removeIdleObserver() { presence = null; } }) } },
+    ...extra,
   });
   await sync.init({ addEventListener() {} });
   async function tick() {
@@ -120,19 +130,20 @@ async function profile(client, devices, store) {
     assert.equal(sync.status, "ready");
   }
   await tick();
-  return { prefs, sync, tick, async reconnect() {
+  return { prefs, sync, tick, get reads() { return reads; }, present(here) { presence.observe(null, here ? "active" : "idle"); },
+    async reconnect() {
     Services.io.offline = false;
     sync.changed();
     await tick();
   }, offline() { Services.io.offline = true; } };
 }
 
-async function pair(t) {
+async function pair(t, extra) {
   directory(t);
   const clients = await Promise.all(["A", "B"].map(name => Connect.begin(origin, name)));
   const devices = clients.map(c => ({ id: c.id, publicKey: c.credentials().publicKey, sidebar: true }));
   const store = { revision: 1, state: { items: {}, devices: Object.fromEntries(devices.map(d => [d.id, "Browser"])) } };
-  const [a, b] = await Promise.all(clients.map(client => profile(client, devices, store)));
+  const [a, b] = await Promise.all(clients.map(client => profile(client, devices, store, extra)));
   return { clients, devices, store, a, b };
 }
 
@@ -307,4 +318,39 @@ test("older layout preferences survive tab edits without reading or applying the
   assert.equal(updated.layout.data[side], true);
   assert.equal(updated[id].data.name, "One");
   assert.equal(await apply(updated, local), local);
+});
+
+// Nobody sits at two computers at once. The other one downloaded every page opened here, hundreds of megabytes a day.
+test("an unattended computer reads another one's changes together, once somebody is back", async t => {
+  const { devices, a, b, store } = await pair(t, { managed: false, connectRoutes: async () => true, localOperator: async () => null });
+  await a.sync.choose("settings", true);
+  await a.tick();
+  await a.sync.setCollection("settings", devices[1].id, true);
+  await b.tick();
+  await b.sync.choose("settings", true);
+  await b.tick();
+  const start = b.reads;
+  b.present(false);
+  for (const value of [true, false, true]) {
+    a.prefs.setBoolPref(side, value);
+    await a.tick();
+    b.sync.directoryChanged();
+    await b.tick();
+  }
+  assert.equal(b.reads, start);
+  assert.notEqual(b.prefs.getBoolPref(side), true);
+  b.present(true);
+  await b.tick();
+  assert.equal(b.reads, start + 1);
+  assert.equal(b.prefs.getBoolPref(side), true);
+
+  // A change made on the unattended computer still leaves at once, with what it missed.
+  b.present(false);
+  a.prefs.setBoolPref(side, false);
+  await a.tick();
+  const { revision } = store;
+  b.prefs.setBoolPref("zen.view.show-newtab-button-top", true);
+  await b.tick();
+  assert.ok(store.revision > revision);
+  assert.equal(b.prefs.getBoolPref(side), false);
 });

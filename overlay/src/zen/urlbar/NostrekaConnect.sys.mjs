@@ -2147,6 +2147,23 @@ export class Connect {
         requireValid(pages && typeof pages === "object" && !Array.isArray(pages) && !Object.keys(pages).length);
       }
     }
+    const listed = ({ name, page, refs }) => {
+      const entry = this.#pages.get(`block/2/${epoch}/${name}/${page}`);
+      return entry && JSON.stringify(entry.refs) === JSON.stringify(refs);
+    };
+    const wanted = parts.filter(part => !listed(part)).flatMap(({ refs }) => refs.map(([id]) => id));
+    requireValid(wanted.length <= maxBlocks, 413);
+    // A computer that was away can miss most of them. One by one that takes seconds.
+    const blocks = new Map();
+    let received = 0;
+    await Promise.all(Array.from({ length: Math.min(6, wanted.length) }, async () => {
+      while (wanted.length) {
+        const id = wanted.shift();
+        const data = await this.#request("/v2/sync/block", { id }, signal);
+        requireValid((received += data.length) <= maxLive, 413);
+        blocks.set(id, data);
+      }
+    }));
     const cache = new Map(), ids = new Set(), items = new Map();
     let sidebar = false;
     let total = 0, plain = 0;
@@ -2169,7 +2186,7 @@ export class Connect {
         const chunks = [];
         let size = 0;
         for (const [i, [id, hash]] of refs.entries()) {
-          const data = await this.#request("/v2/sync/block", { id }, signal);
+          const data = blocks.get(id);
           size += data.length;
           requireValid(total + size <= maxLive, 413);
           requireValid(await digest(data) === hash);
