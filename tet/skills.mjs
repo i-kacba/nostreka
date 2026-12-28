@@ -230,7 +230,7 @@ export async function evaluateAgentGuidanceEdit(
     fail(403, "This Rules & Skills entry is not editable from this agent.");
   }
   const subject = visibleRow;
-  const subjectSourceKind = subject?.sourceKind ?? (subject?.source === "bundled" ? "bundled" : subject?.source?.startsWith("repo:") ? "repo" : "native");
+  const subjectSourceKind = subject?.sourceKind ?? (subject?.source === "bundled" ? "bundled" : subject?.source === "managed" ? "managed" : subject?.source?.startsWith("repo:") ? "repo" : "native");
   if (subject && subjectSourceKind === "repo") {
     return {
       status: "read_only",
@@ -247,6 +247,15 @@ export async function evaluateAgentGuidanceEdit(
       name,
       source: "bundled",
       message: "Bundled defaults cannot be removed. Disable it with action 'disable' or override it with action 'save'.",
+    };
+  }
+  if (subject && subjectSourceKind === "managed" && action === "remove") {
+    return {
+      status: "read_only",
+      kind,
+      name,
+      source: "managed",
+      message: "Managed entries cannot be removed. Disable it with action 'disable' or override it with action 'save'.",
     };
   }
   const { allowed, reason } = await authorizeCheck(

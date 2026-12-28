@@ -109,8 +109,12 @@ test("a personal edit during a read survives a shadowed update and a sibling-onl
   assert.deepEqual(third.entries.map(e => e.id), first.entries.map(e => e.id));
   assert.deepEqual(third.entries.map(e => e.revision), [second.revision, third.revision]);
   assert.equal(third.entries[1].files["notes.md"], "two");
-  assert.deepEqual(store.list().map(e => e.instructions), ["Git", "Personal"]);
-  assert.doesNotMatch(JSON.stringify([store.snapshot(), store.entriesForWorkHost()]), /managed|Read notes/);
+  assert.deepEqual(store.list("personal", { includeManaged: false }).map(e => e.instructions), ["Git", "Personal"]);
+  assert.doesNotMatch(JSON.stringify([
+    store.snapshot("personal", { includeManaged: false }),
+    store.entriesForWorkHost("personal", { includeManaged: false }),
+  ]), /managed|Read notes/);
+  assert.deepEqual(store.list("personal", { includeManaged: true }).map(e => e.instructions), ["Git", "Personal", "Read notes."]);
 });
 
 test("the registered home notices installation at the next minute and stops polling on close", async t => {
@@ -128,4 +132,307 @@ test("the registered home notices installation at the next minute and stops poll
   await stop();
   assert.equal(status().entryCount, 1);
   assert.equal(status().state, "accepted");
+});
+
+test("precedence, context-first filtering, strict UUID matching, and skill collision across layers", async t => {
+  const { open, root, write } = setup(t);
+  const { db, store } = open();
+  t.after(() => db.close());
+
+  const ENV_A = "11111111-1111-4111-8111-111111111111";
+  const ENV_B = "22222222-2222-4222-8222-222222222222";
+
+  // Bundled default beneath managed
+  const db2 = new DatabaseSync(":memory:");
+  t.after(() => db2.close());
+  const layered = createLibraryStore(db2, {
+    bundledEntries: [
+      { id: "b-1", kind: "instruction", name: "shared", purpose: "", instructions: "Bundled shared", forRoles: "all", files: {} },
+      { id: "b-2", kind: "instruction", name: "env-only", purpose: "", instructions: "Bundled fallback", forRoles: "work", files: {} },
+    ],
+  });
+
+  // Managed entries: general rule, strict host-scoped skill, and rule with tet:always + work:skill
+  mkdirSync(join(root, "skills/scoped-tool/references"), { recursive: true });
+  write("rules/shared.md", "---\nname: shared\nfor: all\n---\nManaged shared");
+  write("rules/env-only.md", `---\nname: env-only\nfor: work\nhosts:\n  - ${ENV_A}\n---\nManaged for A`);
+  write("rules/household.md", "---\nname: household\ndescription: Household guide\ntet: always\nwork: skill\n---\nHousehold managed body");
+  write("skills/scoped-tool/SKILL.md", `---\nname: scoped-tool\ndescription: Tool for A\nfor: work\nhosts:\n  - ${ENV_A}\n---\nRun scoped tool`);
+  write("skills/scoped-tool/references/help.md", "Help doc");
+
+  const cand = await readManagedTree(root);
+  layered.acceptManaged(cand, new Date().toISOString());
+
+  // 1. Strict UUID matching: hostname matching ENV_A string does NOT match; exact UUID does.
+  const workA = layered.compileForWork({ spaceId: "personal", environmentId: ENV_A, host: "etna", driver: "codex" });
+  assert.match(workA.rules, /Managed shared/);
+  assert.match(workA.rules, /Managed for A/);
+  assert.equal(workA.readSkill("scoped-tool"), "Run scoped tool");
+  assert.equal(workA.readSkill("scoped-tool", "references/help.md"), "Help doc");
+
+  const workSpoofed = layered.compileForWork({ spaceId: "personal", environmentId: ENV_B, host: ENV_A, driver: "codex" });
+  assert.match(workSpoofed.rules, /Bundled fallback/, "foreign managed entry must not shadow bundled fallback");
+  assert.doesNotMatch(workSpoofed.rules, /Managed for A/);
+  assert.equal(workSpoofed.readSkill("scoped-tool"), undefined, "foreign managed skill must not be readable");
+
+  // 2. Host-specific synced Git shadows general managed on ENV_A, falls back to managed on ENV_B
+  layered.reconcileRepoSource("git-sync", {
+    repoUrl: "https://example.org/sync",
+    scope: "sync",
+    commitSha: "1111111",
+    entries: [
+      { kind: "instruction", name: "shared", instructions: "Git A shared", forRoles: "work", hosts: [ENV_A] },
+      { kind: "instruction", name: "harnessed", instructions: "Git Claude only", forRoles: "work", harnesses: ["claudeAgent"] },
+    ],
+  });
+  write("rules/harnessed.md", "---\nname: harnessed\nfor: work\n---\nManaged general harnessed");
+  layered.acceptManaged(await readManagedTree(root), new Date().toISOString());
+
+  assert.match(layered.compileForWork({ environmentId: ENV_A, driver: "codex" }).rules, /Git A shared/);
+  assert.match(layered.compileForWork({ environmentId: ENV_B, driver: "codex" }).rules, /Managed shared/);
+
+  // 3. Harness-specific Git + general managed: both preserved in entriesForWorkHost, resolved per driver
+  const hostEntries = layered.entriesForWorkHost("personal", { environmentId: ENV_B, hostName: "laptop" });
+  assert.equal(hostEntries.filter(e => e.name === "harnessed").length, 2, "both harness alternatives travel to paired host");
+  assert.match(layered.compileForWork({ environmentId: ENV_B, driver: "claudeAgent" }).rules, /Git Claude only/);
+  assert.match(layered.compileForWork({ environmentId: ENV_B, driver: "codex" }).rules, /Managed general harnessed/);
+
+  // 4. Same-name skill collision across layers: personal skill 'household' wins in work over managed rule with work: skill,
+  //    while managed rule stays active as standing instruction in Tet.
+  layered.edit("personal", null, {
+    action: "save", kind: "skill", name: "household",
+    purpose: "My personal household skill", instructions: "Personal skill steps", forRoles: "work",
+  }, layered.revision());
+  const workCollision = layered.compileForWork({ environmentId: ENV_A, driver: "codex" });
+  assert.equal(workCollision.skills.filter(s => s.name === "household").length, 1);
+  assert.equal(workCollision.readSkill("household"), "Personal skill steps");
+  const winnerEntry = workCollision.entries.find(e => e.kind === "skill" && e.name === "household");
+  assert.ok(winnerEntry.why.shadowed.some(s => s.sourceKind === "managed"), "managed rule shown in shadowed provenance");
+  const tetSnap = layered.snapshot("personal");
+  assert.ok(tetSnap.context.instructions.some(i => i.name === "household" && i.instructions === "Household managed body"));
+
+  // 5. Native disable silences managed entry completely
+  layered.edit("personal", null, {
+    action: "save", kind: "instruction", name: "env-only", instructions: "Personal override", enabled: false,
+  }, layered.revision());
+  assert.doesNotMatch(layered.compileForWork({ environmentId: ENV_A, driver: "codex" }).rules, /Managed for A|Bundled fallback|Personal override/);
+  store.revision(); // keep store referenced
+});
+
+test("managed read-only protection, per-source & per-entry disable, override inheritance, refresh, detachment, keep, restore and Undo", async t => {
+  const { root, write, status } = setup(t);
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  const ENV_A = "11111111-1111-4111-8111-111111111111";
+  const ENV_B = "22222222-2222-4222-8222-222222222222";
+  const store = createLibraryStore(db, {
+    bundledEntries: [
+      { id: "b-1", kind: "instruction", name: "shared-guide", purpose: "", instructions: "Bundled guide", forRoles: "all", files: {} },
+    ],
+  });
+
+  mkdirSync(join(root, "skills/tool/refs"), { recursive: true });
+  write("rules/shared-guide.md", "---\nname: shared-guide\ndescription: Shared desc\ntet: always\nwork: skill\n---\nManaged guide v1");
+  write("skills/tool/SKILL.md", `---\nname: tool\ndescription: Tool desc\nfor: work\nhosts:\n  - ${ENV_A}\n  - ${ENV_B}\n---\nTool v1`);
+  write("skills/tool/refs/a.md", "Attachment A");
+  store.acceptManaged(await readManagedTree(root), new Date().toISOString());
+
+  // Server-side read-only: cannot remove managed entry directly
+  assert.throws(() => store.edit("personal", null, { action: "remove", kind: "skill", name: "tool" }, store.revision()), { status: 403 });
+
+  // Per-entry disable on managed exposes bundled underneath + managedDisabled flag, and Undo reverts
+  const disRes = store.edit("personal", null, { action: "disable", kind: "instruction", name: "shared-guide" }, store.revision());
+  assert.equal(disRes.targetLayer, "managed");
+  const exposed = store.list("personal").find(e => e.name === "shared-guide");
+  assert.equal(exposed.sourceKind, "bundled");
+  assert.equal(exposed.managedDisabled, true);
+  store.undo("personal", disRes.revision);
+  assert.equal(store.list("personal").find(e => e.name === "shared-guide").sourceKind, "managed");
+
+  // Per-source switch turns off managed layer and Undo restores it
+  const offRes = store.edit("personal", null, { action: "disable", targetLayer: "managedSource" }, store.revision());
+  assert.equal(store.isManagedEnabled(), false);
+  assert.equal(store.list("personal").find(e => e.name === "shared-guide").sourceKind, "bundled");
+  assert.equal(store.list("personal").find(e => e.name === "tool"), undefined);
+  store.undo("personal", offRes.revision);
+  assert.equal(store.isManagedEnabled(), true);
+  assert.equal(store.list("personal").find(e => e.name === "tool").sourceKind, "managed");
+
+  // Personal override inherits attachments, roles, strict hosts, and purpose (even for rule with work: skill)
+  const overSkill = store.edit("personal", null, {
+    action: "save", kind: "skill", name: "tool", purpose: "Tool desc", instructions: "My tool steps",
+  }, store.revision());
+  assert.equal(overSkill.overridesManaged, true);
+  const myTool = store.list("personal").find(e => e.name === "tool");
+  assert.equal(myTool.sourceKind, "native");
+  assert.equal(myTool.files["refs/a.md"], "Attachment A");
+  assert.deepEqual(myTool.hosts, [ENV_A, ENV_B]);
+  assert.equal(myTool.strictHosts, true);
+
+  // Upstream update marks override with hidesNewerManaged
+  write("skills/tool/SKILL.md", `---\nname: tool\ndescription: Tool desc\nfor: work\nhosts:\n  - ${ENV_A}\n---\nTool v2`);
+  store.acceptManaged(await readManagedTree(root), new Date().toISOString());
+  const narrowed = store.list("personal").find(e => e.name === "tool");
+  assert.equal(narrowed.hidesNewerManaged, true);
+  assert.equal(narrowed.managedNarrowed, true);
+  assert.equal(store.compileForWork({ environmentId: ENV_A, driver: "codex" }).readSkill("tool"), "My tool steps");
+  assert.equal(store.compileForWork({ environmentId: ENV_B, driver: "codex" }).readSkill("tool"), undefined, "removed host not advertised");
+
+  // Upstream withdraws entry: personal copy retained as managedDetached, not delivered until keep: true
+  rmSync(join(root, "skills/tool"), { recursive: true, force: true });
+  rmSync(join(root, "rules/shared-guide.md"));
+  store.acceptManaged(await readManagedTree(root), new Date().toISOString());
+  const detached = store.list("personal").find(e => e.name === "tool");
+  assert.equal(detached.managedDetached, true);
+  assert.equal(detached.instructions, "My tool steps");
+  assert.equal(store.compileForWork({ environmentId: ENV_A, driver: "codex" }).readSkill("tool"), undefined);
+
+  // Keep independently restores delivery
+  store.edit("personal", null, { action: "save", kind: "skill", name: "tool", keep: true }, store.revision());
+  const kept = store.list("personal").find(e => e.name === "tool");
+  assert.equal(kept.managedDetached, undefined);
+  assert.equal(store.compileForWork({ environmentId: ENV_A, driver: "codex" }).readSkill("tool"), "My tool steps");
+
+  // Legacy client (allowManaged: false) cannot accidentally override a managed key, but can edit native
+  write("rules/shared-guide.md", "---\nname: shared-guide\nfor: all\n---\nManaged back");
+  store.acceptManaged(await readManagedTree(root), new Date().toISOString());
+  assert.throws(() => store.edit("personal", null, {
+    action: "save", kind: "instruction", name: "shared-guide", instructions: "Accidental override",
+  }, store.revision(), { allowManaged: false }), { status: 409 });
+  assert.equal(typeof status, "function");
+});
+
+test("paired host sync negotiation, format upgrade, memory & dated-cache readers, expiry and revocation", async t => {
+  const { root, write } = setup(t);
+  const homeDb = new DatabaseSync(":memory:");
+  const workerMemDb = new DatabaseSync(":memory:");
+  const workerCacheDb = new DatabaseSync(":memory:");
+  t.after(() => { homeDb.close(); workerMemDb.close(); workerCacheDb.close(); });
+
+  const ENV_W = "33333333-3333-4333-8333-333333333333";
+  const ENV_OTHER = "44444444-4444-4444-8444-444444444444";
+
+  const homeStore = createLibraryStore(homeDb, { defaultsDir: null });
+  const workerMemStore = createLibraryStore(workerMemDb, { defaultsDir: null });
+  const workerCacheStore = createLibraryStore(workerCacheDb, { defaultsDir: null });
+
+  mkdirSync(join(root, "skills/w-skill"), { recursive: true });
+  write("rules/m-rule.md", "---\nname: m-rule\nfor: work\n---\nManaged work rule");
+  write("skills/w-skill/SKILL.md", `---\nname: w-skill\ndescription: W\nfor: work\nhosts:\n  - ${ENV_W}\n---\nW skill body`);
+  write("rules/other-host.md", `---\nname: other-host\nfor: work\nhosts:\n  - ${ENV_OTHER}\n---\nSecret for other`);
+  homeStore.acceptManaged(await readManagedTree(root), new Date().toISOString());
+  homeStore.reconcileRepoSource("git-claude", {
+    repoUrl: "https://example.org/repo",
+    scope: "sync",
+    commitSha: "abcdef1",
+    entries: [{ kind: "instruction", name: "m-rule", instructions: "Git Claude override", forRoles: "work", harnesses: ["claudeAgent"] }],
+  });
+
+  const { createOwnerLibraryController } = await import("../build/seszat/shared/owner-library.mjs");
+
+  // Fake home sync endpoint implementing v2 negotiation
+  const makeRequest = () => async ({ method, params }) => {
+    assert.equal(method, "syncSnapshot");
+    const negotiatedFormat = Number(params.guidanceFormat) >= 2 ? 2 : 1;
+    const includeManaged = negotiatedFormat >= 2;
+    const currentRev = homeStore.revision("personal");
+    const sameFormat = negotiatedFormat === 1
+      ? (params.afterFormat === undefined || Number(params.afterFormat) === 1)
+      : Number(params.afterFormat) === negotiatedFormat;
+    if (Number.isSafeInteger(params.afterRevision) && params.afterRevision === currentRev && sameFormat) {
+      return { status: 200, data: { value: { unchanged: true, revision: currentRev, guidanceFormat: negotiatedFormat } } };
+    }
+    const entries = homeStore.entriesForWorkHost("personal", {
+      environmentId: params.environmentId,
+      hostName: params.hostName,
+      includeManaged,
+    });
+    return { status: 200, data: { value: { revision: currentRev, guidanceFormat: negotiatedFormat, entries } } };
+  };
+
+  // Legacy client (v1) gets no managed entries
+  const v1Resp = await makeRequest()({ method: "syncSnapshot", params: { environmentId: ENV_W, hostName: "w", afterRevision: -1 } });
+  assert.equal(v1Resp.data.value.entries.some(e => e.sourceKind === "managed"), false);
+  // Upgrade to v2 with SAME afterRevision forces full read!
+  const v2Upgrade = await makeRequest()({
+    method: "syncSnapshot",
+    params: { environmentId: ENV_W, hostName: "w", afterRevision: v1Resp.data.value.revision, afterFormat: 1, guidanceFormat: 2 },
+  });
+  assert.equal(v2Upgrade.data.value.unchanged, undefined);
+  assert.equal(v2Upgrade.data.value.entries.some(e => e.sourceKind === "managed"), true);
+  assert.equal(v2Upgrade.data.value.entries.some(e => e.name === "other-host"), false, "foreign managed entry never sent");
+
+  // Memory-only paired worker (cache: false) resolves harness alternatives correctly
+  const memCtrl = createOwnerLibraryController({ store: workerMemStore, environmentId: ENV_W, hostName: "w", mode: "synced" });
+  memCtrl.setSyncRoute("route-1", { guidance: { homeEnvironmentId: "home", spaceId: "personal", cache: false }, request: makeRequest() });
+  await memCtrl.ensureSynced();
+  const codexMem = await memCtrl.snapshot({ driver: "codex" });
+  const claudeMem = await memCtrl.snapshot({ driver: "claudeAgent" });
+  assert.match(codexMem.rules, /Managed work rule/);
+  assert.match(claudeMem.rules, /Git Claude override/);
+  assert.equal(await memCtrl.readSkill({ revision: codexMem.revision, skill: "w-skill" }), "W skill body");
+
+  // Dated-cache paired worker (cache: true) stores harness alternatives, resolves per driver, and revokes cleanly
+  const cacheCtrl = createOwnerLibraryController({ store: workerCacheStore, environmentId: ENV_W, hostName: "w", mode: "synced" });
+  cacheCtrl.setSyncRoute("route-2", { guidance: { homeEnvironmentId: "home", spaceId: "personal", cache: true }, request: makeRequest() });
+  await cacheCtrl.ensureSynced();
+  const codexCache = await cacheCtrl.snapshot({ driver: "codex" });
+  const claudeCache = await cacheCtrl.snapshot({ driver: "claudeAgent" });
+  assert.match(codexCache.rules, /Managed work rule/);
+  assert.match(claudeCache.rules, /Git Claude override/);
+  assert.equal(await cacheCtrl.readSkill({ revision: codexCache.revision, skill: "w-skill" }), "W skill body");
+
+  // Revocation clears cache and blocks skill reads
+  cacheCtrl.setSyncRoute("route-2", null, { removed: true });
+  await assert.rejects(() => cacheCtrl.readSkill({ revision: codexCache.revision, skill: "w-skill" }), { status: 403 });
+});
+
+test("managed-status.json exposes effectiveWorkRule from real resolver and preserves lastSuccessAt on restart", async t => {
+  const { dir, root, write, status } = setup(t);
+  const dbPath = join(dir, "tet.sqlite");
+  const ENV_HOME = "55555555-5555-4555-8555-555555555555";
+  const openWithWork = () => {
+    const db = new DatabaseSync(dbPath);
+    const store = createLibraryStore(db, { defaultsDir: null });
+    let writer = null;
+    const source = {
+      snapshot: store.managedSnapshot,
+      accept: store.acceptManaged,
+      isEnabled: store.isManagedEnabled,
+      status: store.managedStatus,
+      setStatus: store.setManagedStatus,
+      hasEffectiveWorkRule: () => store.compileForWork({ spaceId: "personal", environmentId: ENV_HOME })
+        .entries.some(e => e.sourceKind === "managed" && e.why?.deliveryMode === "always"),
+      bindReceiptWriter: fn => { writer = fn; },
+    };
+    const start = () => startManagedGuidance(source, dir, () => {}, { NOSTREKA_TET_DATA_ROOT: dir });
+    return { db, store, start, refreshReceipt: () => writer?.() };
+  };
+
+  write("rules/shared-machine.md", "---\nname: shared-machine\nfor: work\n---\nShared rule.");
+  const first = openWithWork();
+  const stop1 = await first.start();
+  assert.equal(status().effectiveWorkRule, true);
+  const savedLastSuccess = status().lastSuccessAt;
+  assert.ok(savedLastSuccess);
+
+  // Turning off managed source flips effectiveWorkRule to false immediately
+  first.store.edit("personal", null, { action: "disable", targetLayer: "managedSource" }, first.store.revision());
+  first.refreshReceipt();
+  assert.equal(status().enabled, false);
+  assert.equal(status().effectiveWorkRule, false);
+  first.store.edit("personal", null, { action: "enable", targetLayer: "managedSource" }, first.store.revision());
+  first.refreshReceipt();
+  assert.equal(status().effectiveWorkRule, true);
+  await stop1();
+  first.db.close();
+
+  // Restart with failing source preserves lastSuccessAt from previous run
+  renameSync(root, root + ".missing");
+  const second = openWithWork();
+  t.after(() => second.db.close());
+  await (await second.start())();
+  assert.equal(status().state, "rejected");
+  assert.equal(status().lastSuccessAt, savedLastSuccess);
+  assert.equal(status().effectiveWorkRule, true);
 });

@@ -5,8 +5,16 @@ import { run, t } from "./ui.js";
 import { changeText, guidanceAction } from "./guidance.js";
 import { cachedLabel, canUndo, changedLabel, pendingLabel } from "./guidance-session.js";
 
-function changeTitle({ kind, status, before }) {
+function changeTitle({ kind, status, before, overridesManaged, restoredManaged }) {
   const skill = kind === "skill";
+  if (status === "saved" && overridesManaged) {
+    return skill ? t("Overrode managed skill", "Nadpisano zarządzaną umiejętność")
+      : t("Overrode managed rule", "Nadpisano zarządzaną zasadę");
+  }
+  if (status === "removed" && restoredManaged) {
+    return skill ? t("Restored managed skill", "Przywrócono zarządzaną umiejętność")
+      : t("Restored managed rule", "Przywrócono zarządzaną zasadę");
+  }
   const verb = {
     saved: before ? t("Updated", "Zmieniono") : t("Added", "Dodano"),
     enabled: t("Enabled", "Włączono"),

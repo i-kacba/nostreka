@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-import { button, dialog, el, field, icon, report, request, t, tool } from "./ui.js";
+import { button, date, dialog, el, field, icon, report, request, t, tool } from "./ui.js";
 import { activeEntries, previewEntries, repositoryAddress, sameEntry, shareableWith } from "./guidance-data.js";
 import { gitSources, repository } from "./guidance-git.js";
 import { cachedLabel, changedLabel, guidanceTitle, pendingLabel } from "./guidance-session.js";
@@ -13,7 +13,42 @@ const applies = () => el("small", "", t("Changes apply from your next message. W
   "Zmiany obowiązują od następnej wiadomości. Trwająca praca się nie zmieni."));
 
 const builtIn = t("Built-in", "wbudowane");
+const managedLabel = t("Managed", "Zarządzane");
+const managedSourceTitle = t("Managed source", "Źródło zarządzane");
 const readOnly = t("Read only", "Tylko do odczytu");
+
+const MANAGED_ERRORS = {
+  missing_root: t("The source folder is missing.", "Brakuje folderu źródła."),
+  invalid_root: t("The delivered package is incomplete.", "Dostarczona paczka jest niekompletna."),
+  incomplete_tree: t("The delivered package is incomplete.", "Dostarczona paczka jest niekompletna."),
+  unsafe_owner: t("The source files have unsafe ownership or permissions.", "Pliki źródła mają niebezpiecznego właściciela lub uprawnienia."),
+  unsafe_permissions: t("The source files have unsafe ownership or permissions.", "Pliki źródła mają niebezpiecznego właściciela lub uprawnienia."),
+  invalid_entry: t("The package contains an invalid entry.", "Paczka zawiera nieprawidłowy wpis."),
+  duplicate_key: t("The package contains the same entry twice.", "Paczka zawiera dwa razy ten sam wpis."),
+  unsafe_file_type: t("The package contains a file type that isn’t allowed.", "Paczka zawiera niedozwolony typ pliku."),
+  limit_exceeded: t("The package is too large.", "Paczka jest za duża."),
+  budget_exceeded: t("Together with your other entries, this version is too long. Shorten or disable some of them.",
+    "Razem z pozostałymi wpisami ta wersja jest za długa. Skróć lub wyłącz niektóre z nich."),
+  concurrent_swap: t("The source changed during the check.", "Źródło zmieniło się w trakcie sprawdzania."),
+  io_error: t("Couldn’t read the source.", "Nie udało się odczytać źródła."),
+};
+
+function managedStateText(m) {
+  if (m.state === "accepted") return t("Up to date", "Aktualne");
+  if (m.state === "withdrawn") return t("The supplier withdrew all entries.", "Dostawca wycofał wszystkie wpisy.");
+  if (m.state === "rejected") {
+    if (!m.entryCount) return t("Couldn’t load the source. No managed entries apply.", "Nie udało się wczytać źródła. Żadne zarządzane wpisy nie obowiązują.");
+    return m.enabled
+      ? t("Couldn’t update. The last good version still applies.", "Nie udało się zaktualizować. Nadal obowiązuje ostatnia poprawna wersja.")
+      : t("Couldn’t update. The source is off.", "Nie udało się zaktualizować. Źródło jest wyłączone.");
+  }
+  return t("The source is disconnected. Its last version is kept.", "Źródło jest odłączone. Zachowano jego ostatnią wersję.");
+}
+
+function shortDigest(digest) {
+  if (typeof digest !== "string") return "";
+  return digest.replace(/^sha256:/, "").slice(0, 8);
+}
 
 const recipients = t("Recipients", "Odbiorcy");
 const audiences = {
@@ -65,14 +100,23 @@ function rolePicker(fields, kind, initial) {
   };
 }
 
-function sourceLabel(row, settings) {
-  if (row.sourceKind === "bundled") return builtIn;
+function sourceLabel(row, settings, detail = false) {
+  if (row.sourceKind === "bundled") {
+    return row.managedDisabled
+      ? t("Built-in · managed version disabled", "Wbudowane · wersja zarządzana wyłączona")
+      : builtIn;
+  }
+  if (row.sourceKind === "managed") {
+    return detail ? t("Managed · read-only", "Zarządzane · tylko do odczytu") : managedLabel;
+  }
   if (row.sourceKind === "repo") return settings ? t("repo · read-only", "repo · tylko do odczytu") : readOnly;
-  if (row.overridesBundled || row.overridesRepo) return t("Personal version", "Własna wersja");
+  if (row.managedDetached) return t("Personal version · detached", "Własna wersja · odłączona od źródła");
+  if (row.hidesNewerManaged) return t("Personal version · newer managed version", "Własna wersja · jest nowsza zarządzana");
+  if (row.overridesBundled || row.overridesManaged || row.overridesRepo) return t("Personal version", "Własna wersja");
 }
 
 function removal(row, settings) {
-  const layer = row.underneathSourceKind ?? (row.overridesRepo ? "repo" : row.overridesBundled && "bundled");
+  const layer = row.underneathSourceKind ?? (row.overridesRepo ? "repo" : row.overridesManaged ? "managed" : row.overridesBundled && "bundled");
   if (layer === "repo") return settings ? {
     action: t("Restore repository version", "Przywróć wersję z repo"),
     question: t("Remove your version and restore the repository version?",
@@ -83,6 +127,12 @@ function removal(row, settings) {
     question: t("Remove your version and restore the read-only version?",
       "Usunąć własną wersję i przywrócić wersję tylko do odczytu?"),
     status: t("Read-only version restored.", "Przywrócono wersję tylko do odczytu."),
+  };
+  if (layer === "managed") return {
+    action: t("Restore managed version", "Przywróć wersję zarządzaną"),
+    question: t("Remove your version and restore the managed version? It will apply from your next message.",
+      "Usunąć własną wersję i przywrócić zarządzaną? Zacznie obowiązywać od następnej wiadomości."),
+    status: t("Managed version restored.", "Przywrócono wersję zarządzaną."),
   };
   if (layer === "bundled") return {
     action: t("Restore default", "Przywróć domyślne"),
@@ -133,7 +183,9 @@ export function changeText({ before, after, action, status }, proposed = false) 
 
 function explanation(why, settings) {
   const repo = why.sourceKind === "repo";
+  const isManaged = why.sourceKind === "managed";
   const source = repo ? settings ? t("Git repo", "Repozytorium Git") : readOnly :
+    isManaged ? managedSourceTitle :
     why.sourceKind === "bundled" ? builtIn : t("Personal", "Własne");
   const role = why.role === "tet" ? "Tet" : t("Work agent", "Agent roboczy");
   const mode = modes[why.deliveryMode];
@@ -141,11 +193,19 @@ function explanation(why, settings) {
     el("p", "", [source, role, mode, why.invocation === "explicit" && t("Manual only", "Tylko ręcznie")].filter(Boolean).join(" · ")));
   if (repo && settings) body.append(repository(why));
   else if (repo && why.sourceHostName) body.append(el("p", "", why.sourceHostName));
-  if (why.matchedHost) body.append(el("p", "", t("Computer · ", "Komputer · "), why.matchedHost));
+  if (why.matchedHost) {
+    const hostDisplay = isManaged || why.matchedHostName ? why.matchedHostName : why.matchedHost;
+    if (hostDisplay) body.append(el("p", "", t("Computer · ", "Komputer · "), hostDisplay));
+  }
   if (why.matchedHarness) body.append(el("p", "", t("Agent · ", "Agent · "), why.matchedHarness));
   const lower = why.shadowed ?? [];
   if (why.overridesBundled || lower.some(row => row.sourceKind === "bundled"))
     body.append(el("p", "", t("Overrides built-in", "Nadpisuje wbudowane")));
+  if (why.overridesManaged || lower.some(row => row.sourceKind === "managed")) {
+    body.append(el("p", "", repo
+      ? t("Takes precedence over the managed version", "Ma pierwszeństwo przed wersją zarządzaną")
+      : t("Overrides the managed version", "Nadpisuje wersję zarządzaną")));
+  }
   for (const row of lower.filter(row => row.sourceKind === "repo")) {
     const label = why.repoCollision ? t("Takes precedence over ", "Ma pierwszeństwo przed ") :
       t("Overrides the version from ", "Nadpisuje wersję z ");
@@ -186,7 +246,7 @@ export async function guidance(state, settings, intent, page) {
   box.className = "guidance";
   const warning = box.querySelector("[role=alert]");
   let listing = false;
-  let showAll, opened, returnFocus, listScroll;
+  let showAll, opened, returnFocus, listScroll, focusManagedSwitch = false;
   function show(...children) {
     if (!visible()) return;
     listing = false;
@@ -207,8 +267,74 @@ export async function guidance(state, settings, intent, page) {
   }
   const back = () => button(t("Back", "Wróć"), () => list(), "guidance-back", "down");
   const writable = row => session.limited ? row.editable && row.sourceKind !== "repo" :
-    row.sourceKind === "bundled" || row.sourceKind === "native";
+    row.sourceKind === "bundled" || row.sourceKind === "managed" || row.sourceKind === "native";
   const editable = !session.limited || !!access || !web && session.remote;
+
+  function managedSourceCard(data, offline) {
+    const m = data.managed;
+    if (!m) return;
+    const hostName = data.hostName;
+    const supplier = hostName
+      ? t("Supplied by the installation on ", "Dostarcza instalacja na komputerze ") + hostName
+      : t("Supplied by the installation of Tet’s home", "Dostarcza instalacja domu Teta");
+    const card = el("section", "guidance-source stack",
+      el("strong", "", managedSourceTitle),
+      el("small", "", supplier));
+    if (!data.limited && editable) {
+      const toggle = Object.assign(el("input"), { type: "checkbox", checked: m.enabled !== false, disabled: offline });
+      const hint = el("small", "", m.enabled !== false
+        ? t("If you turn this off, built-in versions apply where they exist. Other managed entries stop applying. Your personal versions stay.",
+            "Po wyłączeniu zaczną obowiązywać wersje wbudowane, jeśli istnieją. Pozostałe zarządzane wpisy przestaną obowiązywać. Twoje własne wersje zostaną.")
+        : t("Managed entries don’t apply. Updates still arrive, so the source will be current when you turn it on.",
+            "Zarządzane wpisy nie obowiązują. Aktualizacje nadal przychodzą, więc po włączeniu źródło będzie aktualne."));
+      toggle.onchange = async () => {
+        const nextEnabled = toggle.checked;
+        toggle.disabled = true;
+        focusManagedSwitch = true;
+        try {
+          await session.edit({
+            action: nextEnabled ? "enable" : "disable",
+            targetLayer: "managedSource",
+            baseRevision: data.revision,
+          });
+          list(nextEnabled
+            ? t("Managed source turned on.", "Włączono źródło zarządzane.")
+            : t("Managed source turned off.", "Wyłączono źródło zarządzane."));
+        } catch (error) {
+          toggle.checked = !nextEnabled;
+          toggle.disabled = false;
+          if (error.status === 409) {
+            await session.refresh().catch(() => {});
+            list(changedLabel);
+            return;
+          }
+          report(error);
+        }
+      };
+      card.append(el("label", "row guidance-check", toggle,
+        t("Use managed rules & skills", "Używaj zarządzanych zasad i umiejętności")), hint);
+    }
+    const stateParts = [managedStateText(m)];
+    if (m.state === "accepted" || m.entryCount > 0) {
+      stateParts.push(t("Entries: ", "Wpisy: ") + m.entryCount);
+    }
+    card.append(el("small", "", stateParts.join(" · ")));
+    card.append(el("small", "", m.lastSuccessAt
+      ? t("Last successful check: ", "Ostatnie udane sprawdzenie: ") + date(m.lastSuccessAt)
+      : t("No successful check yet", "Jeszcze nie udało się sprawdzić")));
+    const ver = shortDigest(m.acceptedDigest);
+    if (ver) {
+      card.append(el("small", "", t("Version ", "Wersja ") + ver + t(" · revision ", " · rewizja ") + m.revision));
+    }
+    if (m.errorCode) {
+      const msg = MANAGED_ERRORS[m.errorCode] ?? MANAGED_ERRORS.io_error;
+      card.append(
+        el("p", "warning", msg + " " + t("Tet tries again every minute.", "Tet ponawia próbę co minutę.")),
+        el("small", "muted", m.errorCode),
+      );
+    }
+    return card;
+  }
   function section(rows, kind, add) {
     const isSkill = kind === "skill";
     const title = isSkill ? t("Skills", "Umiejętności") : t("Rules", "Zasady");
@@ -221,8 +347,10 @@ export async function guidance(state, settings, intent, page) {
           tool(label, "add", session.limited ? () => unlock({ kind }) : () => editor(kind)))),
       ...entries.map(row => {
         const description = isSkill ? row.purpose : row.instructions;
-        const status = row.enabled === false ? t("Disabled", "Wyłączono") :
-          row.active === false && t("Not used here", "Nie obowiązuje tutaj");
+        const status = row.managedDetached && !row.managedVersion
+          ? t("Not applied", "Nie obowiązuje")
+          : row.enabled === false ? t("Disabled", "Wyłączono") :
+            row.active === false && t("Not used here", "Nie obowiązuje tutaj");
         const entry = choice(row.name, [status, description].filter(Boolean).join(" · "),
           isSkill ? "spaces" : "file", () => {
             opened = row;
@@ -237,22 +365,59 @@ export async function guidance(state, settings, intent, page) {
     const controls = el("div", "row wrap end");
     const baseRevision = session.snapshot().data.revision;
     const bundled = row.sourceKind === "bundled";
-    const label = sourceLabel(row, settings);
+    const isManaged = row.sourceKind === "managed";
+    const label = sourceLabel(row, settings, true);
     const { action, question, status } = removal(row, settings);
+    const noteText = isManaged
+      ? (row.underneathSourceKind === "bundled"
+          ? t("If you disable this, the built-in version will apply.", "Po wyłączeniu zacznie obowiązywać wersja wbudowana.")
+          : t("If you disable this, it will stop applying.", "Po wyłączeniu ten wpis przestanie obowiązywać."))
+      : row.managedDetached
+        ? (row.managedVersion
+            ? t("The source now covers fewer recipients or computers. Your copy applies only there until you keep it independently.",
+                "Źródło obejmuje teraz mniej odbiorców lub komputerów. Twoja kopia obowiązuje tylko tam, dopóki nie zachowasz jej niezależnie.")
+            : t("The source no longer includes this entry. Your copy is kept but doesn’t apply until you keep it independently.",
+                "Źródło nie zawiera już tego wpisu. Twoja kopia została, ale nie obowiązuje, dopóki nie zachowasz jej niezależnie."))
+        : row.hidesNewerManaged
+          ? t("The managed version changed after you saved yours. Yours still applies.",
+              "Wersja zarządzana zmieniła się po zapisaniu Twojej. Nadal obowiązuje Twoja.")
+          : row.overridesManaged
+            ? t("If you disable this, no version of this entry will apply.",
+                "Po wyłączeniu nie będzie obowiązywać żadna wersja tego wpisu.")
+            : null;
     function actions() {
       const toggle = row.enabled === false ? "enable" : "disable";
       controls.replaceChildren();
-      if (!bundled) {
+      if (row.managedDetached) {
+        controls.append(button(action, () => {
+          controls.replaceChildren(el("strong", "guidance-question", question),
+            button(cancel, actions, "secondary"), button(action, () => change("remove"), "danger"));
+          controls.querySelector("button").focus();
+        }, status ? "accent" : "danger"), el("span", "grow"));
+        controls.append(button(t("Keep independently", "Zachowaj niezależnie"), () =>
+          save({ action: "save", kind: row.kind, name: row.name, keep: true, baseRevision }, undefined,
+            t("Kept as your own entry.", "Zachowano jako własny wpis.")), "primary"));
+        return;
+      }
+      if (!bundled && !isManaged) {
         controls.append(button(action, () => {
           controls.replaceChildren(el("strong", "guidance-question", question),
             button(cancel, actions, "secondary"), button(action, () => change("remove"), "danger"));
           controls.querySelector("button").focus();
         }, status ? "accent" : "danger"), el("span", "grow"));
       }
-      controls.append(el("div", "row wrap end",
+      const right = el("div", "row wrap end");
+      if (bundled && row.managedDisabled) {
+        right.append(button(t("Use managed version", "Użyj wersji zarządzanej"), () =>
+          save({ action: "enable", kind: row.kind, name: row.name, targetLayer: "managed", baseRevision }, undefined,
+            t("Managed version restored.", "Przywrócono wersję zarządzaną.")), "secondary"));
+      }
+      right.append(
         button(toggle === "disable" ? t("Disable", "Wyłącz") : t("Enable", "Włącz"), () => change(toggle), "secondary"),
-        button(bundled ? t("Override with your own", "Nadpisz własną wersją") : edit,
-          () => editor(row.kind, row, baseRevision), "primary")));
+        button(bundled || isManaged ? t("Override with your own", "Nadpisz własną wersją") : edit,
+          () => editor(row.kind, row, baseRevision), "primary"),
+      );
+      controls.append(right);
     }
     const change = action => save({ action, kind: row.kind, name: row.name, baseRevision }, undefined,
       action === "remove" && status);
@@ -264,10 +429,13 @@ export async function guidance(state, settings, intent, page) {
       el("small", "", row.enabled ? t("Not used here", "Nie obowiązuje tutaj") : t("Disabled", "Wyłączono")) :
       entryText(row);
     const repo = row.sourceKind === "repo";
+    const upstream = row.managedVersion && details(t("Managed version", "Wersja zarządzana"),
+      entryText(row.managedVersion, null, true));
     show(back(), el("div", "", el("h3", "", row.name), label && el("small", "", label)),
       row.forRoles && el("small", "", recipients, " · ", roleLabel(row.forRoles)),
       repo && (settings ? repository(row) : row.sourceHostName && el("small", "", row.sourceHostName)),
-      body, !repo && applies(), controls.childElementCount && controls);
+      noteText && el("div", "guidance-why", el("p", "", noteText)),
+      body, upstream, !repo && applies(), controls.childElementCount && controls);
   }
   async function save(change, draft, status) {
     const group = content.querySelector("fieldset");
@@ -341,6 +509,9 @@ export async function guidance(state, settings, intent, page) {
       submit.disabled = !name.value.trim() || !instructions.value.trim() || (isSkill && !purpose.value.trim());
     };
     fields.oninput();
+    if (original?.sourceKind === "managed") {
+      fields.append(el("small", "", t("Source updates won’t change your version.", "Aktualizacje źródła nie zmienią Twojej wersji.")));
+    }
     fields.append(applies(), el("div", "row end", button(cancel, () => list()), submit));
     show(el("h3", "", isSkill ? skill : instruction), fields);
     if (page && !original) name.focus();
@@ -458,12 +629,14 @@ export async function guidance(state, settings, intent, page) {
     const share = access?.sharing && !offline && !data.limited && choice(sharingTitle + "…",
       t("For tasks from Tet", "Do zadań od Teta"), "panel", sharing);
     if (share) share.classList.add("guidance-share");
-    const lastChange = last && details(t("Last change", "Ostatnia zmiana") + " · " + last.name,
+    const lastLabel = last?.targetLayer === "managedSource" ? managedSourceTitle : last?.name;
+    const lastChange = last && details(t("Last change", "Ostatnia zmiana") + " · " + lastLabel,
       ...[changeText(last)].flat(), undo);
     const expanded = showAll?.open;
     showAll = other.length && details(t("Show all", "Pokaż wszystkie"),
       section(other, "instruction"), section(other, "skill"));
     if (showAll) showAll.open = !!expanded;
+    const managedCard = managedSourceCard(data, offline);
     show(status && message, offline && el("small", "", cachedLabel(at)),
       ...drafts.map(draft => choice(draft.name, draft.id === conflict?.id ? changedLabel : pendingLabel, "file",
         () => offline ? show(back(), el("h3", "", draft.name), entryText(draft, pendingLabel, true),
@@ -480,7 +653,7 @@ export async function guidance(state, settings, intent, page) {
           el("div", "row", button(t("Skip", "Pomiń"), decision(false)),
             button(t("Save", "Zapisz"), decision(true), "primary")));
       }) : []),
-      lastChange, preview(data, tet, active, settings),
+      lastChange, managedCard, preview(data, tet, active, settings),
       section(rows, "instruction", true), section(rows, "skill", true),
       showAll,
       data.limited && editable && button(edit, () => unlock(), "secondary"),
@@ -488,7 +661,10 @@ export async function guidance(state, settings, intent, page) {
         t("End editing in this browser…", "Cofnij edycję w tej przeglądarce…"), async () => {
         if (await request("revokeGuidance", { spaceId, grant: access.grant })) close();
       }, "guidance-revoke"), advanced);
-    if (opened) {
+    if (focusManagedSwitch) {
+      focusManagedSwitch = false;
+      managedCard?.querySelector("input[type=checkbox]")?.focus({ preventScroll: true });
+    } else if (opened) {
       box.scrollTop = listScroll;
       returnFocus?.focus({ preventScroll: true });
       opened = returnFocus = null;
@@ -501,8 +677,11 @@ export async function guidance(state, settings, intent, page) {
   const unsubscribe = session.subscribe(() => {
     const next = session.snapshot();
     if (next.denied) return close();
+    const managedChanged = previous?.data?.managed?.state !== next.data?.managed?.state ||
+      previous?.data?.managed?.enabled !== next.data?.managed?.enabled ||
+      previous?.data?.managed?.errorCode !== next.data?.managed?.errorCode;
     if (listing && (previous?.offline !== next.offline || previous?.data?.revision !== next.data?.revision ||
-        previous?.conflict !== next.conflict || previous?.drafts.length !== next.drafts.length)) list();
+        managedChanged || previous?.conflict !== next.conflict || previous?.drafts.length !== next.drafts.length)) list();
     previous = next;
   });
   box.addEventListener("close", unsubscribe, { once: true });

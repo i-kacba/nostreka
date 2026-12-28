@@ -88,7 +88,7 @@ for (const name of ["tet.sqlite", "tasks.db"]) {
     // Paired computers refuse Rules & Skills older than the last ones they saw from this home. A restored home
     // continues far above any number the original reached after this copy.
     if (exists.get("tet_guide_meta")) copy.exec(`
-      DELETE FROM tet_guide_meta WHERE key='managed_snapshot';
+      DELETE FROM tet_guide_meta WHERE key IN ('managed_snapshot', 'managed_status');
       INSERT INTO tet_guide_meta SELECT 'rev:' || spaceId, max(revision) + 1000000 FROM (
         SELECT spaceId, revision FROM tet_guides
         UNION ALL SELECT spaceId, revision FROM tet_guide_disabled_sources

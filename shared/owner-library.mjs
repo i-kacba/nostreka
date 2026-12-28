@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-import { DEFAULT_SPACE } from "./library-store.mjs";
+import { classifySource, DEFAULT_SPACE, effectiveRoleMode, findMatchedHost, GUIDANCE_FORMAT, layerRank } from "./library-store.mjs";
 import { fail } from "./seszat.mjs";
 
 const MAX_PINNED_REVISIONS = 64;
@@ -13,71 +13,66 @@ function rememberPinned(map, revision, compiled) {
   }
 }
 
-function mergeMemoryAndLocalEntries(syncedEntries, localRepoEntries) {
-  if (!localRepoEntries.length) return syncedEntries;
-  const stacks = new Map();
-  const push = entry => {
-    const key = `${entry.kind}\0${entry.name}`;
-    let list = stacks.get(key);
-    if (!list) {
-      list = [];
-      stacks.set(key, list);
-    }
-    list.push(entry);
-  };
-  const syncedBundled = [];
-  const syncedRepos = [];
-  const syncedNative = [];
-  for (const entry of syncedEntries) {
-    const kind = entry.sourceKind ?? (entry.source === "bundled" ? "bundled" : entry.source?.startsWith("repo:") ? "repo" : "native");
-    if (kind === "bundled") syncedBundled.push(entry);
-    else if (kind === "repo") syncedRepos.push(entry);
-    else syncedNative.push(entry);
-  }
-  for (const e of syncedBundled) push(e);
-  for (const e of syncedRepos) push(e);
-  for (const e of localRepoEntries) push(e);
-  for (const e of syncedNative) push(e);
-  return [...stacks.values()].map(list => list[list.length - 1]);
-}
-
-function compileFromEntries(entries, revision, { driver, host, environmentId }) {
-  const candidates = [host, environmentId]
-    .filter(v => typeof v === "string" && v.trim())
-    .map(v => v.trim().toLowerCase());
-  const ruleSections = [];
-  const skills = [];
-  const filesBySkill = new Map();
-  for (const entry of entries) {
+function compileFromEntries(syncedEntries, localRepoEntries, revision, { driver, host, environmentId }) {
+  // Filter ineligible roles, hosts (strict UUID for managed/strictHosts), and harnesses
+  // BEFORE resolving precedence: bundled < managed < synced repo < local repo < native.
+  const eligible = [];
+  const all = [
+    ...syncedEntries.map(e => ({ ...e, sourceKind: e.sourceKind ?? classifySource(e.source) })),
+    ...localRepoEntries.map(e => ({ ...e, sourceKind: "repo", repoScope: "local" })),
+  ];
+  for (const entry of all) {
+    if (entry.sourceKind === "unknown") continue;
     if (entry.enabled === false) continue;
+    if (entry.managedDetached) continue;
     if (entry.harnesses?.length && (!driver || !entry.harnesses.includes(driver))) continue;
-    if (entry.hosts?.length) {
-      const allowed = new Set(entry.hosts.map(h => h.trim().toLowerCase()));
-      if (!candidates.some(c => allowed.has(c))) continue;
-    }
-    const f = entry.forRoles ?? "all";
-    let mode = false;
-    if (typeof f === "string") {
-      if (f === "all" || f === "work") mode = entry.kind === "instruction" ? "always" : "skill";
-    } else if (f && typeof f === "object") {
-      mode = f.work ?? false;
-    }
-    if (!mode) continue;
+    const hosts = entry.effectiveHosts ?? entry.hosts;
+    if (hosts?.length && findMatchedHost(entry, { host, environmentId }) === undefined) continue;
+    if (!effectiveRoleMode(entry, "work")) continue;
+    eligible.push(entry);
+  }
+  const byKey = new Map();
+  for (const entry of eligible) {
+    const key = `${entry.kind}\0${entry.name}`;
+    const list = byKey.get(key) ?? [];
+    list.push(entry);
+    byKey.set(key, list);
+  }
+  const winners = [];
+  for (const list of byKey.values()) {
+    list.sort((a, b) => layerRank(a) - layerRank(b));
+    winners.push(list[list.length - 1]);
+  }
+  winners.sort((a, b) => a.kind.localeCompare(b.kind) || a.name.localeCompare(b.name));
+
+  const ruleSections = [];
+  const skillByName = new Map();
+  for (const entry of winners) {
+    const mode = effectiveRoleMode(entry, "work");
     if (mode === "always") {
       ruleSections.push(`## ${entry.name}\n${entry.instructions}`);
     } else if (mode === "skill") {
-      skills.push({
-        name: entry.name,
-        purpose: entry.purpose || entry.name,
-        ...(entry.invocation === "explicit" ? { invocation: "explicit" } : {}),
-      });
-      filesBySkill.set(entry.name, {
-        main: entry.instructions,
-        files: Object.freeze({ ...(entry.files ?? {}) }),
-        localOnly: entry.sourceKind === "bundled" ||
-          (entry.sourceKind === "repo" && entry.repoScope === "local" && entry.sourceHostEnvironmentId === environmentId),
-      });
+      const prev = skillByName.get(entry.name);
+      if (!prev || layerRank(entry) > layerRank(prev) ||
+          (layerRank(entry) === layerRank(prev) && entry.kind === "skill" && prev.kind !== "skill")) {
+        skillByName.set(entry.name, entry);
+      }
     }
+  }
+  const skills = [];
+  const filesBySkill = new Map();
+  for (const entry of [...skillByName.values()].sort((a, b) => a.name.localeCompare(b.name))) {
+    skills.push({
+      name: entry.name,
+      purpose: entry.purpose || entry.name,
+      ...(entry.invocation === "explicit" ? { invocation: "explicit" } : {}),
+    });
+    filesBySkill.set(entry.name, {
+      main: entry.instructions,
+      files: Object.freeze({ ...(entry.files ?? {}) }),
+      localOnly: entry.sourceKind === "bundled" ||
+        (entry.sourceKind === "repo" && entry.repoScope === "local" && entry.sourceHostEnvironmentId === environmentId),
+    });
   }
   return {
     revision: String(revision),
@@ -215,17 +210,22 @@ export function createOwnerLibraryController({
     }
     const { guidance, request, routeId } = sync;
     const state = store.cacheState();
+    const cachedFormat = guidance.cache
+      ? (state.routeId === routeId && state.valid ? state.format : 0)
+      : (memorySnapshot?.routeId === routeId ? memorySnapshot.format : 0);
     const afterRevision = guidance.cache
-      ? (state.routeId === routeId && state.valid ? state.highestRevision : -1)
-      : (memorySnapshot?.routeId === routeId ? memorySnapshot.revision : -1);
-    const ask = afterRevision => request(
+      ? (state.routeId === routeId && state.valid && state.format === GUIDANCE_FORMAT ? state.highestRevision : -1)
+      : (memorySnapshot?.routeId === routeId && memorySnapshot.format === GUIDANCE_FORMAT ? memorySnapshot.revision : -1);
+    const ask = afterRev => request(
       {
         method: "syncSnapshot",
         spaceId: guidance.spaceId ?? DEFAULT_SPACE,
         params: {
           environmentId,
           hostName,
-          afterRevision,
+          afterRevision: afterRev,
+          afterFormat: cachedFormat,
+          guidanceFormat: GUIDANCE_FORMAT,
           refused,
         },
       },
@@ -261,6 +261,7 @@ export function createOwnerLibraryController({
   }
 
   function accept({ guidance, routeId }, state, value) {
+    const negotiatedFormat = Number.isSafeInteger(value.guidanceFormat) ? value.guidanceFormat : 1;
     if (value.unchanged === true) {
       if (guidance.cache && state.highestRevision > value.revision) {
         fail(409, "Rejected stale Rules & Skills snapshot.");
@@ -272,6 +273,7 @@ export function createOwnerLibraryController({
           routeId,
           homeEnvironmentId: guidance.homeEnvironmentId,
           revision: value.revision,
+          format: negotiatedFormat,
           syncedAt: Date.now(),
         });
       }
@@ -284,12 +286,13 @@ export function createOwnerLibraryController({
         spaceId: guidance.spaceId ?? DEFAULT_SPACE,
         revision: value.revision,
         entries,
+        format: negotiatedFormat,
         cache: guidance.cache === true,
         syncedAt: Date.now(),
       });
       memorySnapshot = guidance.cache === true
         ? null
-        : { routeId, revision: value.revision, entries };
+        : { routeId, revision: value.revision, format: negotiatedFormat, entries };
       syncedBeforeTurn = true;
     }
   }
@@ -387,9 +390,8 @@ export function createOwnerLibraryController({
     if (activeSync && !activeSync.guidance.cache && memorySnapshot) {
       const localRepos = store.list(DEFAULT_SPACE, { environmentId, excludeForeignLocal: true, includeSynced: false })
         .filter(e => e.sourceKind === "repo");
-      const merged = mergeMemoryAndLocalEntries(memorySnapshot.entries, localRepos);
       const rev = localRepos.length ? `${memorySnapshot.revision}+local:${store.revision(DEFAULT_SPACE)}` : memorySnapshot.revision;
-      const compiled = compileFromEntries(merged, rev, {
+      const compiled = compileFromEntries(memorySnapshot.entries, localRepos, rev, {
         driver,
         host: hostName,
         environmentId,

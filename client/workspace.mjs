@@ -612,7 +612,12 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
         !Number.isSafeInteger(fields.baseRevision) || fields.baseRevision > v.guidance.revision)) fail(409, "Reload this entry before applying your draft.");
     const passthrough = edit || method === "undoGuidance" || method === "resolveGuidanceProposal" ||
       ["listGitSources", "attachGitSource", "updateGitSourceScope", "refreshGitSource", "detachGitSource"].includes(method);
-    const sent = passthrough ? fields : fields.sharing === true ? { sharing: true } : { context: fields.context };
+    const sent = passthrough
+      ? fields
+      : {
+          ...(fields.sharing === true ? { sharing: true } : { context: fields.context }),
+          ...(fields.guidanceFormat !== undefined ? { guidanceFormat: fields.guidanceFormat } : {}),
+        };
     let value;
     if (editor === home) value = await home.call(method, spaceId, sent, v.cancel.signal).finally(check);
     else {
@@ -3051,20 +3056,21 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
         if (memoryRevision(v) === undefined || readOnly(v) || params.targetThreadId !== targetThreadId ||
             (!targetThreadId && params.undoRevision !== undefined)) fail(403, "Use your own Tet conversation.");
         return library(method, guidanceSpace(v), { targetThreadId, undoRevision: params.undoRevision,
-          messageIds: params.messageIds, workPreview: ownContext(params.workPreview) }, signal);
+          messageIds: params.messageIds, workPreview: ownContext(params.workPreview),
+          ...(params.guidanceFormat !== undefined ? { guidanceFormat: params.guidanceFormat } : {}) }, signal);
       }
       case "undoGuidance": {
         if (homeConfig?.remote) return remoteGuidance(v, method, params);
         const host = hosts.get(v.environmentId);
         if (readOnly(v) || !(guidanceHome(v) || guidanceTargets(v, host))) fail(403, "Guidance access unavailable.");
         if (!home && hasStandaloneLibrary(host)) {
-          const snapshot = await standaloneCall("undoGuidance", { expectedRevision: params.expectedRevision }, signal);
+          const snapshot = await standaloneCall("undoGuidance", { expectedRevision: params.expectedRevision, ...(params.guidanceFormat !== undefined ? { guidanceFormat: params.guidanceFormat } : {}) }, signal);
           v.guidance = { home: standaloneLibrary, space: "personal", revision: snapshot.revision };
           return snapshot;
         }
         if (!home || homeOffline) fail(403, "Guidance access unavailable.");
         const targetSpace = guidanceSpace(v);
-        const snapshot = await library("undoGuidance", targetSpace, { expectedRevision: params.expectedRevision }, signal);
+        const snapshot = await library("undoGuidance", targetSpace, { expectedRevision: params.expectedRevision, ...(params.guidanceFormat !== undefined ? { guidanceFormat: params.guidanceFormat } : {}) }, signal);
         v.guidance = { home, space: targetSpace, revision: snapshot.revision };
         return snapshot;
       }
@@ -3149,15 +3155,26 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
           environmentId: host.environmentId,
         };
         const data = edit
-          ? { action: editAction, kind, name }
-          : v.mode !== "thread" && params.sharing === true
-            ? { sharing: true, context: viewContext }
-            : { context: viewContext };
+          ? {
+              action: editAction,
+              kind,
+              name,
+              ...(params.targetLayer !== undefined ? { targetLayer: params.targetLayer } : {}),
+              ...(params.keep === true ? { keep: true } : {}),
+              ...(params.guidanceFormat !== undefined ? { guidanceFormat: params.guidanceFormat } : {}),
+            }
+          : {
+              ...(v.mode !== "thread" && params.sharing === true ? { sharing: true } : {}),
+              context: viewContext,
+              ...(params.guidanceFormat !== undefined ? { guidanceFormat: params.guidanceFormat } : {}),
+            };
         if (edit && editAction === "save") {
-          data.instructions = instructions;
+          if (instructions !== undefined) data.instructions = instructions;
           if (kind === "skill") {
-            data.purpose = purpose;
+            if (purpose !== undefined) data.purpose = purpose;
             if (files !== undefined) data.files = files;
+          } else if (purpose !== undefined) {
+            data.purpose = purpose;
           }
           if (params.forRoles !== undefined) data.forRoles = params.forRoles;
           if (params.hosts !== undefined) data.hosts = params.hosts;

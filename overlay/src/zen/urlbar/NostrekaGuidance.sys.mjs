@@ -68,7 +68,7 @@ export async function manageGuidance({ view, win }, method, params, call, valid,
       : sync.allowFleet({ recipient: fleet.recipient, edit: { host: home.id, access: "edit", homeEnvironmentId, spaceId } }));
   }
   if (home && !grant) denied();
-  const { sharing, entries, revision } = await call("getGuidance", { environmentId: homeEnvironmentId, spaceId, sharing: true });
+  const { sharing, entries, revision } = await call("getGuidance", { environmentId: homeEnvironmentId, spaceId, sharing: true, guidanceFormat: 2 });
   check();
   const source = fleet.hosts.find(h => h.id === sharing?.host && h.services.includes("tet"));
   if (!source || (home && source.id !== home.id)) denied();
@@ -155,6 +155,10 @@ export async function manageGuidance({ view, win }, method, params, call, valid,
     if (!removing && entry?.sourceKind === "repo" && entry.repoScope === "local" &&
         entry.sourceHostEnvironmentId !== row.environmentId) {
       denied();
+    }
+    if (!removing && (entry?.sourceKind === "managed" || entry?.strictHosts === true) && entry.hosts?.length) {
+      const targetEnv = typeof row.environmentId === "string" ? row.environmentId.trim().toLowerCase() : "";
+      if (!targetEnv || !entry.hosts.some(h => h.trim().toLowerCase() === targetEnv)) denied();
     }
     return entry ? (entry.kind === "skill" ? "Skill · " : t("Instruction · ", "Instrukcja · ")) + label(entry.name) :
       t("Removed entry", "Usunięty wpis");

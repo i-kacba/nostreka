@@ -1823,7 +1823,13 @@ export function connectPortal({ gate, resetView, renderNav, open, active, restor
       "editGuidance", "undoGuidance", "resolveGuidanceProposal",
       ...gitMethods,
     ];
-    const call = { method, spaceId, params: passthroughMethods.includes(method) ? fields : { context: fields.context } };
+    const call = {
+      method,
+      spaceId,
+      params: passthroughMethods.includes(method)
+        ? fields
+        : { context: fields.context, ...(fields.guidanceFormat !== undefined ? { guidanceFormat: fields.guidanceFormat } : {}) },
+    };
     if (access.direct) {
       const value = await request("guidance", call, view.controller.signal);
       const latest = guidanceAccess(state);

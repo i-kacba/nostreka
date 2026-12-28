@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-import { lstatSync } from "node:fs";
+import { lstatSync, readFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { writePrivateJsonAtomic } from "./private-json.mjs";
 import { readManagedTree } from "./managed-reader.mjs";
@@ -10,6 +10,15 @@ const errors = new Set([
   "concurrent_swap", "io_error",
 ]);
 
+function readExistingLastSuccess(file) {
+  try {
+    const raw = JSON.parse(readFileSync(file, "utf8"));
+    return typeof raw?.lastSuccessAt === "string" ? raw.lastSuccessAt : null;
+  } catch {
+    return null;
+  }
+}
+
 // Installation settings never come from the portable home or a guidance request.
 export async function startManagedGuidance(store, tetDir, changed, env = process.env) {
   const base = env.NOSTREKA_TET_DATA_ROOT;
@@ -18,10 +27,38 @@ export async function startManagedGuidance(store, tetDir, changed, env = process
   const file = join(base || tetDir, "managed-status.json");
   if (!root && !lstatSync(file, { throwIfNoEntry: false })) return;
   let enrolled = !base || !!store.snapshot();
-  let lastSuccessAt;
+  let lastSuccessAt = readExistingLastSuccess(file) ?? store.status?.()?.lastSuccessAt ?? null;
+  let lastAttemptAt = null;
+  let observedDigest = null;
+  let errorCode = null;
+
+  function writeReceipt() {
+    const accepted = store.snapshot();
+    const withdrawn = accepted?.entries.length === 0;
+    const enabled = store.isEnabled ? store.isEnabled() : true;
+    const effectiveWorkRule = store.hasEffectiveWorkRule ? Boolean(store.hasEffectiveWorkRule()) : false;
+    const receipt = {
+      format: "nostreka-managed-guidance-status.v1",
+      state: errorCode ? "rejected" : !root || !enrolled ? "unconfigured" : withdrawn ? "withdrawn" : "accepted",
+      enabled,
+      effectiveWorkRule,
+      observedDigest,
+      acceptedDigest: accepted?.digest ?? null,
+      withdrawn,
+      entryCount: accepted?.entries.length ?? 0,
+      revision: accepted?.revision ?? 0,
+      lastAttemptAt,
+      lastSuccessAt: lastSuccessAt ?? accepted?.acceptedAt ?? null,
+      errorCode,
+    };
+    store.setStatus?.(receipt);
+    writePrivateJsonAtomic(file, receipt);
+  }
+
   async function refresh() {
-    const lastAttemptAt = new Date().toISOString();
-    let observedDigest = null, errorCode = null;
+    lastAttemptAt = new Date().toISOString();
+    observedDigest = null;
+    errorCode = null;
     let accepted = store.snapshot();
     try {
       // An absent optional selector is normal until the installation supplies it.
@@ -40,15 +77,16 @@ export async function startManagedGuidance(store, tetDir, changed, env = process
       errorCode = errors.has(error.code) ? error.code : "io_error";
       if (/^sha256:[a-f0-9]{64}$/.test(error.digest)) observedDigest = error.digest;
     }
-    const withdrawn = accepted?.entries.length === 0;
-    writePrivateJsonAtomic(file, {
-      format: "nostreka-managed-guidance-status.v1",
-      state: errorCode ? "rejected" : !root || !enrolled ? "unconfigured" : withdrawn ? "withdrawn" : "accepted",
-      enabled: true, observedDigest, acceptedDigest: accepted?.digest ?? null,
-      withdrawn, entryCount: accepted?.entries.length ?? 0, revision: accepted?.revision ?? 0,
-      lastAttemptAt, lastSuccessAt: lastSuccessAt ?? accepted?.acceptedAt ?? null, errorCode,
-    });
+    writeReceipt();
   }
+
+  // Allow the home to refresh the value-free receipt immediately when the user toggles
+  // the managed source or edits entries affecting local work resolution.
+  store.bindReceiptWriter?.(() => {
+    try {
+      if (enrolled || lstatSync(file, { throwIfNoEntry: false })) writeReceipt();
+    } catch { /* ignore */ }
+  });
 
   // A failed receipt write must not take the home down or stop future reads.
   const attempt = () => refresh().catch(() => console.warn("Could not update managed guidance status."));
@@ -60,6 +98,7 @@ export async function startManagedGuidance(store, tetDir, changed, env = process
   }, 60_000).unref();
   return async () => {
     clearInterval(timer);
+    store.bindReceiptWriter?.(null);
     await pending;
   };
 }

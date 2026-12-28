@@ -23,6 +23,7 @@ export {
 };
 
 export const DEFAULT_SPACE = "personal";
+export const GUIDANCE_FORMAT = 2;
 export const MAX_TOTAL_RULES_BYTES = 96 * 1024;
 export const MAX_TOTAL_CATALOG_BYTES = 28 * 1024;
 export const MAX_TET_CONTEXT_BYTES = 60 * 1024;
@@ -46,8 +47,19 @@ export const BUILT_IN_PROCEDURES = [
 
 export function classifySource(source) {
   if (source === "bundled") return "bundled";
+  if (source === "managed") return "managed";
   if (typeof source === "string" && source.startsWith("repo:")) return "repo";
-  return "native";
+  if (!source || source === "native") return "native";
+  return "unknown";
+}
+
+export function layerRank(entry) {
+  const kind = entry?.sourceKind ?? classifySource(entry?.source);
+  if (kind === "bundled") return 1;
+  if (kind === "managed") return 2;
+  if (kind === "repo") return entry?.repoScope === "sync" ? 3 : 4;
+  if (kind === "native") return 5;
+  return 0;
 }
 
 export function normalizeFiles(raw) {
@@ -126,13 +138,15 @@ export function effectiveRoleMode(entry, role) {
   return f[role] ?? false;
 }
 
-function findMatchedHost(entry, { host, environmentId } = {}) {
-  if (!entry.hosts?.length) return null;
-  const candidates = [host, environmentId]
+export function findMatchedHost(entry, { host, environmentId } = {}) {
+  const hosts = entry?.effectiveHosts ?? entry?.hosts;
+  if (!hosts?.length) return null;
+  const strict = entry.sourceKind === "managed" || entry.strictHosts === true;
+  const candidates = (strict ? [environmentId] : [host, environmentId])
     .filter(v => typeof v === "string" && v.trim())
     .map(v => v.trim());
   if (!candidates.length) return undefined;
-  const allowed = new Map(entry.hosts.map(h => [h.trim().toLowerCase(), h.trim()]));
+  const allowed = new Map(hosts.map(h => [h.trim().toLowerCase(), h.trim()]));
   for (const c of candidates) {
     const match = allowed.get(c.toLowerCase());
     if (match) return match;
@@ -144,7 +158,8 @@ function matchesWorkFilters(entry, { driver, host, environmentId } = {}) {
   if (entry.harnesses?.length) {
     if (!driver || !entry.harnesses.includes(driver)) return false;
   }
-  if (entry.hosts?.length) {
+  const hosts = entry.effectiveHosts ?? entry.hosts;
+  if (hosts?.length) {
     if (findMatchedHost(entry, { host, environmentId }) === undefined) return false;
   }
   return true;
@@ -152,8 +167,12 @@ function matchesWorkFilters(entry, { driver, host, environmentId } = {}) {
 
 export function describeWhy(entry, { role = "work", driver = null, host = null, environmentId = null } = {}) {
   const deliveryMode = effectiveRoleMode(entry, role) || null;
-  const matchedHost = role === "work" && entry.hosts?.length
+  const hosts = entry.effectiveHosts ?? entry.hosts ?? null;
+  const matchedHost = role === "work" && hosts?.length
     ? (findMatchedHost(entry, { host, environmentId }) ?? null)
+    : null;
+  const matchedHostName = matchedHost && host && (entry.sourceKind === "managed" || entry.strictHosts === true)
+    ? host
     : null;
   const matchedHarness = role === "work" && entry.harnesses?.length && driver && entry.harnesses.includes(driver)
     ? driver
@@ -162,6 +181,7 @@ export function describeWhy(entry, { role = "work", driver = null, host = null, 
     sourceKind: entry.sourceKind ?? classifySource(entry.source),
     source: entry.source || "native",
     ...(entry.sourceId ? { sourceId: entry.sourceId } : {}),
+    ...(entry.managedDigest ? { managedDigest: entry.managedDigest } : {}),
     ...(entry.repoUrl ? { repoUrl: entry.repoUrl } : {}),
     ...(entry.branch ? { branch: entry.branch } : {}),
     ...(entry.subpath ? { subpath: entry.subpath } : {}),
@@ -171,11 +191,15 @@ export function describeWhy(entry, { role = "work", driver = null, host = null, 
     role,
     deliveryMode,
     invocation: entry.invocation === "explicit" ? "explicit" : "auto",
-    hosts: entry.hosts ?? null,
+    hosts,
     matchedHost,
+    ...(matchedHostName ? { matchedHostName } : {}),
     harnesses: entry.harnesses ?? null,
     matchedHarness,
     overridesBundled: entry.overridesBundled === true,
+    overridesManaged: entry.overridesManaged === true,
+    ...(entry.hidesNewerManaged ? { hidesNewerManaged: true } : {}),
+    ...(entry.managedDetached ? { managedDetached: true } : {}),
     repoCollision: entry.repoCollision === true,
     shadowed: Array.isArray(entry.shadowed) ? entry.shadowed : [],
   };
@@ -196,7 +220,10 @@ function formatNativeOrCachedRow(row) {
     enabled: row.enabled !== 0,
     source,
     sourceKind,
-    sourceId: meta?.sourceId ?? (sourceKind === "bundled" ? "bundled" : null),
+    sourceId: meta?.sourceId ?? (sourceKind === "bundled" ? "bundled" : sourceKind === "managed" ? "managed" : null),
+    ...(meta?.managedDigest ? { managedDigest: meta.managedDigest } : {}),
+    ...(meta?.strictHosts ? { strictHosts: true } : {}),
+    ...(meta?.managedOrigin ? { managedOrigin: meta.managedOrigin } : {}),
     ...(meta?.repoUrl ? { repoUrl: meta.repoUrl } : {}),
     ...(meta?.branch ? { branch: meta.branch } : {}),
     ...(meta?.subpath ? { subpath: meta.subpath } : {}),
@@ -205,6 +232,10 @@ function formatNativeOrCachedRow(row) {
     ...(meta?.sourceHostEnvironmentId ? { sourceHostEnvironmentId: meta.sourceHostEnvironmentId } : {}),
     ...(meta?.sourceHostName ? { sourceHostName: meta.sourceHostName } : {}),
     ...(meta?.overridesBundled ? { overridesBundled: true } : {}),
+    ...(meta?.overridesManaged ? { overridesManaged: true } : {}),
+    ...(meta?.overridesRepo ? { overridesRepo: true } : {}),
+    ...(meta?.hidesNewerManaged ? { hidesNewerManaged: true } : {}),
+    ...(meta?.managedDetached ? { managedDetached: true } : {}),
     ...(meta?.repoCollision ? { repoCollision: true } : {}),
     ...(Array.isArray(meta?.shadowed) ? { shadowed: meta.shadowed } : {}),
     forRoles: parseForRoles(row.for_roles),
@@ -336,6 +367,26 @@ export function initLibraryTables(db) {
     commit_sha TEXT,
     updated_at INTEGER,
     PRIMARY KEY(source_id, spaceId, kind, name)
+  );
+  CREATE TABLE IF NOT EXISTS tet_guide_synced_entries (
+    spaceId TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    name TEXT NOT NULL,
+    purpose TEXT,
+    body TEXT NOT NULL,
+    files_json TEXT,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    source TEXT NOT NULL DEFAULT 'native',
+    for_roles TEXT NOT NULL DEFAULT 'all',
+    hosts_json TEXT,
+    harnesses_json TEXT,
+    invocation TEXT NOT NULL DEFAULT 'auto',
+    updated_at INTEGER,
+    source_meta_json TEXT,
+    PRIMARY KEY(spaceId, seq)
   )`);
 
   const cols = new Set(
@@ -462,10 +513,91 @@ export function createLibraryStore(db, options = {}) {
       FROM tet_guides WHERE spaceId=${s} AND body IS NOT NULL ORDER BY kind, name`;
   }
 
+  function rawSyncedEntryRows(s) {
+    return sql.all`SELECT id, revision, kind, name, purpose, body, files_json, enabled, source,
+      for_roles, hosts_json, harnesses_json, invocation, updated_at, source_meta_json
+      FROM tet_guide_synced_entries WHERE spaceId=${s} ORDER BY seq ASC`;
+  }
+
   function rawDisabledBundledMap(s) {
     const rows = sql.all`SELECT kind, name, revision, updated_at FROM tet_guide_disabled_sources
       WHERE spaceId=${s} AND source='bundled'`;
     return new Map(rows.map(r => [`${r.kind}\0${r.name}`, r]));
+  }
+
+  function rawDisabledManagedMap(s) {
+    const rows = sql.all`SELECT kind, name, revision, updated_at FROM tet_guide_disabled_sources
+      WHERE spaceId=${s} AND source='managed'`;
+    return new Map(rows.map(r => [`${r.kind}\0${r.name}`, r]));
+  }
+
+  function isManagedEnabled() {
+    return getMeta("managed_enabled") !== "0";
+  }
+
+  function managedStatus() {
+    const stored = parseJsonOr(getMeta("managed_status"), null);
+    const snap = managedSnapshot();
+    const enabled = isManagedEnabled();
+    if (stored) {
+      return {
+        ...stored,
+        enabled,
+      };
+    }
+    if (!snap) {
+      return {
+        format: "nostreka-managed-guidance-status.v1",
+        state: "unconfigured",
+        enabled,
+        observedDigest: null,
+        acceptedDigest: null,
+        withdrawn: false,
+        entryCount: 0,
+        revision: 0,
+        lastAttemptAt: null,
+        lastSuccessAt: null,
+        errorCode: null,
+      };
+    }
+    const withdrawn = snap.entries.length === 0;
+    return {
+      format: "nostreka-managed-guidance-status.v1",
+      state: withdrawn ? "withdrawn" : "accepted",
+      enabled,
+      observedDigest: snap.digest,
+      acceptedDigest: snap.digest,
+      withdrawn,
+      entryCount: snap.entries.length,
+      revision: snap.revision,
+      lastAttemptAt: snap.acceptedAt ?? null,
+      lastSuccessAt: snap.acceptedAt ?? null,
+      errorCode: null,
+    };
+  }
+
+  function setManagedStatus(status) {
+    if (!status || typeof status !== "object") return;
+    setMeta("managed_status", JSON.stringify(status));
+  }
+
+  function setManagedEnabled(enabled) {
+    if (typeof enabled !== "boolean") fail(400, "Invalid managed enabled flag.");
+    const was = isManagedEnabled();
+    if (was === enabled) {
+      return { enabled, revision: revision(DEFAULT_SPACE), changed: false };
+    }
+    db.exec("SAVEPOINT set_managed_enabled");
+    try {
+      setMeta("managed_enabled", enabled ? "1" : "0");
+      const nextRev = bumpRevision(DEFAULT_SPACE);
+      if (enabled) checkBudgets(DEFAULT_SPACE);
+      db.exec("RELEASE set_managed_enabled");
+      return { enabled, revision: nextRev, changed: true };
+    } catch (error) {
+      db.exec("ROLLBACK TO set_managed_enabled; RELEASE set_managed_enabled");
+      throw error;
+    }
   }
 
   function rawRepoLayers(s) {
@@ -511,22 +643,168 @@ export function createLibraryStore(db, options = {}) {
     });
   }
 
-  /**
-   * Resolve effective entries with strict precedence:
-   *   bundled < synced repo:* < local repo:* < native
-   * Disabling a bundled entry applies strictly to the `bundled` layer so it
-   * never disables a later `repo:*` or `native` entry of the same `(kind, name)`.
-   *
-   * When `excludeForeignLocal` is true, `repoScope === "local"` rows owned by another
-   * host are filtered out BEFORE collision resolution so they never shadow synced entries
-   * or leak repo URLs in `shadowed` metadata.
-   */
-  function listEntries(s = DEFAULT_SPACE, options = {}) {
-    return resolveEntries(s, options, []);
+  function enrichNativeWithManaged(row, managedByKey, managedDigest) {
+    if (!row.managedOrigin) return row;
+    const origin = row.managedOrigin;
+    const key = `${row.kind}\0${row.name}`;
+    const currentManaged = managedByKey.get(key);
+    if (!currentManaged) {
+      return {
+        ...row,
+        managedDetached: true,
+      };
+    }
+    const hidesNewerManaged =
+      currentManaged.revision !== origin.revision &&
+      (currentManaged.revision > origin.revision || (managedDigest && origin.digest && managedDigest !== origin.digest));
+    let effectiveHosts = row.hosts ?? null;
+    let managedNarrowed = false;
+    let managedDetached = false;
+    if (origin.hosts?.length && row.hosts?.length) {
+      if (currentManaged.hosts?.length) {
+        const allowed = new Set(currentManaged.hosts.map(h => h.trim().toLowerCase()));
+        const kept = row.hosts.filter(h => allowed.has(h.trim().toLowerCase()));
+        if (kept.length === 0) {
+          managedDetached = true;
+          effectiveHosts = [];
+        } else if (kept.length < row.hosts.length) {
+          managedNarrowed = true;
+          effectiveHosts = kept;
+        }
+      }
+    }
+    // Check if upstream removed a role that this derived copy still lists.
+    const currentTet = effectiveRoleMode(currentManaged, "tet");
+    const currentWork = effectiveRoleMode(currentManaged, "work");
+    const rowTet = effectiveRoleMode(row, "tet");
+    const rowWork = effectiveRoleMode(row, "work");
+    let effectiveForRoles = row.forRoles;
+    if ((rowTet && !currentTet) || (rowWork && !currentWork)) {
+      const nextTet = rowTet && currentTet ? rowTet : false;
+      const nextWork = rowWork && currentWork ? rowWork : false;
+      if (!nextTet && !nextWork) {
+        managedDetached = true;
+      } else {
+        managedNarrowed = true;
+        effectiveForRoles = { ...(nextTet ? { tet: nextTet } : {}), ...(nextWork ? { work: nextWork } : {}) };
+      }
+    }
+    return {
+      ...row,
+      ...(hidesNewerManaged ? { hidesNewerManaged: true } : {}),
+      ...(managedDetached ? { managedDetached: true } : {}),
+      ...(managedNarrowed ? { managedNarrowed: true } : {}),
+      ...(effectiveHosts !== (row.hosts ?? null) ? { effectiveHosts } : {}),
+      ...(effectiveForRoles !== row.forRoles ? { forRoles: effectiveForRoles, rawForRoles: row.forRoles } : {}),
+      managedVersion: {
+        purpose: currentManaged.purpose ?? "",
+        instructions: currentManaged.instructions,
+        files: { ...(currentManaged.files ?? {}) },
+        forRoles: currentManaged.forRoles,
+        hosts: currentManaged.hosts ?? null,
+        harnesses: currentManaged.harnesses ?? null,
+        invocation: currentManaged.invocation ?? "auto",
+        revision: currentManaged.revision ?? 0,
+      },
+    };
   }
 
-  // Managed entries stay local until clients negotiate support for this layer.
-  function resolveEntries(s, { environmentId = null, excludeForeignLocal = false, includeSynced = true }, managed) {
+  function summarizeLayer(item) {
+    return {
+      source: item.source,
+      sourceKind: item.sourceKind,
+      ...(item.sourceId ? { sourceId: item.sourceId } : {}),
+      ...(item.managedDigest ? { managedDigest: item.managedDigest } : {}),
+      ...(item.repoUrl ? { repoUrl: item.repoUrl } : {}),
+      ...(item.sourceHostName ? { sourceHostName: item.sourceHostName } : {}),
+      ...(item.revision !== undefined ? { revision: item.revision } : {}),
+    };
+  }
+
+  function finalizeResolvedEntry(winner, lower, disabledManagedEntry = null) {
+    const lowerSummary = lower
+      .slice()
+      .reverse()
+      .map(summarizeLayer);
+    const mergedShadowed = lowerSummary.length
+      ? lowerSummary
+      : (Array.isArray(winner.shadowed) ? winner.shadowed : []);
+    const underneathSourceKind = lower.length
+      ? lower[lower.length - 1].sourceKind
+      : (mergedShadowed[0]?.sourceKind ?? null);
+    const overridesBundled = winner.sourceKind === "native" &&
+      (lower.some(item => item.sourceKind === "bundled") || winner.overridesBundled === true);
+    const overridesManaged = winner.sourceKind === "native" &&
+      (lower.some(item => item.sourceKind === "managed") || winner.overridesManaged === true);
+    const overridesRepo = winner.sourceKind === "native" &&
+      (lower.some(item => item.sourceKind === "repo") || winner.overridesRepo === true);
+    const repoCollision = winner.sourceKind === "repo" &&
+      (lower.some(item => item.sourceKind === "repo") || winner.repoCollision === true);
+    return {
+      ...winner,
+      overridesBundled,
+      overridesManaged,
+      overridesRepo,
+      underneathSourceKind,
+      repoCollision,
+      shadowed: mergedShadowed,
+      ...(disabledManagedEntry ? { managedDisabled: true } : {}),
+    };
+  }
+
+  function isEligibleForContext(entry, { role = null, driver = null, host = null, environmentId = null, excludeForeignManaged = false, preserveHarnessAlternatives = false } = {}) {
+    if (entry.sourceKind === "unknown") return false;
+    if (excludeForeignManaged && (entry.sourceKind === "managed" || entry.strictHosts === true)) {
+      const hosts = entry.effectiveHosts ?? entry.hosts;
+      if (hosts?.length && findMatchedHost(entry, { host, environmentId }) === undefined) {
+        return false;
+      }
+    }
+    if (role !== null) {
+      if (entry.managedDetached) return false;
+      if (!effectiveRoleMode(entry, role)) return false;
+      if (role === "work") {
+        const hosts = entry.effectiveHosts ?? entry.hosts;
+        if (hosts?.length && findMatchedHost(entry, { host, environmentId }) === undefined) {
+          return false;
+        }
+        if (!preserveHarnessAlternatives && entry.harnesses?.length) {
+          if (!driver || !entry.harnesses.includes(driver)) return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  /**
+   * Resolve effective entries with strict precedence:
+   *   bundled < managed < synced repo:* < local repo:* < native
+   *
+   * When `role` or `excludeForeignManaged` is set, ineligible candidates are dropped
+   * BEFORE choosing the highest applicable layer so a foreign or wrong-harness higher
+   * layer never shadows an eligible lower layer or leaks metadata.
+   */
+  function listEntries(s = DEFAULT_SPACE, options = {}) {
+    return resolveEntries(s, options);
+  }
+
+  function resolveEntries(
+    s,
+    {
+      environmentId = null,
+      host = null,
+      hostName = null,
+      driver = null,
+      role = null,
+      excludeForeignLocal = false,
+      excludeForeignManaged = false,
+      includeSynced = true,
+      includeManaged = true,
+      preserveHarnessAlternatives = false,
+    } = {},
+    managedOverride = undefined,
+  ) {
+    const resolvedHost = host ?? hostName;
     const stacks = new Map();
     const pushLayer = entry => {
       const key = `${entry.kind}\0${entry.name}`;
@@ -553,24 +831,65 @@ export function createLibraryStore(db, options = {}) {
       }
     }
 
-    // Partition `tet_guides` rows: on authoritative/local stores these are all `native`;
-    // on paired-host synced caches (`applySyncedSnapshot`), synced bundled & synced repo:* rows
-    // also live here and must sit below local-only repo:* and below synced native rows.
+    // Partition synced/native rows:
+    // - On authoritative/local homes, `tet_guides` holds native rows.
+    // - On paired hosts with dated cache, `tet_guide_synced_entries` holds synced rows
+    //   (including harness alternatives); fall back to `tet_guides` for pre-v2 caches.
+    const syncedRows = includeSynced ? rawSyncedEntryRows(s).map(formatNativeOrCachedRow) : [];
     const guideRows = includeSynced ? rawNativeOrCachedRows(s).map(formatNativeOrCachedRow) : [];
+    const allStored = syncedRows.length ? syncedRows : guideRows;
     const syncedBundled = [];
+    const syncedManaged = [];
     const syncedCachedRepos = [];
     const nativeRows = [];
-    for (const row of guideRows) {
+    for (const row of allStored) {
       if (row.sourceKind === "bundled") syncedBundled.push(row);
-      else if (row.sourceKind === "repo") syncedCachedRepos.push(row);
-      else nativeRows.push(row);
+      else if (row.sourceKind === "managed") {
+        if (includeManaged) syncedManaged.push(row);
+      } else if (row.sourceKind === "repo") syncedCachedRepos.push(row);
+      else if (row.sourceKind === "native") nativeRows.push(row);
     }
 
     for (const row of syncedBundled) pushLayer(row);
-    for (const row of managed) pushLayer(row);
+
+    // 2. Managed layer (personal Space only, between bundled and synced Git)
+    const managedSnap = s === DEFAULT_SPACE ? managedSnapshot() : null;
+    const managedEntriesSource = managedOverride !== undefined
+      ? managedOverride
+      : (includeManaged && s === DEFAULT_SPACE && isManagedEnabled() ? (managedSnap?.entries ?? []) : []);
+    const managedByKey = new Map((managedOverride ?? managedSnap?.entries ?? []).map(e => [`${e.kind}\0${e.name}`, e]));
+    const disabledManaged = s === DEFAULT_SPACE ? rawDisabledManagedMap(s) : new Map();
+    const disabledManagedByKey = new Map();
+    for (const row of managedEntriesSource) {
+      const key = `${row.kind}\0${row.name}`;
+      const dis = disabledManaged.get(key);
+      const item = {
+        ...row,
+        files: { ...(row.files ?? {}) },
+        source: "managed",
+        sourceKind: "managed",
+        sourceId: "managed",
+        ...(managedSnap?.digest ? { managedDigest: managedSnap.digest } : {}),
+        strictHosts: Boolean(row.hosts?.length),
+        enabled: !dis,
+        revision: dis ? Math.max(row.revision ?? 0, dis.revision) : (row.revision ?? 0),
+        updatedAt: dis?.updated_at ?? row.updatedAt ?? null,
+      };
+      if (dis) {
+        disabledManagedByKey.set(key, item);
+      }
+      pushLayer(item);
+    }
+    for (const row of syncedManaged) {
+      pushLayer({
+        ...row,
+        strictHosts: Boolean(row.hosts?.length),
+      });
+    }
+
     for (const row of syncedCachedRepos) pushLayer(row);
 
-    // 2. Attached Git repository layers strictly ordered: synced repo:* < local repo:*
+    // 3. Attached Git repository layers strictly ordered: synced repo:* < local repo:*
     // Within each tier, deterministic attach_order ASC (later attached overrides earlier).
     const repoRows = rawRepoLayers(s);
     const syncedRepoRows = [];
@@ -588,46 +907,80 @@ export function createLibraryStore(db, options = {}) {
     for (const row of syncedRepoRows) pushLayer(row);
     for (const row of localRepoRows) pushLayer(row);
 
-    // 3. Native layer (highest precedence)
-    for (const row of nativeRows) pushLayer(row);
-
-    const resolved = [];
-    for (const layers of stacks.values()) {
-      const winner = layers[layers.length - 1];
-      const lower = layers.slice(0, -1);
-      const lowerSummary = lower
-        .slice()
-        .reverse()
-        .map(item => ({
-          source: item.source,
-          sourceKind: item.sourceKind,
-          ...(item.sourceId ? { sourceId: item.sourceId } : {}),
-          ...(item.repoUrl ? { repoUrl: item.repoUrl } : {}),
-          ...(item.sourceHostName ? { sourceHostName: item.sourceHostName } : {}),
-        }));
-      const mergedShadowed = lowerSummary.length
-        ? lowerSummary
-        : (Array.isArray(winner.shadowed) ? winner.shadowed : []);
-      const underneathSourceKind = lower.length
-        ? lower[lower.length - 1].sourceKind
-        : (mergedShadowed[0]?.sourceKind ?? null);
-      const overridesBundled = winner.sourceKind === "native" &&
-        (lower.some(item => item.sourceKind === "bundled") || winner.overridesBundled === true);
-      const overridesRepo = winner.sourceKind === "native" &&
-        (lower.some(item => item.sourceKind === "repo") || winner.overridesRepo === true);
-      const repoCollision = winner.sourceKind === "repo" &&
-        (lower.some(item => item.sourceKind === "repo") || winner.repoCollision === true);
-      resolved.push({
-        ...winner,
-        overridesBundled,
-        overridesRepo,
-        underneathSourceKind,
-        repoCollision,
-        shadowed: mergedShadowed,
-      });
+    // 4. Native layer (highest precedence)
+    for (const row of nativeRows) {
+      const enriched = s === DEFAULT_SPACE && includeManaged
+        ? enrichNativeWithManaged(row, managedByKey, managedSnap?.digest ?? null)
+        : row;
+      pushLayer(enriched);
     }
 
-    resolved.sort((a, b) => a.kind.localeCompare(b.kind) || a.name.localeCompare(b.name));
+    const filterOpts = {
+      role,
+      driver,
+      host: resolvedHost,
+      environmentId,
+      excludeForeignManaged: excludeForeignManaged || role === "work",
+      preserveHarnessAlternatives,
+    };
+
+    const resolved = [];
+    for (const [key, rawLayers] of stacks.entries()) {
+      // Honor native suppression first when resolving for delivery.
+      const topNative = rawLayers.length && rawLayers[rawLayers.length - 1].sourceKind === "native"
+        ? rawLayers[rawLayers.length - 1]
+        : null;
+      if (role !== null && topNative && topNative.enabled === false) {
+        continue;
+      }
+
+      // Filter ineligible context candidates BEFORE choosing the winner.
+      let layers = rawLayers.filter(item => isEligibleForContext(item, filterOpts));
+      if (!layers.length) continue;
+
+      // Disabling a managed entry exposes the next eligible lower layer when one exists.
+      const disManaged = disabledManagedByKey.get(key) ?? null;
+      if (disManaged) {
+        const withoutDisabledManaged = layers.filter(item => !(item.sourceKind === "managed" && item.enabled === false));
+        if (role !== null) {
+          layers = withoutDisabledManaged;
+          if (!layers.length) continue;
+        } else if (withoutDisabledManaged.length) {
+          layers = withoutDisabledManaged;
+        }
+      }
+
+      if (role !== null) {
+        layers = layers.filter(item => item.enabled !== false);
+        if (!layers.length) continue;
+      }
+
+      if (preserveHarnessAlternatives) {
+        // Keep the highest unrestricted candidate plus any higher-precedence harness-specific
+        // candidates so the worker resolves the final winner once the driver is known.
+        const kept = [];
+        let seenUnrestricted = false;
+        for (let i = layers.length - 1; i >= 0; i--) {
+          const cand = layers[i];
+          const lower = layers.slice(0, i);
+          if (!cand.harnesses?.length) {
+            kept.unshift(finalizeResolvedEntry(cand, lower));
+            seenUnrestricted = true;
+            break;
+          }
+          kept.unshift(finalizeResolvedEntry(cand, lower));
+        }
+        if (!seenUnrestricted && !kept.length) continue;
+        for (const item of kept) resolved.push(item);
+        continue;
+      }
+
+      const winner = layers[layers.length - 1];
+      const lower = layers.slice(0, -1);
+      resolved.push(finalizeResolvedEntry(winner, lower, winner.sourceKind !== "managed" ? disManaged : null));
+    }
+
+    resolved.sort((a, b) => a.kind.localeCompare(b.kind) || a.name.localeCompare(b.name) || layerRank(a) - layerRank(b));
     return resolved;
   }
 
@@ -650,24 +1003,50 @@ export function createLibraryStore(db, options = {}) {
     }));
   }
 
-  function snapshot(s = DEFAULT_SPACE) {
-    const all = listEntries(s);
-    const active = all.filter(e => e.enabled);
+  function resolveSkillCollisions(candidates) {
+    const byName = new Map();
+    for (const entry of candidates) {
+      const list = byName.get(entry.name) ?? [];
+      list.push(entry);
+      byName.set(entry.name, list);
+    }
+    const winners = [];
+    for (const list of byName.values()) {
+      list.sort((a, b) => layerRank(a) - layerRank(b) || (a.kind === "skill" ? 1 : 0) - (b.kind === "skill" ? 1 : 0));
+      const winner = list[list.length - 1];
+      const losers = list.slice(0, -1).reverse().map(summarizeLayer);
+      if (losers.length) {
+        const shadowed = [...(winner.shadowed ?? []), ...losers];
+        winners.push({ ...winner, shadowed });
+      } else {
+        winners.push(winner);
+      }
+    }
+    winners.sort((a, b) => a.name.localeCompare(b.name));
+    return winners;
+  }
+
+  function snapshot(s = DEFAULT_SPACE, { includeManaged = true } = {}) {
+    const all = listEntries(s, { includeManaged });
+    const tetActive = listEntries(s, { role: "tet", includeManaged });
     const instructions = [];
-    const personalSkills = [];
+    const skillCandidates = [];
     const whyById = {};
-    for (const entry of active) {
+    for (const entry of tetActive) {
       const mode = effectiveRoleMode(entry, "tet");
       if (mode === "always") {
         instructions.push(entry);
         whyById[entry.id] = describeWhy(entry, { role: "tet" });
       } else if (mode === "skill") {
-        personalSkills.push({
+        skillCandidates.push({
           ...entry,
           purpose: entry.purpose || entry.name,
         });
-        whyById[entry.id] = describeWhy(entry, { role: "tet" });
       }
+    }
+    const personalSkills = resolveSkillCollisions(skillCandidates);
+    for (const entry of personalSkills) {
+      whyById[entry.id] = describeWhy(entry, { role: "tet" });
     }
     const builtInSkills = BUILT_IN_PROCEDURES.map(p => ({ ...p, files: {} }));
     const builtInNames = new Set(builtInSkills.map(p => p.name));
@@ -675,10 +1054,14 @@ export function createLibraryStore(db, options = {}) {
     const skills = builtInSkills.concat(safePersonalSkills);
     // Built-in procedures are registered last so they can never be overridden in lookup().
     const skillMap = new Map([...safePersonalSkills, ...builtInSkills].map(row => [row.name, row]));
+    const activeIds = [
+      ...instructions.map(row => row.id),
+      ...safePersonalSkills.map(row => row.id),
+    ];
     return {
       revision: revision(s),
       entries: all,
-      activeIds: active.filter(row => effectiveRoleMode(row, "tet")).map(row => row.id),
+      activeIds,
       whyById,
       context: {
         skills: skills.map(({ name, purpose }) => ({ name, purpose })),
@@ -698,37 +1081,30 @@ export function createLibraryStore(db, options = {}) {
     };
   }
 
-  function entriesForWorkHost(spaceId = DEFAULT_SPACE, { environmentId, hostName } = {}) {
-    const candidates = [hostName, environmentId]
-      .filter(v => typeof v === "string" && v.trim())
-      .map(v => v.trim().toLowerCase());
-    // Exclude foreign local-only repos BEFORE collision resolution so they never shadow
-    // synced entries or leak repo URLs in `shadowed` metadata.
-    return listEntries(spaceId, { environmentId, excludeForeignLocal: true }).filter(entry => {
-      if (!entry.enabled) return false;
-      if (!effectiveRoleMode(entry, "work")) return false;
-      if (entry.hosts?.length) {
-        if (!candidates.length) return false;
-        const allowed = new Set(entry.hosts.map(h => h.trim().toLowerCase()));
-        if (!candidates.some(c => allowed.has(c))) return false;
-      }
-      return true;
+  function entriesForWorkHost(spaceId = DEFAULT_SPACE, { environmentId, hostName, includeManaged = true } = {}) {
+    // Filter ineligible roles, foreign local repos, foreign managed hosts, and disabled entries
+    // BEFORE choosing the winner, while preserving eligible harness-specific alternatives
+    // because a work host can switch drivers between turns.
+    return listEntries(spaceId, {
+      environmentId,
+      hostName,
+      role: "work",
+      excludeForeignLocal: true,
+      excludeForeignManaged: true,
+      includeManaged,
+      preserveHarnessAlternatives: true,
     });
   }
 
-  function listForRole(spaceId = DEFAULT_SPACE, role = "tet", { environmentId, hostName, driver } = {}) {
+  function listForRole(spaceId = DEFAULT_SPACE, role = "tet", { environmentId, hostName, driver, includeManaged = true } = {}) {
     return listEntries(spaceId, {
       environmentId,
+      hostName,
+      driver,
+      role,
       excludeForeignLocal: role === "work" && Boolean(environmentId),
-    }).filter(entry => {
-      if (!effectiveRoleMode(entry, role)) return false;
-      if (role === "work") {
-        if (entry.hosts?.length) {
-          if (findMatchedHost(entry, { host: hostName, environmentId }) === undefined) return false;
-        }
-        if (driver && entry.harnesses?.length && !entry.harnesses.includes(driver)) return false;
-      }
-      return true;
+      excludeForeignManaged: role === "work",
+      includeManaged,
     });
   }
 
@@ -825,15 +1201,20 @@ export function createLibraryStore(db, options = {}) {
     }
   }
 
-  function compileForWork({ spaceId = DEFAULT_SPACE, driver, host, environmentId, includeSynced = true } = {}) {
+  function compileForWork({ spaceId = DEFAULT_SPACE, driver, host, environmentId, includeSynced = true, includeManaged = true } = {}) {
     const rev = revision(spaceId);
-    const all = listEntries(spaceId, {
+    const active = listEntries(spaceId, {
       environmentId,
+      host,
+      driver,
+      role: "work",
       excludeForeignLocal: Boolean(environmentId),
+      excludeForeignManaged: true,
       includeSynced,
+      includeManaged,
     });
-    const active = all.filter(e => e.enabled && matchesWorkFilters(e, { driver, host, environmentId }));
     const ruleSections = [];
+    const skillCandidates = [];
     const skillSummaries = [];
     const pinnedFiles = new Map();
     const activeEntries = [];
@@ -841,24 +1222,31 @@ export function createLibraryStore(db, options = {}) {
     for (const entry of active) {
       const mode = effectiveRoleMode(entry, "work");
       if (!mode) continue;
+      if (mode === "always") {
+        const why = describeWhy(entry, { role: "work", driver, host, environmentId });
+        whyById[entry.id] = why;
+        activeEntries.push({ ...entry, why });
+        ruleSections.push(`## ${entry.name}\n${entry.instructions}`);
+      } else if (mode === "skill") {
+        skillCandidates.push(entry);
+      }
+    }
+    const resolvedSkills = resolveSkillCollisions(skillCandidates);
+    for (const entry of resolvedSkills) {
       const why = describeWhy(entry, { role: "work", driver, host, environmentId });
       whyById[entry.id] = why;
       activeEntries.push({ ...entry, why });
-      if (mode === "always") {
-        ruleSections.push(`## ${entry.name}\n${entry.instructions}`);
-      } else if (mode === "skill") {
-        skillSummaries.push({
-          name: entry.name,
-          purpose: entry.purpose || entry.name,
-          ...(entry.invocation === "explicit" ? { invocation: "explicit" } : {}),
-        });
-        pinnedFiles.set(entry.name, {
-          main: entry.instructions,
-          files: Object.freeze({ ...entry.files }),
-          localOnly: entry.sourceKind === "bundled" ||
-            (entry.sourceKind === "repo" && entry.repoScope === "local" && entry.sourceHostEnvironmentId === environmentId),
-        });
-      }
+      skillSummaries.push({
+        name: entry.name,
+        purpose: entry.purpose || entry.name,
+        ...(entry.invocation === "explicit" ? { invocation: "explicit" } : {}),
+      });
+      pinnedFiles.set(entry.name, {
+        main: entry.instructions,
+        files: Object.freeze({ ...entry.files }),
+        localOnly: entry.sourceKind === "bundled" ||
+          (entry.sourceKind === "repo" && entry.repoScope === "local" && entry.sourceHostEnvironmentId === environmentId),
+      });
     }
     const rules = ruleSections.join("\n\n");
     return {
@@ -890,7 +1278,7 @@ export function createLibraryStore(db, options = {}) {
     return { ...JSON.parse(row.change), revision: row.revision };
   }
 
-  function write(s, messageId, args, baseRevision, restoring, environmentId = null) {
+  function write(s, messageId, args, baseRevision, restoring, environmentId = null, { allowManaged = true } = {}) {
     const {
       action,
       kind,
@@ -903,7 +1291,33 @@ export function createLibraryStore(db, options = {}) {
       harnesses: rawHarnesses,
       invocation: rawInvocation,
       enabled: rawEnabled,
+      keep,
+      keepIndependent,
+      targetLayer: rawTargetLayer,
+      sourceMeta: rawSourceMeta,
     } = args ?? {};
+    const keepIndep = keep === true || keepIndependent === true;
+    const now = revision(s);
+    if (rawTargetLayer === "managedSource") {
+      if (s !== DEFAULT_SPACE) fail(403, "Managed source is only available in Personal.");
+      if (!allowManaged) fail(409, "Update Nostreka to change the managed source setting.");
+      if (action !== "enable" && action !== "disable") fail(400, "Unsupported guidance action.");
+      if (!Number.isSafeInteger(baseRevision) || baseRevision < 0 || baseRevision > now) {
+        fail(409, "This entry changed. Reload it before applying your draft.");
+      }
+      const nextEnabled = action === "enable";
+      const res = setManagedEnabled(nextEnabled);
+      return {
+        [nextEnabled ? "enabled" : "disabled"]: "managed",
+        kind: "source",
+        name: "managed",
+        enabled: nextEnabled,
+        source: "managed",
+        sourceKind: "managed",
+        targetLayer: "managedSource",
+        revision: res.revision,
+      };
+    }
     const name = typeof rawName === "string" ? rawName.trim() : "";
     if (!["instruction", "skill"].includes(kind) || !name || name.length > MAX_NAME_CHARS) {
       fail(400, "Enter a valid rule or skill name.");
@@ -914,21 +1328,33 @@ export function createLibraryStore(db, options = {}) {
     if (kind === "skill" && BUILT_IN_PROCEDURES.some(row => row.name === name)) {
       fail(409, "Built-in skill.");
     }
-    const now = revision(s);
     const old = sql.get`SELECT id, revision, purpose, body, files_json, enabled, source,
-      for_roles, hosts_json, harnesses_json, invocation
+      for_roles, hosts_json, harnesses_json, invocation, source_meta_json
       FROM tet_guides WHERE spaceId=${s} AND kind=${kind} AND name=${name}`;
     const disabledBundled = s === DEFAULT_SPACE
       ? sql.get`SELECT revision FROM tet_guide_disabled_sources
           WHERE spaceId=${s} AND source='bundled' AND kind=${kind} AND name=${name}`
       : null;
+    const disabledManaged = s === DEFAULT_SPACE
+      ? sql.get`SELECT revision FROM tet_guide_disabled_sources
+          WHERE spaceId=${s} AND source='managed' AND kind=${kind} AND name=${name}`
+      : null;
     const listOpts = environmentId ? { environmentId, excludeForeignLocal: true } : {};
     const effective = listEntries(s, listOpts).find(row => row.kind === kind && row.name === name);
     const bundledItem = s === DEFAULT_SPACE ? bundledByKey.get(`${kind}\0${name}`) : null;
+    const managedSnap = s === DEFAULT_SPACE ? managedSnapshot() : null;
+    const managedItem = s === DEFAULT_SPACE && isManagedEnabled()
+      ? (managedSnap?.entries ?? []).find(row => row.kind === kind && row.name === name) ?? null
+      : null;
     const ts = Date.now();
+
+    if (!allowManaged && !old?.body && (managedItem || disabledManaged)) {
+      fail(409, "This entry is managed by your installation. Update Nostreka to edit or override it.");
+    }
 
     if (!Number.isSafeInteger(baseRevision) || baseRevision < 0 || baseRevision > now ||
         (old?.revision ?? 0) > baseRevision || (disabledBundled?.revision ?? 0) > baseRevision ||
+        (disabledManaged?.revision ?? 0) > baseRevision ||
         (!restoring && (effective?.revision ?? 0) > baseRevision)) {
       fail(409, "This entry changed. Reload it before applying your draft.");
     }
@@ -940,8 +1366,55 @@ export function createLibraryStore(db, options = {}) {
       fail(403, "This entry comes from an attached Git repository. Edit it there instead.");
     }
 
+    // Operations targeting a managed entry (no active native override exists).
+    const targetingManaged = !old?.body && (
+      effective?.sourceKind === "managed" ||
+      (action === "enable" && (effective?.managedDisabled === true || rawTargetLayer === "managed") && !!managedItem) ||
+      (restoring && (action === "enable" || action === "disable") && rawTargetLayer === "managed" && !!managedItem)
+    );
+    if (targetingManaged) {
+      if (action === "remove") {
+        fail(403, "Managed entries cannot be removed. Disable it or create a personal version instead.");
+      }
+      if (action === "disable" || action === "enable") {
+        const nextEnabled = action === "enable";
+        const nextRev = bumpRevision(s);
+        db.exec("SAVEPOINT write_toggle_managed");
+        try {
+          if (nextEnabled) {
+            sql.run`DELETE FROM tet_guide_disabled_sources
+              WHERE spaceId=${s} AND source='managed' AND kind=${kind} AND name=${name}`;
+            if (!restoring) checkBudgets(s);
+          } else {
+            sql.run`INSERT INTO tet_guide_disabled_sources(spaceId, source, kind, name, revision, updated_at)
+              VALUES (${s}, 'managed', ${kind}, ${name}, ${nextRev}, ${ts})
+              ON CONFLICT(spaceId, source, kind, name) DO UPDATE SET
+                revision=excluded.revision, updated_at=excluded.updated_at`;
+          }
+          db.exec("RELEASE write_toggle_managed");
+        } catch (error) {
+          db.exec("ROLLBACK TO write_toggle_managed; RELEASE write_toggle_managed");
+          throw error;
+        }
+        return {
+          [nextEnabled ? "enabled" : "disabled"]: name,
+          kind,
+          name,
+          enabled: nextEnabled,
+          source: "managed",
+          sourceKind: "managed",
+          targetLayer: "managed",
+          revision: nextRev,
+        };
+      }
+      // action === "save" on a managed entry creates a native override inheriting managed scope & attachments.
+    }
+
     // Operations targeting a bundled entry (no active native override exists).
-    const targetingBundled = !old?.body && (effective?.sourceKind === "bundled" || (restoring && (action === "enable" || action === "disable") && !!bundledItem));
+    const targetingBundled = !old?.body && !targetingManaged && (
+      effective?.sourceKind === "bundled" ||
+      (restoring && (action === "enable" || action === "disable") && !!bundledItem)
+    );
     if (targetingBundled) {
       if (action === "remove") {
         fail(403, "Bundled defaults cannot be removed. Disable it or override it instead.");
@@ -985,7 +1458,7 @@ export function createLibraryStore(db, options = {}) {
       const nextRev = bumpRevision(s);
       // Keep a tombstone for offline drafts. Recreating the name cannot restore an old grant.
       sql.run`UPDATE tet_guides SET purpose=NULL, body=NULL, files_json=NULL, messageId=NULL,
-        enabled=1, revision=${nextRev}, updated_at=${ts}
+        enabled=1, revision=${nextRev}, updated_at=${ts}, source_meta_json=NULL
         WHERE spaceId=${s} AND kind=${kind} AND name=${name}`;
       const revealed = listEntries(s, listOpts).find(row => row.kind === kind && row.name === name);
       return {
@@ -994,6 +1467,7 @@ export function createLibraryStore(db, options = {}) {
         name,
         revision: nextRev,
         ...(revealed?.sourceKind === "bundled" ? { restoredBundled: true } : {}),
+        ...(revealed?.sourceKind === "managed" ? { restoredManaged: true } : {}),
         ...(revealed?.sourceKind === "repo" ? { restoredRepo: true } : {}),
       };
     }
@@ -1021,8 +1495,15 @@ export function createLibraryStore(db, options = {}) {
       };
     }
 
-    const instructions = typeof rawInstructions === "string" ? rawInstructions.trim() : "";
-    const purpose = typeof rawPurpose === "string" ? rawPurpose.trim() : "";
+    const seededFromManaged = !old?.body && effective?.sourceKind === "managed" ? managedItem : null;
+    const seededFromBundled = !old?.body && !seededFromManaged && effective?.sourceKind === "bundled" ? bundledItem : null;
+    const seeded = seededFromManaged ?? seededFromBundled;
+    const instructions = rawInstructions !== undefined
+      ? (typeof rawInstructions === "string" ? rawInstructions.trim() : "")
+      : (keepIndep && old?.body ? old.body : "");
+    const purpose = rawPurpose !== undefined
+      ? (typeof rawPurpose === "string" ? rawPurpose.trim() : "")
+      : (old?.body ? (old.purpose ?? "") : (seeded?.purpose ?? ""));
     if (!instructions || Buffer.byteLength(instructions, "utf8") > MAX_FILE_BYTES) {
       fail(400, "Provide instructions within the 64 KiB limit.");
     }
@@ -1032,14 +1513,13 @@ export function createLibraryStore(db, options = {}) {
     if (purpose.length > MAX_PURPOSE_CHARS) {
       fail(400, "Purpose exceeds 1,024 characters.");
     }
-    const seededFromBundled = !old?.body && effective?.sourceKind === "bundled" ? bundledItem : null;
     const files = kind === "skill"
       ? (rawFiles !== undefined
           ? normalizeFiles(rawFiles)
           : old?.body
             ? parseJsonOr(old.files_json, {})
-            : seededFromBundled
-              ? { ...seededFromBundled.files }
+            : seeded
+              ? { ...seeded.files }
               : {})
       : {};
     const filesJson = Object.keys(files).length ? JSON.stringify(files) : null;
@@ -1048,8 +1528,8 @@ export function createLibraryStore(db, options = {}) {
       ? serializeForRoles(normalizeForRoles(rawForRoles))
       : old?.body
         ? old.for_roles
-        : seededFromBundled
-          ? serializeForRoles(seededFromBundled.forRoles)
+        : seeded
+          ? serializeForRoles(seeded.forRoles)
           : "all";
     if (conflictsWithBuiltInProcedure(kind, name, parseForRoles(forRoles))) {
       fail(409, "Built-in skill.");
@@ -1058,22 +1538,22 @@ export function createLibraryStore(db, options = {}) {
       ? normalizeStringList(rawHosts)
       : old?.body
         ? parseJsonOr(old.hosts_json, null)
-        : seededFromBundled
-          ? seededFromBundled.hosts
+        : seeded
+          ? seeded.hosts
           : null;
     const harnesses = rawHarnesses !== undefined
       ? normalizeStringList(rawHarnesses)
       : old?.body
         ? parseJsonOr(old.harnesses_json, null)
-        : seededFromBundled
-          ? seededFromBundled.harnesses
+        : seeded
+          ? seeded.harnesses
           : null;
     const invocation = rawInvocation !== undefined
       ? normalizeInvocation(rawInvocation)
       : old?.body
         ? (old.invocation || "auto")
-        : seededFromBundled
-          ? (seededFromBundled.invocation || "auto")
+        : seeded
+          ? (seeded.invocation || "auto")
           : "auto";
     if (rawEnabled !== undefined && typeof rawEnabled !== "boolean") {
       fail(400, "Invalid enabled flag.");
@@ -1081,6 +1561,39 @@ export function createLibraryStore(db, options = {}) {
     const enabled = rawEnabled !== undefined
       ? (rawEnabled ? 1 : 0)
       : (old?.body ? old.enabled : 1);
+
+    let nextSourceMeta = null;
+    if (restoring && rawSourceMeta !== undefined) {
+      nextSourceMeta = rawSourceMeta;
+    } else if (seededFromManaged) {
+      nextSourceMeta = {
+        ...(seededFromManaged.hosts?.length && rawHosts === undefined ? { strictHosts: true } : {}),
+        managedOrigin: {
+          digest: managedSnap?.digest ?? null,
+          revision: seededFromManaged.revision ?? 0,
+          hosts: seededFromManaged.hosts ?? null,
+          forRoles: seededFromManaged.forRoles ?? "all",
+        },
+      };
+    } else if (old?.body) {
+      const prevMeta = parseJsonOr(old.source_meta_json, null);
+      if (prevMeta) {
+        const updated = { ...prevMeta };
+        if (keepIndep) {
+          delete updated.managedOrigin;
+        } else if (updated.managedOrigin && managedItem) {
+          updated.managedOrigin = {
+            ...updated.managedOrigin,
+            digest: managedSnap?.digest ?? updated.managedOrigin.digest,
+            revision: managedItem.revision ?? updated.managedOrigin.revision,
+          };
+        }
+        if (rawHosts !== undefined) delete updated.strictHosts;
+        if (Object.keys(updated).length) nextSourceMeta = updated;
+      }
+    }
+    const sourceMetaJson = nextSourceMeta ? JSON.stringify(nextSourceMeta) : null;
+
     const nextRev = bumpRevision(s);
     db.exec("SAVEPOINT write_save_guidance");
     try {
@@ -1090,7 +1603,7 @@ export function createLibraryStore(db, options = {}) {
           ${filesJson}, ${enabled}, 'native', ${forRoles},
           ${hosts ? JSON.stringify(hosts) : null},
           ${harnesses ? JSON.stringify(harnesses) : null},
-          ${invocation}, ${ts}, NULL)
+          ${invocation}, ${ts}, ${sourceMetaJson})
         ON CONFLICT(spaceId, kind, name) DO UPDATE SET
           purpose=excluded.purpose,
           body=excluded.body,
@@ -1105,7 +1618,7 @@ export function createLibraryStore(db, options = {}) {
           harnesses_json=excluded.harnesses_json,
           invocation=excluded.invocation,
           updated_at=excluded.updated_at,
-          source_meta_json=NULL`;
+          source_meta_json=excluded.source_meta_json`;
       if (!restoring) checkBudgets(s);
       db.exec("RELEASE write_save_guidance");
     } catch (error) {
@@ -1118,6 +1631,7 @@ export function createLibraryStore(db, options = {}) {
       name,
       revision: nextRev,
       ...(seededFromBundled ? { overridesBundled: true } : {}),
+      ...(seededFromManaged ? { overridesManaged: true } : {}),
     };
   }
 
@@ -1137,12 +1651,31 @@ export function createLibraryStore(db, options = {}) {
       AND threadId=${threadId} AND runId=${runId} AND (result->>'kind'!=${kind} OR result->>'name'!=${name}) LIMIT 1`;
   }
 
-  function edit(s = DEFAULT_SPACE, messageId, args, baseRevision, { restoring = false, environmentId, threadId, runId } = {}) {
-    const { kind, name, action } = args ?? {};
+  function edit(s = DEFAULT_SPACE, messageId, args, baseRevision, { restoring = false, environmentId, threadId, runId, allowManaged = true } = {}) {
+    const { kind, name, action, targetLayer: reqTargetLayer } = args ?? {};
     const listOpts = environmentId ? { environmentId, excludeForeignLocal: true } : {};
     db.exec("SAVEPOINT edit_guidance");
     try {
-      const beforeNative = sql.get`SELECT purpose, body, files_json, enabled, for_roles, hosts_json, harnesses_json, invocation
+      if (reqTargetLayer === "managedSource") {
+        const beforeEnabled = isManagedEnabled();
+        const result = write(s, messageId, args, baseRevision, restoring, environmentId, { allowManaged });
+        sql.run`DELETE FROM tet_guide_undo WHERE spaceId=${s}`;
+        if (!restoring) {
+          const change = JSON.stringify({
+            kind: "source",
+            name: "managed",
+            action,
+            targetLayer: "managedSource",
+            beforeEnabled,
+          });
+          sql.run`INSERT INTO tet_guide_undo VALUES (${s}, ${revision(s)}, ${change})`;
+        }
+        const status = { enable: "enabled", disable: "disabled" }[action];
+        const confirmed = { ...result, status, undoRevision: restoring ? undefined : result.revision };
+        db.exec("RELEASE edit_guidance");
+        return confirmed;
+      }
+      const beforeNative = sql.get`SELECT purpose, body, files_json, enabled, for_roles, hosts_json, harnesses_json, invocation, source_meta_json
         FROM tet_guides WHERE spaceId=${s} AND kind=${kind} AND name=${name} AND body IS NOT NULL`;
       const beforeEffective = listEntries(s, listOpts).find(row => row.kind === kind && row.name === name);
       const before = beforeNative
@@ -1155,8 +1688,9 @@ export function createLibraryStore(db, options = {}) {
             hosts: parseJsonOr(beforeNative.hosts_json, null),
             harnesses: parseJsonOr(beforeNative.harnesses_json, null),
             invocation: beforeNative.invocation === "explicit" ? "explicit" : "auto",
+            sourceMeta: parseJsonOr(beforeNative.source_meta_json, null),
           }
-        : beforeEffective?.sourceKind === "bundled"
+        : (beforeEffective?.sourceKind === "bundled" || beforeEffective?.sourceKind === "managed")
           ? {
               purpose: beforeEffective.purpose ?? "",
               instructions: beforeEffective.instructions,
@@ -1166,7 +1700,8 @@ export function createLibraryStore(db, options = {}) {
             }
           : undefined;
       const restoreToBundled = !beforeNative && beforeEffective?.sourceKind === "bundled" && action === "save";
-      const result = write(s, messageId, args, baseRevision, restoring, environmentId);
+      const restoreToManaged = !beforeNative && beforeEffective?.sourceKind === "managed" && action === "save";
+      const result = write(s, messageId, args, baseRevision, restoring, environmentId, { allowManaged });
       const afterNative = sql.get`SELECT purpose, body, files_json, enabled, for_roles, hosts_json, harnesses_json, invocation
         FROM tet_guides WHERE spaceId=${s} AND kind=${kind} AND name=${name} AND body IS NOT NULL`;
       const afterEffective = listEntries(s, listOpts).find(row => row.kind === kind && row.name === name);
@@ -1178,7 +1713,7 @@ export function createLibraryStore(db, options = {}) {
             enabled: afterNative.enabled !== 0,
             forRoles: parseForRoles(afterNative.for_roles),
           }
-        : afterEffective?.sourceKind === "bundled" && (action === "enable" || action === "disable")
+        : (afterEffective?.sourceKind === "bundled" || afterEffective?.sourceKind === "managed") && (action === "enable" || action === "disable")
           ? {
               purpose: afterEffective.purpose ?? "",
               instructions: afterEffective.instructions,
@@ -1195,10 +1730,11 @@ export function createLibraryStore(db, options = {}) {
           action,
           before,
           after,
-          ...(result.targetLayer === "bundled"
-            ? { targetLayer: "bundled", beforeEnabled: beforeEffective?.enabled !== false }
+          ...(result.targetLayer === "bundled" || result.targetLayer === "managed"
+            ? { targetLayer: result.targetLayer, beforeEnabled: result.targetLayer === "managed" ? !(beforeEffective?.managedDisabled === true || beforeEffective?.enabled === false) : beforeEffective?.enabled !== false }
             : {}),
           ...(restoreToBundled ? { restoreToBundled: true } : {}),
+          ...(restoreToManaged ? { restoreToManaged: true } : {}),
         });
         sql.run`INSERT INTO tet_guide_undo VALUES (${s}, ${revision(s)}, ${change})`;
       }
@@ -1222,12 +1758,21 @@ export function createLibraryStore(db, options = {}) {
     if (!row || row.revision !== expected || expected !== revision(s)) {
       fail(409, "Rules & Skills changed. Check it again.");
     }
-    const { kind, name, before, targetLayer, beforeEnabled, restoreToBundled } = JSON.parse(row.change);
-    if (targetLayer === "bundled") {
+    const { kind, name, before, targetLayer, beforeEnabled, restoreToBundled, restoreToManaged } = JSON.parse(row.change);
+    if (targetLayer === "managedSource") {
       return edit(
         s,
         null,
-        { kind, name, action: beforeEnabled ? "enable" : "disable" },
+        { action: beforeEnabled ? "enable" : "disable", targetLayer: "managedSource" },
+        expected,
+        { restoring: true },
+      );
+    }
+    if (targetLayer === "bundled" || targetLayer === "managed") {
+      return edit(
+        s,
+        null,
+        { kind, name, action: beforeEnabled ? "enable" : "disable", targetLayer },
         expected,
         { restoring: true },
       );
@@ -1235,7 +1780,7 @@ export function createLibraryStore(db, options = {}) {
     return edit(
       s,
       null,
-      before && !restoreToBundled
+      before && !restoreToBundled && !restoreToManaged
         ? {
             kind,
             name,
@@ -1248,6 +1793,7 @@ export function createLibraryStore(db, options = {}) {
             hosts: before.hosts,
             harnesses: before.harnesses,
             invocation: before.invocation,
+            sourceMeta: before.sourceMeta ?? null,
           }
         : { kind, name, action: "remove" },
       expected,
@@ -1633,6 +2179,7 @@ export function createLibraryStore(db, options = {}) {
     const maxAgeMs = Number(getCacheMeta("max_age_ms") ?? DEFAULT_CACHE_MAX_AGE_MS);
     const homeEnvironmentId = getCacheMeta("home_environment_id") ?? null;
     const routeId = getCacheMeta("route_id") ?? null;
+    const format = Number(getCacheMeta("synced_format") ?? 1);
     const retired = routeId ? isRouteRetired(routeId) : false;
     const ageMs = syncedAt > 0 ? Math.max(0, now - syncedAt) : Infinity;
     const valid = enabled && !retired && syncedAt > 0 && ageMs <= maxAgeMs;
@@ -1641,6 +2188,7 @@ export function createLibraryStore(db, options = {}) {
       homeEnvironmentId,
       routeId,
       highestRevision,
+      format,
       syncedAt: syncedAt || null,
       maxAgeMs,
       expired: enabled && syncedAt > 0 && ageMs > maxAgeMs,
@@ -1655,10 +2203,12 @@ export function createLibraryStore(db, options = {}) {
       sql.run`INSERT OR REPLACE INTO tet_guide_retired_routes(route_id, retired_at) VALUES (${routeId}, ${Date.now()})`;
       if (getCacheMeta("route_id") === routeId) {
         sql.run`DELETE FROM tet_guides WHERE spaceId=${spaceId}`;
+        sql.run`DELETE FROM tet_guide_synced_entries WHERE spaceId=${spaceId}`;
         sql.run`DELETE FROM tet_guide_undo WHERE spaceId=${spaceId}`;
         setCacheMeta("cache_enabled", "0");
         setCacheMeta("synced_at", null);
         setCacheMeta("route_id", null);
+        setCacheMeta("synced_format", null);
       }
       db.exec("RELEASE retire_route");
     } catch (error) {
@@ -1688,6 +2238,7 @@ export function createLibraryStore(db, options = {}) {
     routeId,
     homeEnvironmentId,
     revision: remoteRevision,
+    format = 1,
     syncedAt = Date.now(),
   }) {
     if (!routeId || isRouteRetired(routeId)) fail(403, "Sync access was revoked.");
@@ -1699,6 +2250,7 @@ export function createLibraryStore(db, options = {}) {
     setCacheMeta("route_id", routeId);
     if (homeEnvironmentId) setCacheMeta("home_environment_id", homeEnvironmentId);
     setCacheMeta("highest_revision", Math.max(highest, remoteRevision));
+    setCacheMeta("synced_format", format);
     setCacheMeta("synced_at", syncedAt);
     return cacheState(syncedAt);
   }
@@ -1709,6 +2261,7 @@ export function createLibraryStore(db, options = {}) {
     spaceId = DEFAULT_SPACE,
     revision: remoteRevision,
     entries = [],
+    format = 1,
     cache = false,
     maxAgeMs = DEFAULT_CACHE_MAX_AGE_MS,
     syncedAt = Date.now(),
@@ -1724,17 +2277,22 @@ export function createLibraryStore(db, options = {}) {
       setCacheMeta("route_id", routeId);
       if (homeEnvironmentId) setCacheMeta("home_environment_id", homeEnvironmentId);
       setCacheMeta("highest_revision", Math.max(highest, remoteRevision));
+      setCacheMeta("synced_format", format);
       setCacheMeta("max_age_ms", maxAgeMs);
       setCacheMeta("cache_enabled", cache ? "1" : "0");
       setCacheMeta("synced_at", cache ? syncedAt : null);
       sql.run`DELETE FROM tet_guides WHERE spaceId=${spaceId}`;
+      sql.run`DELETE FROM tet_guide_synced_entries WHERE spaceId=${spaceId}`;
       if (cache) {
+        let seq = 0;
         for (const entry of entries) {
           const filesJson = entry.files && Object.keys(entry.files).length
             ? JSON.stringify(normalizeFiles(entry.files))
             : null;
           const sourceMeta = {
             ...(entry.sourceId ? { sourceId: entry.sourceId } : {}),
+            ...(entry.managedDigest ? { managedDigest: entry.managedDigest } : {}),
+            ...(entry.strictHosts ? { strictHosts: true } : {}),
             ...(entry.repoUrl ? { repoUrl: entry.repoUrl } : {}),
             ...(entry.branch ? { branch: entry.branch } : {}),
             ...(entry.subpath ? { subpath: entry.subpath } : {}),
@@ -1743,14 +2301,17 @@ export function createLibraryStore(db, options = {}) {
             ...(entry.sourceHostEnvironmentId ? { sourceHostEnvironmentId: entry.sourceHostEnvironmentId } : {}),
             ...(entry.sourceHostName ? { sourceHostName: entry.sourceHostName } : {}),
             ...(entry.overridesBundled ? { overridesBundled: true } : {}),
+            ...(entry.overridesManaged ? { overridesManaged: true } : {}),
+            ...(entry.overridesRepo ? { overridesRepo: true } : {}),
+            ...(entry.hidesNewerManaged ? { hidesNewerManaged: true } : {}),
             ...(entry.repoCollision ? { repoCollision: true } : {}),
             ...(Array.isArray(entry.shadowed) && entry.shadowed.length ? { shadowed: entry.shadowed } : {}),
           };
           const sourceMetaJson = Object.keys(sourceMeta).length ? JSON.stringify(sourceMeta) : null;
-          sql.run`INSERT INTO tet_guides(spaceId, kind, name, purpose, body, messageId, id, revision,
+          sql.run`INSERT INTO tet_guide_synced_entries(spaceId, seq, id, revision, kind, name, purpose, body,
             files_json, enabled, source, for_roles, hosts_json, harnesses_json, invocation, updated_at, source_meta_json)
-            VALUES (${spaceId}, ${entry.kind}, ${entry.name}, ${entry.purpose ?? ""}, ${entry.instructions},
-              NULL, ${entry.id}, ${entry.revision ?? remoteRevision}, ${filesJson},
+            VALUES (${spaceId}, ${seq++}, ${entry.id}, ${entry.revision ?? remoteRevision}, ${entry.kind}, ${entry.name},
+              ${entry.purpose ?? ""}, ${entry.instructions}, ${filesJson},
               ${entry.enabled === false ? 0 : 1}, ${entry.source || "native"},
               ${serializeForRoles(normalizeForRoles(entry.forRoles, "all"))},
               ${entry.hosts ? JSON.stringify(entry.hosts) : null},
@@ -1837,6 +2398,10 @@ export function createLibraryStore(db, options = {}) {
     list: listEntries,
     managedSnapshot,
     acceptManaged,
+    isManagedEnabled,
+    setManagedEnabled,
+    managedStatus,
+    setManagedStatus,
     entriesForWorkHost,
     listForRole,
     snapshot,

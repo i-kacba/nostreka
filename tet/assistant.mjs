@@ -1692,10 +1692,43 @@ export function createAssistant(db, { home, hosts, readers = hosts, lib, helpers
         ? error.message : "Tet could not verify this operation.");
     }
   }
+  let receiptWriter = null;
+  function refreshManagedReceipt() {
+    receiptWriter?.();
+  }
+  function managedPayload(s, includeManaged) {
+    if (!includeManaged || s !== "personal") return undefined;
+    const st = skills.managedStatus();
+    if (!st || (st.state === "unconfigured" && !st.acceptedDigest)) return undefined;
+    return {
+      state: st.state,
+      enabled: st.enabled,
+      acceptedDigest: st.acceptedDigest ?? null,
+      revision: st.revision ?? 0,
+      entryCount: st.entryCount ?? 0,
+      lastSuccessAt: st.lastSuccessAt ?? null,
+      errorCode: st.errorCode ?? null,
+    };
+  }
   return {
     kata, taskReviews, jobResult, inspectModelRouting, modelPolicy, updateModelRouting, integrations,
     memoryRevision: skills.revision,
-    managedGuidance: { snapshot: skills.managedSnapshot, accept: skills.acceptManaged },
+    managedGuidance: {
+      snapshot: skills.managedSnapshot,
+      accept: skills.acceptManaged,
+      isEnabled: skills.isManagedEnabled,
+      status: skills.managedStatus,
+      setStatus: skills.setManagedStatus,
+      hasEffectiveWorkRule: () => {
+        const compiled = skills.compileForWork({
+          spaceId: "personal",
+          environmentId: home.environmentId,
+          host: home.name ?? "",
+        });
+        return compiled.entries.some(e => e.sourceKind === "managed" && e.why?.deliveryMode === "always");
+      },
+      bindReceiptWriter(fn) { receiptWriter = fn; },
+    },
     // Pending integration actions and recent receipts for clients. One from a Space that this client may not see shows
     // only that something waits.
     integrationActions(visible) {
@@ -1731,25 +1764,34 @@ export function createAssistant(db, { home, hosts, readers = hosts, lib, helpers
         changed?.();
       }
     },
-    contactMemory(s, undoRevision, viewContext) {
+    contactMemory(s, undoRevision, viewContext, { guidanceFormat } = {}) {
+      const includeManaged = Number(guidanceFormat) >= 2;
       if (undoRevision !== undefined) {
         skills.undo(s, undoRevision);
+        refreshManagedReceipt();
         changed();
       }
       const work = viewContext?.workPreview;
-      const { entries: homeEntries, context, activeIds, whyById, revision } = skills.snapshot(s);
+      const { entries: homeEntries, context, activeIds, whyById, revision } = skills.snapshot(s, { includeManaged });
       const compiled = work && skills.compileForWork({
-        spaceId: s, driver: work.driver, host: work.host, environmentId: viewContext.environmentId,
+        spaceId: s, driver: work.driver, host: work.host, environmentId: viewContext.environmentId, includeManaged,
       });
       const entries = work
-        ? skills.list(s, { environmentId: viewContext.environmentId, excludeForeignLocal: Boolean(viewContext.environmentId) })
+        ? skills.list(s, {
+            environmentId: viewContext.environmentId,
+            excludeForeignLocal: Boolean(viewContext.environmentId),
+            excludeForeignManaged: true,
+            includeManaged,
+          })
         : homeEntries;
       const active = new Set(compiled ? compiled.entries.map(row => row.id) : activeIds);
       const activeWhy = compiled ? compiled.whyById : whyById;
-      const last = skills.lastChange(s);
+      const rawLast = skills.lastChange(s);
+      const last = (!includeManaged && rawLast?.targetLayer === "managedSource") ? undefined : rawLast;
+      const managed = managedPayload(s, includeManaged);
       return {
         preview: JSON.stringify(compiled ? { instructions: compiled.instructions, skills: compiled.skills } : context),
-        entries: entries.map(({ id, kind, name, enabled, forRoles, source, sourceKind, overridesBundled, overridesRepo, underneathSourceKind, repoUrl, branch, subpath, commitSha, repoScope, sourceHostName }) => ({
+        entries: entries.map(({ id, kind, name, enabled, forRoles, source, sourceKind, managedDigest, overridesBundled, overridesManaged, overridesRepo, hidesNewerManaged, managedDetached, managedDisabled, underneathSourceKind, repoUrl, branch, subpath, commitSha, repoScope, sourceHostName }) => ({
           kind,
           name,
           enabled,
@@ -1758,39 +1800,53 @@ export function createAssistant(db, { home, hosts, readers = hosts, lib, helpers
           editable: sourceKind !== "repo",
           source,
           sourceKind,
+          ...(managedDigest ? { managedDigest } : {}),
           ...(overridesBundled ? { overridesBundled: true } : {}),
+          ...(overridesManaged ? { overridesManaged: true } : {}),
           ...(overridesRepo ? { overridesRepo: true } : {}),
+          ...(hidesNewerManaged ? { hidesNewerManaged: true } : {}),
+          ...(managedDetached ? { managedDetached: true } : {}),
+          ...(managedDisabled ? { managedDisabled: true } : {}),
           ...(underneathSourceKind ? { underneathSourceKind } : {}),
           ...(repoUrl ? { repoUrl, branch, subpath, commitSha, repoScope, sourceHostName } : {}),
           ...(activeWhy?.[id] ? { why: activeWhy[id] } : {}),
         })),
         revision,
-        change: last && { kind: last.kind, name: last.name, action: last.action, revision: last.revision },
+        ...(managed ? { managed } : {}),
+        hostName: home.name ?? "",
+        change: last && { kind: last.kind, name: last.name, action: last.action, revision: last.revision, ...(last.targetLayer ? { targetLayer: last.targetLayer } : {}) },
         writes: skills.writes(s, viewContext),
         proposals: skills.listProposals(s, viewContext),
         gitSources: skills.listRepoSources(s),
       };
     },
-    guidance(s, edit, viewContext) {
+    guidance(s, edit, viewContext, { guidanceFormat } = {}) {
+      const includeManaged = Number(guidanceFormat) >= 2;
       let lastEdit;
       if (edit !== undefined) {
-        const { baseRevision, context: _ctx, ...fields } = edit;
-        lastEdit = skills.edit(s, null, fields, baseRevision, { environmentId: viewContext?.environmentId });
+        const { baseRevision, context: _ctx, guidanceFormat: _fmt, ...fields } = edit;
+        lastEdit = skills.edit(s, null, fields, baseRevision, { environmentId: viewContext?.environmentId, allowManaged: includeManaged });
+        refreshManagedReceipt();
       }
-      const { entries: homeEntries, context, whyById, revision } = skills.snapshot(s);
+      const { entries: homeEntries, context, whyById, revision } = skills.snapshot(s, { includeManaged });
       const remoteHostView = viewContext?.environmentId && viewContext.environmentId !== home.environmentId;
       const entries = remoteHostView
-        ? skills.list(s, { environmentId: viewContext.environmentId, excludeForeignLocal: true })
+        ? skills.list(s, { environmentId: viewContext.environmentId, excludeForeignLocal: true, excludeForeignManaged: true, includeManaged })
         : homeEntries;
       const workCompiled = skills.compileForWork({
         spaceId: s,
         driver: viewContext?.driver,
         host: viewContext?.host ?? home.name,
         environmentId: viewContext?.environmentId ?? home.environmentId,
+        includeManaged,
       });
+      const rawLast = skills.lastChange(s);
+      const lastChange = (!includeManaged && rawLast?.targetLayer === "managedSource") ? undefined : rawLast;
+      const managed = managedPayload(s, includeManaged);
       return {
         entries,
         revision,
+        ...(managed ? { managed } : {}),
         preview: JSON.stringify(context, null, 2),
         tetWhy: whyById,
         workPreview: {
@@ -1803,7 +1859,7 @@ export function createAssistant(db, { home, hosts, readers = hosts, lib, helpers
         gitSources: skills.listRepoSources(s),
         hostEnvironmentId: home.environmentId,
         hostName: home.name ?? "",
-        lastChange: skills.lastChange(s),
+        lastChange,
         writes: skills.writes(s, viewContext),
         proposals: skills.listProposals(s, viewContext),
         ...(lastEdit ? { change: lastEdit } : {}),
@@ -1945,7 +2001,9 @@ export function createAssistant(db, { home, hosts, readers = hosts, lib, helpers
     },
     // When each computer last took the rules. One that refused them says so, first right after asking.
     hostSyncs: () => Array.from(hostSyncs, ([environmentId, { at, refused }]) => ({ environmentId, at, refused })),
-    syncSnapshot(s, { afterRevision, environmentId, hostName, refused } = {}) {
+    syncSnapshot(s, { afterRevision, afterFormat, guidanceFormat, environmentId, hostName, refused } = {}) {
+      const negotiatedFormat = Number(guidanceFormat) >= 2 ? 2 : 1;
+      const includeManaged = negotiatedFormat >= 2;
       const currentRev = skills.revision(s);
       if (environmentId && typeof refused === "boolean") {
         const last = hostSyncs.get(environmentId);
@@ -1953,15 +2011,20 @@ export function createAssistant(db, { home, hosts, readers = hosts, lib, helpers
           : { at: Date.now(), previous: last?.at, refused });
         if (refused !== last?.refused) changed?.();
       }
-      if (Number.isSafeInteger(afterRevision) && afterRevision === currentRev) {
-        return { unchanged: true, revision: currentRev };
+      const sameFormat = negotiatedFormat === 1
+        ? (afterFormat === undefined || Number(afterFormat) === 1)
+        : Number(afterFormat) === negotiatedFormat;
+      if (Number.isSafeInteger(afterRevision) && afterRevision === currentRev && sameFormat) {
+        return { unchanged: true, revision: currentRev, guidanceFormat: negotiatedFormat };
       }
       // Filter strictly on Tet home: send only enabled work-eligible entries matching the
       // target host. Never send disabled entries, Tet-only rows, other hosts' rows, proposals
       // or lastChange over the operator sync channel.
-      const entries = skills.entriesForWorkHost(s, { environmentId, hostName });
+      const entries = skills.entriesForWorkHost(s, { environmentId, hostName, includeManaged })
+        .map(({ managedVersion: _mv, managedOrigin: _mo, ...row }) => row);
       return {
         revision: currentRev,
+        guidanceFormat: negotiatedFormat,
         homeEnvironmentId: config.homeEnvironmentId ?? home.environmentId,
         spaceId: s,
         syncedAt: Date.now(),
@@ -1993,18 +2056,23 @@ export function createAssistant(db, { home, hosts, readers = hosts, lib, helpers
         },
         signal,
       });
-      if (result.status !== "list" && result.status !== "read_only") changed?.();
+      if (result.status !== "list" && result.status !== "read_only") {
+        refreshManagedReceipt();
+        changed?.();
+      }
       return result;
     },
-    undoGuidance(s, expectedRevision) {
+    undoGuidance(s, expectedRevision, options) {
       skills.undo(s, expectedRevision);
+      refreshManagedReceipt();
       changed?.();
-      return this.guidance(s);
+      return this.guidance(s, undefined, undefined, options);
     },
-    resolveGuidanceProposal(s, proposalId, approve, context) {
+    resolveGuidanceProposal(s, proposalId, approve, context, options) {
       const result = skills.resolveProposal(s, proposalId, approve, context);
+      refreshManagedReceipt();
       changed?.();
-      return { result, ...this.guidance(s) };
+      return { result, ...this.guidance(s, undefined, undefined, options) };
     },
     deliver, people, pages, prepare, newModel, followModel, shouldStartFresh, dispatchTurn, invalidateSession, recordReadThreads,
     background: { ...matters, ensureReleaseDestination, deliverRelease },

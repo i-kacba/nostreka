@@ -19,8 +19,8 @@ export function createGuidance(state, target) {
   const remote = guidanceHome?.remote ?? state.contactOnly;
   const limited = !target;
   const context = {};
-  const recipient = { environmentId, spaceId, instanceId: target?.instanceId, context };
-  const contact = { targetThreadId: guidanceHome ? guidanceHome.threadId : threadId };
+  const recipient = { environmentId, spaceId, instanceId: target?.instanceId, context, guidanceFormat: 2 };
+  const contact = { targetThreadId: guidanceHome ? guidanceHome.threadId : threadId, guidanceFormat: 2 };
   const key = "nostreka.guidance." + JSON.stringify([guidanceHome?.environmentId ?? environmentId, spaceId,
     remote ? guidanceAccess?.grant : "local", guidanceAccess?.contactId]);
   const queue = draftQueue(guidanceDrafts, key);
@@ -122,6 +122,9 @@ export function createGuidance(state, target) {
         }
       }
       if (closed || current.denied) throw new DOMException("Access ended", "AbortError");
+      if (edit.targetLayer === "managedSource" || edit.targetLayer === "managed" || edit.keep === true) {
+        throw Object.assign(new Error(t("Tet is offline.", "Tet jest offline.")), { status: 503 });
+      }
       queue.add(edit);
       update({ offline: true, conflict: null });
       retryLater();
@@ -147,7 +150,7 @@ export function createGuidance(state, target) {
     },
     async resolve(proposal, approve) {
       try {
-        await request("resolveGuidanceProposal", { proposalId: proposal.id, approve, workPreview: contact.workPreview });
+        await request("resolveGuidanceProposal", { proposalId: proposal.id, approve, workPreview: contact.workPreview, guidanceFormat: 2 });
       } catch (error) {
         if (![404, 409].includes(error.status)) throw error;
         throw new Error(changedLabel);
