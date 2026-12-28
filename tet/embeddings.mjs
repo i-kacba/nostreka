@@ -493,7 +493,9 @@ export function createEmbeddings(db, { lib, hosts, home, contact, directory, con
       const seen = new Set();
       let page = { items: projection.visibleTurnItems, messages: projection.messages,
         nextCursor: snapshot.historyCursor, hasMoreHistory: snapshot.hasMoreHistory };
-      let indexed = true, streaming = false, waiting = [];
+      // A running thread changes before every pass. Its newest window is enough until it stops, and then all of it is read once.
+      const running = !!shell.activeRunId;
+      let indexed = true, streaming = running, waiting = [];
       const cursors = new Set();
       while (page) {
         const records = page.messages ?? [];
@@ -528,7 +530,7 @@ export function createEmbeddings(db, { lib, hosts, home, contact, directory, con
         }
         indexed = await index(engine, rows, row => active({ ...ref, messageId: row.id }), pass) && indexed;
         engine.signal.throwIfAborted();
-        if (!page.hasMoreHistory || !page.nextCursor) break;
+        if (running || !page.hasMoreHistory || !page.nextCursor) break;
         // A repeated cursor would loop forever. Treat the thread as unread and back off.
         if (cursors.has(page.nextCursor)) {
           skip(engine, pass, "history", { reason: "cursor" });
@@ -542,7 +544,7 @@ export function createEmbeddings(db, { lib, hosts, home, contact, directory, con
       if (!page) snapshotRetries.set(thread, Date.now() + 3_600_000);
       else {
         snapshotRetries.delete(thread);
-        for (const id of previous.keys()) {
+        for (const id of running ? [] : previous.keys()) {
           if (!seen.has(id)) sql.run`DELETE FROM tet_vectors WHERE thread=${thread} AND messageId=${id}`;
         }
       }

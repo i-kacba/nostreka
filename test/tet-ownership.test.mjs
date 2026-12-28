@@ -482,6 +482,40 @@ test("a Tet thread is indexed from its bounded snapshot and older history pages"
     [{ messageId: "post", post: "post" }, { messageId: "reply", post: "post" }]);
 });
 
+// An agent changes its thread before every pass. Reading a long history again each time loads the host for hours.
+test("a running thread is indexed from its newest window until it stops", async t => {
+  using db = new DatabaseSync(":memory:");
+  const thread = { id: "long", title: "long", updatedAt: new Date().toISOString(), itemCount: 2, activeRunId: "run" };
+  const item = id => ({ sourceThreadId: "long", item: { type: "user_message", messageId: id, text: id } });
+  let window = ["new"], pages = 0;
+  const home = { ready: true, environmentId: "home", client: { threads: {
+    list: async () => [{ ...thread }],
+    getSnapshot: async () => ({ projection: { thread, messages: [], runs: [], visibleTurnItems: window.map(item) },
+      historyCursor: "older", hasMoreHistory: true }),
+    async getHistoryPage() {
+      pages++;
+      return { items: [item("old")], nextCursor: null, hasMoreHistory: false };
+    },
+  } } };
+  const hosts = new Map([["home", home]]);
+  const lib = createLibrary(db, ref => sourceThread(hosts, ref));
+  mockEmbeddings(t);
+  const embeddings = createEmbeddings(db, { lib, hosts, home, contact: () => null, config: {} });
+  t.after(() => embeddings.close());
+  await embeddings.settings({ provider: "openai", apiKey: "test" });
+  const indexed = () => db.prepare("SELECT messageId FROM tet_vectors ORDER BY messageId").all().map(row => row.messageId);
+  await embeddings.sync();
+  window = ["newer"];
+  thread.itemCount++;
+  await embeddings.sync();
+  assert.deepEqual([pages, indexed()], [0, ["new", "newer"]]);
+  thread.activeRunId = null;
+  await embeddings.sync();
+  assert.deepEqual([pages, indexed()], [1, ["newer", "old"]]);
+  await embeddings.sync();
+  assert.equal(pages, 1);
+});
+
 // A --tet-only home lists only its own engine. Work hosts join through `readers` as the home's Connect grant pairs them.
 const tetOnlyHome = () => ({ environmentId: "home", name: "Athena", ready: true, tetOnly: true,
   config: { environment: { capabilities: { scopedThreadSearch: true } } },
