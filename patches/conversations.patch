@@ -299,10 +299,10 @@ index 8edfdb9..e98346a 100644
      if (folder) {
        window.gZenFolders.pinTabToFolder(window.gBrowser.selectedTab, folder);
 diff --git a/src/zen/urlbar/moz.build b/src/zen/urlbar/moz.build
-index 8d3670e..6661674 100644
+index 8d3670e..442c38f 100644
 --- a/src/zen/urlbar/moz.build
 +++ b/src/zen/urlbar/moz.build
-@@ -3,6 +3,35 @@
+@@ -3,6 +3,36 @@
  # file, You can obtain one at http://mozilla.org/MPL/2.0/.
  
  EXTRA_JS_MODULES += [
@@ -317,6 +317,7 @@ index 8d3670e..6661674 100644
 +  "NostrekaHost.sys.mjs",
 +  "NostrekaIntegration.sys.mjs",
 +  "NostrekaLanguage.sys.mjs",
++  "NostrekaLinks.sys.mjs",
 +  "NostrekaMenu.sys.mjs",
 +  "NostrekaNotifications.sys.mjs",
 +  "NostrekaPageChild.sys.mjs",

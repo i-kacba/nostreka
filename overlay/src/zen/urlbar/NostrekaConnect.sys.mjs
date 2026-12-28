@@ -833,7 +833,9 @@ export class Connect {
     const shown = normalizeFleetDevices(vault.devices, vault.hosts, { allowUnknownKind: true });
     const changed = vault.hosts.some(h => !same(h, hosts.find(n => n.id === h.id))) ||
       Object.keys(shown).some(id => !same(shown[id], devices[id]));
-    Object.assign(vault, { hosts, devices, previous });
+    // The passphrase may have changed on another computer. The old key would
+    // then seal a vault that no passphrase opens.
+    Object.assign(vault, { hosts, devices, key, salt, previous });
     this.#authorize({ manager, until });
     await this.#recordSystem().catch(() => {});
     return { changed, ...this.#fleetView(status) };

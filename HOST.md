@@ -119,6 +119,8 @@ Open **Fleet** at the bottom of the sidebar or from the **☰** menu beside it. 
 
 Press Ctrl+T or ⌘T and then Enter to open an empty draft. On the [web](#open-conversations-on-the-web), select **Threads** and then **+**. If several computers are available, select the computer under the title before the first send. Your text and attachments move with the draft. Check the project and model before sending. A new draft uses your project or personal default. If neither is available, choose a model.
 
+Another program can open a draft with `nostreka "nostreka://new?prompt=Why%20did%20it%20crash&computer=this"`. The prompt is URL-encoded and has up to 8,000 characters. With `computer=this` the thread starts on the same computer instead of your default one. Nothing is sent until you send it. The phone app opens the same link without `computer`.
+
 **Chat** and **Pro** are two views of the same thread. Switching views keeps your draft, model and reasoning effort. In **Chat**, use the picker to select **Fast**, **Normal** or **Pro**. To configure these presets, switch to the **Pro** view, open the model picker and select **Chat modes**.
 
 In **Pro**, select the current activity or an earlier group such as **Ran 3 commands** to inspect its steps. After the answer arrives, expand **Worked** to see the groups and interim messages. Open a command to load its output. Failed steps stay visible. Select **Tasks** to expand the plan. Use the folder beside the title for **Locations** and **Git changes**. The side panel opens on demand.

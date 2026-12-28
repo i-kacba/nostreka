@@ -67,7 +67,7 @@ function DraftPreview({ images, index, select, remove }) {
   </dialog>;
 }
 
-export function Queue({ messages, state, composer }) {
+export function Queue({ messages, unread, state, composer }) {
   const [edit, setEdit] = useState(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
@@ -98,7 +98,7 @@ export function Queue({ messages, state, composer }) {
     document.addEventListener("keydown", shortcut);
     return () => document.removeEventListener("keydown", shortcut);
   }, [messages.length, edit, disabled]);
-  if (!messages.length && !edit && !state.waiting) return null;
+  if (!messages.length && !unread.length && !edit && !state.waiting) return null;
   const queued = messages.some(m => m.queuedRunId === edit?.targetRunId);
   const held = messages.filter(m => m.held);
   return <section ref={list} className="outbox" aria-label={t("Queued messages", "Kolejka wiadomości")}>
@@ -117,7 +117,14 @@ export function Queue({ messages, state, composer }) {
       {!queued && <small className="warning">{t("No longer queued. Copy your edits before closing.",
         "Wiadomość opuściła kolejkę. Skopiuj zmiany przed zamknięciem.")}</small>}
       {error && <small role="alert" className="warning">{error}</small>}
-    </> : messages.map(m => {
+    </> : <>{unread.map(m => {
+      const title = m.text || m.files[0]?.name || m.quote || m.reply?.text;
+      // The agent may already have it, so there is nothing to take back or edit.
+      return <div key={m.id} className="row">
+        <small className="truncate">{t("Waiting for the agent", "Czeka na agenta")}</small>
+        <span className="grow truncate" title={title}>{title}</span>
+      </div>;
+    })}{messages.map(m => {
       const title = m.text || m.files[0]?.name || m.quote || m.reply?.text;
       const start = () => change({ messageId: m.id, targetRunId: m.queuedRunId, original: m.text, text: m.text, model: m.queuedModel });
       return <div key={m.id} className="row wrap">
@@ -131,7 +138,7 @@ export function Queue({ messages, state, composer }) {
         <button className="accent" data-edit-queued="" onClick={start} disabled={disabled}>{t("Edit", "Edytuj")}</button>
         <Tool icon={X} label={t("Withdraw", "Wycofaj")} disabled={disabled} action={() => composer.current?.restore(m, { withdrawOnly: true })} />
       </div>;
-    })}
+    })}</>}
     {!edit && state.waiting?.map(m => {
       const title = m.text || m.files[0]?.name || m.quote || m.reply?.text;
       const status = m.stopped ? [t("Not sent", "Nie wysłano"), m.error && hostError(m.error)].filter(Boolean).join(" · ") :

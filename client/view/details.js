@@ -10,7 +10,7 @@ export function conversationContent(messages, { matters = [], integrationActions
   const start = hasOlder ? Date.parse(messages[0]?.createdAt) : -Infinity;
   const consultations = new Map();
   const background = [];
-  const fromPerson = m => m.role === "user" && !m.agent && !m.failed && !m.queuedRunId &&
+  const fromPerson = m => m.role === "user" && !m.agent && !m.failed && !m.queuedRunId && !m.waitsForAgent &&
     (!threadId || m.ref?.threadId === threadId);
   const latest = matters.length ? messages.findLast(fromPerson) : null;
   for (const matter of matters) {
