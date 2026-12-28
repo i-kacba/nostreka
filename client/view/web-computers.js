@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: MPL-2.0
-import { button, dialog, el, locale, request, t } from "./ui.js";
+import { button, dialog, el, locale, passphraseField, request, t } from "./ui.js";
 import { computerSettings } from "./computer-settings.js";
 import { limits } from "./usage.js";
 import { webPanel } from "./web-panel.js";
 
-function unlockFleet(computers, parent, signal) {
+async function unlockFleet(computers, parent, signal) {
+  const kind = await computers.phraseKind(signal);
   signal.throwIfAborted();
   const result = Promise.withResolvers();
-  const input = Object.assign(el("input"), { type: "password", required: true, autocomplete: "off" });
+  const field = passphraseField({ submit: () => form.requestSubmit(), manager: true });
+  field.show(kind);
   const error = el("p", "warning");
   error.role = "alert";
   const submit = el("button", "primary", t("Unlock", "Odblokuj"));
@@ -15,13 +17,13 @@ function unlockFleet(computers, parent, signal) {
     el("h2", "", t("Unlock Fleet", "Odblokuj Fleet")),
     el("p", "", t("Refresh access to your computers and allow provider sign-ins for 30 minutes.",
       "Odśwież dostęp do komputerów i zezwól na logowanie do dostawców przez 30 minut.")),
-    el("label", "", t("Fleet passphrase", "Hasło Fleet"), input), error,
+    field.node, error,
     el("div", "row end", button(t("Cancel", "Anuluj"), () => box.close()), submit));
   const box = el("dialog", "", form);
   const attempt = new AbortController();
   const stop = AbortSignal.any([signal, attempt.signal]);
   function close() {
-    input.value = "";
+    field.clear();
     attempt.abort();
     box.close();
     box.remove();
@@ -32,22 +34,23 @@ function unlockFleet(computers, parent, signal) {
   form.onsubmit = async event => {
     event.preventDefault();
     if (submit.disabled) return;
+    error.textContent = field.problem;
+    if (error.textContent) return field.focus();
     submit.disabled = true;
-    error.textContent = "";
     try {
-      await computers.confirm(input.value, stop);
+      await computers.confirm(field.value, stop);
       result.resolve();
       box.close();
     } catch (e) {
-      error.textContent = e.status === 403 ? t("Check the passphrase and try again.", "Sprawdź hasło i spróbuj ponownie.")
+      error.textContent = e.status === 403 ? field.wrong
         : t("Couldn’t refresh access. Try again.", "Nie udało się odświeżyć dostępu. Spróbuj ponownie.");
       submit.disabled = false;
-      input.select();
+      field.focus();
     }
   };
   parent.append(box);
   box.showModal();
-  input.focus();
+  field.focus();
   return result.promise.finally(() => signal.removeEventListener("abort", close));
 }
 
