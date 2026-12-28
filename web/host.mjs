@@ -116,7 +116,7 @@ export function threadMenuCommand(host, state, params) {
     if (menu.edit && action === "unarchive") return command("thread.unarchive");
     fail(409, "This thread is archived.");
   }
-  const sleeping = Date.parse(row.snoozedUntil) > Date.now();
+  const sleeping = Date.parse(row.snoozedUntil?.toJSON?.() ?? row.snoozedUntil) > Date.now();
   if (action === "pin" && !row.pinned) return command("thread.pin");
   if (action === "unpin" && row.pinned) return command("thread.unpin");
   if (action === "wake" && sleeping) return command("thread.unsnooze", { reason: "user" });

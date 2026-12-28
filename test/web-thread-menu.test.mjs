@@ -30,6 +30,10 @@ test("web actions belong to the viewed thread and only take the fields of the se
   assert.equal(command("snooze", { until }).snoozedUntil, until);
   row.snoozedUntil = until;
   assert.equal(command("wake").type, "thread.unsnooze");
+  // Seszat shell dates serialize to ISO but are not native Date objects.
+  row.snoozedUntil = { toJSON: () => until };
+  assert.equal(command("wake").type, "thread.unsnooze");
+  assert.throws(() => command("snooze", { until }));
   assert.equal(command("unread").type, "thread.mark-unread");
   row.unread = true;
   state.reading = { at: "2026-01-01T10:00:00Z" };
