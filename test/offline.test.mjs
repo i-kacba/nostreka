@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+import { changedParts } from "../shared/parts.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
@@ -356,13 +357,22 @@ test("a refused message and a rewound conversation hand the message back with it
 test("Tet's conversation opens from its copy and sends a waiting message once", { timeout: 8000 }, async t => {
   const ref = { source: "seszat", environmentId: "home", threadId: "tet" };
   const accepted = new Map(), disk = new Map();
+  // A restarted app reads the long lists from its copy, not again from the home.
+  const whole = [], assignments = Array.from({ length: 40 }, (_, i) =>
+    ({ ref: { source: "seszat", environmentId: "home", threadId: "thread-" + i }, spaceId: "personal" }));
+  // The copy on disk leaves the notices out.
+  const notices = Array.from({ length: 20 }, (_, i) => ({ id: "notice-" + i, title: "Something waits for you", body: "Thread " + i }));
   let online = true, lost = 0;
   const reply = value => ({ status: 200, data: { value } });
   const home = () => ({ owner: "me", homeEnvironmentId: "home", remote: true, routeId: "tet-route", operator: "tet-operator", async request({ method, params }, signal) {
     if (!online) throw new Error("fetch failed");
     if (method === "changes" || params.after) return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason)));
-    if (method === "catalog") return reply({ owner: "me", homeEnvironmentId: "home", available: true, tetOnly: true, assignments: [], contact: ref,
-      spaces: [{ id: "personal" }] });
+    if (method === "catalog") {
+      const answer = changedParts({ owner: "me", homeEnvironmentId: "home", available: true, tetOnly: true, assignments, notices, contact: ref,
+        spaces: [{ id: "personal" }] }, params.have);
+      whole.push("assignments" in answer);
+      return reply(JSON.parse(JSON.stringify(answer)));
+    }
     if (method === "contact") return reply({ ref, version: "1", messages: [{ id: "hi", ref, role: "assistant", text: "Good morning" }], requests: [], workLog: [] });
     if (method === "history") return reply({ messages: [], live: ref });
     if (method === "sendTet") {
@@ -400,6 +410,10 @@ test("Tet's conversation opens from its copy and sends a waiting message once", 
   await next.app.refresh();
   await until(() => ![...disk.keys()].some(key => key.startsWith("outbox/")));
   assert.deepEqual([...accepted.values()], ["Landed"]);
+  assert.equal(whole.shift(), true);
+  assert.ok(whole.length && !whole.includes(true));
+  assert.equal(Object.keys(next.events.findLast(e => e.type === "catalog" && e.catalog).catalog.assignments).length, assignments.length);
+  assert.deepEqual(next.events.findLast(e => e.type === "catalog" && e.catalog).catalog.notices, notices);
 
   // Fleet is locked, and then the grant is withdrawn.
   next.app.suspendHome();

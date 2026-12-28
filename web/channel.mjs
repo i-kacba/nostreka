@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+import { changedParts } from "../shared/parts.mjs";
 import { setTimeout as delay } from "node:timers/promises";
 import { readHostLoad } from "../client/inspection.mjs";
 import { connect } from "./host.mjs";
@@ -146,7 +147,7 @@ function servePage(channel, device, host, tet, current, hostClient, guidance) {
     }
     if (action === "navigation") {
       const nav = app.navigation();
-      return guidance ? { ...nav, guidance: true } : nav;
+      return changedParts(guidance ? { ...nav, guidance: true } : nav, data?.have);
     }
     if (action === "open") return app.open(client, data, signal);
     if (action === "resolve" && host) return app.resolve(data.ref);
