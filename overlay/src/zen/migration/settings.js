@@ -229,6 +229,7 @@ export function start(mark) {
       message("confirmStatus", confirmPhrase.problem, true);
       return confirmPhrase.focus();
     }
+    const changed = sync.passphraseChanged;
     confirm.disabled = true;
     message("confirmStatus", t("Checking…", "Sprawdzam…"));
     try {
@@ -236,7 +237,7 @@ export function start(mark) {
       confirming.close("confirmed");
     } catch (e) {
       if (e.code === "fleet-changed") return confirming.close("changed");
-      message("confirmStatus", e.status === 403 && e.code !== "unauthorized" ? confirmPhrase.wrong : phraseUnchecked, true);
+      message("confirmStatus", await phraseProblem(e, confirmPhrase, changed), true);
       confirmPhrase.focus();
     } finally {
       confirm.disabled = false;
@@ -408,21 +409,53 @@ export function start(mark) {
     if (focused) field.focus();
   }
 
-  // The passphrase of a Fleet that does not exist yet. The suggested words stay the same until it does,
-  // because the person may have written them down already.
-  const newFleet = { page: "", words: "", own: "", hosts: [] };
+  // Why the passphrase was not accepted. When another device has just changed it, the texts on the page
+  // say so instead, and the fields follow the new kind.
+  async function phraseProblem(e, field, changed) {
+    if (e.status !== 403 || e.code === "unauthorized") return phraseUnchecked;
+    if (!!changed === !!sync.passphraseChanged) return field.wrong;
+    update();
+    field.clear();
+    await showPhraseFields(field);
+    return "";
+  }
+
+  function renderPhraseHints() {
+    const changed = sync.passphraseChanged && t("The passphrase was changed on another device. Enter the new one.",
+      "Fraza została zmieniona na innym urządzeniu. Wpisz nową.");
+    message("confirmHint", (changed || t("Enter your Fleet passphrase.", "Wpisz frazę Floty.")) + " " +
+      t("We won’t ask again for the next 30 minutes.", "Przez kolejne 30 minut nie zapytamy o nią ponownie."));
+    message("unlockHint", changed || (sync.passphraseUnsure
+      ? t("We don’t know if the passphrase changed. Enter the new one. If it doesn’t match, enter the previous one.",
+        "Nie wiadomo, czy fraza się zmieniła. Wpisz nową. Jeśli nie pasuje, wpisz poprzednią.")
+      : t("Unlock to see computer names, roles and sessions.", "Odblokuj Flotę, aby zobaczyć nazwy komputerów, role i sesje.")));
+    message("reminderTitle", changed ? t("Fleet passphrase was changed", "Fraza Floty została zmieniona")
+      : t("Check your Fleet passphrase", "Sprawdź frazę Floty"));
+    message("reminderHint", changed ? t("Enter the new one.", "Wpisz nową.") : t("Enter it from your saved copy. You need it to add a new device.",
+      "Wpisz ją ze swojego zapisu. Bez niej nie dodasz nowego urządzenia."));
+    get("dismissPhrase").hidden = !!changed;
+    if (get("currentHint")) message("currentHint", changed || "");
+  }
+
+  // The passphrase of a Fleet that does not exist yet, or the next one of the open Fleet. The suggested words
+  // stay the same until it is set, because the person may have written them down already.
+  const newFleet = { page: "", words: "", own: "", hosts: [], change: false };
   function forgetNewFleet() {
-    Object.assign(newFleet, { page: "", words: "", own: "", hosts: [] });
-    get("fleetPhrase").replaceChildren();
+    Object.assign(newFleet, { page: "", words: "", own: "", hosts: [], change: false });
+    const root = get("fleetPhrase");
+    root.className = "";
+    root.hidden = true;
+    root.replaceChildren();
   }
   function showNewFleet(page) {
     newFleet.page = page;
     const root = get("fleetPhrase");
     root.hidden = !page;
-    get("fleetSetup").hidden = get("fleetLocked").hidden = !!page;
+    const { change } = newFleet;
+    if (!change) get("fleetSetup").hidden = get("fleetLocked").hidden = !!page;
+    // Changing the passphrase takes the whole page. An unknown result leaves the rest of Fleet in reach.
+    root.className = change && page !== "unsure" ? "alone" : "";
     if (!page) return root.replaceChildren();
-    newFleet.words ||= suggestPhrase();
-    const { words, own } = newFleet;
     const wrong = element("p");
     wrong.className = "error";
     wrong.role = "alert";
@@ -434,12 +467,44 @@ export function start(mark) {
       row.append(...items);
       return row;
     };
+    const cancel = () => plain(t("Cancel", "Anuluj"), () => {
+      forgetNewFleet();
+      get("changePhrase").focus();
+    });
+    const box = element("div");
+    if (page === "unsure") {
+      box.className = "note";
+      const check = button(t("Check", "Sprawdź"), checkChange);
+      check.className = "primary";
+      box.append(element("h2", t("We don’t know if the passphrase changed", "Nie wiadomo, czy fraza się zmieniła")),
+        element("p", t("The connection dropped. Keep both passphrases until you’ve checked.",
+          "Połączenie zostało przerwane. Zachowaj obie frazy, dopóki tego nie sprawdzisz.")), actions(check));
+      return root.replaceChildren(box);
+    }
+    box.className = "box";
+    if (page === "current") {
+      const current = passphraseField({ submit: checkCurrent, title: t("Current passphrase", "Obecna fraza") });
+      const next = button(t("Continue", "Dalej"), checkCurrent);
+      next.className = "primary";
+      const hint = element("p");
+      hint.id = "currentHint";
+      box.append(element("h2", t("Change passphrase", "Zmień frazę")), hint, current.node, wrong, actions(next, cancel()));
+      root.replaceChildren(box, element("p", t("If someone knows your passphrase, changing it isn’t enough. You need to start a new Fleet.",
+        "Jeśli ktoś zna Twoją frazę, zmiana nie wystarczy. Trzeba założyć nową Flotę.")));
+      renderPhraseHints();
+      showPhraseFields(current);
+      return current.focus();
+      async function checkCurrent() {
+        if (await checkPhrase(current, next, say) && current.node.isConnected) showNewFleet("save");
+        else if (current.node.isConnected) current.focus();
+      }
+    }
+    newFleet.words ||= suggestPhrase();
+    const { words, own } = newFleet;
     const steps = element("p");
     steps.className = "steps";
-    steps.append(element("span", "✓ " + t("Computers", "Komputery")), element("strong", t("Passphrase", "Fraza")),
+    if (!change) steps.append(element("span", "✓ " + t("Computers", "Komputery")), element("strong", t("Passphrase", "Fraza")),
       element("span", t("Done", "Gotowe")));
-    const box = element("div");
-    box.className = "box";
     root.replaceChildren(steps, box);
     if (page === "save") {
       newFleet.own = "";
@@ -455,14 +520,16 @@ export function start(mark) {
       });
       const next = button(t("I’ve saved it", "Mam ją zapisaną"), () => showNewFleet("check"));
       next.className = "primary";
-      const title = element("h2", t("Save your Fleet passphrase", "Zapisz frazę Floty"));
+      const title = element("h2", change ? t("Save your new passphrase", "Zapisz nową frazę")
+        : t("Save your Fleet passphrase", "Zapisz frazę Floty"));
       title.tabIndex = -1;
       box.append(title,
         element("p", t("You’ll need it to open Fleet on a new device. We can’t recover it.",
           "Otworzysz nią Flotę na nowym urządzeniu. Nie możemy jej odzyskać.")),
         list, actions(copy, button(t("Print", "Drukuj"), () => window.print()),
           plain(t("Use your own", "Użyj własnej"), () => showNewFleet("own"))),
-        element("p", t("Don’t keep it only on this computer.", "Nie trzymaj jej tylko na tym komputerze.")), actions(next));
+        element("p", t("Don’t keep it only on this computer.", "Nie trzymaj jej tylko na tym komputerze.")),
+        actions(next, ...change ? [cancel()] : []));
       return title.focus();
     }
     const accept = button("", submit);
@@ -474,9 +541,10 @@ export function start(mark) {
         element("p", t("At least 15 characters. Don’t reuse a password.", "Co najmniej 15 znaków. Nie używaj hasła z innego miejsca.")),
         field.node, wrong, actions(accept, plain(t("Use six words", "Użyj sześciu słów"), () => showNewFleet("save"))));
     } else {
-      const asked = own ? undefined : askedWords();
+      // A mistake in the copy of a changed passphrase would lock people out of a Fleet they already use.
+      const asked = own ? undefined : change ? words.split(" ").map((_, i) => i) : askedWords();
       if (asked) field.show("words", asked);
-      accept.textContent = t("Create Fleet", "Załóż Flotę");
+      accept.textContent = change ? t("Change passphrase", "Zmień frazę") : t("Create Fleet", "Załóż Flotę");
       const remember = element("label");
       remember.className = "choice";
       const check = element("input");
@@ -488,8 +556,9 @@ export function start(mark) {
       remember.append(check, text);
       box.append(element("h2", own ? t("Repeat your passphrase", "Powtórz frazę") : t("Check your copy", "Sprawdź zapis")),
         element("p", own ? t("Enter it from your saved copy.", "Wpisz ją ze swojego zapisu.")
+          : change ? t("Enter all six words from your saved copy.", "Wpisz wszystkie sześć słów ze swojego zapisu.")
           : t("Enter two words from your saved copy.", "Wpisz dwa słowa ze swojego zapisu.")),
-        field.node, wrong, remember, actions(accept, plain(own ? t("Back", "Wróć") : t("Show passphrase", "Pokaż frazę"),
+        field.node, wrong, ...change ? [] : [remember], actions(accept, plain(own ? t("Back", "Wróć") : t("Show passphrase", "Pokaż frazę"),
           () => showNewFleet(own ? "own" : "save"))));
       field.expected = own || asked.map(i => words.split(" ")[i]).join(" ");
     }
@@ -511,7 +580,73 @@ export function start(mark) {
         say(field.wrong);
         return field.focus();
       }
-      createFleet(own || words, own ? "own" : "words");
+      const kind = own ? "own" : "words";
+      if (change) changePhrase(own || words, value, kind);
+      else createFleet(own || words, kind);
+    }
+  }
+
+  const unchanged = t("The passphrase didn’t change. The previous one still works.",
+    "Fraza się nie zmieniła. Nadal działa poprzednia.");
+  function changeResult(result) {
+    if (result === "changed") {
+      forgetNewFleet();
+      done = t("Passphrase changed. Your other devices will ask for the new one.",
+        "Fraza zmieniona. Pozostałe urządzenia poproszą o nową.");
+    } else if (result === "unchanged") {
+      error = unchanged;
+      // The person can try again with the passphrase they have just saved.
+      if (newFleet.page === "unsure") newFleet.words ? showNewFleet("check") : forgetNewFleet();
+    } else {
+      newFleet.change = true;
+      showNewFleet("unsure");
+    }
+  }
+  async function changePhrase(passphrase, repeated, kind) {
+    await run(async () => changeResult(await sync.changeFleetPassphrase(passphrase, repeated, kind)),
+      t("Changing the passphrase…", "Zmieniam frazę…"), e => e.status === 409
+        ? t("Fleet changed on another device. Try again.", "Flota zmieniła się na innym urządzeniu. Spróbuj ponownie.")
+        : t("Couldn’t confirm the change. Keep both passphrases.", "Nie udało się potwierdzić zmiany. Zachowaj obie frazy."));
+    focusChange();
+  }
+  async function checkChange() {
+    await run(async () => {
+      const result = await sync.checkFleetPassphraseChange();
+      if (result === "unsure") error = phraseUnchecked;
+      else changeResult(result);
+    }, t("Checking…", "Sprawdzam…"), e => {
+      if (e.status !== 409) return phraseUnchecked;
+      forgetNewFleet();
+      return t("The passphrase was changed on another device.", "Fraza została zmieniona na innym urządzeniu.");
+    });
+    focusChange();
+  }
+  // The page is inert while a choice is being saved, so focus returns only afterwards.
+  function focusChange() {
+    (get("fleetPhrase").querySelector("input, .primary") ?? get("changePhrase"))?.focus();
+  }
+  get("changePhrase").addEventListener("click", () => {
+    error = done = "";
+    newFleet.change = true;
+    showNewFleet("current");
+    update();
+  });
+
+  async function checkPhrase(field, accept, say) {
+    if (accept.disabled) return false;
+    say(field.problem);
+    if (field.problem) return false;
+    const changed = sync.passphraseChanged;
+    accept.disabled = field.disabled = true;
+    try {
+      // Another computer's change of Fleet does not matter here. The passphrase opened it.
+      await sync.confirmFleet(field.value).catch(e => { if (e.code !== "fleet-changed") throw e; });
+      return true;
+    } catch (e) {
+      say(await phraseProblem(e, field, changed));
+      return false;
+    } finally {
+      accept.disabled = field.disabled = false;
     }
   }
 
@@ -537,36 +672,33 @@ export function start(mark) {
       "Connect zwrócił starsze ustawienia Floty niż ostatnio używane w tej przeglądarce. Dostęp się nie zmienił. Spróbuj ponownie później.");
   }
 
-  let remindedFleet;
+  let remindedFleet, remindedChange;
   function renderPhraseCheck(fleet) {
     const { checked, due } = sync.phraseCheck;
     get("recovery").hidden = !fleet;
-    get("phraseReminder").hidden = !fleet || !due;
+    const changed = !!sync.passphraseChanged, ask = !!fleet && (due || changed);
+    if (fleet && !busy) {
+      if (sync.passphraseUnsure && !newFleet.page) changeResult("unsure");
+      else if (!sync.passphraseUnsure && newFleet.page === "unsure") forgetNewFleet();
+    }
+    renderPhraseHints();
+    get("changePhrase").disabled = newFleet.page === "unsure";
+    get("phraseReminder").hidden = !ask;
     const days = checked && Math.round((new Date(checked).setHours(12, 0, 0, 0) - new Date().setHours(12, 0, 0, 0)) / 86_400_000);
     message("phraseChecked", checked ? t("Checked ", "Sprawdzona ") +
       new Intl.RelativeTimeFormat(locale, { numeric: "auto" }).format(Math.min(days, 0), "day") : "");
-    const asked = fleet && due ? fleet : null;
-    if (asked === remindedFleet) return;
+    const asked = ask ? fleet : null;
+    if (asked === remindedFleet && changed === remindedChange) return;
     remindedFleet = asked;
+    remindedChange = changed;
     message("reminderError", "");
     if (asked) showPhraseFields(reminder);
     else reminder.clear();
   }
   get("checkPhrase").addEventListener("click", async () => {
-    const accept = get("checkPhrase");
-    if (accept.disabled) return;
-    message("reminderError", reminder.problem, true);
-    if (reminder.problem) return reminder.focus();
-    accept.disabled = reminder.disabled = true;
-    try {
-      // Another computer's change of Fleet does not matter here. The passphrase opened it.
-      await sync.confirmFleet(reminder.value).catch(e => { if (e.code !== "fleet-changed") throw e; });
+    if (await checkPhrase(reminder, get("checkPhrase"), text => message("reminderError", text, true))) {
       done = t("Your passphrase is correct.", "Fraza się zgadza.");
       update();
-    } catch (e) {
-      message("reminderError", e.status === 403 && e.code !== "unauthorized" ? reminder.wrong : phraseUnchecked, true);
-    } finally {
-      accept.disabled = reminder.disabled = false;
     }
     if (!get("phraseReminder").hidden) reminder.focus();
   });
@@ -770,7 +902,7 @@ export function start(mark) {
     const operators = setup ? sync.devices.filter(d => d.operator && !d.blocked && d.approvedBy === id && d.services?.length)
       .map(({ id, services }) => ({ id, services, verified: sync.verifiedOperator(id, services) })) : [];
     // Polling must preserve edits, but never carry consent to a changed recipient or offer.
-    const key = JSON.stringify([id, pending, setup, operators, fleet]);
+    const key = JSON.stringify([id, pending, setup, operators, fleet, !fleet && !!sync.passphraseChanged]);
     if (rememberIdentity !== id) {
       rememberIdentity = id;
       get("rememberFleet").checked = sync.autoUnlock;
@@ -780,13 +912,14 @@ export function start(mark) {
       message("unlockError", "");
       if (id && !fleet && !setup) showPhraseFields(unlockPhrase);
       else unlockPhrase.clear();
+      // News about the computers must not take away words the person has just saved.
+      if (newFleet.change && !fleet) forgetNewFleet();
       if (setup) showNewFleet("");
-      else forgetNewFleet();
+      else if (!newFleet.change) forgetNewFleet();
       renderServers();
       get("lockTitle").hidden = get("blockHint").hidden = setup;
       get("setupHost").hidden = !!operators.length || Hosts.managed;
       get("fleetSetup").hidden = !setup;
-      get("fleetPhrase").hidden = true;
       for (const part of ["unlockField", "rememberChoice", "rememberHint"]) get(part).hidden = setup;
       get("fleetLocked").hidden = !id || !!fleet || (setup && !operators.length);
       get("addComputer").hidden = !fleet || pending;
@@ -869,7 +1002,7 @@ export function start(mark) {
     message("unlockError", unlockPhrase.problem, true);
     if (unlockPhrase.problem) return unlockPhrase.focus();
     const passphrase = unlockPhrase.value, remember = get("rememberFleet").checked;
-    const key = fleetKey;
+    const key = fleetKey, changed = sync.passphraseChanged;
     let wrong = false;
     await run(async () => {
       renderFleet();
@@ -884,10 +1017,11 @@ export function start(mark) {
     });
     if (wrong) {
       error = "";
-      message("unlockError", unlockPhrase.wrong, true);
+      // The text above says that another device has just changed it.
+      message("unlockError", !!changed === !!sync.passphraseChanged ? unlockPhrase.wrong : "", true);
       update();
     }
-    if (!unlockPhrase.empty) unlockPhrase.focus();
+    if (wrong || !unlockPhrase.empty) unlockPhrase.focus();
   });
   get("autoUnlock").addEventListener("change", () => {
     const enabled = get("autoUnlock").checked;
@@ -3798,6 +3932,8 @@ export function start(mark) {
       if (!get("add").hidden) return t("A computer asks for access", "Komputer prosi o dostęp");
       if (signedIn() && !pairFleet && sync.needsFleetSetup) return t("Finish setting up Fleet", "Dokończ konfigurację Floty");
       if (pairFleet && !get("hostRoles").hidden) return get("hostRoles").querySelector("h2, p")?.textContent;
+      if (sync.passphraseChanged) return t("Enter the new Fleet passphrase", "Wpisz nową frazę Floty");
+      if (pairFleet && sync.passphraseUnsure) return t("Check if the passphrase changed", "Sprawdź, czy fraza się zmieniła");
       if (pairFleet && sync.phraseCheck.due) return t("Check your Fleet passphrase", "Sprawdź frazę Floty");
     },
     integrations() {
@@ -3868,7 +4004,11 @@ export function start(mark) {
     if (panel === "guidance") libraryTab(false);
     if (["computer", "integrations"].includes(panel) || Object.hasOwn(managedPages, panel)) refreshLocal();
     update();
-    if (panel === "fleet") refreshLoad();
+    if (panel === "fleet") {
+      refreshLoad();
+      // A Fleet left open can still have the previous passphrase's fields.
+      if (sync.fleet && !sync.passphraseUnsure) sync.phraseKind();
+    }
     clearTimeout(timer);
     poll();
   }
