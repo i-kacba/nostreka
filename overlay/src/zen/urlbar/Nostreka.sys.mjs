@@ -5118,7 +5118,7 @@ function installBrowserAccess(win, pickThread) {
       actions.push([pl ? "Zakończ dostęp" : "End access", access.end]);
     } else {
       destination = !reason || reason === "no-route" || reason === "stale"
-        ? (pl ? "Chromium na komputerze" : "Chromium on the computer") : (pl ? "Niedostępne" : "Unavailable");
+        ? (pl ? "Poza tą Nostreką" : "Outside this Nostreka") : (pl ? "Niedostępne" : "Unavailable");
       if (reason) destination += " · " + reasons[reason];
       else {
         const row = target(tab);
