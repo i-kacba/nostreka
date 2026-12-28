@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-import { directPath, encode, decode } from "./transport.mjs";
+import { count, directPath, encode, decode } from "./transport.mjs";
 
 const utf8 = new TextEncoder();
 const text = new TextDecoder("utf-8", { fatal: true });
@@ -89,7 +89,7 @@ export function encryptedChannel(route, link, { Peer = globalThis.RTCPeerConnect
   let queuedBytes = 0, pendingBytes = 0, pendingFrames = 0, binaryActive = 0;
   let ackTimer, retry, localExpiry = Infinity;
   const rtc = directPath(route, Peer, {
-    signal, receive: raw => receive(new Uint8Array(raw)),
+    signal, receive: raw => { count(route.service, "direct", raw.byteLength); receive(new Uint8Array(raw)); },
     up() { clearTimeout(retry); switchTo("direct"); link.useRelay(false); },
     down() {
       if (!live()) return;
@@ -103,6 +103,8 @@ export function encryptedChannel(route, link, { Peer = globalThis.RTCPeerConnect
     get path() { return path; },
     get limitedUntil() { return limitedUntil; },
     get active() { return live(); },
+    // Whether this channel continues without Connect.
+    get independent() { return !closed && !!link.independent?.(); },
     set expires(value) { localExpiry = value; },
     close: () => link.stop(),
     relayOnly: value => rtc.onlyRelay(value),
@@ -121,7 +123,8 @@ export function encryptedChannel(route, link, { Peer = globalThis.RTCPeerConnect
   };
   function live() {
     return !closed && link.alive() && Date.now() < localExpiry &&
-      (route.expires == null || route.expires > Date.now());
+      // A channel that works without Connect also outlives its directory.
+      (link.independent?.() || route.expires == null || route.expires > Date.now());
   }
   function check() { if (!live()) throw disconnected(); }
 
@@ -165,8 +168,11 @@ export function encryptedChannel(route, link, { Peer = globalThis.RTCPeerConnect
   }
   function sendFrame(packet) {
     if (!live()) return link.stop();
-    if (path === "direct" && rtc.send(packet)) return;
-    if (path === "relay" && relayed) link.forward(packet);
+    if (path === "direct" && rtc.send(packet)) return count(route.service, "direct", packet.length);
+    if (path === "relay" && relayed) {
+      count(route.service, "relay", packet.length);
+      link.forward(packet);
+    }
   }
   function switchTo(next) {
     if (path === next || !live()) return;
@@ -354,7 +360,8 @@ export function encryptedChannel(route, link, { Peer = globalThis.RTCPeerConnect
   link.live = live;
   link.opened = () => ready;
   link.unanswered = () => lanes.some(lane => lane.window.size);
-  link.receive = receive;
+  link.receive = packet => { count(route.service, "relay", packet.length); receive(packet); };
+  link.direct = () => ready && path === "direct";
   link.connected = nonce => {
     signaling = signaling.then(async () => {
       [encrypt, decrypt] = await keys(route, link, nonce);

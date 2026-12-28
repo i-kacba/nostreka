@@ -63,6 +63,12 @@ struct Entry {
     expiry: Option<tokio::task::JoinHandle<()>>,
 }
 
+impl Entry {
+    fn independent(&self) -> bool {
+        self.sessions.iter().any(|s| s.channel.as_ref().is_some_and(Channel::independent))
+    }
+}
+
 #[derive(Default)]
 struct State {
     active: HashMap<String, Entry>,
@@ -93,6 +99,9 @@ impl Routes {
     }
 
     /// `update(list, control, { authorized, revoked })`.
+    ///
+    /// An open direct channel of an installed device outlives Connect, so a new
+    /// control socket or a computer that has not returned to it changes nothing.
     pub fn update(
         &self,
         list: Vec<Route>,
@@ -116,7 +125,14 @@ impl Routes {
                 match wanted.get(id.as_str()) {
                     None => downs.extend(self.detach(&mut state, &id, true)),
                     Some(route) => {
-                        if replaced || **route != state.active[&id].route {
+                        let entry = state.active.get_mut(&id).unwrap();
+                        let changed = if entry.independent() {
+                            entry.route.mode = route.mode.clone();
+                            **route != entry.route
+                        } else {
+                            replaced || **route != entry.route
+                        };
+                        if changed {
                             downs.extend(self.detach(&mut state, &id, false));
                             state.active.get_mut(&id).unwrap().route = (*route).clone();
                         }
@@ -185,6 +201,24 @@ impl Routes {
             ids.iter().flat_map(|id| self.detach(&mut state, id, true)).collect::<Vec<_>>()
         };
         self.notify(downs);
+    }
+
+    /// `update.pause({ removed: true })`: Connect is unavailable, which withdraws no
+    /// grant. Returns the grants whose channels work without it.
+    pub fn pause(&self) -> Vec<String> {
+        let (kept, downs) = {
+            let mut state = self.0.state.lock().unwrap();
+            state.endpoint = None;
+            let (kept, ended): (Vec<_>, Vec<_>) = state
+                .active
+                .iter()
+                .map(|(id, entry)| (id.clone(), entry.independent()))
+                .partition(|(_, independent)| *independent);
+            let downs = ended.iter().flat_map(|(id, _)| self.detach(&mut state, id, true)).collect::<Vec<_>>();
+            (kept.into_iter().map(|(id, _)| id).collect(), downs)
+        };
+        self.notify(downs);
+        kept
     }
 
     /// `update.incoming(id, offer, control)`: a peer calls a grant this operator serves.

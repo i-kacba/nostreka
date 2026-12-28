@@ -3,6 +3,9 @@
 //! `attachControl` in `shared/control.mjs`. One generation per endpoint: only
 //! single-use tickets cross this boundary, and a reconnection gets a fresh
 //! grant snapshot and fresh keys.
+//!
+//! An installed computer or phone keeps a direct channel without Connect, until
+//! a grant is withdrawn. Web and temporary sessions and the relay need Connect.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
@@ -80,6 +83,10 @@ struct LinkEntry {
     nonce: String,
     route: String,
     operator: bool,
+    /// The grant belongs to an installed device. The owner sealed that into it.
+    installed: bool,
+    /// Connect no longer holds this channel; only its direct path does.
+    released: AtomicBool,
     lease: Mutex<Stamp>,
     /// Set as soon as anyone stops the link; `alive()` turns false at once.
     closed: AtomicBool,
@@ -93,6 +100,10 @@ struct LinkEntry {
 impl LinkEntry {
     fn channel(&self) -> &Channel {
         self.channel.get().expect("channel is set before the link is shared")
+    }
+
+    fn independent(&self) -> bool {
+        self.installed && !self.closed.load(Ordering::SeqCst) && self.channel.get().is_some_and(Channel::direct)
     }
 }
 
@@ -156,10 +167,16 @@ struct ControlLink {
 impl Link for ControlLink {
     fn alive(&self) -> bool {
         let entry = &self.entry;
-        !self.control.closed.load(Ordering::SeqCst)
-            && !entry.closed.load(Ordering::SeqCst)
-            && self.control.socket_open.load(Ordering::SeqCst)
-            && (!entry.operator || entry.lease.lock().unwrap().fresh())
+        !entry.closed.load(Ordering::SeqCst)
+            && (entry.independent()
+                || !self.control.closed.load(Ordering::SeqCst)
+                    && !entry.released.load(Ordering::SeqCst)
+                    && self.control.socket_open.load(Ordering::SeqCst)
+                    && (!entry.operator || entry.lease.lock().unwrap().fresh()))
+    }
+
+    fn independent(&self) -> bool {
+        self.entry.independent()
     }
 
     fn stop(&self, code: u16, reason: Option<&str>, retry_at: Option<i64>) {
@@ -173,6 +190,9 @@ impl Link for ControlLink {
     }
 
     fn signal(&self, data: String) {
+        if self.entry.released.load(Ordering::SeqCst) {
+            return;
+        }
         let id = self.entry.id.load(Ordering::SeqCst);
         Control(self.control.clone()).send(&json!({ "type": "signal", "channel": id, "data": data }));
     }
@@ -183,7 +203,7 @@ impl Link for ControlLink {
 
     fn use_relay(&self, want: bool) {
         let control = Control(self.control.clone());
-        if self.entry.closed.load(Ordering::SeqCst) {
+        if self.entry.closed.load(Ordering::SeqCst) || self.entry.released.load(Ordering::SeqCst) {
             return;
         }
         self.entry.wants.store(want, Ordering::SeqCst);
@@ -346,7 +366,12 @@ impl Control {
 
     /// `control.close()`: an intentional close, reported to nobody.
     pub fn close_intentionally(&self) {
-        self.close(4000, true);
+        self.close_links(4000, true, false);
+    }
+
+    /// `control.release()`: give up the connection, but not the channels that work without it.
+    pub fn release(&self) {
+        self.close_links(4000, true, true);
     }
 
     pub fn subscribe(&self, ids: &[&str]) {
@@ -404,6 +429,8 @@ impl Control {
             nonce: nonce(),
             route: route.id.clone(),
             operator: offer.is_some(),
+            installed: route.web != Some(true) && route.expires.is_none(),
+            released: AtomicBool::new(false),
             lease: Mutex::new(Stamp::now()),
             closed: AtomicBool::new(false),
             finished: AtomicBool::new(false),
@@ -504,7 +531,27 @@ impl Control {
         self.check_idle();
     }
 
+    /// Leave a channel that works without Connect to its owner. End any other.
+    fn release_link(&self, entry: &Arc<LinkEntry>, code: u16, reason: Option<String>, notify: bool) {
+        if !entry.independent() {
+            entry.closed.store(true, Ordering::SeqCst);
+            return self.stop_link(entry, code, reason, None, notify);
+        }
+        entry.released.store(true, Ordering::SeqCst);
+        entry.wants.store(false, Ordering::SeqCst);
+        entry.bound.store(false, Ordering::SeqCst);
+        let id = entry.id.load(Ordering::SeqCst);
+        let mut state = self.0.state.lock().unwrap();
+        if state.channels.get(&id).is_some_and(|e| Arc::ptr_eq(e, entry)) {
+            state.channels.remove(&id);
+        }
+    }
+
     fn close(&self, code: u16, intentional: bool) {
+        self.close_links(code, intentional, code != 4003 && !intentional);
+    }
+
+    fn close_links(&self, code: u16, intentional: bool, keep: bool) {
         if self.0.closed.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -522,7 +569,11 @@ impl Control {
         drop(state);
         let _ = self.0.out.send(Message::Close(None));
         for link in links {
-            self.stop_link(&link, 4000, Some("offline".into()), None, true);
+            if keep {
+                self.release_link(&link, 4000, Some("offline".into()), true);
+            } else {
+                self.stop_link(&link, 4000, Some("offline".into()), None, true);
+            }
         }
         let ready = self.0.ready.lock().unwrap().take();
         if let Some(ready) = ready {
@@ -764,7 +815,9 @@ impl Control {
     /// answer nor a sleeping event loop can grant another 15 seconds on wake.
     /// Whether an operator link may keep or renew its lease: `link.alive() && link.live()`.
     fn lease_alive(link: &LinkEntry) -> bool {
-        !link.closed.load(Ordering::SeqCst) && link.lease.lock().unwrap().fresh() && link.channel().live()
+        !link.closed.load(Ordering::SeqCst)
+            && (link.independent() || link.lease.lock().unwrap().fresh())
+            && link.channel().live()
     }
 
     fn renew(&self) {
@@ -993,6 +1046,10 @@ impl Control {
             "closed" => {
                 let code = v.get("code").and_then(Value::as_u64).map(|c| c as u16).unwrap_or(4000);
                 let reason = v.get("reason").and_then(Value::as_str).map(str::to_owned);
+                // Connect reports a lost peer and a closed one alike. The direct path knows which it was.
+                if code == 4000 {
+                    return self.release_link(&link, code, reason, false);
+                }
                 link.closed.store(true, Ordering::SeqCst);
                 self.stop_link(&link, code, reason, None, false);
             }

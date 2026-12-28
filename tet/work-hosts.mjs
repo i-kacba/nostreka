@@ -385,7 +385,9 @@ export function workHosts(file, home, changed, tet, people, onImportGrants, onSt
           },
         });
       }
-      await directory?.tick();
+      await directory?.tick()?.catch(error => {
+        if (error.code === "revoked" || [401, 403].includes(error.status)) throw error;
+      });
       syncGuidanceState();
     } catch (error) {
       if (error.code === "revoked" && browser && selfDeviceId) forgetBrowser(local, selfDeviceId, true);

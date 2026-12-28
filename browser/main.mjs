@@ -54,7 +54,9 @@ export async function startBrowser(home, onLost) {
         });
         bound = identity;
       }
-      if (directory) await directory.tick();
+      if (directory) await directory.tick()?.catch(error => {
+        if (error.code === "revoked" || [401, 403].includes(error.status)) throw error;
+      });
       else ready(null);
     } catch (error) {
       if ([401, 403].includes(error.status)) directory?.close();

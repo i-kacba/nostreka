@@ -927,7 +927,8 @@ export async function disableLocalHost() {
 async function start(ready) {
   const client = processHandle = await Subprocess.call({
     command: PathUtils.join(runtime, "node"),
-    arguments: [PathUtils.join(runtime, "client", "main.mjs"), locale],
+    arguments: [PathUtils.join(runtime, "client", "main.mjs"), locale,
+      PathUtils.join(PathUtils.profileDir, "nostreka-traffic.json")],
   });
   async function read() {
     const size = await client.stdout.readUint32();

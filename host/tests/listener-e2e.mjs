@@ -19,6 +19,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { createServer } from "node:net";
+import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -72,7 +73,9 @@ async function seal(sender, credentials, recipient, purpose, value) {
 
 try {
   step("Connect");
-  const srv = await start({ after: fn => cleanups.push(fn) });
+  const data = mkdtempSync(join(tmpdir(), "listener-e2e-connect-"));
+  cleanups.push(() => rmSync(data, { recursive: true, force: true }));
+  const srv = await start({ after: fn => cleanups.push(fn) }, { data });
   const post = async (action, token, body = {}) => {
     const response = await fetch(srv.origin + (action.startsWith("/") ? action : "/v1/" + action), { method: "POST",
       headers: { Origin: srv.origin, Authorization: "Bearer " + token, "Content-Type": "application/json" },
@@ -83,7 +86,8 @@ try {
 
   step("Seszat");
   const base = mkdtempSync(join(tmpdir(), "listener-e2e-"));
-  cleanups.push(() => rmSync(base, { recursive: true, force: true }));
+  // The listener may still be writing while it exits.
+  cleanups.push(() => rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }));
   const operatorHome = join(base, "operator");
   // This host's own service keeps Seszat's data in the operator home.
   const seszat = own ? operatorHome : join(base, "seszat");
@@ -472,6 +476,59 @@ try {
       "orphaned management session to retire");
     const reopened = await waitFor(() => open(restored.device, phoneControl), "management after restart");
     assert.equal((await ask(reopened, "provider.auth.subscribe")).code, "passphrase");
+  }
+  if (Peer) {
+    step("Connect outage");
+    const saved = join(operatorHome, "userdata/secrets", own ? "connect.json" : "seszat.json");
+    const ownerControl = async () => attachControl(srv.origin, await post("/v2/attach", ownerCredentials.access), {});
+    const before = await ownerControl();
+    cleanups.push(() => before.close());
+    const talk = await grant(owner.id, "host");
+    await post("grant", ownerCredentials.access, talk.route);
+    const conversation = await waitFor(() => open(talk.device, before), "conversation", 60_000);
+    const panel = await waitFor(() => open(next.device, before), "management");
+    const tabs = await waitFor(async () => open(tab, await webControl()), "web page");
+    // The restart above ended the earlier channel.
+    work.close();
+    const jobs = await waitFor(() => open(tools.device, homeControl), "Tet work", 60_000);
+    const ask = workClient(jobs);
+    const direct = { conversation, panel, jobs, tabs };
+    for (const [name, ch] of Object.entries(direct)) await waitFor(async () => ch.path === "direct", "direct " + name);
+    const session = ch => call(ch, { id: ++sequence, fetch: { method: "GET", path: "/api/auth/session", headers: {} } });
+    assert.equal((await call(conversation, { id: ++sequence, hello: true })).host.environmentId, environmentId);
+
+    await srv.stop();
+    await waitFor(async () => tabs.path !== "direct", "the web session to end", 16_000);
+    // Longer than a lease and the freshness of the directory.
+    for (let i = 0; i < 9; i++) {
+      assert.equal((await session(conversation)).status, 200);
+      await delay(2000);
+    }
+    assert.ok((await call(panel, { id: ++sequence, method: "capabilities" })).value);
+    assert.deepEqual(await ask("jobs", { space: "personal" }), []);
+
+    const { port } = new URL(srv.origin);
+    using ledger = new DatabaseSync(saved + ".fleet.sqlite", { timeout: 1000 });
+    ledger.prepare("UPDATE routes SET retired=1 WHERE id=?").run(next.route.id);
+    // The device keeps waiting for Connect to offer another path.
+    await waitFor(async () => panel.path !== "direct", "the local withdrawal", 5000);
+    assert.equal((await session(conversation)).status, 200);
+
+    await start({ after: fn => cleanups.push(fn) }, { data, port: Number(port) });
+    await post("revoke", ownerCredentials.access, { id: tools.route.id });
+    await waitFor(async () => !jobs.active, "a withdrawal made while the host was away", 60_000);
+    const after = await ownerControl();
+    cleanups.push(() => after.close());
+    // The host is back, and the grant withdrawn locally stays withdrawn.
+    await waitFor(async () => open(tab, await webControl()), "a new channel after the outage", 60_000);
+    assert.equal((await session(conversation)).status, 200);
+    assert.equal(conversation.path, "direct");
+    await assert.rejects(open(next.device, after));
+    await post("revoke", ownerCredentials.access, { id: talk.route.id });
+    await waitFor(async () => !conversation.active, "revocation after the outage", 10_000);
+    const { host: bytes } = await waitFor(async () =>
+      Object.values(JSON.parse(readFileSync(saved + ".traffic.json", "utf8"))).at(-1), "the traffic record", 65_000);
+    assert.ok(bytes.direct > 0 && bytes.relay > 0);
   }
   console.error("✓ listener end to end");
 } finally {
