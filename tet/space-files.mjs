@@ -1600,14 +1600,16 @@ export function createSpaceFiles(db, options = {}) {
     if (!fs.existsSync(target)) return null;
     const bytes = fs.readFileSync(target);
     check(sha256Buffer(bytes) === row.sha256, 500, "Archived revision integrity check failed.");
-    return { bytes, sha256: row.sha256, mime: row.mime, size: row.size, createdAt: row.createdAt, relPath: row.relPath };
+    return { bytes, sha256: row.sha256, mime: row.mime, size: row.size, createdAt: row.createdAt, relPath: row.relPath, itemId: row.itemId };
   }
 
-  function readUndoByRevision(spaceId, revisionId, expectedRelPath = null) {
+  function readUndoByRevision(spaceId, revisionId, expectedRelPath = null, { itemId = null } = {}) {
     if (typeof revisionId !== "string" || !/^[a-zA-Z0-9._-]{1,128}$/.test(revisionId)) return null;
-    const row = expectedRelPath
-      ? sql.get`SELECT * FROM lib_space_undo WHERE spaceId=${spaceId} AND relPath=${expectedRelPath} AND revisionId=${revisionId}`
-      : sql.get`SELECT * FROM lib_space_undo WHERE spaceId=${spaceId} AND revisionId=${revisionId}`;
+    const row = itemId
+      ? sql.get`SELECT * FROM lib_space_undo WHERE spaceId=${spaceId} AND itemId=${itemId} AND revisionId=${revisionId}`
+      : expectedRelPath
+        ? sql.get`SELECT * FROM lib_space_undo WHERE spaceId=${spaceId} AND relPath=${expectedRelPath} AND revisionId=${revisionId}`
+        : sql.get`SELECT * FROM lib_space_undo WHERE spaceId=${spaceId} AND revisionId=${revisionId}`;
     if (!row || !undoDir) return null;
     const blobPath = join(undoDir, row.blobFile);
     if (!fs.existsSync(blobPath)) return null;
@@ -1880,10 +1882,21 @@ export function createSpaceFiles(db, options = {}) {
     return fullPath;
   }
 
-  function stat(space, rawPath) {
-    const relPath = normalizeRelPath(rawPath, { allowEmpty: true, forWrite: false });
+  function resolveItemPath(space, rawItemId) {
+    check(typeof rawItemId === "string" && rawItemId.trim().length > 0 && rawItemId.length <= 128 && !rawItemId.includes("\0"),
+      400, "Invalid item ID.");
+    const itemId = rawItemId.trim();
+    const row = sql.get`SELECT relPath, itemId, revisionId FROM lib_space_files
+      WHERE spaceId=${space.id} AND itemId=${itemId} AND deleted=0 LIMIT 1`;
+    check(row, 404, "File not found.");
+    return row;
+  }
+
+  function stat(space, rawPath, { itemId = null } = {}) {
+    const resolvedItem = itemId !== null && itemId !== undefined ? resolveItemPath(space, itemId) : null;
+    const relPath = resolvedItem ? resolvedItem.relPath : normalizeRelPath(rawPath, { allowEmpty: true, forWrite: false });
     const { spaceDir } = resolveSpaceDir(space, { requireWritable: false });
-    const { fullPath, stat: st } = resolveTargetPath(spaceDir, relPath, { mustExist: true, allowDirectory: true });
+    const { fullPath, stat: st } = resolveTargetPath(spaceDir, relPath, { mustExist: true, allowDirectory: !resolvedItem });
     const mtimeMs = Number(st.mtimeNs / 1_000_000n);
     if (st.isDirectory()) {
       return { path: relPath, name: relPath ? basename(relPath) : space.folderName, kind: "directory", mtimeMs, revisionId: folderRevision(st) };
@@ -1910,32 +1923,78 @@ export function createSpaceFiles(db, options = {}) {
     };
   }
 
-  function read(space, rawPath, { revisionId = null, allowHydrate = false, asBase64 = false, maxBytes = MAX_INLINE_READ_BYTES } = {}) {
-    const relPath = normalizeRelPath(rawPath, { forWrite: false });
+  function read(space, rawPath, { itemId = null, revisionId = null, allowHydrate = false, asBase64 = false, maxBytes = MAX_INLINE_READ_BYTES } = {}) {
+    const resolvedItem = itemId !== null && itemId !== undefined ? resolveItemPath(space, itemId) : null;
+    const relPath = resolvedItem ? resolvedItem.relPath : normalizeRelPath(rawPath, { forWrite: false });
+    const { spaceDir, root } = resolveSpaceDir(space, { requireWritable: false });
+    const { fullPath, stat: liveStat } = resolveTargetPath(spaceDir, relPath, { mustExist: false });
+    const liveFile = Boolean(liveStat && liveStat.isFile());
+    const liveName = basename(relPath);
+    const liveRow = liveFile && !isConflictName(liveName) && !isIgnoredName(liveName)
+      ? sql.get`SELECT itemId, revisionId, diskMtimeNs, diskSize, sha256 FROM lib_space_files
+          WHERE spaceId=${space.id} AND relPath=${relPath} AND deleted=0`
+      : null;
+    const liveCurrentRevisionId = liveFile
+      ? (liveRow && liveRow.diskMtimeNs === diskStamp(liveStat) && liveRow.diskSize === Number(liveStat.size)
+        ? liveRow.revisionId : extRevision(liveStat))
+      : null;
+    const liveItemId = resolvedItem?.itemId ?? liveRow?.itemId ?? null;
+
     if (revisionId) {
-      const undo = readUndoByRevision(space.id, revisionId, relPath);
-      if (undo) {
-        const mime = undo.mime;
-        return !undo.binary && !asBase64
-          ? { path: relPath, name: basename(relPath), revisionId: undo.revisionId, mime, size: undo.size, sha256: undo.sha256, text: undo.text }
-          : { path: relPath, name: basename(relPath), revisionId: undo.revisionId, mime, size: undo.size, sha256: undo.sha256, base64: undo.bytes.toString("base64") };
-      }
-      const archived = readArchiveBlob(space.id, revisionId, { relPath });
-      if (archived) {
-        return {
-          path: relPath,
-          name: basename(relPath),
-          revisionId,
-          mime: archived.mime,
-          size: archived.size,
-          sha256: archived.sha256,
-          base64: archived.bytes.toString("base64"),
-        };
+      check(typeof revisionId === "string" && revisionId.length > 0 && revisionId.length <= 128 && !revisionId.includes("\0"),
+        400, "Invalid revision ID.");
+      if (resolvedItem) check(liveFile, 404, "File not found.");
+      const sameAsLive = liveFile && revisionId === liveCurrentRevisionId;
+      if (!sameAsLive) {
+        const undo = readUndoByRevision(space.id, revisionId, liveItemId ? null : relPath, { itemId: liveItemId });
+        if (undo) {
+          if (maxBytes !== null && undo.size > maxBytes) {
+            throw fail(413, "File is too large for inline read. Use streamed download.");
+          }
+          const mime = undo.mime;
+          const docItemId = undo.itemId ?? liveItemId;
+          const versionMeta = liveCurrentRevisionId
+            ? { currentRevisionId: liveCurrentRevisionId, isCurrent: undo.revisionId === liveCurrentRevisionId }
+            : {};
+          const base = {
+            path: relPath,
+            name: liveName,
+            ...(docItemId ? { itemId: docItemId } : {}),
+            revisionId: undo.revisionId,
+            ...versionMeta,
+            mime,
+            size: undo.size,
+            sha256: undo.sha256,
+          };
+          return !undo.binary && !asBase64
+            ? { ...base, text: undo.text }
+            : { ...base, base64: undo.bytes.toString("base64") };
+        }
+        const archived = readArchiveBlob(space.id, revisionId, liveItemId ? { itemId: liveItemId } : { relPath });
+        if (archived) {
+          if (maxBytes !== null && archived.size > maxBytes) {
+            throw fail(413, "File is too large for inline read. Use streamed download.");
+          }
+          const docItemId = archived.itemId ?? liveItemId;
+          const versionMeta = liveCurrentRevisionId
+            ? { currentRevisionId: liveCurrentRevisionId, isCurrent: revisionId === liveCurrentRevisionId }
+            : {};
+          return {
+            path: relPath,
+            name: liveName,
+            ...(docItemId ? { itemId: docItemId } : {}),
+            revisionId,
+            ...versionMeta,
+            mime: archived.mime,
+            size: archived.size,
+            sha256: archived.sha256,
+            base64: archived.bytes.toString("base64"),
+          };
+        }
       }
     }
-    const { spaceDir, root } = resolveSpaceDir(space, { requireWritable: false });
-    const { fullPath, stat: st } = resolveTargetPath(spaceDir, relPath, { mustExist: true });
-    check(st && st.isFile(), 404, "File not found.");
+    check(liveFile, 404, "File not found.");
+    const st = liveStat;
     const dataless = isDataless(fullPath, st);
     if (dataless && !allowHydrate) {
       throw fail(409, "File is cloud-only. Open or download it explicitly to fetch from cloud.");
@@ -1946,16 +2005,27 @@ export function createSpaceFiles(db, options = {}) {
     const { bytes, stat: openedStat } = readFileNoFollow(fs, fullPath, { maxBytes });
     const sha256 = sha256Buffer(bytes);
     const mime = mimeForPath(relPath);
-    const name = basename(relPath);
+    const name = liveName;
     let currentRevisionId;
+    let currentItemId = resolvedItem?.itemId ?? null;
     if (!isConflictName(name) && !isIgnoredName(name)) {
       refreshSingleFile(space, spaceDir, relPath, { preReadBytes: bytes, preReadSha: sha256, stat: openedStat, fullPath });
-      const row = sql.get`SELECT revisionId, sha256 FROM lib_space_files WHERE spaceId=${space.id} AND relPath=${relPath} AND deleted=0`;
+      const row = sql.get`SELECT itemId, revisionId, sha256 FROM lib_space_files WHERE spaceId=${space.id} AND relPath=${relPath} AND deleted=0`;
       currentRevisionId = row?.revisionId;
+      currentItemId ??= row?.itemId ?? null;
     }
     currentRevisionId ??= extRevision(openedStat);
     if (revisionId && revisionId !== currentRevisionId) throw fail(404, "Revision not found.");
-    const base = { path: relPath, name, revisionId: currentRevisionId, mime, size: bytes.length, sha256 };
+    const base = {
+      path: relPath,
+      name,
+      ...(currentItemId ? { itemId: currentItemId } : {}),
+      revisionId: currentRevisionId,
+      ...(revisionId ? { currentRevisionId, isCurrent: true } : {}),
+      mime,
+      size: bytes.length,
+      sha256,
+    };
     if (root.readOnly || isConflictName(name)) base.readOnly = true;
     else if (!writablePath(relPath)) {
       base.readOnly = true;

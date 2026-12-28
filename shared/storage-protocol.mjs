@@ -350,7 +350,7 @@ export function serveStorage(channel, store, {
       if (action === "stat") {
         const sp = resolveRef(msg.space);
         ensureTracked(sp);
-        const value = spaceFiles.stat(sp, msg.path);
+        const value = spaceFiles.stat(sp, msg.path, { itemId: msg.itemId ?? null });
         await sendJson({ id, ok: true, value });
         return;
       }
@@ -359,8 +359,12 @@ export function serveStorage(channel, store, {
         ensureTracked(sp);
         const wantsStream = msg.stream === true || msg.offset !== undefined || msg.length !== undefined;
         if (!wantsStream) {
-          const value = spaceFiles.read(sp, msg.path, { allowHydrate: msg.allowHydrate !== false,
-            revisionId: msg.revisionId ?? null, asBase64: msg.asBase64 === true });
+          const value = spaceFiles.read(sp, msg.path, {
+            itemId: msg.itemId ?? null,
+            allowHydrate: msg.allowHydrate !== false,
+            revisionId: msg.revisionId ?? null,
+            asBase64: msg.asBase64 === true,
+          });
           await sendJson({ id, ok: true, value });
           return;
         }
@@ -1049,7 +1053,12 @@ export function storageClient(channel, {
     status: (spaces, signal) => call("status", { spaces }, signal),
     ensureSpace: (space, opts = {}, signal) => call("ensureSpace", { space, ...opts }, signal),
     list: (space, opts = {}, signal) => call("list", { space, ...opts }, signal),
-    stat: (space, path, signal) => call("stat", { space, path }, signal),
+    stat: (space, path, optsOrSignal, maybeSignal) => {
+      const hasOpts = optsOrSignal && typeof optsOrSignal === "object" && !("aborted" in optsOrSignal);
+      const opts = hasOpts ? optsOrSignal : {};
+      const signal = hasOpts ? maybeSignal : optsOrSignal;
+      return call("stat", { space, path, ...opts }, signal);
+    },
     read: (space, path, opts = {}, signal) => call("read", { space, path, ...opts }, signal),
     write: (space, path, input = {}, signal) => call("write", { space, path, ...input }, signal),
     uploadStart: (space, input = {}, signal) => call("uploadStart", { space, ...input }, signal),
