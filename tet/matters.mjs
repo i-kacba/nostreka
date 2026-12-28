@@ -507,7 +507,8 @@ export function createMatters(db, {
   function read(s, id, tet = false) {
     const planned = get(id);
     if (planned?.kind === "reminder" && planned.spaceId === s && JSON.parse(planned.data).task) {
-      return { ...reminderView(planned), runs: earlierRuns(s, id) };
+      const waiting = waitingOccurrence(s, id);
+      return { ...reminderView(planned), runs: earlierRuns(s, id), ...(waiting && { waitingMatterId: waiting.id }) };
     }
     const row = matterRow(s, id);
     const data = JSON.parse(row.data);
