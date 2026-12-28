@@ -423,6 +423,7 @@ test("web list drags rows on portal through the home, refuses drops when Tet is 
       current: { mode: "thread" }, view: { id: "v1", route: {} }, document: { activeElement: null, documentElement: { lang: "en" } },
       threads: "Threads", included: () => true, groupOpenThreads, lastTopSpaces: spaces,
       foldedSpaces: new Set(), listLimits: new Map(), searching: false, holder: id => id, isListedThread,
+      inChosenSpaces: row => !ctx.selectedSpaces.size || ctx.selectedSpaces.has(row.spaceId),
       shownGroupHeadIds: new Set(), currentTopSpaces: [], archived: "Archived",
       el: mkEl, field: () => mkEl("input"), drawing: () => mkEl("svg"), icon: () => mkEl("svg"),
       button: (label, fn, cls = "") => Object.assign(mkEl("button", cls, ...(label ? [label] : [])), { onclick: fn }),
@@ -561,7 +562,23 @@ test("web list drags rows on portal through the home, refuses drops when Tet is 
   f.ctx.searching = true;
   f.api.recent();
   assert.deepEqual(f.recentEl.children.filter(node => node.tagName === "BUTTON").map(b => b.textContent.slice(0, 5)), ["Lease", "Paint", "Tiles"]);
+  // The filter for what waits narrows the list, not the search over it. Tet's hidden helper stays out even when it asks.
+  const titles = () => f.recentEl.children.filter(node => node.tagName === "BUTTON").map(b => b.textContent.slice(0, 5));
+  const threads = f.ctx.nav.threads, asking = threads[2];
+  const helper = { environmentId: "h1", threadId: "help", spaceId: "personal", space: threads[0].space, title: "Helper", waiting: true, hiddenHelper: true };
+  f.ctx.nav.threads = [...threads, { ...threads[0], threadId: "done", title: "Taxes", settled: true }, helper];
+  f.ctx.nav.waiting = [asking, helper, { issue: "ab", spaceId: "personal", space: threads[0].space, title: "Choose", waiting: true }];
+  f.ctx.waiting = true;
+  f.ctx.included = row => !!row.waiting;
+  f.ctx.listSignature = undefined;
+  f.api.recent();
+  assert.deepEqual(titles(), ["Lease", "Paint", "Tiles", "Taxes"]);
   f.ctx.searching = false;
+  f.api.recent();
+  assert.deepEqual(titles(), ["Tiles", "Helpe", "Choos"]);
+  f.ctx.waiting = false;
+  f.ctx.included = () => true;
+  f.ctx.nav.threads = threads;
   // The person asked for that Space, so nothing of it is missing.
   f.ctx.selectedSpaces.add("old");
   f.ctx.included = row => row.spaceId === "old";

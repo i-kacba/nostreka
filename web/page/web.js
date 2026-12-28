@@ -463,9 +463,8 @@ function chooseSpaces() {
   }, "accent"));
 }
 
-function included(row) {
-  return (!waiting || row.waiting) && (!selectedSpaces.size || selectedSpaces.has(holder(row.spaceId ?? "personal")));
-}
+const inChosenSpaces = row => !selectedSpaces.size || selectedSpaces.has(holder(row.spaceId ?? "personal"));
+const included = row => (!waiting || row.waiting) && inChosenSpaces(row);
 
 function taskThreads(ids) {
   const reader = current.all || nav.spaces.find(s => s.id === current.spaceId);
@@ -660,13 +659,14 @@ function recent() {
   const focusedFold = document.activeElement?.closest?.("#recent .space-head .fold")?.dataset.fold;
   get("thread-head").querySelector("h2").textContent = list.ariaLabel = searching ? t("All threads", "Wszystkie wątki") : threads;
   clearList();
-  if (waiting) {
+  if (searching) {
+    // Every thread, also while the list behind the search shows only what waits.
+    shownGroupHeadIds = new Set();
+    appendThreads(list, nav.threads.filter(row => inChosenSpaces(row) && !row.hiddenHelper), { key: "all" });
+  } else if (waiting) {
     shownGroupHeadIds = new Set();
     currentTopSpaces = [];
     appendThreads(list, nav.waiting.filter(row => included(row) && (!row.action || row.action.status === "pending" || selectedActions.has(row.action.id))), { key: "waiting" });
-  } else if (searching) {
-    shownGroupHeadIds = new Set();
-    appendThreads(list, nav.threads.filter(row => included(row) && !row.hiddenHelper), { key: "all" });
   } else {
     const openRows = nav.threads.filter(row => included(row) && isListedThread(row, selectedSpaces.has(holder(row.spaceId ?? "personal"))));
     const { topSpaces, pinned, groups, singles, spaceOfRow, showPinnedSpace, showSingleSpace } =
@@ -703,11 +703,12 @@ function recent() {
     if (singles.length) appendThreads(list, singles, { grouped: !showSingleSpace, inlineSpace: showSingleSpace, spaceOfRow, key: "singles" });
   }
   if (focusedFold) list.querySelector(`.space-head .fold[data-fold="${CSS.escape(focusedFold)}"]`)?.focus({ preventScroll: true });
-  if (waiting && nav.decisionsPartial) list.append(el("p", "muted", t("Some Kata tasks may be missing.", "Może brakować części zadań z Kata.")));
+  const asks = waiting && !searching;
+  if (asks && nav.decisionsPartial) list.append(el("p", "muted", t("Some Kata tasks may be missing.", "Może brakować części zadań z Kata.")));
   if (!list.childElementCount) {
     const note = loading ? t("Loading threads…", "Wczytuję wątki…") :
-      waiting && selectedSpaces.size ? t("Nothing is waiting for you in the chosen Spaces.", "W wybranych Spaces nic na Ciebie nie czeka.") :
-      waiting ? t("Nothing is waiting for you.", "Nic na Ciebie nie czeka.") :
+      asks && selectedSpaces.size ? t("Nothing is waiting for you in the chosen Spaces.", "W wybranych Spaces nic na Ciebie nie czeka.") :
+      asks ? t("Nothing is waiting for you.", "Nic na Ciebie nie czeka.") :
       !nav.environments.length && !offline.length ? executorHelp() : searching ? t("No threads yet.", "Brak wątków.") : t("No open threads.", "Brak otwartych wątków.");
     list.append(el("p", "muted", note + (!loading && offline.length ? " Offline: " + offline.join(", ") + "." : "")));
   }
