@@ -282,30 +282,51 @@ test("persists friction reports without Tasks/caretaker, survives restart, disti
   assert.notEqual(opLt.id, opGt.id);
   assert.notEqual(opLt.groupId, opGt.groupId);
 
+  // Prefix negation !enabled vs enabled in the same file & same thread must also stay distinct.
+  const negEnabled = await home.call("recordFrictionReport", {
+    environmentId: "home",
+    threadId: t2,
+    symptom: "Błąd dla !enabled",
+    impact: "Pomija inicjalizację gdy wyłączone",
+    location: "flags.mjs",
+  }, "personal");
+  const posEnabled = await home.call("recordFrictionReport", {
+    environmentId: "home",
+    threadId: t2,
+    symptom: "Błąd dla enabled",
+    impact: "Pętla gdy włączone",
+    location: "flags.mjs",
+  }, "personal");
+  assert.equal(negEnabled.deduplication, "new");
+  assert.equal(posEnabled.deduplication, "new");
+  assert.notEqual(negEnabled.id, posEnabled.id);
+  assert.notEqual(negEnabled.groupId, posEnabled.groupId);
+
   // 6. Full process restart preserves all reports and groups.
   await home.stopChild();
   home = await startHome(t, home);
   const afterRestart = await home.call("frictionReports", {}, ops.id);
-  assert.equal(afterRestart.totalReports, 5);
-  assert.equal(afterRestart.groups.length, 4);
+  assert.equal(afterRestart.totalReports, 7);
+  assert.equal(afterRestart.groups.length, 6);
   const repeatedGroup = afterRestart.groups.find(g => g.id === first.groupId);
   assert.equal(repeatedGroup.count, 2);
   assert.equal(repeatedGroup.totalSeen, 4);
   const distinctGroup = afterRestart.groups.find(g => g.id === different.groupId);
   assert.equal(distinctGroup.count, 1);
 
-  // 7. Owner deletion removes only that entry, purges its content from SQLite, and keeps the rest of the group intact.
+  // 7. Owner deletion removes only that entry, purges its content and work keys from SQLite, and keeps the rest of the group intact.
   const afterDelete = await home.call("frictionReports", { remove: first.id }, ops.id);
   assert.equal(afterDelete.removed, first.id);
-  assert.equal(afterDelete.totalReports, 4);
+  assert.equal(afterDelete.totalReports, 6);
   const remainingGroup = afterDelete.groups.find(g => g.id === first.groupId);
   assert.equal(remainingGroup.count, 1);
   assert.deepEqual(remainingGroup.entries.map(e => e.id), [second.id]);
 
-  // Verify deleted report content is purged from SQLite (only minimal tombstone remains in tet_friction_requests).
+  // Verify deleted report content and work keys are purged from SQLite (only minimal tombstone remains in tet_friction_requests).
   const inspectDb = new DatabaseSync(join(home.dir, "tet.sqlite"), { readOnly: true });
   try {
     assert.equal(inspectDb.prepare("SELECT * FROM tet_friction_reports WHERE id = ?").get(first.id), undefined);
+    assert.deepEqual(inspectDb.prepare("SELECT * FROM tet_friction_work_keys WHERE reportId = ?").all(first.id), []);
     const reqRow = inspectDb.prepare("SELECT reportId, deleted FROM tet_friction_requests WHERE requestId = ?").get("req-lost-reply-1");
     assert.equal(reqRow?.reportId, first.id);
     assert.equal(reqRow?.deleted, 1);
@@ -324,7 +345,7 @@ test("persists friction reports without Tasks/caretaker, survives restart, disti
   }, "personal");
   assert.equal(lateRetry.deduplication, "retry");
   assert.equal(lateRetry.deleted, true);
-  assert.equal((await home.call("frictionReports", {}, ops.id)).totalReports, 4);
+  assert.equal((await home.call("frictionReports", {}, ops.id)).totalReports, 6);
 });
 
 test("handles concurrent retries, resumptions, and independent writes safely", { timeout: 60_000 }, async t => {
@@ -462,6 +483,24 @@ test("links existing tasks read-only without title matching, exposes pause and i
   assert.equal(resumedTaskReport.deduplication, "resumed");
   assert.equal(resumedTaskReport.id, linkedReport.id);
 
+  // Even after unlinking tResumedTask from task1, tResumedTask's own workKey is remembered on linkedReport
+  // (while linkedReport is still visible) so a new call from tResumedTask collapses as resumed.
+  await home.tasksApi("POST", `/api/v1/projects/${project.id}/issues/${task1.short_id}/metadata`, {
+    actor: "agent",
+    patch: { "seszat.threads": [tLinked] },
+  });
+  const resumedByRememberedKey = await home.call("recordFrictionReport", {
+    environmentId: "home",
+    threadId: tResumedTask,
+    requestId: "req-resumed-remembered-1",
+    symptom: "Stary odsyłacz w backup.md",
+    impact: "Ponowne trafienie po odłączeniu od zadania",
+    location: "backup.md",
+  }, "personal");
+  assert.equal(resumedByRememberedKey.deduplication, "resumed");
+  assert.equal(resumedByRememberedKey.id, linkedReport.id);
+  assert.equal(resumedByRememberedKey.task.uid, task1.uid);
+
   // 2b. Retry after auto-linked task is unlinked from thread must NOT 409, and a new requestId
   // from the same thread must still collapse via thread root workKey.
   const autoRetryFirst = await home.call("recordFrictionReport", {
@@ -518,12 +557,53 @@ test("links existing tasks read-only without title matching, exposes pause and i
   const childReport = await home.call("recordFrictionReport", {
     environmentId: "home",
     threadId: tUnlinked,
+    requestId: "req-explicit-child-1",
     symptom: "Brak opisu uprawnień",
     impact: "Nie wiadomo co sprawdzić",
     task: `studio#${child.short_id}`,
   }, "personal");
   assert.equal(childReport.task.uid, child.uid);
   assert.equal(childReport.task.onlyWithPerson, true);
+
+  // 3b. Same thread + same symptom explicitly linked to two DIFFERENT tasks (child vs task1) must stay distinct!
+  const sameSymptomOtherTask = await home.call("recordFrictionReport", {
+    environmentId: "home",
+    threadId: tUnlinked,
+    requestId: "req-explicit-task1-1",
+    symptom: "Brak opisu uprawnień",
+    impact: "Inne zadanie z tym samym objawem",
+    task: `studio#${task1.short_id}`,
+  }, "personal");
+  assert.equal(sameSymptomOtherTask.deduplication, "new");
+  assert.notEqual(sameSymptomOtherTask.id, childReport.id);
+  assert.equal(sameSymptomOtherTask.task.uid, task1.uid);
+  // Retrying both returns each one's own stored task.
+  const retryChildTask = await home.call("recordFrictionReport", {
+    environmentId: "home",
+    threadId: tUnlinked,
+    requestId: "req-explicit-child-1",
+    symptom: "Brak opisu uprawnień",
+    impact: "Nie wiadomo co sprawdzić",
+    task: `studio#${child.short_id}`,
+  }, "personal");
+  assert.equal(retryChildTask.deduplication, "retry");
+  assert.equal(retryChildTask.id, childReport.id);
+  assert.equal(retryChildTask.task.uid, child.uid);
+  const retryTask1 = await home.call("recordFrictionReport", {
+    environmentId: "home",
+    threadId: tUnlinked,
+    requestId: "req-explicit-task1-1",
+    symptom: "Brak opisu uprawnień",
+    impact: "Inne zadanie z tym samym objawem",
+    task: `studio#${task1.short_id}`,
+  }, "personal");
+  assert.equal(retryTask1.deduplication, "retry");
+  assert.equal(retryTask1.id, sameSymptomOtherTask.id);
+  assert.equal(retryTask1.task.uid, task1.uid);
+  const listBothTasks = await home.call("frictionReports", {}, open.id);
+  const entriesById = new Map(listBothTasks.groups.flatMap(g => g.entries).map(e => [e.id, e]));
+  assert.equal(entriesById.get(childReport.id).task.uid, child.uid);
+  assert.equal(entriesById.get(sameSymptomOtherTask.id).task.uid, task1.uid);
 
   // 4. Thread moved to hidden Space disappears completely from Open (title, link, AND group count!).
   const openBeforeMove = await home.call("frictionReports", {}, open.id);
@@ -543,7 +623,7 @@ test("links existing tasks read-only without title matching, exposes pause and i
     err => err.status === 404,
   );
 
-  // Retrying the old requestId from tResumedTask (which previously resumed linkedReport) must NOT leak hidden seenCount/task.
+  // Retrying the old requestId from tResumedTask (which previously resumed linkedReport) must NOT leak hidden id/groupId/seenCount/task.
   const hiddenRetry = await home.call("recordFrictionReport", {
     environmentId: "home",
     threadId: tResumedTask,
@@ -554,6 +634,8 @@ test("links existing tasks read-only without title matching, exposes pause and i
   }, "personal");
   assert.equal(hiddenRetry.deduplication, "retry");
   assert.equal(hiddenRetry.unavailable, true);
+  assert.equal(hiddenRetry.id, undefined);
+  assert.equal(hiddenRetry.groupId, undefined);
   assert.equal(hiddenRetry.seenCount, undefined);
   assert.equal(hiddenRetry.task, undefined);
 
@@ -611,6 +693,50 @@ test("links existing tasks read-only without title matching, exposes pause and i
   assert.equal(secretView.groups[0].entries[0].id, secretReport.id);
 
   // 6. Moving project studio to Secret strips task link/title/ref from Open's remaining reports!
+  // Also test project move between two open Spaces before moving to Secret: retry identity and purgeSpace survival.
+  const openTwo = await home.call("createSpace", { name: "OpenTwo" });
+  const projScoped = await home.call("recordFrictionReport", {
+    environmentId: "home",
+    threadId: tUnlinked,
+    space: "studio",
+    requestId: "req-proj-scoped-1",
+    symptom: "Problem projektowy przenoszony ze studio",
+    impact: "Powinien podążać za projektem",
+  }, "personal");
+  assert.equal(projScoped.deduplication, "new");
+  assert.equal(projScoped.projectId, projectSpaceId);
+
+  // Move studio from Open to OpenTwo -> retry with same requestId must still match (no duplicate!).
+  await home.call("editSpace", { id: projectSpaceId, parentId: openTwo.id });
+  const projScopedRetry = await home.call("recordFrictionReport", {
+    environmentId: "home",
+    threadId: tUnlinked,
+    space: "studio",
+    requestId: "req-proj-scoped-1",
+    symptom: "Problem projektowy przenoszony ze studio",
+    impact: "Powinien podążać za projektem",
+  }, "personal");
+  assert.equal(projScopedRetry.deduplication, "retry");
+  assert.equal(projScopedRetry.id, projScoped.id);
+  assert.equal(projScopedRetry.spaceId, openTwo.id);
+
+  // Create a throwaway open Space, move studio into it, record a report, move studio out, and delete the old Space.
+  const throwaway = await home.call("createSpace", { name: "Throwaway" });
+  await home.call("editSpace", { id: projectSpaceId, parentId: throwaway.id });
+  const movedProjReport = await home.call("recordFrictionReport", {
+    environmentId: "home",
+    threadId: tUnlinked,
+    space: "studio",
+    requestId: "req-proj-survive-delete",
+    symptom: "Wpis projektu po usunięciu starego Space",
+    impact: "Nie może zniknąć po skasowaniu Throwaway",
+  }, "personal");
+  await home.call("editSpace", { id: projectSpaceId, parentId: openTwo.id });
+  await home.call("deleteSpace", { id: throwaway.id }, "personal");
+  const openTwoList = await home.call("frictionReports", {}, openTwo.id);
+  assert.ok(openTwoList.groups.flatMap(g => g.entries).some(e => e.id === movedProjReport.id));
+
+  // Now move studio to Secret -> Open loses access to studio tasks.
   await home.call("editSpace", { id: projectSpaceId, parentId: secret.id });
   const openAfterProjectMove = await home.call("frictionReports", {}, open.id);
   const childEntryAfterMove = openAfterProjectMove.groups.flatMap(g => g.entries).find(e => e.id === childReport.id);
@@ -619,12 +745,37 @@ test("links existing tasks read-only without title matching, exposes pause and i
   assert.doesNotMatch(JSON.stringify(openAfterProjectMove), new RegExp(child.title));
   assert.doesNotMatch(JSON.stringify(openAfterProjectMove), new RegExp(child.uid));
 
-  // Deleting a report that was linked to a task leaves the task completely intact.
+  // Retrying childReport with its explicit task AFTER studio moved to Secret must return retry with task: null (NOT 403!).
+  const retryExplicitAfterHide = await home.call("recordFrictionReport", {
+    environmentId: "home",
+    threadId: tUnlinked,
+    requestId: "req-explicit-child-1",
+    symptom: "Brak opisu uprawnień",
+    impact: "Nie wiadomo co sprawdzić",
+    task: `studio#${child.short_id}`,
+  }, "personal");
+  assert.equal(retryExplicitAfterHide.deduplication, "retry");
+  assert.equal(retryExplicitAfterHide.id, childReport.id);
+  assert.equal(retryExplicitAfterHide.task, null);
+
+  // Deleting a report that was linked to a task leaves the task completely intact,
+  // and retrying its explicit-task requestId returns deleted: true (NOT 403!).
   const childBeforeDelete = (await home.tasksApi("GET", `/api/v1/projects/${project.id}/issues/${child.short_id}`)).data;
   await home.call("frictionReports", { remove: childReport.id }, open.id);
   const childAfterDelete = (await home.tasksApi("GET", `/api/v1/projects/${project.id}/issues/${child.short_id}`)).data;
   assert.equal(childAfterDelete.issue.status, "open");
   assert.equal(childAfterDelete.issue.revision, childBeforeDelete.issue.revision);
+
+  const retryExplicitAfterDelete = await home.call("recordFrictionReport", {
+    environmentId: "home",
+    threadId: tUnlinked,
+    requestId: "req-explicit-child-1",
+    symptom: "Brak opisu uprawnień",
+    impact: "Nie wiadomo co sprawdzić",
+    task: `studio#${child.short_id}`,
+  }, "personal");
+  assert.equal(retryExplicitAfterDelete.deduplication, "retry");
+  assert.equal(retryExplicitAfterDelete.deleted, true);
 
   // 7. Caretaker modes ("off", "care", "act") produce zero side effects (no threads started, no RPCs, no task edits).
   for (const mode of ["off", "care", "act"]) {
