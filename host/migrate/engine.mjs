@@ -125,6 +125,12 @@ export function mergeEngines({ agent, tet, output }) {
 function merge(db, tet) {
   const all = (sql, ...values) => db.prepare(sql).all(...values);
   const value = sql => Object.values(db.prepare(sql).get())[0];
+  // Every result also holds the connection's last row ID. Workflow journals have 64-bit ones, which Node 26 refuses as a number.
+  const write = (sql, ...values) => {
+    const statement = db.prepare(sql);
+    statement.setReadBigInts(true);
+    return Number(statement.run(...values).changes);
+  };
   // The engine turns WAL on again when it opens the database.
   db.exec("PRAGMA journal_mode = DELETE");
   db.prepare("ATTACH ? AS tet").run(`${pathToFileURL(tet)}?immutable=1`);
@@ -185,12 +191,7 @@ function merge(db, tet) {
       : "";
     let changes;
     try {
-      const insert = db.prepare(
-        `INSERT ${AGENT_WINS.has(table) ? "OR IGNORE " : ""}INTO main.${table} (${columns}) ${from}${conflict}`,
-      );
-      // The result also holds the last row ID. Workflow journals have 64-bit ones, which Node 26 refuses as a number.
-      insert.setReadBigInts(true);
-      changes = Number(insert.run().changes);
+      changes = write(`INSERT ${AGENT_WINS.has(table) ? "OR IGNORE " : ""}INTO main.${table} (${columns}) ${from}${conflict}`);
     } catch (cause) {
       throw new Error(`Cannot merge ${table}: ${cause.message}`, { cause });
     }
@@ -203,8 +204,8 @@ function merge(db, tet) {
   for (const [table, offset] of Object.entries(offsets)) {
     const used = last("tet", table);
     if (!used) continue;
-    db.prepare("DELETE FROM main.sqlite_sequence WHERE name = ?").run(table);
-    db.prepare("INSERT INTO main.sqlite_sequence (name, seq) VALUES (?, ?)").run(table, offset + used);
+    write("DELETE FROM main.sqlite_sequence WHERE name = ?", table);
+    write("INSERT INTO main.sqlite_sequence (name, seq) VALUES (?, ?)", table, offset + used);
   }
   db.exec(`UPDATE main.${METADATA} SET last_sequence = coalesce((SELECT max(sequence) FROM main.orchestration_events
     WHERE application_event_version = 2 AND aggregate_kind = 'thread'), 0) WHERE projection_name = 'thread-projections'`);
