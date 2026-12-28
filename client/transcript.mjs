@@ -473,6 +473,15 @@ export function rewindTargets(projection, subject) {
   return targets;
 }
 
+// Sent into a running turn, but the agent has not read it yet. A provider that reports no reads never leaves one pending.
+// Once the thread went on without it, the message is only history.
+function waitsForAgent(item, runs, latest) {
+  if (item.type !== "user_message" || item.status !== "pending" || item.createdBy === "agent" ||
+      (item.inputIntent !== "steer" && item.inputIntent !== "promoted_queued_to_steer")) return false;
+  const run = runs.find(r => r.id === item.runId);
+  return run?.status !== "rolled_back" && !(run?.ordinal < latest?.ordinal);
+}
+
 function runActivity({ thread, turnItems }, run) {
   if (thread.applicationAgent?.agentId === "tet" && run?.status === "running") {
     const item = turnItems.findLast(item => item.threadId === thread.id && item.runId === run.id &&
@@ -517,6 +526,12 @@ export function transcript(projection, environmentId, subject) {
       answers.set(JSON.stringify([sourceThreadId, id]), questionReply(item));
     }
   }
+  // Not only the visible rows: work the agent did meanwhile can push an unread message out of the loaded history.
+  const waiting = projection.turnItems.filter(item => item.threadId === thread.id && waitsForAgent(item, runs, latest)).map(item => {
+    const row = viewMessage({ ...item, ...byId.get(item.messageId), id: item.messageId, role: "user", createdAt: item.startedAt }, environmentId, item, thread.id);
+    seen.add(item.messageId);
+    return Object.assign(row, { waitsForAgent: true });
+  });
   for (const row of projection.visibleTurnItems) {
     const { item, sourceThreadId, sourceItemId } = row;
     if (isMessage(item)) {
@@ -600,8 +615,12 @@ export function transcript(projection, environmentId, subject) {
     runs.find(r => r.threadId === thread.id && r.status === "queued" && !r.queueHeld);
   const promote = !tet && pending.size && canPromote(projection, run, byId.get(run?.userMessageId));
   const itemized = new Set(projection.turnItems.filter(isMessage).map(item => item.messageId));
+  // A message sent into a running turn arrives just before the item that says whether it waits.
+  const arriving = message => message.role === "user" && activeRuns.has(message.runId) &&
+    !runs.some(r => r.userMessageId === message.id) &&
+    !projection.turnItems.some(item => item.startedAt && Date.parse(iso(item.startedAt)) > Date.parse(iso(message.createdAt)));
   for (const message of byId.values()) {
-    if (seen.has(message.id) || (itemized.has(message.id) && !pending.has(message.id))) continue;
+    if (seen.has(message.id) || (itemized.has(message.id) && !pending.has(message.id)) || arriving(message)) continue;
     // Seszat replaces wake prompts with notifications. A queued agent message
     // can also be cancelled without ever reaching the visible conversation.
     if (message.notification || message.delegatedCompletion?.parentRunId != null ||
@@ -669,6 +688,8 @@ export function transcript(projection, environmentId, subject) {
       if (target) message.rewind = target;
     }
   }
+  // They get their place among the messages and steps once the agent reads them.
+  messages.push(...waiting.sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt)));
   // Work an ended turn left running. Stop reaches it, so the composer keeps offering it.
   const background = run ? undefined : projection.providerThreads?.filter(provider => provider.appThreadId === thread.id)
     .flatMap(provider => provider.pendingBackgroundTasks ?? []);
