@@ -1504,6 +1504,9 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
       }
       case "spaceFilesReadStream": return handle.readStream(sp, params.path, { offset: params.offset, length: params.length, allowHydrate: params.allowHydrate !== false, signal });
       case "spaceFilesWrite": return handle.write(sp, params.path, { text: params.text, base64: params.base64, baseRevisionId: params.baseRevisionId ?? null }, signal);
+      case "spaceFilesLinks": return handle.links(sp, signal);
+      case "spaceFilesCreateLink": return handle.createLink(sp, params, signal);
+      case "spaceFilesWithdrawLink": return handle.withdrawLink(sp, params.link, signal);
       case "spaceFilesMkdir": return handle.mkdir(sp, params.path, signal);
       case "spaceFilesMove": return handle.move(sp, params.from, params.to, { baseRevisionId: params.baseRevisionId, expectedKind: params.expectedKind }, signal);
       case "spaceFilesRemove": return handle.remove(sp, params.path, { baseRevisionId: params.baseRevisionId, expectedKind: params.expectedKind, recursive: params.recursive === true }, signal);

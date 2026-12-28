@@ -3,6 +3,8 @@ import { existsSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { attachControl } from "../shared/control.mjs";
+import { linkRoute } from "../shared/link-keys.mjs";
+import { connectRoute } from "../shared/transport.mjs";
 import { binding, checkOperator, requireBinding } from "./pair.mjs";
 
 // A directory can withdraw authority, never restore it. Record withdrawals
@@ -82,14 +84,14 @@ function peerRetired(file, id) {
   } catch { return false; }
 }
 
-export function operator(saved, client, update, { file, services, select, reconcile, observe, onHint, onStatus, signal, people, peerAvailable, contactOnly }) {
+export function operator(saved, client, update, { file, services, select, reconcile, observe, onHint, onStatus, signal, people, peerAvailable, contactOnly, links }) {
   requireBinding(saved);
   const local = history(file, client.id, saved.owner);
   const expected = JSON.stringify(saved);
   const lifetime = new AbortController();
   const stopped = AbortSignal.any([lifetime.signal, signal]);
   let control, version, dirty = true, task, terminal, retryAt = 0, backoff = 500;
-  let peer;
+  let peer, stun;
   const watchers = new Map();
   let generation = 0, requested = [], allowed = [], checked = 0, mono = 0, lastSubscribed = "", marked = -Infinity;
   let attemptController = new AbortController();
@@ -180,7 +182,26 @@ export function operator(saved, client, update, { file, services, select, reconc
       queueMicrotask(() => { void tick()?.catch(() => {}); });
     }
   }
+  // Anyone with the link may call. Its own list is the authority, checked on every frame.
+  async function serveLink(link, offer, source) {
+    if (stopped.aborted || source !== control || !offer) return;
+    await tick();
+    const [{ RTCPeerConnection }, { serveStorage }] = await Promise.all([import("werift"), import("../shared/storage-protocol.mjs")]);
+    if (source !== control || !canOpen()) return;
+    const current = () => authorized() && !!links.find(link.id);
+    connectRoute({ ...linkRoute(link, "host"), origin: client.origin, stun,
+      get expires() { return current() ? link.expires : 0; } }, {
+      control: source, offer, Peer: RTCPeerConnection,
+      onopen(channel) {
+        const { actions, files } = links.guest(link.id);
+        serveStorage(channel, files, { hostId: "link", actions, current: () => channel.active && current() });
+      },
+    });
+  }
+  const unlink = links?.subscribe(() => { if (control?.links) control.announce(links.announced()); });
   async function incoming(id, offer, source) {
+    const link = links?.find(id);
+    if (link) return serveLink(link, offer, source);
     if (stopped.aborted || source !== control || !offer || local.retired(id)) return;
     if (source.version !== version || !allowed.some(r => r.id === id)) dirty = true;
     await tick();
@@ -240,6 +261,7 @@ export function operator(saved, client, update, { file, services, select, reconc
       update.prune(allowed);
       watchAllowed();
       if (dirty) continue;
+      stun = status.stun;
       const list = await client.routes(status, saved.managerId);
       const pairs = people && await client.people(status, saved.managerId);
       if (!current()) return;
@@ -275,6 +297,8 @@ export function operator(saved, client, update, { file, services, select, reconc
         });
         if (!current()) return next.close();
         control = next;
+        links?.connected(next.links ? client.origin : null);
+        if (next.links) next.announce(links?.announced() ?? []);
         if (control.version !== status.version) dirty = true;
       }
       if (!control.active) throw new Error("Connect disconnected.");
@@ -365,6 +389,8 @@ export function operator(saved, client, update, { file, services, select, reconc
     close() {
       if (lifetime.signal.aborted) return;
       lifetime.abort();
+      unlink?.();
+      links?.connected(null);
       reset();
       local.close();
     },

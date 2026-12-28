@@ -33,8 +33,8 @@ const embedded = join(outdir, "gecko.html");
     .replace(style[0], () => `<style>${asset(".css")}</style>`));
 }
 
-// Only the web page loads this. A Connect server from before it leaves it out.
-await build({ absWorkingDir: import.meta.dirname, entryPoints: { browser: "browser-page.mjs" }, outdir,
+// Only web pages load these. A Connect server from before them leaves them out.
+await build({ absWorkingDir: import.meta.dirname, entryPoints: { browser: "browser-page.mjs", link: "link-page.mjs" }, outdir,
   bundle: true, format: "esm", target: ["firefox140", "chrome130", "safari18"], minify: true });
 
 // The web shell supplies its own bridge. Both entry points must share one dialog and access lifecycle.

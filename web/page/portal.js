@@ -740,11 +740,15 @@ export function connectPortal({ gate, resetView, renderNav, open, active, restor
         case "spaceFilesUndoList": return exchange.undoList(space, path, signal);
         case "spaceFilesUndoRead": return exchange.undoRead(space, path, revisionId, signal);
         case "spaceFilesDeletionStatus": return exchange.deletionStatus(space, params, signal);
+        case "spaceFilesLinks": return exchange.links(space, signal);
+        // Access can be taken back in an archived Space too.
+        case "spaceFilesWithdrawLink": return exchange.withdrawLink(space, params.link, signal);
         case "spaceFilesDeletedTexts": return exchange.deletedTexts(space, params, signal);
       }
       if (view.readOnly) throw failure(403, "Read-only Space.");
       switch (method) {
         case "spaceFilesWrite": return exchange.write(space, path, params, signal);
+        case "spaceFilesCreateLink": return exchange.createLink(space, params, signal);
         case "spaceFilesMkdir": return exchange.mkdir(space, path, signal);
         case "spaceFilesMove": return exchange.move(space, params.from, params.to, params, signal);
         case "spaceFilesRemove": return exchange.remove(space, path, params, signal);
