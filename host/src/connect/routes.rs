@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use super::channel::{Channel, ChannelEvent};
@@ -69,12 +70,15 @@ impl Entry {
     }
 }
 
+pub type OwnerBlock = Arc<dyn Fn(&Value) -> bool + Send + Sync>;
+
 #[derive(Default)]
 struct State {
     active: HashMap<String, Entry>,
     endpoint: Option<Control>,
     authorized: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     revoked: Option<Arc<dyn Fn(&str) + Send + Sync>>,
+    owner_block: Option<OwnerBlock>,
     waiting: Vec<String>,
     connecting: usize,
 }
@@ -98,7 +102,7 @@ impl Routes {
         authorized.is_none_or(|f| f())
     }
 
-    /// `update(list, control, { authorized, revoked })`.
+    /// `update(list, control, { authorized, revoked, onOwnerBlock })`.
     ///
     /// An open direct channel of an installed device outlives Connect, so a new
     /// control socket or a computer that has not returned to it changes nothing.
@@ -108,6 +112,7 @@ impl Routes {
         control: Option<Control>,
         authorized: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
         revoked: Option<Arc<dyn Fn(&str) + Send + Sync>>,
+        owner_block: Option<OwnerBlock>,
     ) {
         let mut downs = Vec::new();
         let mut outgoing = Vec::new();
@@ -141,6 +146,7 @@ impl Routes {
             }
             state.authorized = authorized;
             state.revoked = revoked;
+            state.owner_block = owner_block;
             for route in list {
                 if !state.active.contains_key(&route.id) {
                     let serial = self.0.serials.fetch_add(1, Ordering::SeqCst);
@@ -405,6 +411,17 @@ impl Routes {
                             let _ = reply.send(accepted);
                         });
                     }
+                    ChannelEvent::Message(value) if route.side == "host" && value["type"] == "owner-block" => {
+                        if !route.installed() || !current.get() || !channel.active() {
+                            continue;
+                        }
+                        // The callback can prune this very channel. Release the routes lock first.
+                        let apply = routes.0.state.lock().unwrap().owner_block.clone();
+                        let block = &value["block"];
+                        if apply.is_some_and(|apply| apply(block)) {
+                            let _ = channel.send(&json!({ "type": "owner-blocked", "target": block["target"] })).await;
+                        }
+                    }
                     ChannelEvent::Closed { code, reason, retry_at } => {
                         let _ = forward.send(ChannelEvent::Closed { code, reason: reason.clone(), retry_at });
                         routes.lost(&id, serial, &session, Some(code), reason.as_deref(), retry_at);
@@ -521,18 +538,15 @@ mod tests {
         fn down(&self, _route: &Route, _removed: bool) {}
     }
 
-    // Catches regressions where Routes::dial awaited Service::open inline inside events.recv(),
-    // deadlocking device-side storage channels that exchange `hello` before acknowledging open.
-    #[tokio::test]
-    async fn open_pumps_events_while_service_open_awaits_hello() {
+    fn session(side: &str, web: Option<bool>, expires: Option<i64>) -> (Routes, Channel, mpsc::UnboundedSender<ChannelEvent>) {
         let routes = Routes::new(Arc::new(HelloService));
         let route = Route {
             id: "route-storage-1".into(),
             host: "host-1".into(),
             device: "device-1".into(),
             service: "storage".into(),
-            side: "device".into(),
-            web: None,
+            side: side.into(),
+            web,
             desktop: None,
             session_manager: None,
             guidance: None,
@@ -543,7 +557,7 @@ mod tests {
             stun: None,
             secret: encode(&[9u8; 32]),
             token: encode(&[8u8; 32]),
-            expires: None,
+            expires,
             fleet_unlocked: false,
         };
         let serial = 1;
@@ -556,7 +570,7 @@ mod tests {
                 device: route.device.clone(),
                 service: route.service.clone(),
                 secret: route.secret.clone(),
-                host_side: false,
+                host_side: side == "host",
                 stun: None,
                 brief: false,
                 direct: false,
@@ -587,7 +601,34 @@ mod tests {
             session: session.clone(),
         };
         routes.spawn_events(route.id.clone(), route, serial, session, current, channel.clone(), rx);
+        (routes, channel, tx)
+    }
 
+    #[tokio::test]
+    async fn only_installed_host_channels_handle_owner_blocks_before_service_messages() {
+        for (web, expires, installed) in [(None, None, true), (Some(true), None, false), (None, Some(now_ms() + 60_000), false)] {
+            let (routes, channel, tx) = session("host", web, expires);
+            let (blocks, mut received) = mpsc::unbounded_channel();
+            routes.0.state.lock().unwrap().owner_block = Some(Arc::new(move |block| {
+                blocks.send(block.clone()).unwrap();
+                false
+            }));
+            let (reply, result) = oneshot::channel();
+            tx.send(ChannelEvent::Open(reply)).unwrap();
+            let block = json!({ "target": "lost" });
+            tx.send(ChannelEvent::Message(json!({ "type": "owner-block", "block": block }))).unwrap();
+            tx.send(ChannelEvent::Message(json!({ "ok": true }))).unwrap();
+            assert!(tokio::time::timeout(Duration::from_secs(2), result).await.unwrap().unwrap());
+            assert_eq!(received.try_recv().ok(), installed.then_some(block));
+            channel.close();
+        }
+    }
+
+    // Catches regressions where Routes::dial awaited Service::open inline inside events.recv(),
+    // deadlocking device-side storage channels that exchange `hello` before acknowledging open.
+    #[tokio::test]
+    async fn open_pumps_events_while_service_open_awaits_hello() {
+        let (routes, channel, tx) = session("device", None, None);
         let (reply_tx, reply_rx) = oneshot::channel();
         tx.send(ChannelEvent::Open(reply_tx)).unwrap();
         tx.send(ChannelEvent::Message(json!({ "id": 1, "ok": true }))).unwrap();
