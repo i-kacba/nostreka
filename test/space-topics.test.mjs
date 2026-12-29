@@ -278,3 +278,65 @@ test("Assignable topic documents include files in subfolders and can be assigned
   assert.equal(index.topics[0].targetPath, "docs/rfc/storage.md");
   assert.equal(index.topics[0].available, true);
 });
+
+test("Assignable topic documents traverse deeply nested folders (>16 levels) and enforce timeout on slow sync list()", async () => {
+  const space = { id: "space-deep", name: "Deep" };
+  const deepSegments = Array.from({ length: 18 }, (_, i) => `d${i + 1}`);
+  const deepPath = `${deepSegments.join("/")}/plan.md`;
+
+  const deepSpaceFiles = {
+    enabled: true,
+    effectiveBinding: () => ({ storageHostId: "local", storageRootId: "root" }),
+    isLocalHost: () => true,
+    list: (_sp, dirPath) => {
+      const depth = dirPath ? dirPath.split("/").length : 0;
+      if (depth < deepSegments.length) {
+        const name = deepSegments[depth];
+        return { entries: [{ kind: "directory", name, path: dirPath ? `${dirPath}/${name}` : name }] };
+      }
+      return { entries: [{ kind: "file", name: "plan.md", path: deepPath, itemId: "item-deep" }] };
+    },
+  };
+
+  const deepListed = await listAssignableTopicDocuments({
+    space,
+    projects: [],
+    spaceFiles: deepSpaceFiles,
+    documentType: name => name.endsWith(".md"),
+  });
+  assert.equal(deepListed.partial, false);
+  assert.deepEqual(deepListed.documents.map(d => d.path), [deepPath]);
+
+  // Slow synchronous local list(): stops once timeoutMs elapses, sets partial=true, keeps collected docs
+  let listCalls = 0;
+  const slowSpaceFiles = {
+    enabled: true,
+    effectiveBinding: () => ({ storageHostId: "local", storageRootId: "root" }),
+    isLocalHost: () => true,
+    list: (_sp, dirPath) => {
+      listCalls++;
+      const end = Date.now() + 4;
+      while (Date.now() < end) {}
+      if (dirPath === "") {
+        return {
+          entries: [
+            { kind: "file", name: "root.md", path: "root.md", itemId: "item-root" },
+            ...Array.from({ length: 10 }, (_, i) => ({ kind: "directory", name: `sub${i}`, path: `sub${i}` })),
+          ],
+        };
+      }
+      return { entries: [{ kind: "file", name: `${dirPath}.md`, path: `${dirPath}/${dirPath}.md`, itemId: `item-${dirPath}` }] };
+    },
+  };
+
+  const timed = await listAssignableTopicDocuments({
+    space,
+    projects: [],
+    spaceFiles: slowSpaceFiles,
+    documentType: name => name.endsWith(".md"),
+    timeoutMs: 6,
+  });
+  assert.equal(timed.partial, true);
+  assert.ok(listCalls < 11, `Expected early stop before all 11 dirs, got ${listCalls}`);
+  assert.ok(timed.documents.some(d => d.path === "root.md"));
+});

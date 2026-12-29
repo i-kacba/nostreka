@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 import { randomUUID } from "node:crypto";
+import { setImmediate as yieldTurn } from "node:timers/promises";
 import { normalizeRelPath } from "./space-files.mjs";
 
 function fail(status, message, extra) {
@@ -571,17 +572,29 @@ export async function listAssignableTopicDocuments({
   let partial = false;
   if (spaceFiles?.enabled) {
     const scope = signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs);
+    const deadline = Date.now() + timeoutMs;
+    const timedOut = () => scope.aborted || Date.now() >= deadline;
+    let localDirs = 0;
     const walkSource = async source => {
       const { storageHostId, storageRootId } = spaceFiles.effectiveBinding(source);
       const isLocal = spaceFiles.isLocalHost(storageHostId);
       const visited = new Set();
-      const walkDir = async (dirPath, depth) => {
-        if (scope.aborted) {
+      const walkDir = async dirPath => {
+        signal?.throwIfAborted();
+        if (timedOut()) {
           partial = true;
           return;
         }
-        if (visited.has(dirPath) || depth > 16) return;
+        if (visited.has(dirPath)) return;
         visited.add(dirPath);
+        if (isLocal && localDirs++ > 0) {
+          await yieldTurn();
+          signal?.throwIfAborted();
+          if (timedOut()) {
+            partial = true;
+            return;
+          }
+        }
         let entries;
         try {
           ({ entries = [] } = isLocal
@@ -610,18 +623,25 @@ export async function listAssignableTopicDocuments({
           }
         }
         for (const sub of subdirs) {
-          if (scope.aborted) {
+          signal?.throwIfAborted();
+          if (timedOut()) {
             partial = true;
             return;
           }
-          await walkDir(sub, depth + 1);
+          await walkDir(sub);
         }
       };
-      await walkDir("", 0);
+      await walkDir("");
     };
     const queue = [...sources];
     const workers = Array.from({ length: Math.min(4, queue.length) }, async () => {
-      while (queue.length) await walkSource(queue.shift());
+      while (queue.length) {
+        if (timedOut()) {
+          partial = true;
+          return;
+        }
+        await walkSource(queue.shift());
+      }
     });
     await Promise.all(workers);
   } else if (items) {
