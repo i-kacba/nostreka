@@ -21,6 +21,12 @@ export function spaceTopics({ space, readOnly = false, initialPlace = {}, openDo
   let loading = false;
   let generation = 0;
 
+  let decisionsData = null;
+  let decisionsError = null;
+  let decisionsLoading = false;
+  let decisionsGeneration = 0;
+
+  let view = initialPlace.view === "decisions" ? "decisions" : "topics";
   let category = CATEGORIES.some(([key]) => key === initialPlace.category) ? initialPlace.category : "current";
   let projectFilter = typeof initialPlace.projectFilter === "string" ? initialPlace.projectFilter : "";
   let query = typeof initialPlace.query === "string" ? initialPlace.query : "";
@@ -30,17 +36,27 @@ export function spaceTopics({ space, readOnly = false, initialPlace = {}, openDo
 
   const root = el("div", "space-topics stack");
 
-  // Category switcher
+  // Category switcher ("Decisions" is a view, kept out of CATEGORIES so area/topic forms never see it).
+  const decisionsBtn = el("button", "", t("Decisions", "Decyzje"));
+  decisionsBtn.type = "button";
+  decisionsBtn.hidden = true;
+  decisionsBtn.onclick = () => {
+    if (organizing) toggleOrganize(false);
+    view = "decisions";
+    render();
+    if (!decisionsData && !decisionsLoading) void loadDecisions();
+  };
   const catButtons = CATEGORIES.map(([key, label]) => {
     const btn = el("button", "", label());
     btn.type = "button";
     btn.onclick = () => {
+      view = "topics";
       category = key;
       render();
     };
     return [key, btn];
   });
-  const catBar = el("div", "space-tabs topic-categories", ...catButtons.map(([, b]) => b));
+  const catBar = el("div", "space-tabs topic-categories", catButtons[0][1], decisionsBtn, ...catButtons.slice(1).map(([, b]) => b));
   catBar.role = "group";
   catBar.ariaLabel = t("Topic categories", "Kategorie tematów");
 
@@ -97,6 +113,7 @@ export function spaceTopics({ space, readOnly = false, initialPlace = {}, openDo
   function currentPlace(topicId = lastTopicId) {
     const activeFilter = organizing && savedFilter ? savedFilter : { query, projectFilter };
     return {
+      view,
       category,
       projectFilter: activeFilter.projectFilter,
       query: activeFilter.query,
@@ -169,6 +186,27 @@ export function spaceTopics({ space, readOnly = false, initialPlace = {}, openDo
     return result;
   }
 
+  async function loadDecisions() {
+    const current = ++decisionsGeneration;
+    decisionsLoading = true;
+    decisionsError = null;
+    if (!decisionsData && view === "decisions") render();
+    try {
+      const result = await request("spaceDecisions", {});
+      if (current !== decisionsGeneration || !root.isConnected) return null;
+      decisionsData = result;
+      decisionsLoading = false;
+      render();
+      return result;
+    } catch (error) {
+      if (current !== decisionsGeneration || error.name === "AbortError") return null;
+      decisionsLoading = false;
+      decisionsError = error;
+      render();
+      return null;
+    }
+  }
+
   async function load(includeDocuments = false) {
     const current = ++generation;
     loading = true;
@@ -178,8 +216,10 @@ export function spaceTopics({ space, readOnly = false, initialPlace = {}, openDo
       const result = await request("spaceTopics", { includeDocuments });
       if (current !== generation || !root.isConnected) return null;
       data = result;
+      if (!data?.decisions && view === "decisions") view = "topics";
       loading = false;
       render();
+      if (data?.decisions && view === "decisions") void loadDecisions();
       return result;
     } catch (error) {
       if (current !== generation || error.name === "AbortError") return null;
@@ -508,14 +548,129 @@ export function spaceTopics({ space, readOnly = false, initialPlace = {}, openDo
     docSearch.focus();
   }
 
+  function renderDecisions() {
+    if (decisionsLoading && !decisionsData) {
+      content.replaceChildren(el("p", "muted", t("Loading…", "Wczytywanie…")));
+      return;
+    }
+    if (decisionsError && !decisionsData) {
+      content.replaceChildren(
+        el("div", "stack topic-empty",
+          el("p", "warning", t("Couldn’t read some decisions. Try again.", "Nie udało się wczytać części decyzji. Spróbuj ponownie.")),
+          el("div", "row wrap", button(t("Try again", "Spróbuj ponownie"), () => loadDecisions(), "secondary")),
+        ),
+      );
+      return;
+    }
+
+    const folded = fold(query.trim());
+    const scopes = decisionsData?.scopes ?? [];
+    const allDecisions = decisionsData?.decisions ?? [];
+    const scopeMatchesFilter = s => {
+      if (!projectFilter) return true;
+      if (projectFilter === "__space__") return s.kind === "space";
+      return s.spaceId === projectFilter;
+    };
+    const visibleScopes = [
+      ...scopes.filter(s => s.kind === "space" && scopeMatchesFilter(s)),
+      ...scopes.filter(s => s.kind === "project" && scopeMatchesFilter(s)),
+    ];
+    const filtered = allDecisions.filter(d => {
+      if (projectFilter === "__space__" && d.spaceId !== space.id) return false;
+      if (projectFilter && projectFilter !== "__space__" && d.spaceId !== projectFilter) return false;
+      if (!folded) return true;
+      return matchesQuery(d.title, folded) || matchesQuery(d.text, folded) || matchesQuery(d.excerpt, folded);
+    });
+
+    const nodes = [];
+    if (decisionsData?.partial) {
+      nodes.push(el("div", "row wrap",
+        el("small", "muted", t("Couldn’t read some decisions. Try again.", "Nie udało się wczytać części decyzji. Spróbuj ponownie.")),
+        button(t("Try again", "Spróbuj ponownie"), () => loadDecisions(), "accent"),
+      ));
+    }
+
+    const byScope = new Map();
+    for (const d of filtered) {
+      const list = byScope.get(d.spaceId) ?? [];
+      list.push(d);
+      byScope.set(d.spaceId, list);
+    }
+
+    for (const scope of visibleScopes) {
+      const items = byScope.get(scope.spaceId) ?? [];
+      if (!items.length && !scope.unparsed) continue;
+      const heading = el("h3", "topic-area-title", scope.kind === "space" ? t("Whole Space", "Cały Space") : scope.name);
+      const list = el("div", "space-list topic-list");
+      for (const d of items) {
+        const key = `decision:${d.spaceId}:${d.slug}`;
+        const openRow = button(
+          el("span", "grow stack topic-row-body",
+            el("span", "topic-row-title", d.title),
+            d.excerpt && el("small", "muted topic-row-desc decision-row-excerpt", d.excerpt),
+          ),
+          () => {
+            lastTopicId = key;
+            return openDocument({ targetSpaceId: d.spaceId, targetPath: "decisions.md", anchor: d.slug, id: key }, currentPlace(key));
+          },
+          "space-row topic-row-btn",
+        );
+        openRow.append(el("span", "topic-chevron", "›"));
+        const row = el("div", "row topic-item", openRow);
+        row.dataset.topicId = key;
+        list.append(row);
+      }
+      if (scope.unparsed && !items.length) {
+        list.append(el("div", "stack topic-empty",
+          el("p", "muted", t("This file isn’t split into separate decisions.", "Ten plik nie jest podzielony na osobne decyzje.")),
+          el("div", "row wrap", button(t("Open decisions.md", "Otwórz decisions.md"), () => openDocument(
+            { targetSpaceId: scope.spaceId, targetPath: "decisions.md", id: `decision-file:${scope.spaceId}` },
+            currentPlace(),
+          ), "secondary")),
+        ));
+      }
+      nodes.push(el("section", "topic-area", el("div", "row topic-area-head", heading), list));
+    }
+
+    if (!nodes.length || (nodes.length === 1 && decisionsData?.partial)) {
+      const hasFilters = !!query.trim() || !!projectFilter;
+      const actions = hasFilters ? [button(t("Clear filters", "Wyczyść filtry"), () => {
+        query = "";
+        projectFilter = "";
+        search.value = "";
+        render();
+        search.focus();
+      }, "primary")] : [];
+      nodes.push(el("div", "stack topic-empty",
+        el("p", "muted", hasFilters
+          ? t("No matching decisions.", "Brak pasujących decyzji.")
+          : t("No decisions yet.", "Nie ma jeszcze decyzji.")),
+        actions.length > 0 && el("div", "row wrap", ...actions),
+      ));
+    }
+
+    content.replaceChildren(...nodes);
+  }
+
   function render() {
-    for (const [key, btn] of catButtons) btn.ariaPressed = String(key === category);
-    organizeBtn.hidden = readOnly || !data;
+    const isDecisions = view === "decisions" && !!data?.decisions;
+    decisionsBtn.hidden = !data?.decisions;
+    decisionsBtn.ariaPressed = String(isDecisions);
+    for (const [key, btn] of catButtons) btn.ariaPressed = String(!isDecisions && key === category);
+    organizeBtn.hidden = isDecisions || readOnly || !data;
     organizeBtn.textContent = organizing ? t("Done", "Gotowe") : t("Organize", "Uporządkuj");
     organizeBtn.classList.toggle("primary", organizing);
     organizeBtn.classList.toggle("secondary", !organizing);
     search.hidden = organizing;
+    search.placeholder = search.ariaLabel = isDecisions
+      ? t("Search decisions…", "Szukaj decyzji…")
+      : t("Search topics…", "Szukaj tematów…");
     drawProjectOptions();
+
+    if (isDecisions) {
+      renderDecisions();
+      return;
+    }
 
     if (loading && !data) {
       content.replaceChildren(el("p", "muted", t("Loading…", "Wczytywanie…")));
@@ -676,6 +831,8 @@ export function spaceTopics({ space, readOnly = false, initialPlace = {}, openDo
     node: root,
     load,
     apply(next = {}) {
+      if (next.view === "decisions") view = "decisions";
+      else if (next.view === "topics") view = "topics";
       if (next.category && CATEGORIES.some(([key]) => key === next.category)) category = next.category;
       if (typeof next.projectFilter === "string") projectFilter = next.projectFilter;
       if (typeof next.query === "string") {
@@ -684,6 +841,7 @@ export function spaceTopics({ space, readOnly = false, initialPlace = {}, openDo
       }
       if (next.topicId !== undefined) lastTopicId = next.topicId;
       render();
+      if (view === "decisions" && data?.decisions && !decisionsData && !decisionsLoading) void loadDecisions();
     },
     place: () => currentPlace(),
     focusTopic(topicId) {

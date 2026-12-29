@@ -3,6 +3,7 @@ import { createContext, memo, useContext, useEffect, useMemo, useRef, useState }
 import { ArrowUpRight, FileText, Globe, X } from "lucide-react";
 import { splitFilePathPosition } from "../t3/fileLinks";
 import { ChatMarkdown, CHAT_MARKDOWN_COMPONENTS } from "../t3/ChatMarkdown.jsx";
+import { parseCheckBlock, parseSourcesBlock } from "../../shared/document-notes.mjs";
 import { stageMark } from "./task-board.js";
 import { request, run, t } from "./ui.js";
 import { CopyText, openReference, Tool } from "./controls.jsx";
@@ -254,10 +255,65 @@ function ImageLink({ src, alt }) {
     alt={label} fallback={fallback} />;
 }
 
+const textOfNode = node => node?.value ?? node?.children?.map(textOfNode).join("") ?? "";
+
+function CheckBlock({ parsed, links }) {
+  const parts = [
+    parsed.steps && [t("Steps", "Przebieg"), parsed.steps],
+    parsed.sources && [t("Sources", "Źródła"), parsed.sources],
+    parsed.versions && [t("Versions", "Wersje"), parsed.versions],
+  ].filter(Boolean);
+  return <aside className="doc-note doc-check">
+    <p className="doc-note-label">{t("What was checked here", "Co tu sprawdzono")}</p>
+    <div className="doc-note-body"><Markdown text={parsed.result} links={links} /></div>
+    <div className="doc-note-uncertain">
+      {parsed.uncertain ? <>
+        <span className="doc-note-key">{t("Uncertain:", "Niepewne:")}</span>{" "}
+        <Markdown text={parsed.uncertain} links={links} />
+      </> : <p className="muted">{t("Limits of this check were not recorded.", "Nie zapisano ograniczeń tej próby.")}</p>}
+    </div>
+    {parts.length > 0 && <details className="doc-note-details">
+      <summary>{parts.map(([label]) => label).join(" · ")}</summary>
+      <div className="stack doc-note-expanded">
+        {parts.map(([label, content]) => <div key={label} className="doc-note-section">
+          <p className="doc-note-label">{label}</p>
+          <Markdown text={content} links={links} />
+        </div>)}
+      </div>
+    </details>}
+  </aside>;
+}
+
+function SourcesBlock({ parsed, links }) {
+  return <aside className="doc-note doc-sources">
+    <details className="doc-note-details">
+      <summary>{t(`Sources: ${parsed.count}`, `Źródła: ${parsed.count}`)}</summary>
+      <div className="doc-note-expanded"><Markdown text={parsed.markdown} links={links} /></div>
+    </details>
+  </aside>;
+}
+
+function DocumentPre(props) {
+  const links = useContext(Links);
+  const DefaultPre = CHAT_MARKDOWN_COMPONENTS.pre;
+  if (links?.openDocument && props.node?.position?.start?.column === 1) {
+    const language = props.node.children?.[0]?.properties?.className?.find(c => c.startsWith("language-"))?.slice(9)?.toLowerCase();
+    if (language === "check") {
+      const parsed = parseCheckBlock(textOfNode(props.node));
+      if (parsed) return <CheckBlock parsed={parsed} links={links} />;
+    } else if (language === "sources") {
+      const parsed = parseSourcesBlock(textOfNode(props.node));
+      if (parsed) return <SourcesBlock parsed={parsed} links={links} />;
+    }
+  }
+  return <DefaultPre {...props} />;
+}
+
 const components = {
   ...CHAT_MARKDOWN_COMPONENTS,
   a: Link,
   img: ImageLink,
+  pre: DocumentPre,
 };
 
 export const Markdown = memo(function Markdown({ links, source, images, ...props }) {

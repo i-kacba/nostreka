@@ -2779,6 +2779,13 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
     if (method === "spaceStorageStatus" || method === "recreateSpaceFolder") return storageCall(v, method, {});
     if (method === "taskBoard") return library(method, spaceId, {}, v.cancel.signal);
     if (method === "documentLinks") return library(method, spaceId, { name: params.name }, v.cancel.signal);
+    if (method === "spaceDecisions") return library(method, spaceId, {}, v.cancel.signal);
+    if (method === "documentDecisions") {
+      return library(method, spaceId, {
+        ...(params.name !== undefined && { name: params.name }),
+        ...(params.itemId !== undefined && { itemId: params.itemId }),
+      }, v.cancel.signal);
+    }
     // What the person just did shows without waiting for word from the home.
     if (method === "createTask") {
       if (readOnly(v)) fail(403, "Read-only Space.");

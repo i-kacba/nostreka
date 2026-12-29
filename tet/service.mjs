@@ -14,6 +14,7 @@ import { createPullHandovers } from "./pull-handovers.mjs";
 import { createSeszatPreferences } from "./seszat-preferences.mjs";
 import { spaceStatus } from "./space-status.mjs";
 import { createSpaceTopics, listAssignableTopicDocuments } from "./space-topics.mjs";
+import { createSpaceDecisions } from "./decisions.mjs";
 import { createCaretaker, threadActivity } from "./caretaker.mjs";
 import { createDeliveryGrants } from "./delivery-grants.mjs";
 import { createBackup } from "./backup.mjs";
@@ -429,6 +430,12 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
   }
 
   const projectsIn = (s, archived) => heldProjects(lib.spaces(), s, archived);
+  const spaceDecisions = createSpaceDecisions({
+    lib,
+    storage: work.storage,
+    projectsIn,
+    spaceById: id => lib.spaces().find(row => row.id === id),
+  });
 
   // All assignable documents in a Space and its projects, including subfolders, without reading contents.
   async function spaceTopicDocuments(space, signal) {
@@ -1420,10 +1427,23 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
           const currentAllowed = new Set([s, ...currentProjects.map(row => row.id)]);
           return {
             ...spaceTopics.read(space, { allowedSpaces: [space, ...currentProjects], projects: currentProjects }),
+            decisions: true,
             documents: listedDocs.documents.filter(doc => currentAllowed.has(doc.spaceId)),
             documentsPartial: listedDocs.partial,
           };
         }
+        return { ...result, decisions: true };
+      }
+      case "spaceDecisions": {
+        const result = await spaceDecisions.spaceDecisions(space, signal);
+        signal.throwIfAborted();
+        available(granted(home) && lib.spaces().some(row => row.id === s));
+        return result;
+      }
+      case "documentDecisions": {
+        const result = await spaceDecisions.documentDecisions(space, p, signal);
+        signal.throwIfAborted();
+        available(granted(home) && lib.spaces().some(row => row.id === s));
         return result;
       }
       case "editSpaceTopics": {
