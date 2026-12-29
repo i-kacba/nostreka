@@ -731,7 +731,8 @@ export function start(mark) {
         actions.className = "actions";
         if (ev.deviceId && sync.devices.some(d => d.id === ev.deviceId && !d.blocked && d.canRemove)) {
           const blockBtn = button(t("Block", "Zablokuj"), () => run(async () => {
-            await confirmed(() => sync.remove(ev.deviceId));
+            // `run` asks for the passphrase. Without it the device keeps its access and the notice stays.
+            await sync.remove(ev.deviceId);
             await sync.dismissFleetEvent(ev.id);
           }));
           blockBtn.className = "danger";
@@ -1105,8 +1106,7 @@ export function start(mark) {
       actions,
     );
     box.hidden = false;
-    const remember = get("rememberFleet").checked;
-    sync.acceptPhoneApproval(req.nonce, remember, controller.signal).then(() => {
+    sync.acceptPhoneApproval(req.nonce, () => get("rememberFleet").checked, controller.signal).then(() => {
       if (controller.signal.aborted) return;
       stopPhoneUnlock();
       update();

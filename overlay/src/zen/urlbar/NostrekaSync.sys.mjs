@@ -288,7 +288,7 @@ class SidebarSync {
   createPhoneAddRequest() {
     return this.#client?.createPhoneAddRequest({ web: false }) ?? null;
   }
-  async acceptPhoneApproval(nonce, remember = true, signal) {
+  async acceptPhoneApproval(nonce, chosen, signal) {
     const stop = AbortSignal.any([this.#unlock.signal, signal]);
     let status;
     // Waiting may take minutes, so it must not hold up other changes.
@@ -302,6 +302,8 @@ class SidebarSync {
     }
     return this.#run(async () => {
       stop.throwIfAborted();
+      // The person can still change this while the code is on the screen.
+      const remember = chosen();
       let saved;
       try {
         const fleet = await this.#client.acceptPhoneApproval(status, nonce, {

@@ -522,19 +522,25 @@ test("phone key approves web and desktop devices, resets passphrase, notifies ot
   // 2) Phone scans and approves a new desktop browser (receives outer vault key ONLY, never owner key).
   const newDesk = await enroll("MacBook Air");
   const profile = { credentials: newDesk.credentials(), local: { active: false, joinPending: true, items: {}, revision: 0, issued: {} } };
+  let unlocks = 0, saved, remember = true;
   const browser = await desktopSync({
+    protectLocal: value => { value.context ? unlocks++ : saved = value; return structuredClone(value); },
     AbortSignal, structuredClone, setTimeout: (fn, delay) => delay === 1500 && setImmediate(fn), system: "linux", same: isDeepStrictEqual,
     broker: async () => [], connectRoutes: async () => {}, usingConnect: () => false, allHosts: () => [], canSwitch: () => false,
     IOUtils: { async getChildren() { return []; }, async exists(file) { return file.includes("device"); }, async setPermissions() {},
       async readJSON() { return { value: profile }; }, async writeJSON() {}, async remove() {} },
   });
   const deskReq = browser.createPhoneAddRequest();
-  const opening = browser.acceptPhoneApproval(deskReq.nonce, true, new AbortController().signal);
+  const opening = browser.acceptPhoneApproval(deskReq.nonce, () => remember, new AbortController().signal);
+  // The person turns automatic unlock off while the code is on the screen.
+  remember = false;
   const parsedDesk = parsePhoneAddRequest(deskReq.payload);
   assert.equal(parsedDesk?.kind, "browser");
   await phoneSession.approveScannedDevice(parsedDesk);
   await opening;
   assert.equal(browser.connected, true);
+  assert.equal(unlocks, 0);
+  assert.equal(saved.local.autoUnlock, false);
   assert.equal(browser.fleet.hosts.map(h => h.id).join(), host.id);
   assert.equal(browser.phoneKeys.map(({ id, biometry }) => id + " " + biometry).join(), phone.id + " face-id");
   assert.equal((await newDesk.status()).fleetBox, undefined);
@@ -877,6 +883,41 @@ test("the locked desktop persists the block before sending, then retries after r
   await restart();
   await tick();
   assert.equal(attempts, 2);
+});
+
+test("a device notice stays until the block goes through", async () => {
+  const settings = readFileSync(new URL("../overlay/src/zen/migration/settings.js", import.meta.url), "utf8");
+  const part = (from, to) => settings.slice(settings.indexOf(from), settings.indexOf(to, settings.indexOf(from)));
+  const node = (tag, text) => ({ tag, text, children: [], append(...items) { this.children.push(...items); },
+    replaceChildren(...items) { this.children = items; } });
+  const root = node("section");
+  let authorized = false, answer = "cancelled", removed = 0, dismissed = 0;
+  const sync = {
+    fleetEvents: [{ id: 1, kind: "device-added", deviceId: "lost", at: 0 }],
+    devices: [{ id: "lost", canRemove: true }],
+    async remove() {
+      if (!authorized) throw Object.assign(new Error(), { code: "passphrase", status: 403 });
+      removed++;
+    },
+    async dismissFleetEvent() { dismissed++; },
+  };
+  const { render, state } = runInNewContext("let busy, timer, error, done, pollError, polling, noticeKey;\n" +
+    part("  async function confirmed(", "  function openTab(") + part("  function renderFleetNotices(", "  let remindedFleet") +
+    "({ render: renderFleetNotices, state: () => ({ error }) })", {
+    sync, get: () => root, element: node, t: text => text, locale: "en", messages: {}, message() {}, update() {}, poll() {},
+    setBusy() {}, clearTimeout() {}, controller: new AbortController(),
+    button: (label, action) => ({ label, action }),
+    askPassphrase: async () => { authorized = answer === "confirmed"; return answer; },
+  });
+  render(null);
+  const block = root.children[0].children.at(-1).children.find(b => b.label === "Block");
+  block.action();
+  await new Promise(setImmediate);
+  assert.deepEqual([removed, dismissed], [0, 0]);
+  answer = "confirmed";
+  block.action();
+  await new Promise(setImmediate);
+  assert.deepEqual([removed, dismissed, state().error], [1, 1, ""]);
 });
 
 test("the emergency panel keeps same-name devices separate and hides names on lock", async () => {
