@@ -885,6 +885,25 @@ Agents name the source as `<space>/<path>` or `<space>/<itemId>`: with `source` 
 
 The ledger keeps the source of a task in its metadata. The source of a document is in `tet.sqlite`. Both use the document's `itemId`, so they follow renames and moves made through Nostreka. A home restored from a backup gives the files it stores itself new IDs, which ends the links to them.
 
+### Let the home start release jobs on this computer
+
+A Tet home can ask a computer for a release job by its name. The computer decides which names exist and what they do. The home sends only the name, an ID and inputs, and gets back a state and a result. Commands, signing keys and credentials stay on the computer.
+
+As the user of the host, write `$NOSTREKA_HOME/userdata/secrets/release-jobs.json` with mode 0600:
+
+```json
+{ "command": ["/usr/bin/python3", "/home/me/release/jobs.py"], "jobs": ["app", "website"] }
+```
+
+- `command run` gets `{"id":"<UUID>","job":"app",…inputs}` as JSON on standard input. It checks the inputs itself.
+- `command show <UUID>` prints JSON with the `id`, `job` and `input` (the inputs as an object) of the request, its `state` (`running`, `done`, `later` or `held`) and optionally `reason` and an object `result`. It fails for an ID it doesn't know. An answer for another request counts as a conflict. The home sees only `state`, `reason` and `result`.
+- The same ID must never repeat finished work, must go on after an interruption, and must be refused while it is at work. Save the state before you start and exit nonzero when you refuse a request.
+- A job runs outside the channel that asked for it, so a lost connection doesn't stop it. A restart of the `nostreka-ai` service can. To let a long job outlive it, have the command start a unit with `systemd-run --user`.
+
+The file is read for each request, so a name you remove is refused at once. A new name reaches the home with the next connection. A file that is writable by others or belongs to another user allows nothing. Only a Tet home of the computer's owner can ask.
+
+Listing a name allows nothing yet. The owner also agrees to each job for one Space and one computer, and the computer asks the home about this consent right before it starts. There is no setting for it in the apps yet. The home's `delivery` request takes `job` with `allow`, `revoke`, `run` or `outcome`.
+
 ### Links to files for other people
 
 In the files of a Space, choose **Share by link** on a file or **Receive files by link** on a folder. Anyone who has the link can open it in an ordinary browser without an account. A download link gives that one file, in its current version. A link for receiving files only adds new ones. The sender sees neither the folder nor its name, and a file whose name is taken gets a new name. **Links** lists the active ones and withdraws them at once, which also ends transfers in progress. Agents use `nostreka-ai files link`, `links` and `unlink` within the Spaces they can reach.

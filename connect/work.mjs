@@ -204,6 +204,7 @@ export function serveWork(channel, path, grant, host) {
   // Non-owner people on shared installations cannot change environment routing.
   const routing = !host.person || host.environmentOwnerSubject === host.person.subject;
   const pullAction = host.pullActions?.(db);
+  const releaseJob = host.releaseJobs?.run(db);
   async function syncRouting({ document, resetRevision }) {
     const current = await routingDocument(client, signal);
     signal.throwIfAborted();
@@ -316,6 +317,7 @@ export function serveWork(channel, path, grant, host) {
       modelRouting: routing, modelChoices: routing, gitSources: typeof host.gitSources === "function", history: 1, threadStates: true, settle: true,
       // Homes that read these from `delivery` offered a consent they could not act on.
       ...(routing && pullAction && { pullActions: deliveryActions(config) }),
+      ...(routing && releaseJob && { releaseJobs: host.releaseJobs.names() }),
       // What kind of computer this is, so the home can prefer one that stays on.
       machine: config?.environment.platform?.machine };
     }
@@ -350,6 +352,10 @@ export function serveWork(channel, path, grant, host) {
     if (action === "pullAction" && routing && pullAction) {
       if (await verifyAccess(host, undefined, signal) == null) fail(503, "Reconnect to the work host.");
       return pullAction({ ...rest, commandId, lookup, action: rest.kind, confirm: () => confirm(id) }, signal);
+    }
+    if (action === "releaseJob" && routing && releaseJob) {
+      if (await verifyAccess(host, undefined, signal) == null) fail(503, "Reconnect to the work host.");
+      return releaseJob({ ...rest, commandId, lookup, confirm: () => confirm(id) }, signal);
     }
     if (["backupThreads", "backupMessages", "backupFile"].includes(action)) {
       const value = await readBackup(host, action, { threadId, messageId, fileId }, signal);
@@ -536,7 +542,7 @@ export function workClient(channel, onSettled) {
     const parts = [];
     let size = 0;
     const download = action === "file" || action === "backupFile";
-    const timer = setTimeout(finish, action.startsWith("backup") || action === "pullAction" || action === "releaseState" ? 120_000 : 35_000);
+    const timer = setTimeout(finish, action.startsWith("backup") || ["pullAction", "releaseState", "releaseJob"].includes(action) ? 120_000 : 35_000);
     const abort = () => finish();
     signal?.addEventListener("abort", abort, { once: true });
     function finish(reply) {

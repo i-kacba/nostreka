@@ -204,7 +204,8 @@ test("a paired device reaches the consents of a home that serves it directly", {
     export function workHosts(file, home, changed, connect, ...rest) {
       const ask = async () => {
         const { status, data } = await connect.request({ method: "delivery", spaceId: "personal", params: {} }, AbortSignal.timeout(5000));
-        console.log("ANSWER " + JSON.stringify([status, data.value ?? data.error]));
+        const jobs = await connect.request({ method: "delivery", spaceId: "personal", params: { job: {} } }, AbortSignal.timeout(5000));
+        console.log("ANSWER " + JSON.stringify([status, data.value ?? data.error, jobs.data.value ?? jobs.data.error]));
       };
       setTimeout(ask, 500);
       return open(file, home, changed, connect, ...rest);
@@ -224,7 +225,7 @@ test("a paired device reaches the consents of a home that serves it directly", {
   });
   let answer;
   for await (const line of createInterface({ input: child.stdout })) if (line.startsWith("ANSWER ")) { answer = JSON.parse(line.slice(7)); break; }
-  assert.deepEqual(answer, [200, { grants: [], hosts: [] }]);
+  assert.deepEqual(answer, [200, { grants: [], hosts: [] }, { grants: [], hosts: [] }]);
 });
 
 test("a computer names its GitHub repositories, its account and the default branch", async () => {
