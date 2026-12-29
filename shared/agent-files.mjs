@@ -156,6 +156,8 @@ const HOME_ROUTES = new Map([
   ["/spaces/report", ["agentSpaceReport", ["space", "since", "until"]]],
   ["/spaces/edit", ["agentEditSpace", ["space", "name", "description", "archived", "moveTo", "caretaker", "caretakerThreads", "reviewPullRequests"]]],
   ["/spaces/move", ["agentMoveToSpace", ["to", "thread", "item", "preview", "plan"]]],
+  // Only what the agent noticed. The home works out the thread, Space and task itself.
+  ["/spaces/friction", ["recordFrictionReport", ["symptom", "impact", "location", "requestId"]]],
   ["/pulls/hand-over", ["agentHandOverPull", ["pull", "head", "base", "task", "title", "after", "back"]]],
   // Its own method, so that an older home refuses it instead of taking it for a handover to be reviewed there.
   ["/pulls/claim", ["agentClaimPull", ["pull", "head", "base", "task", "merges"]]],

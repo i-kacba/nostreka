@@ -4,7 +4,7 @@
 // also `nostreka-ai files mcp`): Space documents and the person's integrations.
 // Resolves Space permissions via the Tet home control plane and streams bytes
 // 1-hop to/from the Space's storage host through the host's private loopback bridge.
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { createReadStream, createWriteStream, renameSync, rmSync, statSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { homedir } from "node:os";
@@ -440,6 +440,28 @@ async function runStdioMcp(env = process.env) {
     async args => {
       const { value, error } = await callHome("/spaces/move", args);
       return error ? failed(error) : { content: [{ type: "text", text: JSON.stringify(value) }] };
+    },
+  );
+  // The same report sent again in this session, for example after a lost answer, stays one report.
+  const session = randomBytes(16).toString("hex");
+  server.registerTool(
+    "report_friction",
+    {
+      description: "Quietly note a concrete difficulty you met outside the scope of your work, such as a stale link, a wrong instruction or a broken tool. " +
+        "Works without a task. The person can read and delete these notes in the Space of this conversation. It only saves the note: nobody is notified and no work starts. " +
+        "Leave out secrets, conversation content and data from other accounts. Call it once and go on with the request, also when it fails.",
+      inputSchema: z.strictObject({
+        symptom: z.string().trim().min(1).max(300).describe("What is wrong, in one sentence."),
+        impact: z.string().trim().min(1).max(300).describe("What it cost or could cause, in one sentence."),
+        location: z.string().trim().min(1).max(240).optional().describe("Where, such as a file path, document or tool name."),
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async args => {
+      const requestId = createHash("sha256").update(JSON.stringify([session, args.symptom, args.impact, args.location])).digest("hex");
+      const { value, error } = await callHome("/spaces/friction", { ...args, requestId });
+      if (error) return failed(`Not confirmed: ${error} Go on with the request and don't try again.`);
+      return { content: [{ type: "text", text: JSON.stringify({ saved: !value.deleted && !value.unavailable }) }] };
     },
   );
   server.registerTool(
