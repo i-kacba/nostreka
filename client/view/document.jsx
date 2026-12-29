@@ -2,12 +2,13 @@
 import { memo, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { ChevronLeft, Download, FileText, RefreshCw } from "lucide-react";
+import { decisionsPanel, scopeLabel } from "./document-decisions.js";
 import { linksPanel } from "./document-links.js";
 import { decode, DocumentText, Page, Pdf } from "./artifacts.jsx";
 import { documentImage, parentPath } from "./space-path.js";
 import { editable, LargeText, SpaceEditor } from "./space-editor.jsx";
 import { download } from "./space-files.js";
-import { imageSource } from "./markdown.jsx";
+import { imageSource, Markdown } from "./markdown.jsx";
 import { Tool } from "./controls.jsx";
 import { storageView } from "./storage.js";
 import { currentSpace } from "./spaces.js";
@@ -66,6 +67,105 @@ const Preview = memo(function Preview({ file, text, source, position, openDocume
   return <DocumentText file={file} text={text} position={position} links={{ openDocument, path: position.name, project }} />;
 });
 
+// Applicable decisions for this document. An older home doesn't know this method, and then nothing shows.
+function Decisions({ space, name, revisionId, attempt }) {
+  const place = useRef(null);
+  const isDecisionsFile = name.toLowerCase() === "decisions.md";
+  useEffect(() => {
+    if (isDecisionsFile) { place.current?.replaceChildren(); return; }
+    let active = true;
+    const show = data => {
+      if (!active || !place.current) return;
+      const panel = data && decisionsPanel(data, {
+        openDecision: item => request("openSpace", {
+          spaceId: item.spaceId,
+          document: { name: "decisions.md", anchor: item.slug, returnTo: { type: "document", spaceId: space.id, name, revisionId } },
+        }),
+        openScope: scope => {
+          if (scope.unparsed && !scope.count) {
+            return request("openSpace", { spaceId: scope.spaceId, document: { name: "decisions.md", returnTo: { type: "document", spaceId: space.id, name, revisionId } } });
+          }
+          const parentSpaceId = space.parentId ?? space.id;
+          return request("openSpace", {
+            spaceId: parentSpaceId,
+            show: { tab: "topics", view: "decisions", projectFilter: scope.kind === "space" ? "__space__" : scope.spaceId },
+          });
+        },
+      });
+      if (panel && place.current.firstChild?.open) panel.open = true;
+      place.current.replaceChildren(...(panel ? [panel] : []));
+    };
+    request("documentDecisions", { name }).then(show, () => show());
+    return () => { active = false; };
+  }, [space?.id, space?.parentId, name, revisionId, attempt, isDecisionsFile]);
+  return <div ref={place} />;
+}
+
+// Single decision reader view when opening `decisions.md#<slug>`.
+function DecisionDetail({ decision, scope, space, backLabel, backAriaLabel, goBack, openDocument, openWholeFile, reload }) {
+  const mdLinks = { openDocument, path: "decisions.md", project: space?.kataProject };
+  const rows = [
+    decision.conditions && [t("Applies to", "Zakres"), decision.conditions],
+    decision.exceptions && [t("Exceptions", "Wyjątki"), decision.exceptions],
+    decision.reason && [t("Why", "Powód"), decision.reason],
+  ].filter(Boolean);
+  const confirmationMd = decision.confirmation?.length
+    ? decision.confirmation.map(c => c.href ? `[${c.label}](${c.href})` : c.label).join(" · ")
+    : "";
+  return <>
+    <header className="top row document-heading">
+      <button className="accent" aria-label={backAriaLabel} onClick={event => run(event.currentTarget, goBack)}>
+        <ChevronLeft /><span className="truncate">{backLabel}</span>
+      </button>
+      <FileText /><span className="grow truncate" title={decision.title}>{decision.title}</span>
+      <span className="document-context" data-document-space={space?.id} data-document-path="decisions.md" />
+      <Tool icon={RefreshCw} label={t("Reload file", "Odśwież plik")} action={reload} />
+    </header>
+    <article className="scroll document-reader decision-detail" tabIndex={0} aria-label={decision.title}>
+      <div className="column" dir="auto">
+        <header className="decision-header">
+          <h1>{decision.title}</h1>
+          {scope && <p className="muted decision-scope">{scopeLabel(scope)}</p>}
+        </header>
+        {decision.text && <Markdown text={decision.text} links={mdLinks} />}
+        <dl className="decision-meta">
+          {rows.map(([label, value]) => <div key={label} className="decision-meta-row">
+            <dt>{label}</dt>
+            <dd><Markdown text={value} links={mdLinks} /></dd>
+          </div>)}
+          <div className="decision-meta-row">
+            <dt>{t("Source", "Źródło")}</dt>
+            <dd>{confirmationMd
+              ? <Markdown text={confirmationMd} links={mdLinks} />
+              : <span className="muted">{t("Source not recorded. This decision is in force.", "Nie zapisano źródła. Decyzja obowiązuje.")}</span>}
+            </dd>
+          </div>
+          {decision.documents?.length > 0 && <div className="decision-meta-row">
+            <dt>{t("Documents", "Dokumenty")}</dt>
+            <dd className="row wrap decision-docs">
+              {decision.documents.map(doc => <button
+                key={`${doc.name}#${doc.anchor ?? ""}`}
+                type="button"
+                className="task-thread"
+                onClick={event => run(event.currentTarget, () => openDocument({
+                  name: doc.name,
+                  anchor: doc.anchor,
+                  returnTo: { type: "document", spaceId: space.id, name: "decisions.md", anchor: decision.slug },
+                }))}
+              >{doc.name}</button>)}
+            </dd>
+          </div>}
+        </dl>
+        <p className="decision-file-action">
+          <button type="button" className="secondary" onClick={event => run(event.currentTarget, openWholeFile)}>
+            {t("Open decisions.md", "Otwórz decisions.md")}
+          </button>
+        </p>
+      </div>
+    </article>
+  </>;
+}
+
 // What the document comes from and what came from it. An older home knows neither, and then nothing shows.
 function Links({ name, revisionId, attempt }) {
   const place = useRef(null);
@@ -92,10 +192,34 @@ function ProjectDocument({ state }) {
   const [file, setFile] = useState();
   const [attempt, retry] = useState(0);
   const [source, setSource] = useState(false);
+  const [decisionState, setDecisionState] = useState(null);
   const available = !!space && !state.offline;
   const folder = parentPath(name);
-  const openDocument = document => request("openSpace", { spaceId, document });
+  const openDocument = doc => request("openSpace", {
+    spaceId,
+    document: doc?.name && !doc.returnTo
+      ? { ...doc, returnTo: { type: "document", spaceId, name, ...(position.anchor ? { anchor: position.anchor } : {}), ...(revisionId ? { revisionId } : {}) } }
+      : doc,
+  });
   const holder = state.spaces.find(s => s.id === space?.parentId)?.name;
+  const wantsDecision = available && name.toLowerCase() === "decisions.md" && !!position.anchor && !revisionId;
+  useEffect(() => {
+    if (!wantsDecision) { setDecisionState(null); return; }
+    let active = true;
+    setDecisionState({ loading: true });
+    request("spaceDecisions", {}).then(
+      data => {
+        if (!active) return;
+        const match = data?.decisions?.find(d => d.spaceId === spaceId && d.slug === position.anchor);
+        const scope = data?.scopes?.find(s => s.spaceId === spaceId);
+        if (match) setDecisionState({ match, scope });
+        else if (scope) setDecisionState({ missing: true });
+        else setDecisionState({ fallback: true });
+      },
+      () => { if (active) setDecisionState({ fallback: true }); },
+    );
+    return () => { active = false; };
+  }, [wantsDecision, spaceId, position.anchor, attempt]);
   useEffect(() => {
     if (space) place([holder, space.name, ...name.split("/")].filter(Boolean), name.split("/").at(-1));
   }, [holder, space?.name, name]);
@@ -123,15 +247,43 @@ function ProjectDocument({ state }) {
   const returnTo = position?.returnTo;
   const goBack = () => returnTo?.tab === "topics"
     ? request("openSpace", { spaceId: returnTo.spaceId, show: returnTo })
-    : openDocument({ folder, fileList: state.fileList });
+    : returnTo?.type === "document"
+      ? request("openSpace", { spaceId: returnTo.spaceId, document: { name: returnTo.name, anchor: returnTo.anchor, revisionId: returnTo.revisionId } })
+      : openDocument({ folder, fileList: state.fileList });
+  const backLabel = returnTo?.tab === "topics"
+    ? (returnTo.view === "decisions" ? t("Decisions", "Decyzje") : t("Topics", "Tematy"))
+    : returnTo?.type === "document"
+      ? returnTo.name.split("/").at(-1)
+      : (folder || space?.name || "Space");
+  const backAriaLabel = returnTo?.tab === "topics"
+    ? (returnTo.view === "decisions" ? t("Back to decisions", "Wróć do decyzji") : t("Back to topics", "Wróć do tematów"))
+    : undefined;
+
+  if (wantsDecision && decisionState?.loading) {
+    return <p className="empty">{t("Loading…", "Wczytywanie…")}</p>;
+  }
+  if (wantsDecision && decisionState?.match) {
+    return <DecisionDetail
+      decision={decisionState.match}
+      scope={decisionState.scope}
+      space={space}
+      backLabel={backLabel}
+      backAriaLabel={backAriaLabel}
+      goBack={goBack}
+      openDocument={openDocument}
+      openWholeFile={() => openDocument({ name: "decisions.md", returnTo })}
+      reload={reload}
+    />;
+  }
+
   const heading = (controls, busy) => <>
     <header className="top row document-heading">
       <button
         className="accent"
-        aria-label={returnTo?.tab === "topics" ? t("Back to topics", "Wróć do tematów") : undefined}
+        aria-label={backAriaLabel}
         onClick={event => run(event.currentTarget, goBack)}
       >
-        <ChevronLeft /><span className="truncate">{returnTo?.tab === "topics" ? t("Topics", "Tematy") : (folder || space?.name || "Space")}</span>
+        <ChevronLeft /><span className="truncate">{backLabel}</span>
       </button>
       <FileText /><span className="grow truncate" title={name}>{name.split("/").at(-1)}</span>
       <span className="document-context" data-document-space={spaceId} data-document-path={name} />
@@ -147,6 +299,10 @@ function ProjectDocument({ state }) {
         <Tool icon={Download} label={t("Download", "Pobierz")} action={() => download(file)} />}
       {!busy && <Tool icon={RefreshCw} label={t("Reload file", "Odśwież plik")} action={reload} />}
     </header>
+    {wantsDecision && decisionState?.missing && <p className="draft-bar">
+      {t("This decision was renamed or removed. Here is the whole file.", "Tę decyzję usunięto lub zmieniono jej nazwę. Oto cały plik.")}
+    </p>}
+    {available && file && <Decisions space={space} name={name} revisionId={file.revisionId} attempt={attempt} />}
     {available && file && <Links name={name} revisionId={file.revisionId} attempt={attempt} />}
   </>;
   const preview = (text, current = file) => <Preview file={current} text={text} source={source} position={position}

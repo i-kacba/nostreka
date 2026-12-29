@@ -805,6 +805,7 @@ export function spacePage(main) {
           spaceId: topic.targetSpaceId,
           document: {
             name: topic.targetPath,
+            ...(topic.anchor ? { anchor: topic.anchor } : {}),
             returnTo: { spaceId: space.id, tab: "topics", ...current, scroll: scroller.scrollTop },
           },
         }),
