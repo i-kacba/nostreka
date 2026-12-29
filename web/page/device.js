@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 import { Connect } from "./connect.mjs";
-import { askedWords, button, el, formatMoveCode, passphraseField, phraseUnchecked, qrSvg, relTime, suggestPhrase, t, untilDate } from "./ui.js";
+import { askedWords, button, el, formatMoveCode, notice, passphraseField, phraseUnchecked, qrSvg, relTime, suggestPhrase, t, untilDate } from "./ui.js";
 import { browserSlot, claimTemporaryTab, clearTemporaryTab, forgetDevice, loadDevice, replaceDevice, saveDevice, signInSlot } from "./profile.js";
 
 const service = document.querySelector('meta[name="public-service"]')?.content;
@@ -42,10 +42,16 @@ function signIn(gate, signal) {
   return null;
 }
 
+function isHostDevice(d) {
+  return d.operator || ["host", "storage", "browser-host"].includes(d.kind);
+}
+
 function deviceKindLabel(d) {
-  if (d.operator && d.services?.includes("browser")) return t("Remote browser", "Zdalna przeglądarka");
-  if (d.operator) return t("Computer with agents", "Komputer z agentami");
+  if (d.kind === "browser-host" || (d.operator && d.services?.includes("browser"))) return t("Remote browser", "Zdalna przeglądarka");
+  if (d.kind === "storage") return t("Storage", "Dysk");
+  if (d.kind === "host" || d.operator) return t("Computer with agents", "Komputer z agentami");
   if (d.kind === "mobile") return t("Phone", "Telefon");
+  if (d.kind === "session") return t("Phone or web browser", "Telefon lub przeglądarka");
   if (d.session) return t("Web browser", "Przeglądarka");
   return t("Nostreka on a computer", "Nostreka na komputerze");
 }
@@ -98,11 +104,11 @@ async function chooseAccess(gate, client, initialStatus, signal) {
   const unlock = el("button", "primary", t("Unlock Fleet", "Odblokuj Flotę"));
   const form = el("form", "stack", field.node,
     el("small", "muted", t("This isn’t your account password.", "To nie jest hasło do konta.")), error, unlock);
-  function showRemember(recipient, fromPhone = false, { newClient = null } = {}) {
+  function showRemember(recipient, fromPhone = false, { newClient = null, restored = false } = {}) {
     stopPolls();
     function allow(trusted) {
       gate(t("Connecting…", "Łączenie…"), "");
-      ready.resolve({ recipient, trusted, fromPhone, newClient });
+      ready.resolve({ recipient, trusted, fromPhone, newClient, restored });
     }
     const scope = el("ul", "scope-list",
       el("li", "", t("open Tet and your threads, start agents and edit Space files",
@@ -160,11 +166,13 @@ async function chooseAccess(gate, client, initialStatus, signal) {
   }
   function showLost() {
     stopPolls();
-    const knownDevices = (initialStatus?.devices ?? []).filter(d => !d.vaulted && !d.blocked && !d.pending && d.id !== client.id);
+    const blockable = Array.isArray(initialStatus?.blockDevices)
+      ? initialStatus.blockDevices.filter(d => !d.blocked && d.id !== client.id)
+      : null;
     const list = el("div", "fleet-rows",
       pickRow(t("A device", "Urządzenie"), t("Block it without the passphrase", "Zablokujesz je bez frazy"),
-        knownDevices.length ? () => showDeviceList(knownDevices) : null,
-        knownDevices.length ? null : "/login"),
+        blockable ? () => showDeviceList(blockable) : null,
+        blockable ? null : "/login"),
       pickRow(t("My passphrase", "Fraza"), t("Set a new one", "Ustawisz nową"), showLostPhrase),
       pickRow(t("All my devices", "Wszystkie urządzenia"), t("Unlock Fleet with the passphrase", "Odblokujesz Flotę frazą"), showPassphrase));
     const oldFleet = initialStatus?.oldFleets?.[0];
@@ -173,11 +181,14 @@ async function chooseAccess(gate, client, initialStatus, signal) {
       cancel);
   }
   function showDeviceList(devices) {
-    const rows = el("div", "fleet-rows", ...devices.map(d => {
-      const label = deviceKindLabel(d);
-      const seen = d.online ? "Online" : d.lastUsed ? t("Last seen ", "Ostatnio ") + relTime(d.lastUsed) : "Offline";
-      return pickRow(label, `${seen}, ID ${d.id.slice(0, 4).toUpperCase()}`, () => showDevAsk(d, devices));
-    }));
+    const rows = devices.length
+      ? el("div", "fleet-rows", ...devices.map(d => {
+        const label = deviceKindLabel(d);
+        const seen = d.online ? "Online" : d.lastUsed ? t("Last seen ", "Ostatnio ") + relTime(d.lastUsed) : "Offline";
+        const sub = [seen, "ID " + d.id.slice(0, 4).toUpperCase(), d.old && t("Old Fleet", "Stara Flota")].filter(Boolean).join(", ");
+        return pickRow(label, sub, () => showDevAsk(d, devices));
+      }))
+      : el("p", "muted", t("No other devices in Fleet.", "Brak innych urządzeń we Flocie."));
     gate(t("Which device?", "Które urządzenie?"), "", rows,
       el("small", "muted", t("Unlock Fleet to see the names.", "Nazwy zobaczysz po odblokowaniu Floty.")),
       button(t("Back", "Wróć"), showLost, "secondary"));
@@ -200,8 +211,8 @@ async function chooseAccess(gate, client, initialStatus, signal) {
   }
   function showBlocked(d, devices) {
     const label = `${deviceKindLabel(d)} (${d.id.slice(0, 4).toUpperCase()})`;
-    const hasOfflineHost = devices.some(x => x.operator && !x.online && x.id !== d.id);
-    const note = d.operator ? el("div", "fleet-note stack",
+    const hasOfflineHost = devices.some(x => isHostDevice(x) && !x.online && x.id !== d.id);
+    const note = isHostDevice(d) ? el("div", "fleet-note stack",
       el("strong", "", t("Sign it out of other services", "Wyloguj go z innych usług")),
       el("p", "", t("Agents may have left sign-ins to GitHub, model providers and other services on it. This block doesn’t cover them.",
         "Agenci mogli zostawić na nim loginy do GitHuba, dostawców modeli i innych usług. Ta blokada ich nie obejmuje."))) : null;
@@ -257,7 +268,9 @@ async function chooseAccess(gate, client, initialStatus, signal) {
         draftOwn = false;
         showSave(leak);
       }, "primary"),
-      button(t("Back", "Wróć"), () => leak && pickedDevice ? showBlocked(pickedDevice, initialStatus?.devices ?? []) : showLost()));
+      button(t("Back", "Wróć"), () => leak && pickedDevice
+        ? showBlocked(pickedDevice, (initialStatus?.blockDevices ?? []).filter(d => !d.blocked && d.id !== client.id))
+        : showLost()));
   }
   function showSave(leak = false) {
     const words = el("ol", "fleet-words", ...draftPhrase.split(" ").map((word, i) =>
@@ -487,18 +500,29 @@ async function chooseAccess(gate, client, initialStatus, signal) {
       button(t("Finish later", "Dokończ później"), () => {
         attempt.abort();
         next.hideMoveCode();
-        showRemember(next.id, false, { newClient: next });
+        showRemember(next.id, false, { newClient: next, restored: true });
       }, "secondary"));
     startLoop();
   }
   function showRestore(oldFleet) {
     stopPolls();
+    const attempt = new AbortController();
+    qrAbort = attempt;
+    const stop = AbortSignal.any([signal, attempt.signal]);
     const rField = passphraseField({ submit: () => rForm.requestSubmit(), title: t("Old Fleet passphrase", "Fraza starej Floty") });
-    rField.show("own");
     const rErr = el("p", "warning");
     rErr.role = "alert";
     const submit = el("button", "primary", t("Restore", "Przywróć"));
     const rForm = el("form", "stack", rField.node, rErr, submit);
+    void client.phraseKind(stop, undefined, oldFleet.id).then(k => {
+      if (stop.aborted) return;
+      rField.show(k);
+      rField.focus();
+    }).catch(() => {
+      if (stop.aborted) return;
+      rField.show("own");
+      rField.focus();
+    });
     rForm.onsubmit = async event => {
       event.preventDefault();
       if (submit.disabled) return;
@@ -513,7 +537,7 @@ async function chooseAccess(gate, client, initialStatus, signal) {
         }, signal);
         signal.throwIfAborted();
         rField.clear();
-        showRemember(next.id, false, { newClient: next });
+        showRemember(next.id, false, { newClient: next, restored: true });
       } catch (e) {
         if (signal.aborted) return;
         if (e.code === "revoked" || e.status === 401) return ready.reject(e);
@@ -638,7 +662,7 @@ export async function device(gate, signal) {
       }
       await client.resumeWeb(hosts, signal);
     } else {
-      const initialStatus = await client.status(signal);
+      const initialStatus = await client.status(signal, { summary: 1 });
       const { status } = initialStatus;
       signal.throwIfAborted();
       if (status !== "pending") {
@@ -677,6 +701,7 @@ export async function device(gate, signal) {
         trusted = choice.trusted;
         hosts = next.webProfile().hosts;
         if (trusted && localStorage.getItem(browserSlot) !== next.id) throw Object.assign(new Error(), { status: 401 });
+        if (choice.restored) notice(t("Old Fleet restored.", "Przywrócono starą Flotę."));
         return { client: next, trusted, names: new Map(hosts.map(h => [h.id, h.name])) };
       }
       const { recipient } = choice;

@@ -825,20 +825,15 @@ export function webFleet({ fleet, computers: managed, openComputerSettings, init
       el("div", "row end", cancel, submit));
     const attempt = new AbortController();
     const stop = AbortSignal.any([signal, attempt.signal]);
-    if (dirStatus?.replacement) {
-      void fleet.phraseKind(stop).then(kind => {
-        if (stop.aborted || step !== "restore") return;
-        field.show(kind);
-        field.focus();
-      }).catch(() => {
-        if (stop.aborted || step !== "restore") return;
-        field.show("own");
-        field.focus();
-      });
-    } else {
+    void fleet.phraseKind(stop, target.id).then(kind => {
+      if (stop.aborted || step !== "restore") return;
+      field.show(kind);
+      field.focus();
+    }).catch(() => {
+      if (stop.aborted || step !== "restore") return;
       field.show("own");
-      queueMicrotask(() => field.focus());
-    }
+      field.focus();
+    });
     form.onsubmit = async event => {
       event.preventDefault();
       if (submit.disabled) return;
@@ -847,11 +842,19 @@ export function webFleet({ fleet, computers: managed, openComputerSettings, init
       submit.disabled = field.disabled = true;
       err.textContent = "";
       try {
-        await fleet.restoreFleet(field.value, target.id, stop);
+        const currentHosts = Math.max(
+          fleetView?.hosts?.length ?? 0,
+          (dirStatus?.devices ?? []).filter(d => d.operator && !d.pending && !d.blocked).length,
+        );
+        const result = await fleet.restoreFleet(field.value, target.id, stop, currentHosts);
         if (stop.aborted) return;
         field.clear();
         restoreTarget = null;
-        noticeText = t("Old Fleet restored.", "Przywrócono starą Flotę.");
+        if (result?.switched) {
+          box.close();
+          return;
+        }
+        noticeText = result?.message || t("Old Fleet restored.", "Przywrócono starą Flotę.");
         step = "list";
         await reload();
       } catch (e) {

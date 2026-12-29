@@ -1156,7 +1156,9 @@ export function connectPortal({ gate, resetView, renderNav, open, active, restor
     } else if (hosts.size) {
       gate(t("Waiting for your computers", "Czekam na połączenie z komputerami"),
         t("Your threads will open when a computer comes online.",
-          "Wątki otworzą się, gdy któryś z komputerów będzie dostępny."), exit());
+          "Wątki otworzą się, gdy któryś z komputerów będzie dostępny."),
+        ...(openFleet ? [button(t("Open Fleet", "Otwórz Flotę"), () => openFleet(), "secondary")] : []),
+        exit());
     } else if (client.webProfile().hosts.length === 0) {
       const actions = [];
       if (supportsNewFleet) actions.push(button(t("Move your computers", "Przenieś komputery"), () => openFleet?.("move"), "primary"));
@@ -1405,7 +1407,7 @@ export function connectPortal({ gate, resetView, renderNav, open, active, restor
   }
 
   // Without an answer the single field opens every Fleet.
-  const phraseKind = stop => client.phraseKind(stop).catch(() => "own");
+  const phraseKind = (stop, fleetId) => client.phraseKind(stop, undefined, fleetId).catch(() => "own");
   const computers = {
     signal,
     subscribe(update, signal) {
@@ -1779,25 +1781,33 @@ export function connectPortal({ gate, resetView, renderNav, open, active, restor
     },
     nextMoveCode: () => client.nextMoveCode(),
     hideMoveCode: () => client.hideMoveCode(),
-    async restoreFleet(phrase, oldFleetId, attempt) {
+    async restoreFleet(phrase, oldFleetId, attempt, otherComputers = 0) {
       const stop = AbortSignal.any([signal, attempt]);
       const previous = client;
+      const movedInCurrent = Math.max(previous.webProfile().hosts.length, otherComputers);
       const next = await client.restoreFleet(phrase, oldFleetId, {
         session: "web",
         save: created => replaceDevice(created, trusted, previous.id, stop),
       }, stop);
       stop.throwIfAborted();
-      if (next !== previous) {
+      const switched = next !== previous;
+      const message = t("Old Fleet restored.", "Przywrócono starą Flotę.") +
+        (switched && movedInCurrent > 0
+          ? t(` Computers still in the new one: ${movedInCurrent}. Move them back.`,
+            ` Komputery w nowej: ${movedInCurrent}. Przenieś je z powrotem.`)
+          : "");
+      if (switched) {
         disconnect();
         previous.lock();
         client = next;
         names = new Map(next.webProfile().hosts.map(h => [h.id, h.name]));
         if (!trusted) await claimTemporaryTab(next.id, signal, { fresh: true });
         saved = restore(client.id);
+        if (typeof document === "object" && typeof notice === "function") notice(message);
       }
       verify();
       for (const update of settings) update();
-      return { switched: next !== previous };
+      return { switched, message };
     },
     hostLoad(hostId, stop) {
       const match = [...hosts.values()].find(h => h.route.host === hostId &&
