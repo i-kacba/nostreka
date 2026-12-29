@@ -1092,9 +1092,6 @@ export function start(mark) {
     phoneUnlockAbort = controller;
     const box = get("phoneUnlockQr");
     const svg = qrSvg(req.payload, t("QR code to scan with your phone", "Kod QR do zeskanowania telefonem"));
-    svg.style.width = "200px";
-    svg.style.height = "200px";
-    svg.style.borderRadius = "10px";
     const back = button(t("Enter passphrase", "Wpisz frazę"), stopPhoneUnlock);
     back.className = "plain";
     const actions = element("div");

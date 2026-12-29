@@ -626,9 +626,15 @@ export function qrSvg(text, label = t("QR code", "Kod QR")) {
   const svg = document.createElementNS(ns, "svg");
   svg.setAttribute("viewBox", `0 0 ${total} ${total}`);
   svg.setAttribute("shape-rendering", "crispEdges");
+  // Whole pixels for each module. A camera cannot read uneven ones.
+  svg.style.width = total * 5 + "px";
+  svg.style.height = "auto";
+  svg.style.maxWidth = "100%";
+  svg.style.borderRadius = "12px";
   svg.setAttribute("role", "img");
   svg.setAttribute("aria-label", label);
-  svg.setAttribute("class", "fleet-qr");
+  // Pages outline every icon, which would fill the gaps of the code.
+  svg.style.stroke = "none";
   const bg = document.createElementNS(ns, "rect");
   bg.setAttribute("width", String(total));
   bg.setAttribute("height", String(total));

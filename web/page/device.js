@@ -139,9 +139,6 @@ async function chooseAccess(gate, client, signal) {
     const qrError = el("p", "warning");
     qrError.role = "alert";
     const svg = qrSvg(payload, t("QR code to scan with your phone", "Kod QR do zeskanowania telefonem"));
-    svg.style.width = "220px";
-    svg.style.height = "220px";
-    svg.style.borderRadius = "12px";
     gate(t("Scan the code with your phone", "Zeskanuj kod telefonem"),
       t("On your phone, open Settings → Fleet → Add a device. Face ID or fingerprint must be on for Fleet.",
         "W telefonie otwórz Ustawienia → Flota → Dodaj urządzenie. Telefon musi mieć włączone Face ID lub odcisk palca dla Floty."),
