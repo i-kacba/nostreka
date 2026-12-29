@@ -1,7 +1,53 @@
 <!-- SPDX-License-Identifier: MPL-2.0 -->
-# Nostreka Kottos — Test Release Helpers
+# Nostreka Kottos — Clean Nostreka for Tests
 
-Local helpers for preparing and verifying official Nostreka AI releases for Kottos test environments. Everything here runs locally with Node.js and `tar`, without private Nostreka infrastructure.
+Local helpers that verify an official Nostreka AI release and run clean copies of it for tests, with or without [Kottos](https://github.com/nostreka/kottos). Everything here needs only Linux x64, Node.js, `tar` and the system library `libatomic.so.1`, without private Nostreka infrastructure.
+
+## Running a clean Nostreka (`kottos/nostreka.mjs`)
+
+Download, verify and unpack a release once. `kottos/.release` is ignored by Git and is where the commands below look for it.
+
+```sh
+node kottos/release.mjs prepare --out kottos/.release --latest
+node kottos/release.mjs unpack --release kottos/.release
+```
+
+Start a copy with a new data directory. Start another one with its own directory to compare two copies.
+
+```sh
+node kottos/nostreka.mjs run --data /path/to/new-dir [--port PORT]
+```
+
+Or let Kottos provide the directory, the port and the isolation. Keep its state directory outside the repository, as it is by default.
+
+```sh
+kottos open kottos/kottos.profile.json --json
+```
+
+Both run `serve` and `web` from the official image with the layout of its `/data`, and pass on none of your environment, sign-ins or pairings. The copy contains two Spaces, `Projekt Alfa` and `Projekt Alfa-bis`, each with its own Tasks project, a task and a document `notatki.md`. No AI provider is set up. The web port opens only when all of this is ready, usually within ten seconds, so `/healthz` also tells that the data is there. `run` prints the address and the IDs as one line of JSON and saves them as `instance.json` in the data directory.
+
+### Approving a browser
+
+Open the address, choose **Request access** and approve the ID that the page shows, just like on any other host. The data directory of a Kottos session is its `volume_dir`.
+
+```sh
+node kottos/nostreka.mjs web --data /path/to/new-dir list
+node kottos/nostreka.mjs web --data /path/to/new-dir approve ID
+```
+
+A copy knows only the requests made to it. An ID from another copy is refused.
+
+### Stopping and cleaning up
+
+Press Ctrl+C, or run `kottos close <session>`. Every process of the copy ends, also when you interrupt it while it starts. Kottos removes the data. Without Kottos the directory stays for you to inspect and delete, and `run` refuses a directory that is not empty. After `kill -9` without Kottos, end the remaining processes yourself.
+
+### Tests
+
+```sh
+NOSTREKA_AI_PACKAGE="$PWD/kottos/.release/nostreka-ai" node --test test/kottos-nostreka.test.mjs
+```
+
+CI runs them against the package it has just built.
 
 ## Fetching and verifying a Nostreka AI release (`kottos/release.mjs`)
 
@@ -35,6 +81,12 @@ node kottos/release.mjs verify \
 ```
 
 By default, verification uses [`updates/nostreka-ai.pub.pem`](../updates/nostreka-ai.pub.pem). Pass `--key <pem>` to override it in isolated tests.
+
+Unpack the application from the OCI image of a prepared release into `<release-dir>/nostreka-ai`. This verifies the release again and replaces an application from another one. Stop the copies that use it first.
+
+```sh
+node kottos/release.mjs unpack --release /path/to/release-dir [--key <pem>]
+```
 
 ### What is verified
 

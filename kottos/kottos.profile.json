@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "name": "nostreka",
+  "description": "Clean Nostreka from an unpacked release, with fictional Spaces, documents and tasks",
+  "command": [".release/nostreka-ai/node", "nostreka.mjs", "run"],
+  "permissions": { "tools": ["sh", "dirname", "git"] },
+  "healthcheck": {
+    "path": "/healthz",
+    "timeout_seconds": 120
+  }
+}

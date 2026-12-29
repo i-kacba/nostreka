@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -16,6 +16,7 @@ import {
   OCI_ASSET_NAME,
   ReleaseVerificationError,
   prepareRelease,
+  unpackRelease,
   verifyLocalRelease,
   verifyOciArchive,
   verifyReleaseManifest,
@@ -36,13 +37,22 @@ function makeOciArchive(dir, name, {
   tamperConfigDigest = false,
   omitLayerBlob = false,
   layoutVersion = "1.0.0",
+  files,
 } = {}) {
   const stage = mkdtempSync(join(dir, "oci-build-"));
   try {
     const blobsDir = join(stage, "blobs/sha256");
     mkdirSync(blobsDir, { recursive: true });
 
-    const layerBytes = Buffer.from(`fake-layer-for-${commit}-${os}-${architecture}`);
+    let layerBytes = Buffer.from(`fake-layer-for-${commit}-${os}-${architecture}`);
+    if (files) {
+      const root = join(stage, "layer");
+      for (const [path, text] of Object.entries(files)) {
+        mkdirSync(join(root, path, ".."), { recursive: true });
+        writeFileSync(join(root, path), text);
+      }
+      layerBytes = execFileSync("tar", ["-cz", "-C", root, ...readdirSync(root)]);
+    }
     const layerHex = sha256Hex(layerBytes);
     if (!omitLayerBlob) {
       writeFileSync(join(blobsDir, layerHex), layerBytes);
@@ -547,4 +557,47 @@ test("CLI rejects unknown options before downloading or verifying", async (t) =>
   assert.equal(prepareErr.ok, false);
   assert.equal(prepareErr.error.code, "invalid_arguments");
   assert.throws(() => readdirSync(outDir), { code: "ENOENT" });
+});
+
+test("unpackRelease takes only the application, replaces an earlier one and keeps it when it fails", async (t) => {
+  const tmp = mkdtempSync(join(tmpdir(), "kottos-n03-unpack-"));
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const keyPath = join(tmp, "ai.pub.pem");
+  writeFileSync(keyPath, publicKey.export({ type: "spki", format: "pem" }));
+
+  const place = (commit, files) => {
+    const oci = makeOciArchive(tmp, OCI_ASSET_NAME, { commit, files });
+    writeFileSync(join(tmp, MANIFEST_FILE_NAME), JSON.stringify(makeSignedRelease(privateKey, { commit, ociSha256: oci.archiveSha256 })));
+    return oci;
+  };
+  const app = join(tmp, "nostreka-ai");
+  const leftovers = () => readdirSync(tmp).filter(name => name.startsWith(".kottos-staging-"));
+
+  const first = place("8".repeat(40), { "opt/nostreka-ai/nostreka-ai": "one", "opt/nostreka-ai/old": "x", "etc/passwd": "no" });
+  const result = await unpackRelease({ releaseDir: tmp, keyPath });
+  assert.equal(result.manifest_digest, first.manifestDigest);
+  assert.equal(result.application, app);
+  assert.deepEqual(readdirSync(app).sort(), ["nostreka-ai", "old"]);
+
+  place("9".repeat(40), { "opt/nostreka-ai/nostreka-ai": "two" });
+  await unpackRelease({ releaseDir: tmp, keyPath });
+  assert.deepEqual(readdirSync(app), ["nostreka-ai"]);
+  assert.equal(readFileSync(join(app, "nostreka-ai"), "utf8"), "two");
+
+  for (const [files, code] of [
+    [{ "etc/passwd": "no" }, "oci_missing_application"],
+    [{ "opt/nostreka-ai/nostreka-ai": "three", "opt/nostreka-ai/.wh.old": "" }, "oci_unsupported_layer"],
+  ]) {
+    place("7".repeat(40), files);
+    await assert.rejects(unpackRelease({ releaseDir: tmp, keyPath }), error => error.code === code);
+  }
+  place("7".repeat(40), { "opt/nostreka-ai/nostreka-ai": "three" });
+  writeFileSync(join(tmp, OCI_ASSET_NAME), "swapped");
+  await assert.rejects(unpackRelease({ releaseDir: tmp, keyPath }), error => error.code === "oci_archive_digest_mismatch");
+  await assert.rejects(unpackRelease({ releaseDir: tmp, keyPath, signal: AbortSignal.abort() }), error => error.code === "aborted");
+
+  assert.equal(readFileSync(join(app, "nostreka-ai"), "utf8"), "two");
+  assert.deepEqual(leftovers(), []);
+  assert.equal(existsSync(join(tmp, "opt")), false);
 });
