@@ -85,3 +85,24 @@ Status: disputed
   assert.match(result.decisions[0].text, /Confirmed: \[Original discussion\]/);
   assert.doesNotMatch(JSON.stringify(result), /dawn|sunrise|winter/);
 });
+
+test("four stalled reads in the first folder do not starve a local project", async t => {
+  const deadline = new AbortController();
+  const timeout = AbortSignal.timeout;
+  t.mock.method(AbortSignal, "timeout", ms => ms === 8000 ? deadline.signal : timeout(ms));
+  const { lookup } = fixture({
+    topics: { read: () => ({ topics: [1, 2, 3].map(i => ({
+      category: "current", targetSpaceId: "sp", targetPath: `${i}.md`,
+    })) }) },
+    read: async (target, name) => {
+      if (target.id === "p") return { name, text: "**Gate hours.** Open at noon." };
+      return new Promise(() => {});
+    },
+  });
+  const pending = lookup();
+  await new Promise(resolve => setImmediate(resolve));
+  deadline.abort();
+  const result = await pending;
+  assert.equal(result.status, "partial");
+  assert.equal(result.decisions[0].project, "Library");
+});

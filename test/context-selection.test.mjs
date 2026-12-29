@@ -286,3 +286,71 @@ test("empty sources and results are plain JSON", () => {
   const result = selectContext({ sources: [decisions(GARDEN)], query: "fence" });
   assert.deepEqual(JSON.parse(JSON.stringify(result)), result);
 });
+
+test("nested history and drafts subtrees are excluded from heading decisions while keeping current subsections and line numbers", () => {
+  const md = `# Decisions
+
+## Gate
+
+Close the gate at 22:00.
+
+### History
+
+Previously closed at 20:15 (old curfew).
+
+#### 2024
+
+Earlier at 19:45.
+
+### Exceptions
+
+Deliveries may arrive until 23:00.
+
+### Drafts
+
+Maybe switch to an automatic latch.
+
+## Shed
+
+Lock the shed at dusk.
+`;
+  const sources = [decisions(md)];
+  const { index } = selectContext({ sources });
+  const ids = idsIn(index);
+  assert.deepEqual(titles(index.sources[0].entries), ["Gate", "Shed"]);
+
+  for (const excludedQuery of ["curfew", "20:15", "19:45", "automatic latch"]) {
+    assert.equal(selectContext({ sources, query: excludedQuery }).status, "no_match", excludedQuery);
+  }
+
+  for (const activeQuery of ["22:00", "deliveries"]) {
+    const found = selectContext({ sources, query: activeQuery });
+    assert.equal(found.status, "ok", activeQuery);
+    assert.deepEqual(titles(found.decisions), ["Gate"]);
+    assert.equal(found.decisions[0].line, 3);
+    assert.match(found.decisions[0].text, /Close the gate at 22:00[\s\S]*### Exceptions[\s\S]*Deliveries may arrive until 23:00/);
+    assert.doesNotMatch(found.decisions[0].text, /History|20:15|curfew|19:45|Drafts|automatic latch/);
+  }
+
+  const opened = selectContext({ sources, ids });
+  assert.equal(opened.status, "ok");
+  assert.deepEqual(opened.decisions.map(item => [item.title, item.line]), [["Gate", 3], ["Shed", 23]]);
+  assert.match(opened.decisions[0].text, /### Exceptions[\s\S]*Deliveries may arrive until 23:00/);
+  assert.doesNotMatch(opened.decisions[0].text, /History|20:15|curfew|19:45|Drafts|automatic latch/);
+});
+
+test("a document attached to multiple current topics ranks with all titles and descriptions and is returned once in either order", () => {
+  const body = "# Garden\n\n## Care\n\nBasic seasonal notes.\n";
+  const watering = description("garden.md", body, { title: "Watering", description: "Evening hose schedule" });
+  const frost = description("garden.md", body, { title: "Frost protection", description: "Winter straw covers" });
+
+  for (const sources of [[watering, frost], [frost, watering]]) {
+    for (const query of ["watering", "evening hose", "frost protection", "winter straw", "watering frost"]) {
+      const result = selectContext({ sources, query });
+      assert.equal(result.status, "ok", query);
+      assert.equal(result.descriptions.length, 1, query);
+      assert.equal(result.matches.descriptions, 1, query);
+      assert.equal(result.descriptions[0].document, "garden.md", query);
+    }
+  }
+});

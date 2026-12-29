@@ -301,7 +301,7 @@ export function parseDecisions(markdown, { spaceId, includeSource = false } = {}
   const lines = stripCommentsOutsideFences(markdown);
 
   // First pass: tokenize top-level headings and bold-lead starts outside code fences.
-  const events = [];
+  let events = [];
   let fence = null;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
@@ -331,6 +331,25 @@ export function parseDecisions(markdown, { spaceId, includeSource = false } = {}
   let excludedCount = 0;
   const usedSlugs = new Map();
 
+  // Omit whole inactive subtrees before finding entry boundaries. Keep line offsets for citations.
+  if (includeSource) {
+    let excluded;
+    events = events.filter(event => {
+      if (event.type === "heading") {
+        if (excluded && event.level <= excluded.level) {
+          lines.fill("", excluded.index, event.index);
+          excluded = undefined;
+        }
+        if (!excluded && /^(?:drafts?|szkice?|history|historia|proposals|propozycje)$/i.test(cleanTitle(event.rawTitle))) {
+          excluded = event;
+          excludedCount++;
+        }
+      }
+      return !excluded;
+    });
+    if (excluded) lines.fill("", excluded.index);
+  }
+
   // Lookup needs the original wording (including confirmation fields) and the enclosing conditions.
   let groups = [];
   function record(built, event, end) {
@@ -357,12 +376,6 @@ export function parseDecisions(markdown, { spaceId, includeSource = false } = {}
       if (includeSource) groups = groups.filter(group => group.level < ev.level);
       if (proposalsLevel !== null && ev.level <= proposalsLevel) {
         proposalsLevel = null;
-      }
-      if (includeSource && /^(?:drafts?|szkice|history|historia|proposals|propozycje)$/i.test(cleanTitle(ev.rawTitle))) {
-        proposalsLevel = ev.level;
-        excludedCount++;
-        i++;
-        continue;
       }
       if (ev.level === 1) {
         i++;

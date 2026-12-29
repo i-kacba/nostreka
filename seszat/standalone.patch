@@ -408,7 +408,7 @@ index d610e54cda..1452ce5b08 100644
  export const requiresThread = personalThreadsDb !== undefined;
  
  export function personalThread(environmentId: string, threadId: string, path = personalThreadsDb) {
-@@ -179,6 +184,155 @@ export const eligibleSenderThread = Effect.fnUntraced(function* (input: {
+@@ -179,6 +184,182 @@ export const eligibleSenderThread = Effect.fnUntraced(function* (input: {
    return eligibleOwnerThread(sender, input.environmentId, senderParent, input.path);
  });
  
@@ -446,6 +446,33 @@ index d610e54cda..1452ce5b08 100644
 +  }
 +  return eligibleOwnerTasksThread(sender, senderParent);
 +});
++
++// Native sessions may contain private MCP results. Compare the home's current access at
++// delivery (also after an offline move), independently of the owner's Rules and Skills.
++export async function contextRevision(
++  env: Readonly<Record<string, string>>,
++  threadId: string,
++  guidance: string | undefined,
++): Promise<string> {
++  try {
++    const response = await fetch(env.NTSK_SERVER!.replace(/\/tasks$/, "/spaces/context-access"), {
++      method: "POST",
++      redirect: "error",
++      headers: { authorization: `Bearer ${env.NTSK_AUTH_TOKEN}`, "x-seszat-thread-id": threadId },
++      body: "{}",
++      signal: AbortSignal.timeout(1500),
++    });
++    if (response.ok) {
++      const { revision } = (await response.json()) as { revision?: string };
++      if (typeof revision === "string" && /^[a-f0-9]{64}$/.test(revision)) {
++        return `space:${revision}:${guidance ?? ""}`;
++      }
++    }
++  } catch {
++    // A disconnected home must neither authorize a resume nor prevent independent work.
++  }
++  return `unconfirmed:${NodeCrypto.randomUUID()}`;
++}
 +
 +/** Reads the local Tet home's private loopback Tasks proxy credentials when live. */
 +export function readLocalTasksEnv(
@@ -707,6 +734,41 @@ index 602830d1a2..6e97192305 100644
        if (ownerRegistration !== undefined) {
          const snapshotResult = yield* ownerRegistration
            .snapshot({
+@@ -1839,18 +1879,24 @@
+         providerThread.driver,
+       );
+       const isProviderContinuation = isProviderContinuationMessage(message);
+-      const guidanceRevision =
++      const instructionsRevision =
+         work && (LocalGuidance.supportsDriver(providerThread.driver) || keysOwnerInstructions)
+           ? `remote:${crypto.randomUUID()}`
+           : keysOwnerInstructions
+             ? LocalGuidance.ownerInstructionsRevision(baseRuntimePolicy.ownerInstructions)
+             : baseRuntimePolicy.localGuidance?.revision;
++      const guidanceRevision = localTasksEnv && (LocalGuidance.supportsDriver(providerThread.driver) || keysOwnerInstructions)
++        ? yield* Effect.promise(() => LocalGuidance.contextRevision(localTasksEnv, threadId, instructionsRevision))
++        : instructionsRevision;
+       const acceptsHistory = (source: OrchestrationV2ProviderThread) =>
+         source.nativeThreadRef?.nativeId == null
+           ? Effect.succeed(true)
+           : LocalGuidance.nativeRevision(sql, source.nativeThreadRef.nativeId).pipe(
+               Effect.flatMap((revision) => {
+                 if (revision === guidanceRevision) return Effect.succeed(true);
++                if (revision?.startsWith("space:") || revision?.startsWith("unconfirmed:")) {
++                  return Effect.succeed(false);
++                }
+                 // A provider wake drains in the session that owes it even after an owner edit or
+                 // when owner instructions are added to a session that had none, and the next turn
+                 // moves to a fresh session. Withdrawn instructions and work grants never drain there.
+@@ -2707,7 +2753,7 @@
+                   item.runId === null ? boundary === 0 : includedRunIds.has(item.runId),
+                 ),
+               ),
+-            ],
++            ].filter((item) => !guidanceChanged || item.type === "user_message" || item.type === "assistant_message"),
+             createdAt,
+           });
+           return { handoff, transferId, createdAt };
 diff --git a/apps/server/src/provider/ClaudeCodeModelRoutes.ts b/apps/server/src/provider/ClaudeCodeModelRoutes.ts
 index 67c2f6751b..a18861129f 100644
 --- a/apps/server/src/provider/ClaudeCodeModelRoutes.ts

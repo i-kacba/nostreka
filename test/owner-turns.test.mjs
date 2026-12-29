@@ -2,6 +2,9 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { once } from "node:events";
+import { handleAgentFilesHttp } from "../build/seszat/shared/agent-files.mjs";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -85,4 +88,45 @@ test("right after a restart an owner's turn waits for the bridge, once and only 
     rmSync(file);
     assert.equal(await wait(true), true);
     assert.equal(rules.localTasksStarting(succeed(true)), undefined);
+  });
+
+test("a move while the host is away invalidates private native history before the same thread resumes",
+  { skip: !existsSync(archive) && "Run ./build-seszat.sh --upstream first." }, async t => {
+    const dir = mkdtempSync(join(tmpdir(), "nostreka-context-move-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const { rules } = await engineRules(dir);
+    const home = createHome(join(dir, "tet.sqlite"), { owner: "local:home", homeEnvironmentId: "home", storageDir: dir,
+      hosts: [{ environmentId: "home", name: "Home", url: "http://127.0.0.1:1", auth: { type: "bearer", token: "fixture" } }] });
+    t.after(() => home.close());
+    const call = (method, params, space = "personal") => home.call(method, space, params, t.signal, true);
+    const from = await call("createSpace", { name: "Workshop", visibleToOthers: false });
+    const to = await call("createSpace", { name: "Garden", seesOthers: false });
+    const environmentId = "away";
+    const { threadId } = await call("reserve", { environmentId }, from.id);
+    await call("spaceFilesWrite", { path: "decisions.md", text: "**Gate.** Keep it locked.", baseRevisionId: null }, from.id);
+    const read = () => call("agentLookupContext", { threadId, environmentId, query: "gate", scope: { space: from.id } });
+    assert.equal((await read()).decisions.length, 1);
+    let online = true;
+    const bridge = createServer((req, res) => {
+      if (!online) return res.writeHead(503).end();
+      return handleAgentFilesHttp(req, res, { callHome: (method, params) => call(method, { ...params, environmentId }) });
+    });
+    bridge.listen(0, "127.0.0.1");
+    await once(bridge, "listening");
+    t.after(() => bridge.close());
+    const env = { NTSK_SERVER: `http://127.0.0.1:${bridge.address().port}/tasks`, NTSK_AUTH_TOKEN: "fixture" };
+    const revision = () => rules.contextRevision(env, threadId, "same owner instructions");
+    const first = await revision();
+    assert.match(first, /^space:/);
+    assert.equal(await revision(), first);
+    online = false;
+    const move = { ref: { source: "seszat", environmentId, threadId }, to: to.id };
+    const { preview } = await call("previewMove", move, from.id);
+    await call("move", { ...move, preview }, from.id);
+    assert.notEqual(await revision(), first);
+    online = true;
+    const after = await revision();
+    assert.notEqual(after, first);
+    assert.equal(await revision(), after);
+    assert.equal((await read()).status, "unavailable");
   });

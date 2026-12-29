@@ -107,19 +107,29 @@ function load(sources) {
     // The leading number changes whenever the text built from a document changes, since read cursors point into it.
     const key = digest([1, source.owner, source.sourceId, source.space, source.project ?? null, source.name, source.itemId ?? null,
       source.revisionId ?? null, source.kind, text]).slice(0, 12);
-    if (docs.has(key)) continue;
+    // A file can be listed under several topics. Rank all their labels against the same sections.
+    let doc = docs.get(key);
+    if (!doc) {
+      doc = { key, source: { ...source, text, links: new Set() }, scope: scopeOf(source),
+        titles: new Set(), descriptions: new Set() };
+      docs.set(key, doc);
+    }
+    if (source.title) doc.titles.add(source.title);
+    if (source.description) doc.descriptions.add(source.description);
+    for (const link of source.links ?? []) doc.source.links.add(link);
+  }
+  const all = [...docs.values()];
+  for (const doc of all) {
+    const { source } = doc;
     const decisions = source.kind === "decisions";
-    const doc = { key, source: { ...source, text }, scope: scopeOf(source) };
-    doc.items = (decisions ? decisionItems(doc.source) : descriptionItems(doc.source)).map((item, i) => ({
+    doc.items = (decisions ? decisionItems(source) : descriptionItems(source)).map((item, i) => ({
       ...item,
-      id: `${key}.${decisions ? i + 1 : i}`,
+      id: `${doc.key}.${decisions ? i + 1 : i}`,
       kind: decisions ? "decision" : source.kind,
       doc,
       links: new Set(),
     }));
-    docs.set(key, doc);
   }
-  const all = [...docs.values()];
   linkItems(all);
   return all;
 }
@@ -197,9 +207,10 @@ function rank(items, query) {
     const add = (value, weight) => {
       for (const word of words(value)) counts.set(word, (counts.get(word) ?? 0) + weight);
     };
-    add(item.title, 4);
+    if (item.kind === "decision" || !item.doc.titles.size) add(item.title, 4);
+    else for (const title of item.doc.titles) add(title, 4);
     add((item.section ?? []).join(" "), 3);
-    if (item.kind !== "decision") add([source.name, source.description, ...(source.links ?? [])].join(" "), 2);
+    if (item.kind !== "decision") add([source.name, ...item.doc.descriptions, ...(source.links ?? [])].join(" "), 2);
     add(unlink(item.body), 1);
     const matches = terms.map(term => {
       let count = 0;

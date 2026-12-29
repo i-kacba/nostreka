@@ -72,7 +72,10 @@ export async function lookupContext({ access, topics, read, kata, owner }, { sco
     }
   }
   const sources = new Array(jobs.length);
-  await parallel(jobs, 4, async ({ holder, target, name, itemId, ...metadata }, index) => {
+  const reads = new Map();
+  // A stalled folder must not occupy the slots needed by another Space or project.
+  const folders = Map.groupBy(jobs.map((job, index) => ({ ...job, index })), job => job.target.id);
+  const collect = async ({ holder, target, name, itemId, index, ...metadata }) => {
     try {
       deadline.throwIfAborted();
       if (!allowed()) return;
@@ -82,7 +85,10 @@ export async function lookupContext({ access, topics, read, kata, owner }, { sco
         if (!tasks.some(task => !["done", "paused"].includes(task.stage) && start.groups.some(group =>
           group.targets.some(row => row.id === task.project))) || !allowed()) return;
       }
-      const file = await read(target, normalizeRelPath(name), { itemId, signal: deadline, recheck: allowed });
+      const key = JSON.stringify([target.id, itemId ?? null, name]);
+      if (!reads.has(key)) reads.set(key, read(target, normalizeRelPath(name), { itemId, signal: deadline, recheck: allowed }));
+      const file = await reads.get(key);
+      deadline.throwIfAborted();
       if (!file || (itemId && file.itemId !== itemId)) {
         partial ||= metadata.kind !== "decisions";
         return;
@@ -92,7 +98,17 @@ export async function lookupContext({ access, topics, read, kata, owner }, { sco
       signal.throwIfAborted();
       if (metadata.kind !== "decisions" || error?.status !== 404) partial = true;
     }
-  });
+  };
+  // Connecting to a storage host can outlast the file request's signal.
+  const expired = Promise.withResolvers();
+  deadline.addEventListener("abort", expired.resolve, { once: true });
+  try {
+    const done = Promise.all([...folders.values()].map(folder => parallel(folder, 4, collect)));
+    await Promise.race([done, expired.promise]);
+    partial ||= deadline.aborted;
+  } finally {
+    deadline.removeEventListener("abort", expired.resolve);
+  }
   signal.throwIfAborted();
   if (!allowed()) return unavailable;
   const membership = start.groups.map(group => group.targets.map(row => row.id));

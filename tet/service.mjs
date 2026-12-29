@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { connectHost, fail, granted, liveRef, online } from "../shared/seszat.mjs";
@@ -1049,7 +1049,7 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
     }
     if ([
       "getGuidance", "editGuidance", "syncSnapshot", "agentEditGuidance", "tasksProxy", "spaceFilesResolve", "spaceFilesHomeOp",
-      "integrationsFind", "integrationsCall", "integrationsTransfer", "agentLookupContext", "agentListSpaces", "agentSpaceStatus", "agentSpaceReport", "agentEditSpace", "agentMoveToSpace", "agentHandOverPull", "agentClaimPull", "agentPullStatus", "agentRecordReview", "agentReadModelPolicy", "agentEditModelPolicy", "recordFrictionReport", "agentDocumentSource", "placeThread", "addonState", "seszatPreferences", "undoGuidance", "resolveGuidanceProposal",
+      "integrationsFind", "integrationsCall", "integrationsTransfer", "agentContextAccess", "agentLookupContext", "agentListSpaces", "agentSpaceStatus", "agentSpaceReport", "agentEditSpace", "agentMoveToSpace", "agentHandOverPull", "agentClaimPull", "agentPullStatus", "agentRecordReview", "agentReadModelPolicy", "agentEditModelPolicy", "recordFrictionReport", "agentDocumentSource", "placeThread", "addonState", "seszatPreferences", "undoGuidance", "resolveGuidanceProposal",
       "importRepoSource", "removeRepoSource", "listGitSources", "attachGitSource", "updateGitSourceScope", "refreshGitSource", "detachGitSource",
     ].includes(method)) {
       if (!ownerRequest) fail(403, "Guidance access unavailable.");
@@ -1073,12 +1073,10 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
           },
         });
       }
-      if (method === "agentLookupContext") {
+      if (method === "agentLookupContext" || method === "agentContextAccess") {
         const fromTet = p.environmentId === undefined;
         if (!fromTet && (s !== "personal" || typeof p.environmentId !== "string" || !p.environmentId ||
             typeof p.threadId !== "string" || !p.threadId)) fail(403, "Conversation unavailable.");
-        const { scope, query, ids, cursor } = p;
-        const { args } = parseCall("lookup_context", { scope, query, ids, cursor });
         if (!fromTet) {
           // A fresh cross-host delegate can be listed before the parent host has been read.
           let ref = liveRef(p.environmentId, p.threadId);
@@ -1113,6 +1111,15 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
           if (!personal || !sees(personal, caller)) return null;
           return { caller, rows: rows.filter(row => sees(personal, row)) };
         };
+        if (method === "agentContextAccess") {
+          // Only the engine compares this opaque stamp. Do not fetch any documents at turn start.
+          const state = access();
+          if (fromTet || !state?.caller) return {};
+          const visible = state.rows.filter(row => sees(state.caller, row)).map(row => [row.id, row.parentId]).sort();
+          return { revision: createHash("sha256").update(JSON.stringify([owner, contactId, state.caller.id, visible])).digest("hex") };
+        }
+        const { scope, query, ids, cursor } = p;
+        const { args } = parseCall("lookup_context", { scope, query, ids, cursor });
         return lookupContext({ access, topics: spaceTopics, read: spaceDecisions.readTextFile,
           kata: assistant.kata, owner }, args, signal);
       }
