@@ -1161,6 +1161,30 @@ test("another client confirms a moved thread in its original Space", async t => 
   assert.equal(lib.spaceOf(move), space.id);
 });
 
+test("handoffOptions surfaces ThreadHandoffError with status 409 so web clients show the refusal message", async t => {
+  const refusal = "Attached working folders would stay on this computer. Detach them to move just the conversation and its own files.";
+  const thread = { id: "main", title: "Scratch", modelSelection: { instanceId: "codex", model: "test" } };
+  const host = { ready: true, shellCurrent: true, environmentId: "laptop", name: "Laptop",
+    projects: [], threads: new Map([["main", thread]]),
+    config: { settings: {}, providers: [], environment: { capabilities: { peerLinks: true, threadHandoffReservation: true } } },
+    client: { async rpc(method) {
+      if (method === "threadHandoff.options") throw Object.assign(new Error(refusal), { _tag: "ThreadHandoffError", reason: "refused" });
+      throw new Error(`unexpected ${method}`);
+    } } };
+  const app = workspace({ hosts: new Map([["laptop", host]]), emit() {},
+    followThread(_, threadId, focus, update) {
+      setImmediate().then(() => update({ messages: [], requests: [], modelSelection: thread.modelSelection }));
+      return { threadId, stop() {}, projection: () => ({ thread }) };
+    } });
+  t.after(() => app.dispose());
+  await app.open({ id: "desktop", source: "seszat", environmentId: "laptop", threadId: "main" });
+  await setImmediate();
+  await assert.rejects(
+    app.call("desktop", "handoffOptions", { threadId: "main" }),
+    error => error.status === 409 && error.message === refusal,
+  );
+});
+
 // Catches web/channel.mjs failing to forward live-thread previewMove and move to the Tet home.
 test("web channel forwards live-thread previewMove and move to the Tet home", async t => {
   using db = new DatabaseSync(":memory:");
