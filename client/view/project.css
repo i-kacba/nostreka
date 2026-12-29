@@ -301,6 +301,30 @@ dialog.copy-dialog { width: min(920px, 100% - 24px); }
 .task-settings .option select { width: auto; }
 .task-options { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); }
 .task-history section { padding: 8px 0; }
+.decision-row-excerpt { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.decision-header { margin-bottom: 16px; }
+.decision-header h1 { margin: 0 0 4px; }
+.decision-scope { margin: 0; font-size: 13.5px; }
+.decision-meta { margin: 20px 0 0; padding-top: 14px; border-top: 1px solid var(--line); display: grid; gap: 10px; }
+.decision-meta-row { display: grid; grid-template-columns: minmax(96px, 132px) minmax(0, 1fr); gap: 6px 14px; align-items: baseline; }
+.decision-meta-row dt { color: var(--muted); font-size: 13px; font-weight: 500; }
+.decision-meta-row dd { margin: 0; min-width: 0; }
+.decision-meta-row dd p { margin: 0; }
+.decision-docs { gap: 6px 10px; }
+.decision-file-action { margin-top: 20px; }
+.doc-note { margin: 14px 0; padding: 2px 0 2px 14px; border-inline-start: 2px solid var(--line); }
+.doc-note-label { margin: 0 0 4px; color: var(--muted); font-size: 12.5px; font-weight: 500; }
+.doc-note-body > .markdown > p:first-child { margin-top: 0; }
+.doc-note-body > .markdown > p:last-child { margin-bottom: 0; }
+.doc-note-uncertain { margin-top: 6px; font-size: 14px; }
+.doc-note-uncertain .doc-note-key { color: var(--muted); font-weight: 500; }
+.doc-note-uncertain > .markdown { display: inline; }
+.doc-note-uncertain > .markdown > p { display: inline; margin: 0; }
+.doc-note-details { margin-top: 6px; }
+.doc-note-details > summary { cursor: pointer; color: var(--muted); font-size: 13px; padding: 2px 0; }
+.doc-note-details > summary:hover { color: var(--ink); }
+.doc-note-expanded { margin-top: 8px; gap: 10px; }
+.doc-note-section > .markdown > :first-child { margin-top: 0; }
 @media (pointer: coarse) {
   .task-item > .tool, .task-check { width: 44px; min-height: 44px; }
   .task-filters select, .task-bar button { min-height: 44px; }
