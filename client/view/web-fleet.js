@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-import { button, date, dialog, el, icon, locale, passphraseField, phraseUnchecked, t } from "./ui.js";
+import { button, date, dialog, el, icon, locale, passphraseField, phoneBiometryLabel, phraseUnchecked, t } from "./ui.js";
 import { addonText } from "./computer-settings.js";
 import { webAddons } from "./web-addons.js";
 
@@ -668,6 +668,39 @@ export function webFleet({ fleet, computers: managed, openComputerSettings, init
         button(t("Unlock Fleet", "Odblokuj Flotę"), unlockNow, "primary")));
     }
 
+    // Fleet security notices (device added or passphrase changed from another device)
+    const seenEventsKey = "nostreka.fleet.seenEvents";
+    const allEvents = dirStatus?.fleetEvents ?? [];
+    let seenEvents = [];
+    try { seenEvents = JSON.parse(localStorage.getItem(seenEventsKey)) ?? []; } catch {}
+    // Once a new device is blocked, there is nothing left to do about it.
+    const fleetEvents = allEvents.filter(e => !seenEvents.includes(e.id) &&
+      !dirDevices.some(d => d.id === e.deviceId && d.blocked));
+    for (const ev of fleetEvents) {
+      const dismissEvent = () => {
+        // Keep only what Connect still lists.
+        localStorage.setItem(seenEventsKey, JSON.stringify(allEvents.map(e => e.id)
+          .filter(id => id === ev.id || seenEvents.includes(id))));
+        render();
+      };
+      if (ev.kind === "device-added") {
+        const addedName = (ev.deviceId && devicesMeta[ev.deviceId]?.name) || ev.deviceId?.slice(0, 12) || t("New device", "Nowe urządzenie");
+        const addedDev = dirDevices.find(d => d.id === ev.deviceId);
+        content.append(el("section", "fleet-banner stack",
+          el("strong", "", t("New device in your Fleet", "Nowe urządzenie we Flocie")),
+          el("p", "muted", `${addedName}, ${relDay(ev.at)}`),
+          el("div", "actions",
+            addedDev && button(t("Block", "Zablokuj"), () => blockDevices(addedName, [addedDev]), "danger"),
+            button(t("It’s me", "To ja"), dismissEvent, "secondary"))));
+      } else if (ev.kind === "passphrase-changed") {
+        const actorName = ev.actorId && devicesMeta[ev.actorId]?.name;
+        content.append(el("section", "fleet-banner stack",
+          el("strong", "", t("Fleet passphrase was changed", "Fraza Floty została zmieniona")),
+          el("p", "muted", actorName ? `${actorName}, ${relDay(ev.at)}` : relDay(ev.at)),
+          el("div", "actions", button(t("OK", "OK"), dismissEvent, "secondary"))));
+      }
+    }
+
     // Legacy role review
     if (unlocked && roles.proposal && !offline) {
       let chosenHome = roles.proposal.home;
@@ -1083,11 +1116,23 @@ export function webFleet({ fleet, computers: managed, openComputerSettings, init
       content.append(sessDetails);
     }
 
-    if (unlocked) content.append(el("section", "stack",
-      el("h3", "", t("Getting back in", "Odzyskiwanie dostępu")),
-      el("div", "", el("strong", "", t("Passphrase", "Fraza")),
-        el("p", "muted", t("You’ll need it to open Fleet on a new device. We can’t recover it.",
-          "Otworzysz nią Flotę na nowym urządzeniu. Nie możemy jej odzyskać.")))));
+    if (unlocked) {
+      const phoneKeyDevs = (dirStatus?.devices ?? []).filter(d => !d.pending && !d.blocked && !d.operator && d.phoneKey);
+      const phoneSummary = phoneKeyDevs.length
+        ? phoneKeyDevs.map(d => `${devicesMeta[d.id]?.name || t("Phone", "Telefon")}, ${phoneBiometryLabel(d.phoneKey)}`).join(" · ")
+        : t("Sets a new passphrase if you lose this one. Turn it on in Settings → Fleet on your phone.",
+          "Ustawi nową frazę, gdy zgubisz obecną. Włącz w Ustawienia → Flota na telefonie.");
+      content.append(el("section", "stack",
+        el("h3", "", t("Getting back in", "Odzyskiwanie dostępu")),
+        el("div", "", el("strong", "", t("Passphrase", "Fraza")),
+          el("p", "muted", t("You’ll need it to open Fleet on a new device. We can’t recover it.",
+            "Otworzysz nią Flotę na nowym urządzeniu. Nie możemy jej odzyskać."))),
+        el("div", "row wrap",
+          el("div", "grow",
+            el("strong", "", t("Phone", "Telefon")),
+            el("p", "muted", phoneSummary)),
+          phoneKeyDevs.length > 0 && el("span", "badge", t("On", "Włączony")))));
+    }
 
     // Missing from Connect
     if (unlocked && unlistedHosts.length) {
