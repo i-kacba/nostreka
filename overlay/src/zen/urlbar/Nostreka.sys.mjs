@@ -1513,14 +1513,23 @@ async function handle(entry, method, params, current = () => valid(entry)) {
       // Only the native picker supplies a filesystem destination to the broker.
       return broker(method, { id, file, destination: picker.file.path, replace: result === Ci.nsIFilePicker.returnReplace });
     }
-    if (method.startsWith("spaceFiles") || ["spaceTasks", "spaceDocuments", "spaceTopics", "editSpaceTopics", "projectTasks", "projectDocuments", "resolveTaskProposal", "taskBoard", "createTask", "changeTasks", "answerTask", "caretaker", "delivery", "frictionReports"].includes(method))
+    // The home named the source of the task shown here, which can be in another project.
+    if (method === "projectTasks" && view.threadTab) {
+      const task = await call(method, params);
+      view.taskSource = task?.source;
+      return task;
+    }
+    if (method.startsWith("spaceFiles") || ["spaceTasks", "spaceDocuments", "spaceTopics", "editSpaceTopics", "projectTasks", "projectDocuments", "resolveTaskProposal", "documentLinks", "taskBoard", "createTask", "changeTasks", "answerTask", "caretaker", "delivery", "frictionReports"].includes(method))
       return call(method, params);
     if (method === "openTet" && view.mode === "space") {
       const target = params.spaceId && listedSpace(params.spaceId) ? params.spaceId : spaceId;
       return openTet(win, target, params.threadId ? { threadId: params.threadId } : undefined);
     }
     // The page of a Space links to its projects.
-    if (method === "openSpace") return openSpace(win, view.threadTab ? spaceId : params.all ? allSpaces : params.spaceId, params.document, separate, params.show);
+    const { taskSource: source } = view, { document } = params;
+    const opensSource = !!source?.spaceId && params.spaceId === source.spaceId && document?.name === source.name &&
+      [undefined, source.revisionId].includes(document.revisionId);
+    if (method === "openSpace") return openSpace(win, view.threadTab && !opensSource ? spaceId : params.all ? allSpaces : params.spaceId, params.document, separate, params.show);
     if (method === "holdAnswer") {
       const { answer } = params;
       view.heldAnswer = ["answerTask", "answerThread"].includes(answer?.method) ? answer : undefined;

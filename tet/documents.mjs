@@ -2,6 +2,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { z } from "zod";
+import { SOURCE_HINT, SOURCE_REVISION_HINT } from "../shared/agent-files.mjs";
 
 const space = z.string().min(1).describe("Exact Kata project name.");
 const name = z.string().min(1).describe("Document name ending in .md, .html, .png, .jpg, .jpeg, .svg or .pdf, without a path.");
@@ -20,7 +21,9 @@ const tools = {
   write_document: {
     description: "Provide text for Markdown or HTML, or base64 for images and PDFs. On conflict, read the current revision and reconcile changes.",
     inputSchema: z.strictObject({ space, name, text: z.string().optional(), base64: z.string().optional(),
-      baseRevisionId: z.string().min(1).nullable().describe("Current revision ID, or null to create.") }),
+      baseRevisionId: z.string().min(1).nullable().describe("Current revision ID, or null to create."),
+      source: z.string().min(1).max(1024).optional().describe(SOURCE_HINT),
+      sourceRevisionId: z.string().min(1).max(128).optional().describe(SOURCE_REVISION_HINT) }),
   },
 };
 

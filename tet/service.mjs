@@ -35,6 +35,7 @@ import { tetNotifier } from "./notifier.mjs";
 import { followPresence } from "./presence.mjs";
 import { createTetModel } from "./model.mjs";
 import { createQuietHours } from "./quiet-hours.mjs";
+import { createDocumentLinks } from "./document-links.mjs";
 import { proxyTasksRpc } from "./tasks.mjs";
 import { filterAgentEntries } from "../shared/agent-files.mjs";
 import { parseCall } from "./tools.mjs";
@@ -592,6 +593,11 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
     care: space => caretaker.read(space), findProject: (caller, name) => findAgentSpace(caller, name, row => row.kataProject),
     automatic: op => grants.automatic(op), enrolled: (...args) => grants.enrolled(...args),
   });
+  const documentLinks = createDocumentLinks(db, {
+    lib, storage: work.storage, kata: assistant.kata, now: config.now, findSpace: (caller, query) => findAgentSpace(caller, query),
+    callerOf: (environmentId, threadId, parentThreadId) =>
+      agentSpace(environmentId ?? lib.environmentOf(threadId) ?? homeEnvironmentId, threadId, parentThreadId),
+  });
   const frictionReports = createFrictionReports(db, {
     lib,
     sourceThread: ref => sourceThread(readers, ref),
@@ -1035,7 +1041,7 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
     }
     if ([
       "getGuidance", "editGuidance", "syncSnapshot", "agentEditGuidance", "tasksProxy", "spaceFilesResolve", "spaceFilesHomeOp",
-      "integrationsFind", "integrationsCall", "integrationsTransfer", "agentListSpaces", "agentSpaceStatus", "agentSpaceReport", "agentEditSpace", "agentMoveToSpace", "agentHandOverPull", "agentClaimPull", "agentPullStatus", "agentRecordReview", "agentReadModelPolicy", "agentEditModelPolicy", "recordFrictionReport", "placeThread", "addonState", "seszatPreferences", "undoGuidance", "resolveGuidanceProposal",
+      "integrationsFind", "integrationsCall", "integrationsTransfer", "agentListSpaces", "agentSpaceStatus", "agentSpaceReport", "agentEditSpace", "agentMoveToSpace", "agentHandOverPull", "agentClaimPull", "agentPullStatus", "agentRecordReview", "agentReadModelPolicy", "agentEditModelPolicy", "recordFrictionReport", "agentDocumentSource", "placeThread", "addonState", "seszatPreferences", "undoGuidance", "resolveGuidanceProposal",
       "importRepoSource", "removeRepoSource", "listGitSources", "attachGitSource", "updateGitSourceScope", "refreshGitSource", "detachGitSource",
     ].includes(method)) {
       if (!ownerRequest) fail(403, "Guidance access unavailable.");
@@ -1052,7 +1058,17 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
           onProjectMutation: () => {
             if (assistant.kata && !projectSync.signal.aborted) void discoverProjects();
           },
+          beforeWrite: async write => {
+            const threadId = write.headers["x-seszat-thread-id"];
+            await meetThread({ environmentId: p.environmentId, threadId });
+            return documentLinks.taskWrite({ ...write, environmentId: p.environmentId }, signal);
+          },
         });
+      }
+      if (method === "agentDocumentSource") {
+        if (s !== "personal") fail(403, "Space files bridge requires the Personal sync scope.");
+        await meetThread(p);
+        return documentLinks.agent(p, signal);
       }
       if (method === "spaceFilesResolve") {
         if (s !== "personal") fail(403, "Space files bridge requires the Personal sync scope.");
@@ -1521,7 +1537,12 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
         });
         signal.throwIfAborted();
         available(granted(home) && lib.spaces().some(row => row.id === s && row.kataProject === space.kataProject));
-        return tasksResult;
+        return tasksResult?.source ? { ...tasksResult, source: await documentLinks.describe(space, tasksResult.source, signal) } : tasksResult;
+      }
+      case "documentLinks": {
+        const result = await documentLinks.of(space, p, signal);
+        available(granted(home) && lib.spaces().some(row => row.id === s));
+        return result;
       }
       case "preparePost": case "postOutcome": {
         const { kind, commandId, targetEnvironmentId } = p;
@@ -1942,8 +1963,18 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
       const project = available(lib.spaces().find(row => row.kataProject === space && !row.archived));
       if (tool === "list_documents") return projectDocumentOp(project, "list", args, signal);
       if (tool === "read_document") return projectDocumentOp(project, "read", args, signal);
-      if (tool === "write_document") return projectDocumentOp(project, "write", args, signal);
+      if (tool === "write_document") {
+        const { source, sourceRevisionId, ...document } = args;
+        const write = () => projectDocumentOp(project, "write", document, signal);
+        if (source === undefined) return write();
+        // This token names no conversation, so it sees what Personal sees.
+        return documentLinks.write({ space: project.id, name: args.name, source, sourceRevisionId, create: args.baseRevisionId === null }, write, signal);
+      }
       fail(400, "Unknown document tool.");
+    },
+    async checkTaskWrite(write, signal) {
+      await meetThread({ environmentId: homeEnvironmentId, threadId: write.headers["x-seszat-thread-id"] });
+      return documentLinks.taskWrite(write, signal);
     },
     refreshProjects() {
       if (assistant.kata && !projectSync.signal.aborted) void discoverProjects();

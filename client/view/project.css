@@ -202,6 +202,13 @@ dialog.copy-dialog { width: min(920px, 100% - 24px); }
 }
 .file-preview > iframe { flex: 1; width: 100%; border: 0; }
 .code-editor { flex: 1; min-width: 0; min-height: 0; overflow: hidden; }
+.document-links { flex: none; max-height: 40vh; overflow: auto; padding: 6px var(--pad); border-bottom: 1px solid var(--line); font-size: 13px; }
+.document-links summary { cursor: pointer; color: var(--muted); overflow-wrap: anywhere; }
+.document-links .stack { gap: 6px; padding-block: 8px 4px; }
+.document-links ul { margin: 0; padding-inline-start: 22px; list-style: none; }
+.document-links .own-tasks { padding: 0; }
+.document-links .task-thread, .source-row .task-thread { min-width: 0; }
+.source-row { gap: 4px 10px; }
 .draft-bar, .diff-labels, .file-history > .row {
   padding: 6px var(--pad);
   border-bottom: 1px solid var(--line);

@@ -118,6 +118,35 @@ async function streamUploadChunks(readable, chunkSize, onChunk, signal) {
   return { sha256: hash.digest("hex"), size: offset };
 }
 
+export const SOURCE_HINT = "The document this one comes from, as '<space>/<path>' or '<space>/<itemId>', such as the idea behind a plan. It is checked before anything is saved and never changed. 'none' when it comes from no document.";
+export const SOURCE_REVISION_HINT = "The revisionId of the source you worked from. Without it the link keeps the version this conversation read last, or the current one if it read none.";
+
+// How a home refuses a method it doesn't have, see guidanceGrant.
+const UNKNOWN_TO_HOME = "Guidance access unavailable.";
+
+// Saves a document only after its source was checked, then records the link. `ask` puts both to the home.
+export async function linkedWrite(ask, { name, source, sourceRevisionId, create }, write) {
+  let checked;
+  if (source !== undefined || create) {
+    try {
+      checked = (await ask("check", { name, source, sourceRevisionId, create }))?.source;
+    } catch (error) {
+      // An older home doesn't know the question. Any other failure leaves open whether a source is missing.
+      if (source !== undefined || error.message !== UNKNOWN_TO_HOME) throw error;
+    }
+  }
+  const saved = await write();
+  const lost = why => checked ? { ...saved, warning: "Saved, but the link to the source could not be recorded. " + why } : saved;
+  if (!saved.itemId) return lost("This storage gives the document no ID.");
+  try {
+    const { source: linked } = await ask("record", { itemId: saved.itemId, revisionId: saved.revisionId, source: undefined, sourceRevisionId: undefined,
+      ...(checked ? { source: `${checked.space}/${checked.itemId}`, sourceRevisionId: checked.revisionId } : source === "none" && { source }) });
+    return linked ? { ...saved, source: linked } : saved;
+  } catch {
+    return lost("Save it again with the same source.");
+  }
+}
+
 const HOME_ROUTES = new Map([
   ["/integrations/find", ["integrationsFind", ["query", "integration"]]],
   ["/integrations/call", ["integrationsCall", ["integration", "tool", "args"]]],
@@ -430,7 +459,17 @@ export function createAgentFilesBackend({
     return run(() => links.list(target.space), () => links.create(target.space, input), () => links.withdraw(target.space, link));
   }
 
-  async function readDocument({ space, name, itemId = null, revisionId = null, ctx, signal }) {
+  // An older home answers none of this. Then a document is read and saved as before, but a named source is refused.
+  const documentSource = (op, fields, ctx, signal) => callHome("agentDocumentSource", { op, ...fields,
+    threadId: ctx?.threadId ?? null, parentThreadId: ctx?.parentThreadId ?? null }, signal);
+  async function readDocument(input) {
+    const document = await readFile(input);
+    if (!callHome || !document.itemId) return document;
+    const answer = await documentSource("opened", { space: input.space, itemId: document.itemId, revisionId: document.revisionId }, input.ctx, input.signal).catch(() => null);
+    return answer?.source ? { ...document, source: answer.source } : document;
+  }
+
+  async function readFile({ space, name, itemId = null, revisionId = null, ctx, signal }) {
     const cleanItemId = typeof itemId === "string" && itemId.trim() ? itemId.trim() : null;
     const cleanName = typeof name === "string" && name.trim() ? name : null;
     const cleanRevisionId = typeof revisionId === "string" && revisionId.trim() ? revisionId.trim() : null;
@@ -500,7 +539,17 @@ export function createAgentFilesBackend({
     return { name: docName, ...identity, revisionId: read.revisionId, ...versionMeta, text: read.text ?? "", ...archived };
   }
 
-  async function writeDocument({ space, name, text, base64, baseRevisionId = null, ctx, signal }) {
+  async function writeDocument({ source, sourceRevisionId, ...input }) {
+    const { space, name, text, baseRevisionId = null, ctx, signal } = input;
+    if (source === undefined && sourceRevisionId !== undefined) fail(400, "Name the source together with its revision.");
+    if (source !== undefined && !callHome) fail(503, "Your Tet home is unavailable here.");
+    const write = () => writeFile(input);
+    if (!callHome || (source === undefined && text === undefined)) return write();
+    return linkedWrite((op, fields) => documentSource(op, { space, ...fields }, ctx, signal),
+      { name, source, sourceRevisionId, create: baseRevisionId === null }, write);
+  }
+
+  async function writeFile({ space, name, text, base64, baseRevisionId = null, ctx, signal }) {
     if ((text === undefined) === (base64 === undefined)) {
       fail(400, "Provide either text or base64.");
     }
@@ -618,6 +667,8 @@ export function createDocumentsMcpServer(backend, { getContext = () => ({}) } = 
         text: z.string().optional(),
         base64: z.string().optional(),
         baseRevisionId: z.string().min(1).nullable().describe("Current revision ID, or null to create."),
+        source: z.string().min(1).max(1024).optional().describe(SOURCE_HINT),
+        sourceRevisionId: z.string().min(1).max(128).optional().describe(SOURCE_REVISION_HINT),
       }),
       annotations: { readOnlyHint: false },
     },
@@ -629,6 +680,8 @@ export function createDocumentsMcpServer(backend, { getContext = () => ({}) } = 
           text: args.text,
           base64: args.base64,
           baseRevisionId: args.baseRevisionId === "null" ? null : args.baseRevisionId,
+          source: args.source,
+          sourceRevisionId: args.sourceRevisionId,
           ctx: getContext(),
         });
         return { content: [{ type: "text", text: JSON.stringify(res) }] };

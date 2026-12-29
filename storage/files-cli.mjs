@@ -13,6 +13,7 @@ import { pipeline } from "node:stream/promises";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
+import { SOURCE_HINT, SOURCE_REVISION_HINT } from "../shared/agent-files.mjs";
 import { readPrivateBridgeFile } from "../shared/bridge.mjs";
 
 const HELP = `\
@@ -294,6 +295,8 @@ async function runStdioMcp(env = process.env) {
         text: z.string().optional(),
         base64: z.string().optional(),
         baseRevisionId: z.string().min(1).nullable().describe("Current revision ID, or null to create."),
+        source: z.string().min(1).max(1024).optional().describe(SOURCE_HINT),
+        sourceRevisionId: z.string().min(1).max(128).optional().describe(SOURCE_REVISION_HINT),
       }),
       annotations: { readOnlyHint: false },
     },
