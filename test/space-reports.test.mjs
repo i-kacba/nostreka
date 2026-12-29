@@ -400,6 +400,190 @@ test("delete error keeps entry visible with retry; 404 re-reads; older Tet 403 h
   assert.equal(olderPage.reportsSection().hidden, true);
   assert.equal(older.failures.length, 0);
   olderPage.close();
+
+  // Older Tet home reached directly (400 "Unknown home request." on plain list read): hides section cleanly.
+  const pre801 = openHarness({
+    frictionReports: () => { throw Object.assign(new Error("Unknown home request."), { status: 400 }); },
+  });
+  const pre801Page = pre801.open();
+  await tick();
+  pre801Page.reportsSection().querySelector(".report-fold").click();
+  await tick();
+  assert.equal(pre801Page.reportsSection().hidden, true);
+  assert.equal(pre801.failures.length, 0);
+  pre801Page.close();
+});
+
+test("in-flight read after delete does not resurrect deleted entry; failed delete during read clears Deleting… and shows retry; concurrent deletes do not resurrect each other", async () => {
+  const makeEntry = (id, symptom) => ({
+    id, symptom, impact: "Impact " + id, location: null,
+    source: { kind: "tet", spaceId: "home" }, task: null, seenCount: 1,
+    createdAt: "2026-12-28T10:00:00Z", updatedAt: "2026-12-28T10:00:00Z",
+  });
+  const makeGroup = (id, entries) => ({
+    id, spaceId: "home", symptom: entries[0].symptom, impact: entries[0].impact, location: null,
+    count: entries.length, totalSeen: entries.length,
+    firstSeenAt: "2026-12-28T10:00:00Z", lastSeenAt: "2026-12-28T10:00:00Z",
+    tasks: [], entries,
+  });
+
+  // Order 1: a read is in flight, delete finishes first, then the stale read resolves -> deleted entry stays gone.
+  let staleRead;
+  let readNum = 0;
+  const h1 = openHarness({
+    frictionReports: params => {
+      if (params?.remove) return { removed: params.remove, spaceId: "home", totalReports: 0, groups: [] };
+      readNum++;
+      if (readNum === 1) return { spaceId: "home", totalReports: 1, groups: [makeGroup("g1", [makeEntry("fr-1", "Stale ghost")])] };
+      staleRead = Promise.withResolvers();
+      return staleRead.promise;
+    },
+  });
+  const p1 = h1.open();
+  await tick();
+  p1.reportsSection().querySelector(".report-fold").click();
+  await tick();
+  // Start a refresh (in-flight read), then delete fr-1 before the read returns.
+  p1.reportsSection().querySelector(".report-head").querySelector(".tool").click();
+  p1.reportsSection().querySelector(".report-menu-wrap").querySelector(".tool").click();
+  p1.reportsSection().querySelector(".report-delete-btn").click();
+  await tick();
+  assert.match(p1.reportsSection().textContent, /No reports yet\./);
+  // Stale read from before the delete now resolves: must NOT bring fr-1 back.
+  staleRead.resolve({ spaceId: "home", totalReports: 1, groups: [makeGroup("g1", [makeEntry("fr-1", "Stale ghost")])] });
+  await tick();
+  assert.match(p1.reportsSection().textContent, /No reports yet\./);
+  assert.doesNotMatch(p1.reportsSection().textContent, /Stale ghost/);
+  p1.close();
+
+  // Order 2: a refresh starts while delete is in flight, then delete fails with 500 -> must NOT hang on "Deleting…".
+  const pendingDel = Promise.withResolvers();
+  const h2 = openHarness({
+    frictionReports: params => {
+      if (params?.remove) return pendingDel.promise;
+      return { spaceId: "home", totalReports: 1, groups: [makeGroup("g1", [makeEntry("fr-1", "Keep visible")])] };
+    },
+  });
+  const p2 = h2.open();
+  await tick();
+  p2.reportsSection().querySelector(".report-fold").click();
+  await tick();
+  p2.reportsSection().querySelector(".report-menu-wrap").querySelector(".tool").click();
+  p2.reportsSection().querySelector(".report-delete-btn").click();
+  await tick();
+  assert.match(p2.reportsSection().textContent, /Deleting…/);
+  // Trigger refresh while delete is still in flight.
+  p2.reportsSection().querySelector(".report-head").querySelector(".tool").click();
+  await tick();
+  // Now delete fails with 500.
+  pendingDel.reject(Object.assign(new Error("boom"), { status: 500 }));
+  await tick();
+  assert.doesNotMatch(p2.reportsSection().textContent, /Deleting…/);
+  assert.match(p2.reportsSection().textContent, /Couldn’t delete this observation\./);
+  assert.equal(p2.reportsSection().querySelector(".report-menu-wrap").querySelector(".tool").disabled, false);
+  p2.close();
+
+  // Order 3: two concurrent deletes finish out of order -> earlier answer must not resurrect the other deleted entry.
+  const delA = Promise.withResolvers();
+  const delB = Promise.withResolvers();
+  const entryA = makeEntry("fr-a", "First issue");
+  const entryB = makeEntry("fr-b", "Second issue");
+  const h3 = openHarness({
+    frictionReports: params => {
+      if (params?.remove === "fr-a") return delA.promise;
+      if (params?.remove === "fr-b") return delB.promise;
+      return { spaceId: "home", totalReports: 2, groups: [makeGroup("ga", [entryA]), makeGroup("gb", [entryB])] };
+    },
+  });
+  const p3 = h3.open();
+  await tick();
+  p3.reportsSection().querySelector(".report-fold").click();
+  await tick();
+  const items = p3.reportsSection().querySelectorAll(".report-item");
+  items[0].querySelector(".report-menu-wrap").querySelector(".tool").click();
+  p3.reportsSection().querySelector(".report-delete-btn").click();
+  p3.reportsSection().querySelectorAll(".report-item")[1].querySelector(".report-menu-wrap").querySelector(".tool").click();
+  p3.reportsSection().querySelector(".report-delete-btn").click();
+  await tick();
+  // Second delete finishes first (returns only entryA), then first delete finishes with stale snapshot still containing entryB.
+  delB.resolve({ removed: "fr-b", spaceId: "home", totalReports: 1, groups: [makeGroup("ga", [entryA])] });
+  await tick();
+  delA.resolve({ removed: "fr-a", spaceId: "home", totalReports: 1, groups: [makeGroup("gb", [entryB])] });
+  await tick();
+  assert.match(p3.reportsSection().textContent, /No reports yet\./);
+  assert.doesNotMatch(p3.reportsSection().textContent, /Second issue/);
+  p3.close();
+});
+
+test("moving a project out of the open Space without changing accessRevision immediately clears stale reports and reloads", async () => {
+  let reads = 0;
+  const h = openHarness({
+    frictionReports: () => {
+      reads++;
+      if (reads === 1) {
+        return {
+          spaceId: "home",
+          totalReports: 1,
+          groups: [{
+            id: "grp-plan", spaceId: "home", projectId: "plan",
+            symptom: "Plan-only issue", impact: "Should vanish when plan moves", location: null,
+            count: 1, totalSeen: 1, firstSeenAt: "2026-12-28T10:00:00Z", lastSeenAt: "2026-12-28T10:00:00Z",
+            tasks: [],
+            entries: [{ id: "fr-plan", symptom: "Plan-only issue", impact: "Should vanish when plan moves", location: null, source: { kind: "tet", spaceId: "home" }, task: null, seenCount: 1, createdAt: "2026-12-28T10:00:00Z", updatedAt: "2026-12-28T10:00:00Z" }],
+          }],
+        };
+      }
+      return { spaceId: "home", totalReports: 0, groups: [] };
+    },
+  });
+  const page = h.open();
+  await tick();
+  page.reportsSection().querySelector(".report-fold").click();
+  await tick();
+  assert.match(page.reportsSection().textContent, /Plan-only issue/);
+
+  // Move project `plan` to `solo` WITHOUT bumping `accessRevision`.
+  const movedSpaces = spaces.map(s => s.id === "plan" ? { ...s, parentId: "solo" } : s);
+  page.set({ spaces: movedSpaces });
+  // Synchronously cleared before the new read resolves!
+  assert.doesNotMatch(page.reportsSection().textContent, /Plan-only issue/);
+  await tick();
+  assert.equal(reads, 2);
+  assert.match(page.reportsSection().textContent, /No reports yet\./);
+  page.close();
+});
+
+test("homeGrant forwards both frictionReports read and remove to the Tet home over paired connections", async () => {
+  const remoteSrc = source("shared/remote.mjs");
+  const start = remoteSrc.indexOf("const homeMethods = new Set(");
+  const end = remoteSrc.indexOf("export function channelTransport");
+  const grantStart = remoteSrc.indexOf("export function homeGrant(");
+  const grantEnd = remoteSrc.indexOf("\nexport ", grantStart + 1);
+  const snippet = remoteSrc.slice(start, end) + "\n" + remoteSrc.slice(grantStart, grantEnd).replace(/^export /, "") + "\nhomeGrant";
+  const homeGrant = runInNewContext(snippet, {
+    Set, Object, JSON,
+    spaceFileMethods: [],
+    tetRequest: () => { throw new Error("unexpected"); },
+    fail: (status, message) => { throw Object.assign(new Error(message), { status }); },
+  });
+  const seen = [];
+  const grant = homeGrant({
+    owner: "owner",
+    homeEnvironmentId: "home",
+    async request(payload) {
+      seen.push(payload);
+      return { status: 200, data: { value: { spaceId: payload.spaceId, groups: [], totalReports: 0, ...(payload.params?.remove && { removed: payload.params.remove }) } } };
+    },
+  });
+  const readRes = await grant.request({ method: "frictionReports", spaceId: "home", params: {} });
+  assert.equal(readRes.status, 200);
+  const delRes = await grant.request({ method: "frictionReports", spaceId: "home", params: { remove: "fr-1" } });
+  assert.equal(delRes.status, 200);
+  assert.equal(delRes.data.value.removed, "fr-1");
+  assert.deepEqual(JSON.parse(JSON.stringify(seen)), [
+    { method: "frictionReports", spaceId: "home", params: {} },
+    { method: "frictionReports", spaceId: "home", params: { remove: "fr-1" } },
+  ]);
 });
 
 test("All Spaces view lists Spaces without counters and opens chosen Space with reports expanded", async () => {

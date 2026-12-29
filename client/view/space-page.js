@@ -288,7 +288,10 @@ export function spacePage(main) {
       const hasProjects = held().size > 1;
       mode = space.archived || !hasProjects ? "none" : care.mode;
     }
-    reports.setContext({ all, spaces, mode });
+    const visibility = JSON.stringify(state.spaces
+      .map(s => [s.id, s.parentId ?? "", !!s.archived, s.visibleToOthers !== false, s.seesOthers !== false, s.kataProject ?? ""])
+      .sort((a, b) => a[0].localeCompare(b[0])));
+    reports.setContext({ all, spaces, mode, visibility });
   }
   const summary = el("div", "space-totals");
   care.node.append(summary);

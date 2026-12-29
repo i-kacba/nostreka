@@ -3,21 +3,25 @@
 // without badges, notifications, or automatic caretaker work.
 import { button, date, el, flash, icon, request, t, tool } from "./ui.js";
 
-const isUnavailable = error => error && (error.status === 403 || error.status === 404);
+const isReadUnavailable = error => error && (error.status === 400 || error.status === 403 || error.status === 404);
 
 export function spaceReports({ openTask, openSource, openSpace, spaceName, isProject = () => false, readOnly = () => false }) {
-  let version = 0;
+  // `lifetime` advances only on reset/dispose/visibility change; `readVersion` advances on every read or delete.
+  let lifetime = 0;
+  let readVersion = 0;
   let expanded = false;
   let loading = false;
   let unsupported = false;
   let allMode = false;
   let availableSpaces = [];
   let caretakerMode; // "off" | "care" | "act" | "none" | undefined
+  let visibilityKey;
   let data = null;
   let loadError = false;
   const openGroups = new Set();
   const deleting = new Set();
   const deleteErrors = new Set();
+  const removedIds = new Set();
   let openMenuId = null;
 
   const heading = el("h2", "grow");
@@ -265,27 +269,40 @@ export function spaceReports({ openTask, openSource, openSpace, spaceName, isPro
     body.replaceChildren(...parts);
   }
 
+  function filterRemoved(snapshot) {
+    if (!snapshot || !removedIds.size) return snapshot;
+    const groups = (snapshot.groups ?? [])
+      .map(group => {
+        const entries = (group.entries ?? []).filter(entry => !removedIds.has(entry.id));
+        if (!entries.length) return null;
+        return { ...group, count: entries.length, entries };
+      })
+      .filter(Boolean);
+    return { ...snapshot, groups, totalReports: groups.reduce((sum, g) => sum + g.count, 0) };
+  }
+
   async function load(force = false) {
     if (allMode || unsupported) return;
     if (loading && !force) return;
-    const mine = ++version;
+    const myLife = lifetime;
+    const myRead = ++readVersion;
     loading = true;
     loadError = false;
     draw();
     try {
       const next = await request("frictionReports");
-      if (mine !== version) return;
-      data = next;
+      if (myLife !== lifetime || myRead !== readVersion) return;
+      data = filterRemoved(next);
       loading = false;
       loadError = false;
       // Drop open group IDs that no longer exist.
-      const validIds = new Set((next.groups ?? []).map(g => g.id));
+      const validIds = new Set((data.groups ?? []).map(g => g.id));
       for (const id of [...openGroups]) if (!validIds.has(id)) openGroups.delete(id);
       draw();
     } catch (error) {
-      if (mine !== version || error?.name === "AbortError") return;
+      if (myLife !== lifetime || myRead !== readVersion || error?.name === "AbortError") return;
       loading = false;
-      if (isUnavailable(error)) {
+      if (isReadUnavailable(error)) {
         unsupported = true;
         data = null;
         openMenuId = null;
@@ -299,23 +316,29 @@ export function spaceReports({ openTask, openSource, openSpace, spaceName, isPro
 
   async function removeEntry(entryId) {
     if (deleting.has(entryId)) return;
-    const mine = version;
+    const myLife = lifetime;
     deleting.add(entryId);
     deleteErrors.delete(entryId);
     openMenuId = null;
     draw();
     try {
       const next = await request("frictionReports", { remove: entryId });
-      if (mine !== version) return;
+      if (myLife !== lifetime) return;
       deleting.delete(entryId);
-      data = next;
-      const validIds = new Set((next.groups ?? []).map(g => g.id));
+      removedIds.add(entryId);
+      // Invalidate any read that started before this delete finished, and clear its loading flag.
+      readVersion++;
+      loading = false;
+      data = filterRemoved(next);
+      const validIds = new Set((data.groups ?? []).map(g => g.id));
       for (const id of [...openGroups]) if (!validIds.has(id)) openGroups.delete(id);
       flash(t("Observation deleted.", "Usunięto obserwację."));
+      if (deleting.size === 0) removedIds.clear();
       draw();
     } catch (error) {
-      if (mine !== version || error?.name === "AbortError") return;
+      if (myLife !== lifetime || error?.name === "AbortError") return;
       deleting.delete(entryId);
+      if (deleting.size === 0) removedIds.clear();
       if (error?.status === 404) {
         // The observation may already have been deleted on another client; re-read before assuming unsupported.
         await load(true);
@@ -333,18 +356,25 @@ export function spaceReports({ openTask, openSource, openSpace, spaceName, isPro
     }
   }
 
-  function reset() {
-    version++;
-    expanded = false;
+  function clearData() {
+    lifetime++;
+    readVersion++;
     loading = false;
-    unsupported = false;
     data = null;
     loadError = false;
     openMenuId = null;
     openGroups.clear();
     deleting.clear();
     deleteErrors.clear();
+    removedIds.clear();
     body.replaceChildren();
+  }
+
+  function reset() {
+    clearData();
+    expanded = false;
+    unsupported = false;
+    visibilityKey = undefined;
     draw();
   }
 
@@ -360,14 +390,23 @@ export function spaceReports({ openTask, openSource, openSpace, spaceName, isPro
     refresh() {
       if (expanded && !allMode && !unsupported) void load();
     },
-    setContext({ all, spaces, mode }) {
+    setContext({ all, spaces, mode, visibility }) {
+      const visibilityChanged = visibilityKey !== undefined && visibility !== undefined && visibility !== visibilityKey;
+      visibilityKey = visibility;
       allMode = !!all;
       availableSpaces = spaces ?? [];
       caretakerMode = mode;
+      if (visibilityChanged) {
+        clearData();
+        draw();
+        if (expanded && !allMode && !unsupported) void load(true);
+        return;
+      }
       draw();
     },
     dispose() {
-      version++;
+      lifetime++;
+      readVersion++;
       document.removeEventListener("click", closeMenuOnOutside);
     },
   };
