@@ -121,6 +121,24 @@ async function startHome(t, existing = null) {
   return { root, dir, key, threads, list, call, tasksApi, stopChild, rpcLog };
 }
 
+test("context follows the verified parent across hosts, never an unknown or foreign thread", { timeout: 30000 }, async t => {
+  const home = await startHome(t);
+  const space = await home.call("createSpace", { name: "Garden" });
+  const { threadId } = await home.call("reserve", { environmentId: "home" }, space.id);
+  const parent = { environmentId: "home", threadId };
+  home.threads.home.push({ id: threadId, title: "Parent" });
+  home.threads.laptop.push({ id: "child", delegatedFrom: parent },
+    { id: "unknown", delegatedFrom: { ...parent, threadId: "missing" } },
+    { id: "foreign", ownerSubject: "someone-else", delegatedFrom: parent });
+  home.list();
+  await home.call("spaceFilesWrite", { path: "decisions.md", text: "**Garden rule.** Open at noon.", baseRevisionId: null }, space.id);
+  const read = id => home.call("agentLookupContext", { environmentId: "laptop", threadId: id, parentThreadId: threadId });
+  const result = await read("child");
+  assert.equal(result.index.sources[0].space, space.id);
+  assert.equal(result.index.sources[0].entries[0].title, "Garden rule");
+  for (const id of ["foreign", "unknown"]) assert.deepEqual(await read(id), { status: "unavailable", partial: true });
+});
+
 test("persists friction reports without Tasks/caretaker, survives restart, distinguishes retry/resumption/independent, and deletes cleanly", { timeout: 60_000 }, async t => {
   let home = await startHome(t);
   const ops = await home.call("createSpace", { name: "Ops" });

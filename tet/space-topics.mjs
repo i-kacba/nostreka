@@ -191,7 +191,7 @@ export function createSpaceTopics(db, lib) {
     };
   }
 
-  function read(space, { allowedSpaces = [space], projects = [] } = {}) {
+  function read(space, { allowedSpaces = [space], projects = [], readOnly = false } = {}) {
     const allowedMap = new Map(allowedSpaces.map(s => [s.id, s]));
     const meta = sql.get`SELECT revision, updatedAt FROM lib_space_topic_meta WHERE spaceId=${space.id}`;
     const rawAreas = sql.all`SELECT * FROM lib_space_topic_areas
@@ -211,7 +211,7 @@ export function createSpaceTopics(db, lib) {
       const resolved = lookupFile(targetSpace, row.targetItemId, row.targetPath);
       const effectivePath = resolved.available ? resolved.path : row.targetPath;
       const effectiveItemId = resolved.itemId ?? row.targetItemId ?? null;
-      if (effectivePath !== row.targetPath || effectiveItemId !== row.targetItemId) {
+      if (!readOnly && (effectivePath !== row.targetPath || effectiveItemId !== row.targetItemId)) {
         sql.run`UPDATE lib_space_topics SET targetPath=${effectivePath}, targetItemId=${effectiveItemId}
           WHERE spaceId=${space.id} AND id=${row.id}`;
       }
@@ -223,7 +223,7 @@ export function createSpaceTopics(db, lib) {
         description: row.description,
         targetSpaceId: row.targetSpaceId,
         targetProjectName: targetSpace.id === space.id ? null : targetSpace.name,
-        targetItemId: effectiveItemId,
+        targetItemId: readOnly ? row.targetItemId ?? effectiveItemId : effectiveItemId,
         targetPath: effectivePath,
         available: resolved.available,
         revisionId: resolved.revisionId,

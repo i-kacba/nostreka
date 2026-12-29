@@ -14,6 +14,7 @@ import { createPullHandovers } from "./pull-handovers.mjs";
 import { createSeszatPreferences } from "./seszat-preferences.mjs";
 import { spaceStatus } from "./space-status.mjs";
 import { createSpaceTopics, listAssignableTopicDocuments } from "./space-topics.mjs";
+import { lookupContext } from "./context-lookup.mjs";
 import { createSpaceDecisions } from "./decisions.mjs";
 import { createCaretaker, threadActivity } from "./caretaker.mjs";
 import { createDeliveryGrants } from "./delivery-grants.mjs";
@@ -1048,7 +1049,7 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
     }
     if ([
       "getGuidance", "editGuidance", "syncSnapshot", "agentEditGuidance", "tasksProxy", "spaceFilesResolve", "spaceFilesHomeOp",
-      "integrationsFind", "integrationsCall", "integrationsTransfer", "agentListSpaces", "agentSpaceStatus", "agentSpaceReport", "agentEditSpace", "agentMoveToSpace", "agentHandOverPull", "agentClaimPull", "agentPullStatus", "agentRecordReview", "agentReadModelPolicy", "agentEditModelPolicy", "recordFrictionReport", "agentDocumentSource", "placeThread", "addonState", "seszatPreferences", "undoGuidance", "resolveGuidanceProposal",
+      "integrationsFind", "integrationsCall", "integrationsTransfer", "agentLookupContext", "agentListSpaces", "agentSpaceStatus", "agentSpaceReport", "agentEditSpace", "agentMoveToSpace", "agentHandOverPull", "agentClaimPull", "agentPullStatus", "agentRecordReview", "agentReadModelPolicy", "agentEditModelPolicy", "recordFrictionReport", "agentDocumentSource", "placeThread", "addonState", "seszatPreferences", "undoGuidance", "resolveGuidanceProposal",
       "importRepoSource", "removeRepoSource", "listGitSources", "attachGitSource", "updateGitSourceScope", "refreshGitSource", "detachGitSource",
     ].includes(method)) {
       if (!ownerRequest) fail(403, "Guidance access unavailable.");
@@ -1071,6 +1072,49 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
             return documentLinks.taskWrite({ ...write, environmentId: p.environmentId }, signal);
           },
         });
+      }
+      if (method === "agentLookupContext") {
+        const fromTet = p.environmentId === undefined;
+        if (!fromTet && (s !== "personal" || typeof p.environmentId !== "string" || !p.environmentId ||
+            typeof p.threadId !== "string" || !p.threadId)) fail(403, "Conversation unavailable.");
+        const { scope, query, ids, cursor } = p;
+        const { args } = parseCall("lookup_context", { scope, query, ids, cursor });
+        if (!fromTet) {
+          // A fresh cross-host delegate can be listed before the parent host has been read.
+          let ref = liveRef(p.environmentId, p.threadId);
+          const seen = new Set();
+          while (ref && !seen.has(ref)) {
+            seen.add(ref);
+            await loadThreads(readers, [ref]).catch(() => {});
+            signal.throwIfAborted();
+            const host = readers.get(ref.environmentId);
+            ref = listed(host, ref.threadId) && host.lineage.parents.get(ref.threadId);
+          }
+        }
+        const access = () => {
+          if (!granted(home)) return null;
+          const rows = lib.spaces();
+          let id = s, helper = fromTet;
+          if (!fromTet) {
+            const ref = liveRef(p.environmentId, p.threadId);
+            const root = sourceThread(readers, ref);
+            // A known delegation follows its verified root. An unlisted thread needs its own saved
+            // assignment. Neither a parent supplied in arguments nor implicit Personal grants access.
+            if (root === null) return null;
+            id = lib.spaceOf(ref, { requireAssignment: true });
+            const source = root ?? ref;
+            helper = assistant.background.holds(source) || conversation.isContact(source);
+            const matter = assistant.background.spaceOfThread(source);
+            if (matter && !lib.canRead(matter, ref)) return null;
+          }
+          const caller = rows.find(row => row.id === id);
+          if (!caller || !helper) return { rows, caller };
+          const personal = rows.find(row => row.id === "personal");
+          if (!personal || !sees(personal, caller)) return null;
+          return { caller, rows: rows.filter(row => sees(personal, row)) };
+        };
+        return lookupContext({ access, topics: spaceTopics, read: spaceDecisions.readTextFile,
+          kata: assistant.kata, owner }, args, signal);
       }
       if (method === "agentDocumentSource") {
         if (s !== "personal") fail(403, "Space files bridge requires the Personal sync scope.");

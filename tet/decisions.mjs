@@ -297,7 +297,7 @@ function buildDecisionEntry({ rawTitle, bodyLines, inProposals, spaceId, usedSlu
 /**
  * Parses a root `decisions.md` file into active decisions without modifying it.
  */
-export function parseDecisions(markdown, { spaceId } = {}) {
+export function parseDecisions(markdown, { spaceId, includeSource = false } = {}) {
   const lines = stripCommentsOutsideFences(markdown);
 
   // First pass: tokenize top-level headings and bold-lead starts outside code fences.
@@ -331,14 +331,38 @@ export function parseDecisions(markdown, { spaceId } = {}) {
   let excludedCount = 0;
   const usedSlugs = new Map();
 
-  // Track which line ranges have been consumed by heading-based entries.
+  // Lookup needs the original wording (including confirmation fields) and the enclosing conditions.
+  let groups = [];
+  function record(built, event, end) {
+    if (!built) return;
+    if (built.excluded || (includeSource && (/^(?:draft|disputed|szkic|zakwestionowan[ey])\b/i.test(built.decision.status) ||
+        /^(?:draft|szkic)\s*:/i.test(built.decision.title)))) {
+      excludedCount++;
+      return;
+    }
+    const decision = built.decision;
+    if (includeSource) {
+      decision.line = event.index + 1;
+      decision.section = groups.filter(group => group.level > 1).map(group => group.title);
+      decision.markdown = [...groups.map(group => group.intro), lines.slice(event.index, end).join("\n").trim()]
+        .filter(Boolean).join("\n\n");
+    }
+    decisions.push(decision);
+  }
   let proposalsLevel = null;
   let i = 0;
   while (i < events.length) {
     const ev = events[i];
     if (ev.type === "heading") {
+      if (includeSource) groups = groups.filter(group => group.level < ev.level);
       if (proposalsLevel !== null && ev.level <= proposalsLevel) {
         proposalsLevel = null;
+      }
+      if (includeSource && /^(?:drafts?|szkice|history|historia|proposals|propozycje)$/i.test(cleanTitle(ev.rawTitle))) {
+        proposalsLevel = ev.level;
+        excludedCount++;
+        i++;
+        continue;
       }
       if (ev.level === 1) {
         i++;
@@ -373,15 +397,13 @@ export function parseDecisions(markdown, { spaceId } = {}) {
           spaceId,
           usedSlugs,
         });
-        if (built) {
-          if (built.excluded) excludedCount++;
-          else decisions.push(built.decision);
-        }
+        record(built, ev, sectionEndLine);
         i = endEventIdx;
         continue;
       }
 
       // Otherwise this heading only groups entries below it.
+      if (includeSource) groups.push({ level: ev.level, title: cleanTitle(ev.rawTitle), intro: ownText });
       i++;
       continue;
     }
@@ -397,10 +419,7 @@ export function parseDecisions(markdown, { spaceId } = {}) {
       spaceId,
       usedSlugs,
     });
-    if (built) {
-      if (built.excluded) excludedCount++;
-      else decisions.push(built.decision);
-    }
+    record(built, ev, endLine);
     i++;
   }
 
@@ -433,7 +452,7 @@ export function extractDecisionReferences(markdown, fromPath) {
 }
 
 export function createSpaceDecisions({ lib, storage, projectsIn, spaceById }) {
-  async function readTextFile(space, path, { itemId, signal }) {
+  async function readTextFile(space, path, { itemId, signal, recheck }) {
     if (lib.spaceFiles?.enabled) {
       const binding = lib.spaceFiles.effectiveBinding(space);
       const isLocal = lib.spaceFiles.isLocalHost(binding.storageHostId);
@@ -445,28 +464,34 @@ export function createSpaceDecisions({ lib, storage, projectsIn, spaceById }) {
         ? lib.spaceFiles.read(space, itemId ? undefined : path, opts)
         : await storage.call(
             binding.storageHostId,
-            client => client.read(
-              { id: space.id, name: space.name, folderName: space.folderName, storageRootId: binding.storageRootId },
-              itemId ? undefined : path,
-              opts,
-              signal,
-            ),
+            client => {
+              signal?.throwIfAborted();
+              if (recheck && !recheck()) return null;
+              return client.read(
+                { id: space.id, name: space.name, folderName: space.folderName, storageRootId: binding.storageRootId },
+                itemId ? undefined : path,
+                opts,
+                signal,
+              );
+            },
           );
       signal?.throwIfAborted();
       if (!file || typeof file.text !== "string") return null;
-      if (Buffer.byteLength(file.text, "utf8") > MAX_DOC_BYTES) return null;
+      if (Buffer.byteLength(file.text, "utf8") > MAX_DOC_BYTES) throw new RangeError("Document too large.");
       return {
         text: file.text,
+        itemId: file.itemId,
         name: file.path ?? file.name ?? path,
         revisionId: file.revisionId ?? undefined,
       };
     }
-    const items = lib.items(space.id);
+    const items = lib.items(space.id, space.id);
     const matched = (itemId && items.find(item => item.spaceId === space.id && item.id === itemId))
       || items.find(item => item.spaceId === space.id && item.name === path);
     if (!matched || typeof matched.text !== "string") return null;
     return {
       text: matched.text,
+      itemId: matched.id,
       name: matched.name,
       revisionId: matched.revisionId ?? undefined,
     };
@@ -608,5 +633,5 @@ export function createSpaceDecisions({ lib, storage, projectsIn, spaceById }) {
     return { scopes, linked, partial };
   }
 
-  return { spaceDecisions, documentDecisions };
+  return { spaceDecisions, documentDecisions, readTextFile };
 }

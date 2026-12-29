@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: MPL-2.0
+import { parallel } from "../shared/parallel.mjs";
+import { heldProjects, sees } from "../shared/spaces.mjs";
+import { normalizeRelPath } from "./space-files.mjs";
+import { selectContext } from "./context-selection.mjs";
+
+// Resolve names only among visible rows. A Space and a project can have exactly the same name.
+function resolve(rows, caller, { space, projects = [] }) {
+  const visible = rows.filter(row => sees(caller, row));
+  const groups = new Map();
+  const include = holder => {
+    if (!groups.has(holder.id)) groups.set(holder.id, { holder, targets: [holder] });
+    return groups.get(holder.id).targets;
+  };
+  let choices, partial = false;
+  if (space !== undefined || !projects.length) {
+    const holders = visible.filter(row => !row.kataProject);
+    const id = space ?? caller.parentId ?? caller.id;
+    const matches = holders.filter(row => row.name === id);
+    const holder = holders.find(row => row.id === id) ?? (matches.length === 1 && matches[0]);
+    if (!holder) return null;
+    const targets = include(holder);
+    if (!projects.length && space === undefined) {
+      const candidates = heldProjects(visible, holder.id);
+      if (caller.kataProject) targets.push(caller);
+      else if (candidates.length === 1) targets.push(candidates[0]);
+      else if (candidates.length) choices = candidates.map(row => row.kataProject);
+    }
+  }
+  for (const name of new Set(projects)) {
+    const project = visible.find(row => row.kataProject && row.kataProject === name);
+    const holder = project && visible.find(row => row.id === project.parentId);
+    if (!holder || (space !== undefined && !groups.has(holder.id))) partial = true;
+    else include(holder).push(project);
+  }
+  return groups.size ? { caller: caller.id, groups: [...groups.values()], choices, partial } : null;
+}
+
+const unavailable = { status: "unavailable", partial: true };
+
+export async function lookupContext({ access, topics, read, kata, owner }, { scope = {}, query, ids, cursor }, signal) {
+  const current = () => {
+    const state = access();
+    return state?.caller && resolve(state.rows, state.caller, scope);
+  };
+  const start = current();
+  if (!start) return unavailable;
+  const snapshot = JSON.stringify(start);
+  const allowed = () => JSON.stringify(current()) === snapshot;
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(8000)]);
+  const jobs = [];
+  let partial = start.partial;
+  const descriptions = !cursor?.startsWith("i:") && (query || ids || cursor);
+  const requested = new Set(descriptions ? scope.documents : []);
+  for (const { holder, targets } of start.groups) {
+    const entries = descriptions ? topics.read(holder, { allowedSpaces: targets, readOnly: true }).topics : [];
+    for (const target of targets) {
+      jobs.push({ holder, target, name: "decisions.md", kind: "decisions" });
+      const docs = entries.filter(row => row.targetSpaceId === target.id);
+      for (const doc of docs) {
+        if (!["current", "plans"].includes(doc.category) || doc.targetPath === "decisions.md" || !/\.md$/i.test(doc.targetPath)) continue;
+        jobs.push({ holder, target, name: doc.targetPath, itemId: doc.targetItemId, title: doc.title,
+          description: doc.description, kind: doc.category === "plans" ? "plan" : "description" });
+      }
+      for (const ref of requested) {
+        if (!ref || (ref.space !== target.id && ref.space !== target.kataProject) || typeof ref.name !== "string") continue;
+        requested.delete(ref);
+        if (ref.name === "decisions.md" || docs.some(doc => doc.targetPath === ref.name)) continue;
+        if (!/\.md$/i.test(ref.name)) { partial = true; continue; }
+        jobs.push({ holder, target, name: ref.name, kind: "description" });
+      }
+    }
+  }
+  const sources = new Array(jobs.length);
+  await parallel(jobs, 4, async ({ holder, target, name, itemId, ...metadata }, index) => {
+    try {
+      deadline.throwIfAborted();
+      if (!allowed()) return;
+      if (metadata.kind === "plan") {
+        if (!itemId || !kata) return;
+        const tasks = await kata.fromSource(`${target.id}/${itemId}`, deadline);
+        if (!tasks.some(task => !["done", "paused"].includes(task.stage) && start.groups.some(group =>
+          group.targets.some(row => row.id === task.project))) || !allowed()) return;
+      }
+      const file = await read(target, normalizeRelPath(name), { itemId, signal: deadline, recheck: allowed });
+      if (!file || (itemId && file.itemId !== itemId)) {
+        partial ||= metadata.kind !== "decisions";
+        return;
+      }
+      sources[index] = { ...file, ...metadata, owner, space: holder.id, project: target.kataProject, sourceId: target.id };
+    } catch (error) {
+      signal.throwIfAborted();
+      if (metadata.kind !== "decisions" || error?.status !== 404) partial = true;
+    }
+  });
+  signal.throwIfAborted();
+  if (!allowed()) return unavailable;
+  const membership = start.groups.map(group => group.targets.map(row => row.id));
+  const result = selectContext({ membership, sources: sources.filter(Boolean), query, ids, cursor, revision: scope.revision });
+  const ambiguous = !!start.choices;
+  partial ||= requested.size > 0;
+  return { ...result, partial, ...(result.status === "no_match" && { noMatch: true }), ...(ambiguous && { projects: start.choices }),
+    status: result.status === "stale" ? "stale" : partial ? "partial" : ambiguous ? "ambiguous" : result.status };
+}
