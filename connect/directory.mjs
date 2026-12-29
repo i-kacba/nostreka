@@ -55,6 +55,16 @@ function history(file, operator, contact) {
   const deleteGrant = db.prepare("DELETE FROM grants WHERE id=?");
   return {
     close: () => db.close(),
+    loadDirectPort() {
+      const raw = readMeta.get("direct_port")?.value;
+      const port = raw ? Number(raw) : 0;
+      return Number.isInteger(port) && port > 0 && port <= 65535 ? port : 0;
+    },
+    saveDirectPort(port) {
+      if (Number.isInteger(port) && port > 0 && port <= 65535) {
+        saveMeta.run("direct_port", String(port));
+      }
+    },
     confirmed: routes => scope?.run(operator, Number(routes.some(r => r.service === "manage"))),
     block: id => block.run(id),
     blocked: id => !!blocked.get(id),
@@ -493,37 +503,55 @@ export function operator(saved, client, update, { file, services, select, reconc
       }
     } catch { /* Missing or unreadable cache simply waits for Connect. */ }
   }
+  let directStarting = null;
   async function startDirect(explicitTargets) {
-    await loadCachedGrants();
-    if (stopped.aborted) return [];
-    if (!explicitTargets && (process.env.NOSTREKA_DIRECT_LISTEN === "0" || saved.directDisabled)) return [];
-    const listener = await startDirectTcpListener({
-      explicitTargets,
-      grants: () => {
-        if (stopped.aborted) return [];
-        try { checkBinding(); } catch { return []; }
-        if (local.blocked(client.id) || local.blocked(saved.managerId)) return [];
-        const source = allowed.length ? allowed : cached;
-        return source.filter(r => r.side === "host" && r.web !== true && r.expires === undefined && !local.withdrawn(r));
-      },
-      attachCheck: (routeId, token) => update.hasAttachToken?.(routeId, token) ?? false,
-      onAddressesChanged: addrs => update.setDirectAddresses?.(addrs),
-      onIncoming: incoming => {
-        if (stopped.aborted) return incoming.transport.close();
-        try { checkLocal(); } catch { return incoming.transport.close(); }
-        if (local.retired(incoming.route.id)) return incoming.transport.close();
-        update.incomingDirect?.(incoming);
-      },
-    });
-    if (stopped.aborted) {
-      listener.close();
-      return [];
+    if (!explicitTargets && directStarting) return directStarting;
+    const run = (async () => {
+      await loadCachedGrants();
+      if (stopped.aborted) return [];
+      if (!explicitTargets && (process.env.NOSTREKA_DIRECT_LISTEN === "0" || saved.directDisabled)) return [];
+      if (directListener) {
+        directListener.close();
+        directListener = null;
+      }
+      const savedPort = explicitTargets ? 0 : local.loadDirectPort();
+      const listener = await startDirectTcpListener({
+        explicitTargets,
+        preferredPort: savedPort,
+        grants: () => {
+          if (stopped.aborted) return [];
+          try { checkBinding(); } catch { return []; }
+          if (local.blocked(client.id) || local.blocked(saved.managerId)) return [];
+          const source = allowed.length ? allowed : cached;
+          return source.filter(r => r.side === "host" && r.web !== true && r.expires === undefined && !local.withdrawn(r));
+        },
+        attachCheck: (routeId, token) => update.hasAttachToken?.(routeId, token) ?? false,
+        onAddressesChanged: addrs => update.setDirectAddresses?.(addrs),
+        onIncoming: incoming => {
+          if (stopped.aborted) return incoming.transport.close();
+          try { checkLocal(); } catch { return incoming.transport.close(); }
+          if (local.retired(incoming.route.id)) return incoming.transport.close();
+          update.incomingDirect?.(incoming);
+        },
+      });
+      if (stopped.aborted) {
+        listener.close();
+        return [];
+      }
+      directListener = listener;
+      const addrs = listener.addresses();
+      if (!explicitTargets && addrs[0]?.port && addrs[0].port !== savedPort) {
+        try { local.saveDirectPort(addrs[0].port); } catch {}
+      }
+      update.setDirectAddresses?.(addrs);
+      return addrs;
+    })();
+    if (!explicitTargets) directStarting = run;
+    try {
+      return await run;
+    } finally {
+      if (directStarting === run) directStarting = null;
     }
-    directListener?.close();
-    directListener = listener;
-    const addrs = listener.addresses();
-    update.setDirectAddresses?.(addrs);
-    return addrs;
   }
   if (process.env.NOSTREKA_DIRECT_LISTEN !== "0" && !saved.directDisabled) {
     void startDirect().catch(() => {});

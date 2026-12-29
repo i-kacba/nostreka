@@ -52,6 +52,28 @@ impl History {
         Ok(Self { db, operator: operator.to_owned() })
     }
 
+    fn load_direct_port(&self) -> u16 {
+        self.db
+            .query_row("SELECT value FROM meta WHERE key = 'direct_port'", [], |r| r.get::<_, String>(0))
+            .optional()
+            .ok()
+            .flatten()
+            .and_then(|v| v.parse::<u16>().ok())
+            .filter(|&p| p > 0)
+            .unwrap_or(0)
+    }
+
+    fn save_direct_port(&self, port: u16) -> rusqlite::Result<()> {
+        if port == 0 {
+            return Ok(());
+        }
+        self.db.execute(
+            "INSERT OR REPLACE INTO meta VALUES ('direct_port', ?)",
+            [port.to_string()],
+        )?;
+        Ok(())
+    }
+
     /// Persist sealed permanent grant envelopes and minimal status metadata so the
     /// host can authenticate direct LAN/tailnet peers after a restart without Connect.
     fn save_grants(&self, status: &Value, wanted: &[Route], vaulted: bool) -> rusqlite::Result<()> {
@@ -474,9 +496,23 @@ impl Directory {
         {
             return Vec::new();
         }
+        let preferred_port = self.0.local.lock().unwrap().load_direct_port();
         let (tx, rx) = mpsc::unbounded_channel();
-        let listener = DirectTcpListener::start_private(self.direct_grant_lookup(), self.direct_attach_check(), tx).await;
-        self.attach_direct_listener(listener, rx)
+        let listener = DirectTcpListener::start_private(
+            preferred_port,
+            self.direct_grant_lookup(),
+            self.direct_attach_check(),
+            tx,
+        )
+        .await;
+        let addrs = self.attach_direct_listener(listener, rx);
+        if let Some(port) = addrs.first().map(|a| a.port)
+            && port > 0
+            && port != preferred_port
+        {
+            let _ = self.0.local.lock().unwrap().save_direct_port(port);
+        }
+        addrs
     }
 
     /// Start the direct TCP listener on explicit socket addresses (for tests).
@@ -1622,6 +1658,52 @@ mod tests {
         assert_eq!(cached_status["routes"][0]["id"], route_id);
 
         server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn direct_port_persists_across_listener_restarts() {
+        let dir = std::env::temp_dir().join(format!("nostreka-direct-port-{}", super::super::encode(&crate::connect::direct_tcp::random_bytes::<8>())));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("connect.json");
+        let host_id = id();
+
+        let hist = History::open(&file, &host_id).unwrap();
+        assert_eq!(hist.load_direct_port(), 0);
+        hist.save_direct_port(45678).unwrap();
+        assert_eq!(hist.load_direct_port(), 45678);
+        drop(hist);
+
+        let hist2 = History::open(&file, &host_id).unwrap();
+        assert_eq!(hist2.load_direct_port(), 45678);
+        drop(hist2);
+
+        // If this machine has private IPs, verify start_private rebinds the saved port.
+        let (tx1, _rx1) = mpsc::unbounded_channel();
+        let l1 = DirectTcpListener::start_private(
+            0,
+            Arc::new(|| Vec::new()),
+            Arc::new(|_, _| false),
+            tx1,
+        )
+        .await;
+        let addrs1 = l1.addresses();
+        l1.close();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        if let Some(first) = addrs1.first() {
+            let (tx2, _rx2) = mpsc::unbounded_channel();
+            let l2 = DirectTcpListener::start_private(
+                first.port,
+                Arc::new(|| Vec::new()),
+                Arc::new(|_, _| false),
+                tx2,
+            )
+            .await;
+            let addrs2 = l2.addresses();
+            l2.close();
+            assert_eq!(addrs2.first().map(|a| a.port), Some(first.port));
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
