@@ -101,7 +101,7 @@ function localOwner(host, tet = false) {
 const app = workspace({ native, emit, saved, hosts: pool.hosts, localOwner, answerLink,
   watchJobs: (...args) => updateRoutes.watchJobs(...args), useHost: (...args) => updateRoutes.searchHost(...args) });
 const updateRoutes = connectedServices(pool, app, () => managed || !!localHome,
-  lost => emit("directory", { lost }));
+  lost => emit("directory", { lost }), { onDirectState: event => emit("directState", event) });
 
 function privateFile(filename) {
   const stat = lstatSync(filename, { throwIfNoEntry: false });
@@ -254,7 +254,13 @@ async function command(method, args, transfer) {
       verified = args.verified ?? verified;
       selectedHome = verified?.tet?.routeId ?? args.tetRouteId;
       if (args.signedOut || args.directory) app.endAccess(args.routes, args.kept);
-      return updateRoutes(args.routes, verified, selectedHome, args.directory, args.local, args.root, args.personalHome, args.languages);
+      return updateRoutes(args.routes, verified, selectedHome, args.directory, args.local, args.root, args.personalHome, args.languages, args.direct);
+    case "directConfig":
+      if (managed) throw new Error();
+      return updateRoutes.setDirectConfig(args);
+    case "routePaths":
+      if (managed) return {};
+      return updateRoutes.paths();
     case "ownerBlock": return updateRoutes.blockDevice(args.block, args.hosts);
     case "networkChanged": return updateRoutes.networkChanged();
     case "computerNames": return pool.setNames(args.names);

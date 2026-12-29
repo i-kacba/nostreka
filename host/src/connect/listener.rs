@@ -733,6 +733,7 @@ pub async fn run(root: &Path, home: &Path, external: bool) -> AppResult<()> {
         Options { services, peer: peer.clone(), select, reconcile, observer: Some(Arc::new(ListenerObserver(listener.clone()))) },
     )
     .map_err(denied)?;
+    directory.start_direct().await;
     {
         let directory = directory.clone();
         listener.worker.set_notify(Box::new(move |event| directory.notify(event)));

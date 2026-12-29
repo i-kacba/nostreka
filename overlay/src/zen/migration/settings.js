@@ -1271,7 +1271,9 @@ export function start(mark) {
     code.dir = "ltr";
     code.setAttribute("aria-label", "Host ID");
     pairPanel.append(code, label, element("p", t("This computer and your other computers get access right away. On other web and phone sessions, unlock Fleet to reach it.",
-      "Ten komputer i Twoje pozostałe komputery od razu dostaną dostęp. Na innych sesjach webowych i telefonach odblokuj Flotę, żeby z niego korzystać.")));
+      "Ten komputer i Twoje pozostałe komputery od razu dostaną dostęp. Na innych sesjach webowych i telefonach odblokuj Flotę, żeby z niego korzystać.")),
+      element("p", t("Your devices connect directly on your local network or tailnet when they can, even if Connect is down.",
+        "Twoje urządzenia łączą się bezpośrednio w sieci lokalnej lub tailnecie, gdy to możliwe, także podczas awarii Connect.")));
     const browserHosts = new Map();
     if (services.includes("browser")) {
       pairPanel.append(element("p", t("Remote tabs have their own sign-ins. Personal tabs stay yours until you invite an agent.",
@@ -1643,6 +1645,39 @@ export function start(mark) {
         toggle.checked = !enabled;
         saveRoles(fleet, { peer: host.id, enabled });
       });
+    }
+    const pathNames = {
+      local: t("This computer", "Ten komputer"),
+      lan: t("Local network (LAN)", "Sieć lokalna (LAN)"),
+      tailnet: t("Tailnet", "Tailnet"),
+      webrtc: t("Direct (WebRTC)", "Bezpośrednio (WebRTC)"),
+      relay: t("Through Connect (relay)", "Przez Connect (przekaźnik)"),
+    };
+    const directHosts = hosts.filter(h => !group.some(d => d.id === h.id && d.blocked));
+    for (const host of directHosts) {
+      const settings = sync.directSettingsFor?.(host.id) ?? { enabled: true, custom: "" };
+      const activePath = sync.directPaths?.[host.id];
+      const directLabel = t("Direct connection (LAN and tailnet)", "Połączenie bezpośrednie (LAN i tailnet)");
+      const toggle = roleSwitch(body, settings.enabled, directHosts.length > 1 ? directLabel + " · " + host.name : directLabel);
+      toggle.dataset.focus = "direct:" + host.id;
+      if (activePath && pathNames[activePath]) {
+        const pathNote = element("small", t("Connection: ", "Połączenie: ") + pathNames[activePath]);
+        toggle.previousElementSibling.append(pathNote);
+      }
+      toggle.addEventListener("change", () => {
+        void sync.setDirectEnabled?.(host.id, toggle.checked);
+      });
+      const customInput = document.createElement("input");
+      customInput.type = "text";
+      customInput.autocomplete = "off";
+      customInput.dir = "ltr";
+      customInput.placeholder = "192.168.1.10:41234";
+      customInput.value = settings.custom;
+      customInput.setAttribute("aria-label", t("Custom address", "Własny adres"));
+      customInput.addEventListener("change", () => {
+        void sync.setDirectCustomAddress?.(host.id, customInput.value);
+      });
+      body.append(line(element("span", t("Custom address", "Własny adres")), customInput));
     }
     const operators = group.filter(d => d.operator);
     for (const [index, device] of operators.entries()) {

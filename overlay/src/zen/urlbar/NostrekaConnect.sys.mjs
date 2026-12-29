@@ -564,6 +564,26 @@ export class Connect {
     return open(key, this.#localContext(), box);
   }
 
+  #directGrantsContext() {
+    return JSON.stringify(["direct-grants/1", this.#vaultContext(), this.#credentials.owner, this.id]);
+  }
+
+  async sealDirectGrants(grants) {
+    const fleet = this.#fleet;
+    requireValid(fleet?.key && !fleet.web && !this.#credentials.mobile && fleet.salt, 403);
+    return { salt: encode(fleet.salt), box: await seal(fleet.key, this.#directGrantsContext(), grants) };
+  }
+
+  async openDirectGrants({ salt, box }, { passphrase, remembered }) {
+    const credentials = this.#credentials;
+    requireValid(credentials.sealed && !credentials.web && !credentials.mobile && validId(credentials.owner), 403);
+    if (remembered) requireValid(remembered.owner === credentials.owner && remembered.recipient === this.id &&
+      remembered.context === this.#vaultContext() && remembered.salt === salt && validId(remembered.key), 403);
+    const bytes = decode(salt);
+    const key = remembered ? await aes(remembered.key) : await vaultKey(phraseText(passphrase, bytes), bytes);
+    return open(key, this.#directGrantsContext(), box);
+  }
+
   async createFleetVault(passphrase, hosts, devices = {}, kind = "own") {
     const status = await this.status();
     requireValid(status.manager && !this.#credentials.sealed && this.#credentials.owner === this.id && hosts.length, 403);

@@ -13,8 +13,9 @@ use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-use super::channel::{Channel, ChannelEvent};
+use super::channel::{Channel, ChannelEvent, ChannelRoute};
 use super::control::{Control, OpenOptions};
+use super::direct_tcp::{DirectAddress, IncomingDirect};
 use super::{Route, now_ms};
 
 /// What serves confirmed channels. `open` binds one channel and resolves to
@@ -79,6 +80,7 @@ struct State {
     authorized: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     revoked: Option<Arc<dyn Fn(&str) + Send + Sync>>,
     owner_block: Option<OwnerBlock>,
+    direct_addresses: Vec<DirectAddress>,
     waiting: Vec<String>,
     connecting: usize,
 }
@@ -133,6 +135,7 @@ impl Routes {
                         let entry = state.active.get_mut(&id).unwrap();
                         let changed = if entry.independent() {
                             entry.route.mode = route.mode.clone();
+                            entry.route.stun = route.stun.clone();
                             **route != entry.route
                         } else {
                             replaced || **route != entry.route
@@ -225,6 +228,138 @@ impl Routes {
         };
         self.notify(downs);
         kept
+    }
+
+    /// Update the host's private direct TCP listener addresses and notify open
+    /// installed host-side channels over their encrypted transport.
+    pub fn set_direct_addresses(&self, addresses: Vec<DirectAddress>) {
+        let channels: Vec<Channel> = {
+            let mut state = self.0.state.lock().unwrap();
+            if state.direct_addresses == addresses {
+                return;
+            }
+            state.direct_addresses = addresses.clone();
+            state
+                .active
+                .values()
+                .filter(|e| e.route.side == "host" && e.route.installed())
+                .flat_map(|e| e.sessions.iter().filter_map(|s| s.channel.clone()))
+                .filter(|ch| ch.active() && ch.accepts_addresses())
+                .collect()
+        };
+        let msg = json!({ "type": "direct-addresses", "addresses": addresses });
+        for channel in channels {
+            let msg = msg.clone();
+            tokio::spawn(async move {
+                let _ = channel.send(&msg).await;
+            });
+        }
+    }
+
+    pub fn set_owner_block(&self, owner_block: Option<OwnerBlock>) {
+        self.0.state.lock().unwrap().owner_block = owner_block;
+    }
+
+    pub fn has_attach_token(&self, route_id: &str, token: &str) -> bool {
+        let state = self.0.state.lock().unwrap();
+        state.active.get(route_id).is_some_and(|entry| {
+            entry
+                .sessions
+                .iter()
+                .filter_map(|s| s.channel.as_ref())
+                .any(|ch| ch.active() && ch.attach_token().as_deref() == Some(token))
+        })
+    }
+
+    /// Accept an authenticated incoming direct TCP connection (either `open` a new
+    /// channel without Connect or `attach` to upgrade an existing live channel).
+    pub fn incoming_direct(&self, incoming: IncomingDirect) {
+        match incoming {
+            IncomingDirect::Attach { route, kind, token, stream } => {
+                let target = {
+                    let state = self.0.state.lock().unwrap();
+                    state.active.get(&route.id).and_then(|entry| {
+                        entry
+                            .sessions
+                            .iter()
+                            .filter_map(|s| s.channel.as_ref())
+                            .find(|ch| ch.active() && ch.attach_token().as_deref() == Some(token.as_str()))
+                            .cloned()
+                    })
+                };
+                if let Some(channel) = target {
+                    channel.attach_tcp(kind, stream);
+                }
+            }
+            IncomingDirect::Open { route, kind, encrypt, decrypt, attach_token, peer_hello, stream } => {
+                if route.side != "host" || !route.installed() {
+                    return;
+                }
+                let (downs, serial, session) = {
+                    let mut state = self.0.state.lock().unwrap();
+                    let downs = if state.active.contains_key(&route.id) {
+                        self.detach(&mut state, &route.id, false)
+                    } else {
+                        let serial = self.0.serials.fetch_add(1, Ordering::SeqCst);
+                        state.active.insert(
+                            route.id.clone(),
+                            Entry { route: route.clone(), serial, delay: 500, sessions: Vec::new(), retry: None, expiry: None },
+                        );
+                        Vec::new()
+                    };
+                    let entry = state.active.get_mut(&route.id).unwrap();
+                    entry.route = route.clone();
+                    let session = Arc::new(AtomicBool::new(true));
+                    entry.sessions.push(Session { active: session.clone(), channel: None });
+                    (downs, entry.serial, session)
+                };
+                self.notify(downs);
+                let current = Current {
+                    routes: Arc::downgrade(&self.0),
+                    id: route.id.clone(),
+                    serial,
+                    session: session.clone(),
+                };
+                let (events_tx, events) = mpsc::unbounded_channel();
+                let channel = Channel::new_direct_tcp(
+                    ChannelRoute {
+                        id: route.id.clone(),
+                        host: route.host.clone(),
+                        device: route.device.clone(),
+                        service: route.service.clone(),
+                        secret: route.secret.clone(),
+                        host_side: true,
+                        stun: None,
+                        brief: false,
+                        direct: false,
+                        expires: Arc::new(|| None),
+                    },
+                    kind,
+                    encrypt,
+                    decrypt,
+                    attach_token,
+                    &peer_hello,
+                    stream,
+                    events_tx,
+                );
+                let recorded = {
+                    let mut state = self.0.state.lock().unwrap();
+                    state
+                        .active
+                        .get_mut(&route.id)
+                        .filter(|e| e.serial == serial)
+                        .and_then(|entry| entry.sessions.iter_mut().find(|s| Arc::ptr_eq(&s.active, &session)))
+                        .filter(|s| s.active.load(Ordering::SeqCst))
+                        .map(|s| s.channel = Some(channel.clone()))
+                        .is_some()
+                };
+                if !recorded {
+                    channel.close();
+                    return;
+                }
+                self.spawn_events(route.id.clone(), route, serial, session, current, channel, events);
+            }
+        }
     }
 
     /// `update.incoming(id, offer, control)`: a peer calls a grant this operator serves.
@@ -389,7 +524,9 @@ impl Routes {
             while let Some(event) = events.recv().await {
                 match event {
                     ChannelEvent::Open(reply) => {
-                        let fresh = current.get() && route.expires.is_none_or(|e| e > now_ms()) && routes.authorized();
+                        let fresh = current.get()
+                            && route.expires.is_none_or(|e| e > now_ms())
+                            && (channel.independent() || routes.authorized());
                         let Some(receiver) = receiver.take().filter(|_| fresh) else {
                             let _ = reply.send(false);
                             channel.close();
@@ -403,10 +540,20 @@ impl Routes {
                         let current = current.clone();
                         let id = id.clone();
                         tokio::spawn(async move {
-                            let bound = service.open(route, channel, receiver, current.clone()).await;
+                            let bound = service.open(route.clone(), channel.clone(), receiver, current.clone()).await;
                             let accepted = bound && current.get();
                             if accepted {
                                 routes.opened(&id, serial);
+                                // Advertise this host's private addresses strictly inside the encrypted channel.
+                                if route.side == "host" && route.installed() && channel.accepts_addresses() {
+                                    let addrs = routes.0.state.lock().unwrap().direct_addresses.clone();
+                                    if !addrs.is_empty() {
+                                        let ch = channel.clone();
+                                        tokio::spawn(async move {
+                                            let _ = ch.send(&json!({ "type": "direct-addresses", "addresses": addrs })).await;
+                                        });
+                                    }
+                                }
                             }
                             let _ = reply.send(accepted);
                         });

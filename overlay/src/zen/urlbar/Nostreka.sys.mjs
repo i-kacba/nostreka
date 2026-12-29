@@ -5239,6 +5239,7 @@ export function initWindow(win) {
       initialRoutes: () => sync.initialRoutes(),
       signedOut: () => ["off", "denied"].includes(sync.status),
       directory: lost => sync.directoryChanged(lost),
+      directState: event => sync.directStateChanged(event),
       connected,
       disconnected,
       registered,
