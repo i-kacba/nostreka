@@ -7,6 +7,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, w
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { isDeepStrictEqual } from "node:util";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { runInNewContext } from "node:vm";
 import { Connect, fleetHosts, parsePhoneAddRequest } from "../overlay/src/zen/urlbar/NostrekaConnect.sys.mjs";
@@ -520,19 +521,26 @@ test("phone key approves web and desktop devices, resets passphrase, notifies ot
 
   // 2) Phone scans and approves a new desktop browser (receives outer vault key ONLY, never owner key).
   const newDesk = await enroll("MacBook Air");
-  const deskReq = newDesk.createPhoneAddRequest({ web: false });
+  const profile = { credentials: newDesk.credentials(), local: { active: false, joinPending: true, items: {}, revision: 0, issued: {} } };
+  const browser = await desktopSync({
+    AbortSignal, structuredClone, setTimeout: (fn, delay) => delay === 1500 && setImmediate(fn), system: "linux", same: isDeepStrictEqual,
+    broker: async () => [], connectRoutes: async () => {}, usingConnect: () => false, allHosts: () => [], canSwitch: () => false,
+    IOUtils: { async getChildren() { return []; }, async exists(file) { return file.includes("device"); }, async setPermissions() {},
+      async readJSON() { return { value: profile }; }, async writeJSON() {}, async remove() {} },
+  });
+  const deskReq = browser.createPhoneAddRequest();
+  const opening = browser.acceptPhoneApproval(deskReq.nonce, true, new AbortController().signal);
   const parsedDesk = parsePhoneAddRequest(deskReq.payload);
   assert.equal(parsedDesk?.kind, "browser");
   await phoneSession.approveScannedDevice(parsedDesk);
-
-  const newDeskStatus = await newDesk.status();
-  assert.equal(newDeskStatus.status, "connected");
-  assert.ok(newDeskStatus.fleetBox?.box);
-  const acceptedDesk = await newDesk.acceptPhoneApproval(newDeskStatus, deskReq.nonce, { installed: true });
-  assert.equal(acceptedDesk.hosts[0].id, host.id);
+  await opening;
+  assert.equal(browser.connected, true);
+  assert.equal(browser.fleet.hosts.map(h => h.id).join(), host.id);
+  assert.equal(browser.phoneKeys.map(({ id, biometry }) => id + " " + biometry).join(), phone.id + " face-id");
+  assert.equal((await newDesk.status()).fleetBox, undefined);
   // Desktop unlocked via phone cannot change passphrase without entering passphrase (no owner key).
   await assert.rejects(
-    newDesk.changeFleetPassphrase("one two three four five six", "one two three four five six", "words"),
+    browser.changeFleetPassphrase("one two three four five six", "one two three four five six", "words"),
     { status: 403 },
   );
 
