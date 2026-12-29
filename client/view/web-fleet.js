@@ -201,6 +201,7 @@ export function webFleet({ fleet, computers: managed, openComputerSettings, init
   const content = el("div", "stack fleet-root");
   const box = dialog(t("Fleet", "Flota"), content);
   box.className = "computer-settings fleet";
+  const release = fleet.hold?.();
 
   let dirStatus = null;
   let fleetView = null;
@@ -1728,7 +1729,7 @@ export function webFleet({ fleet, computers: managed, openComputerSettings, init
   }, { signal });
   fleet.subscribe(() => { if (!signal.aborted && step === "list") void reload(); }, signal);
   fleet.signal.addEventListener("abort", () => { stopMove(); stopBlockPoll(); clearReadings(); box.close(); }, { signal });
-  box.addEventListener("close", () => { stopMove(); stopBlockPoll(); controller.abort(); clearReadings(); closed?.(); }, { once: true });
+  box.addEventListener("close", () => { stopMove(); stopBlockPoll(); controller.abort(); clearReadings(); closed?.(); release?.(); }, { once: true });
 
   render();
   void reload();

@@ -24,6 +24,8 @@ export function connectPortal({ gate, resetView, renderNav, open, active, restor
   const settings = new Set();
   let sessionManage;
   let supportsNewFleet = false;
+  let fleetDialogs = 0;
+  let heldOpening = false;
   let lastOldFleets = [];
   let lastReplacement = null;
   let dismissedReplacement = null;
@@ -51,6 +53,7 @@ export function connectPortal({ gate, resetView, renderNav, open, active, restor
     control = null;
     previousControl?.close();
     waitForHome = opening = null;
+    heldOpening = false;
     const previous = [...hosts.values()];
     hosts.clear();
     revokedStorage.clear();
@@ -1142,6 +1145,9 @@ export function connectPortal({ gate, resetView, renderNav, open, active, restor
       return gate(t("No access to Tet", "Brak dostępu do Teta"), noTetAccess(), available(), exit());
     }
     if (ready) {
+      // A conversation that opens by itself closes every dialog. Someone in Fleet may be showing a
+      // code to a computer or typing the passphrase, so it waits until they are done there.
+      if (fleetDialogs) return void (heldOpening = true);
       if (!nav.home && !saved.operator && waitForHome !== null && grants("tet").length) {
         waitForHome ??= setTimeout(() => { waitForHome = null; refresh(); }, 2000);
         return;
@@ -1533,8 +1539,7 @@ export function connectPortal({ gate, resetView, renderNav, open, active, restor
       if (signal.aborted || current !== revision) return;
       const routes = await client.routes(status).catch(() => { if (current === revision) end(); });
       if (signal.aborted || current !== revision) return;
-      const hasHosts = client.webProfile().hosts.length > 0;
-      if ((hasHosts && !routes.some(navigable)) || routes.some(r => !r.web ||
+      if (!routes.some(navigable) && client.webProfile().hosts.length > 0 || routes.some(r => !r.web ||
           r.expires <= Date.now() || r.service === "guidance" && !r.expires)) return end();
       supportsNewFleet = status.newFleet === 1;
       lastOldFleets = status.oldFleets ?? [];
@@ -1733,6 +1738,15 @@ export function connectPortal({ gate, resetView, renderNav, open, active, restor
   const fleet = {
     signal,
     signInForNewFleet,
+    hold() {
+      fleetDialogs++;
+      return () => {
+        fleetDialogs--;
+        if (fleetDialogs || !heldOpening) return;
+        heldOpening = false;
+        refresh();
+      };
+    },
     origin: typeof location === "object" ? location.origin : "",
     selfId: () => client?.id,
     trusted: () => trusted,
