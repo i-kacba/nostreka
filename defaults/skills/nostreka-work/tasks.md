@@ -25,12 +25,14 @@ actual blockers separately from the links that group the work.
 
 ## Taking and closing work
 
-The `ready` view shows open tickets whose blockers are closed. Work can also
-build on a blocker in `accept` or `live` once all its pull requests are
-released, because only the person's look or the last check is left. It still
-waits when the blocker's `nostreka.involve` is `accept`: the person asked to
-see that one first. Claim the ticket before work so concurrent sessions skip
-it. Resolve an existing claim with its owner before taking over.
+`ntsk ready` lists tickets whose blockers are closed. In Spaces the caretaker
+can also start work once every pull request of a blocker has merged and
+passed CI and only delivery or verification remains. Build on the merged
+code. The predecessor stays open for its own check after release. A result
+in `live` or `accept` can still be used while it awaits a final look.
+If the person asked to accept the blocker first (`nostreka.involve` is
+`accept`), wait for them. Claim the ticket before work so concurrent sessions
+skip it. Resolve an existing claim with its owner before taking over.
 
 A task that comes from a document names it when you create it:
 
@@ -86,10 +88,13 @@ ntsk --project <project> meta set <ref> nostreka.now --json-value \
   Leave it out for a release that will report back on its own.
 - When a ticket waits for another one, link that as its blocker with
   `ntsk edit <ref> --blocked-by <other>`, also across projects. The caretaker
-  takes the ticket up as soon as the blocker is done. It doesn't read
-  references in `text` or `next`, so a wait that stands only there lasts at
-  least a day too long. Every other wait needs `wakeAt` or a pull request on
-  its way.
+  reads links, not references in `text` or `next`. When work needs a deployed
+  result before it can start, list those blockers' UIDs in `nostreka.waitForLive`
+  on the dependent ticket. Get each `.issue.uid` from `ntsk show <other> --json`.
+  Preserve existing entries when setting the list, for example
+  `ntsk meta set <ref> nostreka.waitForLive --json-value '["<uid>"]'`.
+  Those links wait for closure or a delivered result in `live` or `accept`.
+  Every other wait needs `wakeAt` or a pull request on its way.
 - For `decide` write one question in `next` with your recommendation, and give
   the answers in `options`, the one you recommend first. The person picks one
   with a single tap and can add a note or answer in their own words. Give two

@@ -228,6 +228,18 @@ test("a blocker that only waits for the person blocks nothing, in any project", 
     await say({ "nostreka.pulls": {}, "nostreka.delivery": { pulls: [{ url, head, state, at }] } });
     assert.deepEqual(await seen(), [expected, expected], state);
   }
+  await say({ "nostreka.delivery": { pulls: [{ url, head, state: "merged", ci: "passed", at }] } });
+  assert.deepEqual(await seen(), [open, open]);
+  await say({ "nostreka.involve": "accept" });
+  assert.deepEqual(await seen(), [blocked, blocked]);
+  await say({ "nostreka.involve": null, "nostreka.now": { state: "waiting", by: "nostreka" } });
+  assert.deepEqual(await seen(), [open, open]);
+  for (const state of ["working", "waiting", "decide"]) {
+    await say({ "nostreka.now": { state } });
+    assert.deepEqual(await seen(), [blocked, blocked]);
+  }
+  await say({ "nostreka.now": { state: "release" } });
+  assert.deepEqual(await seen(), [open, open]);
   // The label asks for a decision, whatever the agent says.
   await ledger("POST", `${elsewhere}/${far}/labels`, { label: "needs-decision" });
   assert.deepEqual(await seen(), [blocked, blocked]);
