@@ -553,3 +553,97 @@ export function createSpaceTopics(db, lib) {
 
   return { read, edit };
 }
+
+// All assignable documents in a Space and its projects, descending into subfolders without reading contents.
+export async function listAssignableTopicDocuments({
+  space,
+  projects,
+  spaceFiles,
+  listRemote,
+  documentType,
+  projectDocument,
+  items,
+  signal,
+  timeoutMs = 8000,
+}) {
+  const sources = [space, ...projects];
+  const documents = [];
+  let partial = false;
+  if (spaceFiles?.enabled) {
+    const scope = signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs);
+    const walkSource = async source => {
+      const { storageHostId, storageRootId } = spaceFiles.effectiveBinding(source);
+      const isLocal = spaceFiles.isLocalHost(storageHostId);
+      const visited = new Set();
+      const walkDir = async (dirPath, depth) => {
+        if (scope.aborted) {
+          partial = true;
+          return;
+        }
+        if (visited.has(dirPath) || depth > 16) return;
+        visited.add(dirPath);
+        let entries;
+        try {
+          ({ entries = [] } = isLocal
+            ? spaceFiles.list(source, dirPath)
+            : await listRemote(storageHostId, { id: source.id, name: source.name, folderName: source.folderName, storageRootId }, dirPath, scope));
+        } catch (error) {
+          signal?.throwIfAborted();
+          if (dirPath !== "" || error?.status !== 404) partial = true;
+          return;
+        }
+        const subdirs = [];
+        for (const entry of entries) {
+          if (entry.kind === "file" && !entry.conflict && documentType(entry.name)) {
+            documents.push({
+              spaceId: source.id,
+              projectName: source.id === space.id ? null : source.name,
+              path: entry.path ?? (dirPath ? `${dirPath}/${entry.name}` : entry.name),
+              name: entry.name,
+              itemId: entry.itemId ?? null,
+              revisionId: entry.revisionId ?? null,
+              updatedAt: entry.mtimeMs ? new Date(entry.mtimeMs).toISOString() : null,
+            });
+          } else if (entry.kind === "directory" && !entry.conflict) {
+            const nextPath = entry.path ?? (dirPath ? `${dirPath}/${entry.name}` : entry.name);
+            if (nextPath) subdirs.push(nextPath);
+          }
+        }
+        for (const sub of subdirs) {
+          if (scope.aborted) {
+            partial = true;
+            return;
+          }
+          await walkDir(sub, depth + 1);
+        }
+      };
+      await walkDir("", 0);
+    };
+    const queue = [...sources];
+    const workers = Array.from({ length: Math.min(4, queue.length) }, async () => {
+      while (queue.length) await walkSource(queue.shift());
+    });
+    await Promise.all(workers);
+  } else if (items) {
+    for (const source of sources) {
+      for (const item of items(source.id)) {
+        if (item.spaceId === source.id && projectDocument(item)) {
+          documents.push({
+            spaceId: source.id,
+            projectName: source.id === space.id ? null : source.name,
+            path: item.name,
+            name: item.name,
+            itemId: item.id,
+            revisionId: item.revisionId ?? null,
+            updatedAt: item.createdAt ?? null,
+          });
+        }
+      }
+    }
+  }
+  return {
+    partial,
+    documents: documents.sort((a, b) =>
+      (a.projectName ?? "").localeCompare(b.projectName ?? "") || a.path.localeCompare(b.path)),
+  };
+}

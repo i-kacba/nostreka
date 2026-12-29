@@ -13,7 +13,7 @@ import { createPullDelivery } from "./pull-delivery.mjs";
 import { createPullHandovers } from "./pull-handovers.mjs";
 import { createSeszatPreferences } from "./seszat-preferences.mjs";
 import { spaceStatus } from "./space-status.mjs";
-import { createSpaceTopics } from "./space-topics.mjs";
+import { createSpaceTopics, listAssignableTopicDocuments } from "./space-topics.mjs";
 import { createCaretaker, threadActivity } from "./caretaker.mjs";
 import { createDeliveryGrants } from "./delivery-grants.mjs";
 import { createBackup } from "./backup.mjs";
@@ -429,52 +429,19 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
 
   const projectsIn = (s, archived) => heldProjects(lib.spaces(), s, archived);
 
-  // All assignable documents in a Space and its projects, without reading contents.
+  // All assignable documents in a Space and its projects, including subfolders, without reading contents.
   async function spaceTopicDocuments(space, signal) {
-    const projects = projectsIn(space.id, space.archived);
-    const sources = [space, ...projects];
-    const documents = [];
-    let partial = false;
-    if (lib.spaceFiles?.enabled) {
-      const scope = AbortSignal.any([signal, AbortSignal.timeout(8000)]);
-      await parallel(sources, 4, async source => {
-        try {
-          for (const entry of await documentFiles(source, scope)) {
-            documents.push({
-              spaceId: source.id,
-              projectName: source.id === space.id ? null : source.name,
-              path: entry.path ?? entry.name,
-              name: entry.name,
-              itemId: entry.itemId ?? null,
-              revisionId: entry.revisionId ?? null,
-              updatedAt: entry.mtimeMs ? new Date(entry.mtimeMs).toISOString() : null,
-            });
-          }
-        } catch (error) {
-          signal.throwIfAborted();
-          partial ||= error.status !== 404;
-        }
-      });
-    } else for (const source of sources) {
-      for (const item of lib.items(source.id)) {
-        if (item.spaceId === source.id && projectDocument(item)) {
-          documents.push({
-            spaceId: source.id,
-            projectName: source.id === space.id ? null : source.name,
-            path: item.name,
-            name: item.name,
-            itemId: item.id,
-            revisionId: item.revisionId ?? null,
-            updatedAt: item.createdAt ?? null,
-          });
-        }
-      }
-    }
-    return {
-      partial,
-      documents: documents.sort((a, b) =>
-        (a.projectName ?? "").localeCompare(b.projectName ?? "") || a.path.localeCompare(b.path)),
-    };
+    return listAssignableTopicDocuments({
+      space,
+      projects: projectsIn(space.id, space.archived),
+      spaceFiles: lib.spaceFiles,
+      listRemote: (storageHostId, target, path, scope) =>
+        work.storage.call(storageHostId, client => client.list(target, { path }, scope)),
+      documentType,
+      projectDocument,
+      items: id => lib.items(id),
+      signal,
+    });
   }
 
   // The latest documents of a Space and its projects. A folder that cannot be read makes the answer partial.

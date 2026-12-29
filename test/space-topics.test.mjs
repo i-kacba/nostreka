@@ -7,7 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { heldProjects } from "../shared/spaces.mjs";
 import { createLibrary } from "../tet/library.mjs";
-import { createSpaceTopics } from "../tet/space-topics.mjs";
+import { createSpaceTopics, listAssignableTopicDocuments } from "../tet/space-topics.mjs";
 
 function openTestStore(t) {
   const dir = fs.mkdtempSync(join(tmpdir(), "nostreka-space-topics-"));
@@ -230,4 +230,51 @@ test("Topic index survives file rename via itemId and prevents leaks on project 
   assert.equal(afterMove.topics.length, 0);
   assert.ok(!JSON.stringify(afterMove).includes("Custom Roadmap Name"));
   assert.ok(!JSON.stringify(afterMove).includes("architecture-roadmap.md"));
+});
+
+test("Assignable topic documents include files in subfolders and can be assigned", async t => {
+  const { lib, read, edit } = openTestStore(t);
+  const space = lib.createSpace({ name: "Engineering" });
+  lib.linkProjects([
+    { id: "kata-01h0000000000000000000021", name: "core-app", parentId: space.id },
+  ]);
+  const proj = lib.space("kata-01h0000000000000000000021");
+
+  lib.spaceFiles.mkdir(space, "notes");
+  await lib.spaceFiles.write(space, "notes/plan.md", { text: "# Plan\nSubfolder plan.\n", baseRevisionId: null });
+  lib.spaceFiles.mkdir(proj, "docs");
+  lib.spaceFiles.mkdir(proj, "docs/rfc");
+  await lib.spaceFiles.write(proj, "docs/rfc/storage.md", { text: "# Storage RFC\nNested doc.\n", baseRevisionId: null });
+
+  const listed = await listAssignableTopicDocuments({
+    space,
+    projects: [proj],
+    spaceFiles: lib.spaceFiles,
+    documentType: name => /\.(md|txt|html)$/i.test(name),
+  });
+  assert.equal(listed.partial, false);
+  assert.deepEqual(
+    listed.documents.map(d => [d.projectName, d.path]),
+    [
+      [null, "notes/plan.md"],
+      ["core-app", "docs/rfc/storage.md"],
+    ],
+  );
+
+  const area = edit(space.id, { action: "upsertArea", category: "plans", title: "Roadmaps" });
+  const nestedDoc = listed.documents.find(d => d.path === "docs/rfc/storage.md");
+  edit(space.id, {
+    action: "upsertTopic",
+    areaId: area.areaId,
+    title: "Storage RFC",
+    description: "Nested document from subfolder.",
+    targetSpaceId: nestedDoc.spaceId,
+    targetPath: nestedDoc.path,
+    targetItemId: nestedDoc.itemId,
+  });
+
+  const index = read(space.id);
+  assert.equal(index.topics.length, 1);
+  assert.equal(index.topics[0].targetPath, "docs/rfc/storage.md");
+  assert.equal(index.topics[0].available, true);
 });
