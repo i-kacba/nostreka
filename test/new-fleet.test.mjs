@@ -172,7 +172,8 @@ test("the old passphrase restores the old Fleet for a device outside and inside 
 });
 
 // One computer can have a personal binding and another person's. Only this account's owner may change.
-test("connect move changes only this person's binding and finishes after an interruption", real, async t => {
+// The desktop pairs a computer without writing the account to its binding.
+for (const known of [true, false]) test(`connect move changes only the owner of a binding ${known ? "with" : "without"} an account and finishes after an interruption`, real, async t => {
   const { enroll, hosts: [draugr], browser } = await setup(t);
   const home = mkdtempSync(join(tmpdir(), "connect-move-"));
   t.after(() => rmSync(home, { recursive: true, force: true }));
@@ -181,7 +182,7 @@ test("connect move changes only this person's binding and finishes after an inte
   const file = join(secrets, "connect.json");
   const before = await draugr.client.status();
   const saved = { environmentId: "e", managerId: before.devices.find(d => d.id === draugr.pin.id).approvedBy,
-    accountId: before.accountId, hostOnly: false, credentials: draugr.client.credentials() };
+    ...(known && { accountId: before.accountId }), hostOnly: false, credentials: draugr.client.credentials() };
   writeFileSync(file, JSON.stringify(saved), { mode: 0o600 });
   const run = async (...lines) => {
     const child = spawn(process.execPath, [fileURLToPath(new URL("../connect/move.mjs", import.meta.url))],
@@ -219,4 +220,10 @@ test("connect move changes only this person's binding and finishes after an inte
   assert.equal(JSON.parse(readFileSync(file, "utf8")).managerId, managerId);
   assert.match((await run()).out, /przeniesiony/);
   assert.equal(JSON.parse(readFileSync(file, "utf8")).managerId, saved.managerId);
+
+  // Connect names an owner that this computer never accepted. Nobody may call that moved.
+  writeFileSync(file, JSON.stringify({ ...saved, managerId }), { mode: 0o600 });
+  writeFileSync(file + ".move", JSON.stringify({ owner: managerId }), { mode: 0o600 });
+  await assert.rejects(movable([home]), { code: "move-unfinished" });
+  assert.equal((await run()).code, 1);
 });

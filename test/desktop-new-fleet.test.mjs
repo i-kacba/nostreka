@@ -97,7 +97,6 @@ async function setup(t) {
     const saved = {
       environmentId: "env-" + host.pin.name,
       managerId: st.devices.find(d => d.id === host.pin.id).approvedBy,
-      accountId: st.accountId,
       hostOnly: false,
       credentials: host.client.credentials(),
     };

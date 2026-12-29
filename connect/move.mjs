@@ -59,7 +59,8 @@ async function finish(entry, owner) {
   const { client, saved, file, home } = entry;
   const status = await client.status();
   const self = status.devices?.find(d => d.id === client.id);
-  if (status.accountId !== saved.accountId || self?.approvedBy !== owner) return false;
+  // A computer paired from the desktop has no account in its binding.
+  if (saved.accountId !== undefined && status.accountId !== saved.accountId || self?.approvedBy !== owner) return false;
   replaceOwner(file, saved, owner);
   // Other services read the file again by themselves.
   if (saved.hostOnly) listen(home, saved.home);
@@ -69,13 +70,16 @@ async function finish(entry, owner) {
 // Resolves to the operators that still wait for a code.
 export async function movable(homes) {
   const waiting = [];
-  let finished = 0;
+  let finished = 0, unfinished = false;
   for (const entry of await operators(homes)) {
     if (!entry.status || entry.status.status !== "connected") continue;
     const owner = pendingOwner(entry.file);
     if (owner && await finish(entry, owner)) finished++;
+    else if (owner && entry.status.devices.find(d => d.id === entry.client.id)?.approvedBy !== entry.saved.managerId) unfinished = true;
     else if (entry.status.replacement) waiting.push(entry);
   }
+  // Connect names another owner than the binding, so the service here has no access. Never call that moved.
+  if (unfinished) throw Object.assign(new Error("This computer has not finished moving."), { status: 409, code: "move-unfinished" });
   return { waiting, finished, at: waiting[0]?.status.replacement.at, restored: waiting[0]?.status.replacement.restored };
 }
 

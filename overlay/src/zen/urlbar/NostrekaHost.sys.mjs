@@ -459,7 +459,9 @@ export async function agreeLocalMove(move) {
 }
 
 export async function completeLocalMove() {
-  if (managed || !localAvailable || !(await ensureClient())) return;
+  if (managed || !localAvailable || !(await ensureClient())) {
+    throw Object.assign(new Error("Couldn’t reach Nostreka AI on this computer."), { status: 503 });
+  }
   return broker("completeLocalMove", { root, personalHome: home });
 }
 
