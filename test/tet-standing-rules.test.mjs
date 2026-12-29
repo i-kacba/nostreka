@@ -92,7 +92,8 @@ function conversation(t, ...integrations) {
     db.prepare("INSERT INTO tet_posts(spaceId,kind,threadId,messageId,delivered) VALUES ('personal','tet','tet',?,1)").run(id);
     await agent.prepare("personal", { ...ref, messageId: id }, false, text, [], signal, owner, kind);
     const use = (name, args) => invoke({ threadId: "tet", runId: id, userMessageId: id, name, arguments: args, signal });
-    await use("seszat_turn_context", { sessionState: "warm" });
+    const fresh = messages.length === 1 || await agent.shouldStartFresh("personal", { ...ref, messageId: id }, { signal });
+    await use("seszat_turn_context", { sessionState: fresh ? "fresh" : "warm" });
     return use;
   };
   // Tet wakes on its own, for example after a helper's report.
