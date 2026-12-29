@@ -212,6 +212,7 @@ export function webFleet({ fleet, computers: managed, openComputerSettings, init
   let step = initialStep || "list"; // "list" | "add-choose" | "add-host" | "add-browser" | "move" | "notme" | "restore" | "lost" | "device" | "devask" | "blocked" | "lostphrase"
   let addWizard = null;
   let moveState = null; // { code, moved: Map, abort: AbortController, expired: boolean }
+  let blockPoll = null; // { id, abort: AbortController }
   let restoreTarget = null;
   let lostDevice = null;
   const openKeys = new Set();
@@ -230,6 +231,12 @@ export function webFleet({ fleet, computers: managed, openComputerSettings, init
     moveState.abort?.abort();
     moveState = null;
     try { fleet.hideMoveCode?.(); } catch {}
+  }
+
+  function stopBlockPoll() {
+    if (!blockPoll) return;
+    blockPoll.abort?.abort();
+    blockPoll = null;
   }
 
   async function runAuthorized(target, action) {
@@ -932,21 +939,81 @@ export function webFleet({ fleet, computers: managed, openComputerSettings, init
 
     if (step === "devask") {
       const d = lostDevice;
-      if (!d) { step = "device"; render(); return; }
+      if (!d) { stopBlockPoll(); step = "device"; render(); return; }
       const name = devName(d);
       const plName = name.replace(/^Komputer/, "komputer").replace(/^Telefon/, "telefon");
       const heading = el("h3", "", t(`Block ${name}?`, `Zablokować ${plName}?`));
       heading.tabIndex = -1;
+      const waiting = blockPoll?.id === d.id;
+      const statusLine = el("p", "muted", waiting
+        ? t("Confirm the block on the page that opened.", "Potwierdź blokadę na otwartej stronie.") : "");
+      statusLine.role = "status";
+      statusLine.hidden = !waiting;
+      function startBlockPoll() {
+        if (blockPoll?.id === d.id) return;
+        stopBlockPoll();
+        const attempt = new AbortController();
+        const current = { id: d.id, abort: attempt };
+        blockPoll = current;
+        const stop = AbortSignal.any([signal, attempt.signal]);
+        let wake = null;
+        const onVis = () => { if (!document.hidden) wake?.(); };
+        document.addEventListener("visibilitychange", onVis, { signal: stop });
+        (async () => {
+          while (!stop.aborted && blockPoll === current && step === "devask") {
+            await new Promise(resolve => {
+              const timer = setTimeout(() => { wake = null; resolve(); }, 2000);
+              wake = () => { clearTimeout(timer); wake = null; resolve(); };
+              stop.addEventListener("abort", () => { clearTimeout(timer); wake = null; resolve(); }, { once: true });
+            });
+            if (stop.aborted || blockPoll !== current || step !== "devask") return;
+            try {
+              let list = null;
+              if (fleet.canManage()) {
+                const view = await fleet.refresh();
+                if (stop.aborted || blockPoll !== current || step !== "devask") return;
+                if (Array.isArray(view?.roster)) {
+                  fleetView = view;
+                  dirStatus = { ...(dirStatus ?? {}), devices: view.roster };
+                  list = view.roster;
+                }
+              }
+              if (!list) {
+                const st = await fleet.status(stop);
+                if (stop.aborted || blockPoll !== current || step !== "devask") return;
+                if (Array.isArray(st?.blockDevices)) {
+                  list = st.blockDevices;
+                } else if (Array.isArray(st?.devices) && st.devices.some(x => x.id !== selfId)) {
+                  dirStatus = st;
+                  list = st.devices;
+                }
+              }
+              if (!list) continue;
+              const row = list.find(x => x.id === d.id);
+              if (!row || row.blocked === true) {
+                stopBlockPoll();
+                step = "blocked";
+                render();
+                return;
+              }
+            } catch {
+              // A failed poll never counts as blocked.
+            }
+          }
+        })();
+      }
       content.append(
         heading,
         el("p", "", t("This device will lose access to Fleet, Tet and your computers. Data on its disk will stay.",
           "To urządzenie straci dostęp do Floty, Teta i Twoich komputerów. Dane na jego dysku zostaną.")),
+        statusLine,
         el("div", "row end",
-          button(t("Back", "Wróć"), () => { step = "device"; render(); }, "secondary"),
+          button(t("Back", "Wróć"), () => { stopBlockPoll(); step = "device"; render(); }, "secondary"),
           button(t("Block", "Zablokuj"), () => {
             window.open(fleet.origin + "/login#block=" + d.id, "_blank", "noopener,noreferrer");
-            step = "blocked";
-            render();
+            statusLine.textContent = t("Confirm the block on the page that opened.", "Potwierdź blokadę na otwartej stronie.");
+            statusLine.hidden = false;
+            startBlockPoll();
           }, "primary")));
       heading.focus();
       return;
@@ -997,6 +1064,7 @@ export function webFleet({ fleet, computers: managed, openComputerSettings, init
   }
 
   function render() {
+    if (step !== "devask") stopBlockPoll();
     if (step === "move") return renderMoveStep();
     if (step === "notme") return renderNotMe();
     if (step === "restore") return renderRestore();
@@ -1702,8 +1770,8 @@ export function webFleet({ fleet, computers: managed, openComputerSettings, init
     }
   }, { signal });
   fleet.subscribe(() => { if (!signal.aborted && step === "list") void reload(); }, signal);
-  fleet.signal.addEventListener("abort", () => { stopMove(); clearReadings(); box.close(); }, { signal });
-  box.addEventListener("close", () => { stopMove(); controller.abort(); clearReadings(); closed?.(); }, { once: true });
+  fleet.signal.addEventListener("abort", () => { stopMove(); stopBlockPoll(); clearReadings(); box.close(); }, { signal });
+  box.addEventListener("close", () => { stopMove(); stopBlockPoll(); controller.abort(); clearReadings(); closed?.(); }, { once: true });
 
   render();
   void reload();

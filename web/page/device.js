@@ -86,6 +86,7 @@ async function chooseAccess(gate, client, initialStatus, signal) {
   const ready = Promise.withResolvers();
   let qrAbort = null;
   let moveAbort = null;
+  let blockAbort = null;
   let draftPhrase = "";
   let draftOwn = false;
   let pickedDevice = null;
@@ -94,6 +95,8 @@ async function chooseAccess(gate, client, initialStatus, signal) {
     qrAbort = null;
     moveAbort?.abort();
     moveAbort = null;
+    blockAbort?.abort();
+    blockAbort = null;
   }
   signal.addEventListener("abort", () => {
     stopPolls();
@@ -198,16 +201,64 @@ async function chooseAccess(gate, client, initialStatus, signal) {
     return base.replace(/^Komputer/, "komputer").replace(/^Telefon/, "telefon");
   }
   function showDevAsk(d, devices) {
+    stopPolls();
     pickedDevice = d;
     const label = `${deviceKindLabel(d)} (${d.id.slice(0, 4).toUpperCase()})`;
+    const statusLine = el("p", "muted");
+    statusLine.role = "status";
+    statusLine.hidden = true;
+    let polling = false;
+    function startBlockPoll() {
+      if (polling) return;
+      polling = true;
+      const attempt = new AbortController();
+      blockAbort = attempt;
+      const stop = AbortSignal.any([signal, attempt.signal]);
+      let wake = null;
+      const onVis = () => { if (!document.hidden) wake?.(); };
+      document.addEventListener("visibilitychange", onVis, { signal: stop });
+      (async () => {
+        while (!stop.aborted) {
+          await new Promise(resolve => {
+            const timer = setTimeout(() => { wake = null; resolve(); }, 2000);
+            wake = () => { clearTimeout(timer); wake = null; resolve(); };
+            stop.addEventListener("abort", () => { clearTimeout(timer); wake = null; resolve(); }, { once: true });
+          });
+          if (stop.aborted) return;
+          try {
+            const st = await client.status(stop, { summary: 1 });
+            if (stop.aborted) return;
+            if (!Array.isArray(st?.blockDevices)) continue;
+            initialStatus.blockDevices = st.blockDevices;
+            const row = st.blockDevices.find(x => x.id === d.id);
+            if (!row || row.blocked === true) {
+              attempt.abort();
+              showBlocked(d, st.blockDevices.filter(x => !x.blocked && x.id !== client.id));
+              return;
+            }
+          } catch {
+            // A failed poll never counts as blocked.
+          }
+        }
+      })();
+    }
     gate(t(`Block ${label}?`, `Zablokować ${deviceLabelForAsk(d)}?`),
       t("This device will lose access to Fleet, Tet and your computers. Data on its disk will stay.",
         "To urządzenie straci dostęp do Floty, Teta i Twoich komputerów. Dane na jego dysku zostaną."),
+      statusLine,
       button(t("Block", "Zablokuj"), () => {
         window.open(location.origin + "/login#block=" + d.id, "_blank", "noopener,noreferrer");
-        showBlocked(d, devices);
+        statusLine.textContent = t("Confirm the block on the page that opened.", "Potwierdź blokadę na otwartej stronie.");
+        statusLine.hidden = false;
+        startBlockPoll();
       }, "primary"),
-      button(t("Back", "Wróć"), () => showDeviceList(devices), "secondary"));
+      button(t("Back", "Wróć"), () => {
+        stopPolls();
+        const latest = Array.isArray(initialStatus?.blockDevices)
+          ? initialStatus.blockDevices.filter(x => !x.blocked && x.id !== client.id)
+          : devices;
+        showDeviceList(latest);
+      }, "secondary"));
   }
   function showBlocked(d, devices) {
     const label = `${deviceKindLabel(d)} (${d.id.slice(0, 4).toUpperCase()})`;
