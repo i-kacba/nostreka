@@ -408,7 +408,7 @@ index d610e54cda..1452ce5b08 100644
  export const requiresThread = personalThreadsDb !== undefined;
  
  export function personalThread(environmentId: string, threadId: string, path = personalThreadsDb) {
-@@ -177,6 +182,220 @@
+@@ -177,6 +182,236 @@
      return eligibleForOwnerLibrary(sender) && eligibleParentForOwnerLibrary(sender, senderParent);
    }
    return eligibleOwnerThread(sender, input.environmentId, senderParent, input.path);
@@ -512,6 +512,22 @@ index d610e54cda..1452ce5b08 100644
 +  if ((yield* nativeRevision(sql, nativeId)) !== next) {
 +    return yield* new GuidanceError({ message: "Private provider history changed during resume." });
 +  }
++});
++
++// Claude copies the source binding to the new native ID before the first turn.
++// Check the copied record with the same policy as a resume before extending its scope.
++export const bindLoadedHistory = Effect.fn("LocalGuidance.bindLoadedHistory")(function* (
++  sql: SqlClient.SqlClient,
++  nativeId: string | null | undefined,
++  record: string | undefined,
++  acceptsFork?: Effect.Effect<boolean, GuidanceError>,
++) {
++  if (nativeId && acceptsFork && (yield* nativeRevision(sql, nativeId)) !== undefined && (yield* acceptsFork)) {
++    const { access } = historyBinding(record);
++    if (access) yield* rememberAccess(sql, nativeId, access);
++    return;
++  }
++  yield* bindNative(sql, nativeId, record);
 +});
 +
 +/** Reads the local Tet home's private loopback Tasks proxy credentials when live. */
@@ -802,25 +818,29 @@ index 602830d1a2..6e97192305 100644
              createdAt,
            });
            return { handoff, transferId, createdAt };
-@@ -3408,13 +3456,15 @@
+@@ -3408,13 +3456,18 @@
          !application &&
          (loadedProviderThread.nativeThreadRef?.nativeId !==
            providerThread.nativeThreadRef?.nativeId ||
 -          (guidanceRevision !== undefined && !loadedProviderThread.nativeThreadRef?.nativeId))
 +          (historyRecord !== undefined && !loadedProviderThread.nativeThreadRef?.nativeId))
        ) {
-         yield* LocalGuidance.bindNative(
+-        yield* LocalGuidance.bindNative(
++        yield* LocalGuidance.bindLoadedHistory(
            sql,
            loadedProviderThread.nativeThreadRef?.nativeId,
 -          guidanceRevision,
 +          historyRecord,
++          nativeForkTransfer && !portableForkFallback && session.driver === "claudeAgent"
++            ? acceptsHistory(loadedProviderThread)
++            : undefined,
          );
 +      } else if (access && loadedProviderThread.nativeThreadRef?.nativeId) {
 +        yield* LocalGuidance.rememberAccess(sql, loadedProviderThread.nativeThreadRef.nativeId, access);
        }
        if (!(yield* isCurrentAttemptInStatus("starting"))) {
          return;
-@@ -3969,7 +4019,7 @@
+@@ -3969,7 +4022,7 @@
              yield* LocalGuidance.bindNative(
                sql,
                replacement.nativeThreadRef.nativeId,

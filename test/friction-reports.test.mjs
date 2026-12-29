@@ -29,8 +29,9 @@ function engine() {
           threads: {
             async list() {
               const time = at => at && { toJSON: () => at };
-              return JSON.parse(readFileSync(process.env.TEST_THREADS, "utf8"))[environmentId]
-                .map(row => ({ ...row, createdAt: time(row.createdAt), updatedAt: time(row.updatedAt) }));
+              const rows = JSON.parse(readFileSync(process.env.TEST_THREADS, "utf8"))[environmentId];
+              if (rows === null) throw new Error("Thread list temporarily unavailable");
+              return rows.map(row => ({ ...row, createdAt: time(row.createdAt), updatedAt: time(row.updatedAt) }));
             },
             async getSnapshot(id) {
               const row = JSON.parse(readFileSync(process.env.TEST_THREADS, "utf8"))[environmentId].find(t => t.id === id) ?? { id };
@@ -175,6 +176,36 @@ test("only the owner's verified main thread gets Personal without an assignment"
     assert.deepEqual(await access(id), { owner: first.owner, spaces: [] });
     assert.deepEqual(await lookup(id), unavailable);
   }
+});
+
+test("an unavailable thread list defers the access comparison for both a root and a remote delegate", { timeout: 30000 }, async t => {
+  let home = await startHome(t);
+  const garden = await home.call("createSpace", { name: "Garden" });
+  const { threadId } = await home.call("reserve", { environmentId: "laptop" });
+  const plain = { environmentId: "laptop", threadId: "plain" };
+  const child = { environmentId: "home", threadId: "child" };
+  const laptop = [{ id: plain.threadId }, { id: threadId }, { id: "removed", deletedAt: "2026-01-01T00:00:00Z" }];
+  home.threads.laptop = laptop;
+  home.threads.home.push({ id: child.threadId, delegatedFrom: { environmentId: "laptop", threadId } });
+  home.list();
+  const access = ref => home.call("agentContextAccess", ref);
+  const before = await access(plain);
+  assert.ok(before.spaces.includes(garden.id));
+  assert.deepEqual(await access(child), before);
+  // Restart without the cached lists. The laptop reader fails while the home remains reachable.
+  await home.stopChild();
+  home.threads.laptop = null;
+  home = await startHome(t, home);
+  for (const ref of [plain, child]) {
+    await assert.rejects(access(ref), { status: 503 });
+    assert.deepEqual(await home.call("agentLookupContext", ref), { status: "unavailable", partial: true });
+  }
+  home.threads.laptop = laptop;
+  home.list();
+  for (const ref of [plain, child]) assert.deepEqual(await access(ref), before);
+  assert.deepEqual((await access({ environmentId: "laptop", threadId: "removed" })).spaces, []);
+  await home.call("editSpace", { id: garden.id, visibleToOthers: false });
+  for (const ref of [plain, child]) assert.deepEqual((await access(ref)).spaces, ["personal"]);
 });
 
 test("persists friction reports without Tasks/caretaker, survives restart, distinguishes retry/resumption/independent, and deletes cleanly", { timeout: 60_000 }, async t => {

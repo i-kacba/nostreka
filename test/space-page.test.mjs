@@ -27,6 +27,7 @@ async function openHome(t, count) {
     await new Promise(resolve => setTimeout(resolve, 2));
     ledger.running--;
     const { pathname, searchParams } = new URL(path, "http://ledger");
+    if (pathname === "/api/v1/projects" && ledger.offline) throw new Error("Tasks unavailable");
     if (pathname === "/api/v1/projects") return { status: 200, data: { projects: ledger.projects } };
     const n = Number(pathname.match(/projects\/(\d+)\//)?.[1]);
     if (n && n === ledger.broken) throw Object.assign(new Error("Tasks ledger request failed."), { status: 502 });
@@ -39,9 +40,18 @@ async function openHome(t, count) {
     return { status: 200, data: { issues: [], rows: [] } };
   } };
   const found = Promise.withResolvers();
-  const home = createHome(join(dir, "tet.sqlite"), { owner: "owner", homeEnvironmentId: "home", storageDir: dir, hosts: [
+  const create = changed => createHome(join(dir, "tet.sqlite"), { owner: "owner", homeEnvironmentId: "home", storageDir: dir, hosts: [
     { environmentId: "home", name: "Home", url: "http://127.0.0.1:1", auth: { type: "bearer", token: randomUUID() } },
-  ] }, () => { if (home?.getSpace(kata(count))) found.resolve(); }, tasks);
+  ] }, changed, tasks);
+  const missing = Promise.withResolvers();
+  let home = create(() => {
+    if (home.getSpace(kata(count))) found.resolve();
+    else if (ledger.offline) missing.resolve();
+  });
+  const restart = async () => {
+    await home.close();
+    home = create(() => {});
+  };
   t.after(() => home.close());
   home.start();
   await found.promise;
@@ -50,8 +60,28 @@ async function openHome(t, count) {
     return { status: 200, data: { value: await home.call(method, spaceId, params, signal) } };
   } });
   const ask = async (method, spaceId) => (await grant.request({ method, spaceId }, t.signal)).data.value;
-  return { dir, home, ledger, own, ask };
+  return { dir, home, ledger, own, ask, restart, missing: missing.promise };
 }
+
+test("an assigned thread keeps access to an empty project through a Tasks outage and a cold start until revoked", { timeout: 15000 }, async t => {
+  const { home, ledger, own, restart, missing } = await openHome(t, 1);
+  const space = await own("createSpace", "personal", { name: "Garden" });
+  const environmentId = "paired";
+  const { threadId } = await own("reserve", space.id, { environmentId });
+  const access = () => own("agentContextAccess", "personal", { environmentId, threadId });
+  const initial = await access();
+  assert.ok(initial.spaces.includes(kata(1)));
+
+  ledger.offline = true;
+  home.refreshProjects();
+  await missing;
+  assert.deepEqual(await access(), initial);
+  await restart();
+  assert.deepEqual(await access(), initial);
+
+  await own("editSpace", "personal", { id: space.id, seesOthers: false });
+  assert.deepEqual((await access()).spaces, [space.id]);
+});
 
 test("Tet and a paired thread read the same current context, and lose it on a move or revocation", { timeout: 15000 }, async t => {
   const { own, home } = await openHome(t, 2);

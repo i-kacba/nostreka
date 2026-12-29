@@ -92,6 +92,34 @@ test("right after a restart an owner's turn waits for the bridge, once and only 
     assert.equal(rules.localTasksStarting(succeed(true)), undefined);
   });
 
+test("a Claude fork upgrades a copied binding only when the inherited history is accepted",
+  { skip: !existsSync(archive) && "Run ./build-seszat.sh --upstream first." }, async t => {
+    const dir = mkdtempSync(join(tmpdir(), "nostreka-context-fork-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const { rules, runPromise, succeed } = await engineRules(dir);
+    using db = new DatabaseSync(":memory:");
+    db.exec("CREATE TABLE guidance_sessions (native_id TEXT PRIMARY KEY COLLATE NOCASE, revision TEXT NOT NULL)");
+    const sql = (parts, ...values) => succeed(db.prepare(parts.join("?")).all(...values));
+    const narrow = { owner: "owner", spaces: ["personal"] };
+    const expanded = { ...narrow, spaces: ["personal", "garden"] };
+    const record = rules.historyRecord("rules", expanded);
+    const read = id => runPromise(rules.nativeRevision(sql, id));
+    for (const [id, source] of [["legacy", "rules"], ["narrow", rules.historyRecord("rules", narrow)], ["same", record]]) {
+      await runPromise(rules.bindNative(sql, id, source));
+      // ClaudeAdapter.inheritGuidance copies the source before the engine sees the new ID.
+      const fork = `fork-${id}`;
+      await runPromise(rules.bindNative(sql, fork, await read(id)));
+      await runPromise(rules.bindLoadedHistory(sql, fork, record, succeed(true)));
+      assert.equal(await read(fork), record);
+      assert.equal(await read(id), source);
+    }
+    await runPromise(rules.bindLoadedHistory(sql, "new", record, succeed(true)));
+    assert.equal(await read("new"), record);
+    await assert.rejects(runPromise(rules.bindLoadedHistory(sql, "legacy", record, succeed(false))), /Cannot reuse/);
+    await assert.rejects(runPromise(rules.bindLoadedHistory(sql, "legacy", record)), /Cannot reuse/);
+    assert.equal(await read("legacy"), "rules");
+  });
+
 test("placement, open moves and outages keep native history until the home confirms a loss of access",
   { skip: !existsSync(archive) && "Run ./build-seszat.sh --upstream first." }, async t => {
     const dir = mkdtempSync(join(tmpdir(), "nostreka-context-move-"));
@@ -101,6 +129,9 @@ test("placement, open moves and outages keep native history until the home confi
       hosts: [{ environmentId: "home", name: "Home", url: "http://127.0.0.1:1", auth: { type: "bearer", token: "fixture" } }] });
     t.after(() => home.close());
     const call = (method, params, space = "personal") => home.call(method, space, params, t.signal, true);
+    const unplaced = { environmentId: "home", threadId: "before-connection" };
+    await assert.rejects(call("agentContextAccess", unplaced), { status: 503 });
+    assert.equal((await call("agentLookupContext", unplaced)).status, "unavailable");
     const from = await call("createSpace", { name: "Workshop" });
     const to = await call("createSpace", { name: "Garden", seesOthers: false });
     const environmentId = "away";
