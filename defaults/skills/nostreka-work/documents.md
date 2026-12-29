@@ -18,6 +18,9 @@ can only address project documents.
   `null` to create a document, otherwise the `revisionId` you read. On
   conflict, read again, merge both edits and write against the new revision.
   Never overwrite a document you have not read.
+- `write_document({…, source, sourceRevisionId?})` — links the document to the
+  one it comes from, as `<space>/<path>` or `<space>/<itemId>`. See
+  [below](#where-work-comes-from).
 
 Refer to a project document as `<project>/<name>`, such as `myapp/decisions.md`.
 Follow the project's existing organization. For new topics, prefer stable
@@ -33,6 +36,23 @@ updates and dated corrections out of living documents.
 - **Research.** Update the relevant topic document when a durable record
   is in scope. Cite primary sources and link the document from the
   requesting ticket when authorized.
+
+## Where work comes from
+
+When you turn an idea, a concept or research into a plan, pass that document
+as `source`. A task names its plan, or the idea when there is no plan, as
+[Tasks](tasks.md#taking-and-closing-work) describes. The home checks the
+source and keeps its revision, so the person can go from the idea to
+everything that came from it and back. The source itself is never changed, so
+don't add links to it.
+
+- Name the document the work really comes from, with the `revisionId` you
+  read. A document you only consulted is no source.
+- In a conversation that opened or saved documents, creating another one
+  without a source is refused and nothing is saved. Repeat it with the source,
+  or with `"none"` when it comes from none of them. Don't invent one.
+- `read_document` returns the `source` of a document. When it says
+  `unavailable`, this conversation may not see it.
 
 ## Decisions
 

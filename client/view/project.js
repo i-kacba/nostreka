@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 import { button, date, dialog, el, icon, request, reset, t } from "./ui.js";
 import { currentSpace } from "./spaces.js";
+import { sourceRow } from "./document-links.js";
 import { taskWork } from "./task-board.js";
 
 async function threadLinks(tasks) {
@@ -59,7 +60,8 @@ export async function details({ ref, message, project }, current, reload, start,
     return next;
   };
   const work = stage && taskWork(task, { reread, changed: () => void reload(), start, caretaker, close: () => box.close() });
-  const box = dialog(task.title, el("small", "", "#" + ref, owner && " · " + owner), task.proposal && proposal(task.proposal, project, reload), work,
+  const box = dialog(task.title, el("small", "", "#" + ref, owner && " · " + owner), task.source && sourceRow(task.source, () => box.close()),
+    task.proposal && proposal(task.proposal, project, reload), work,
     ...(task.links ?? []), described, message && el("section", "stack",
       el("h3", "", t("Closing message", "Potwierdzenie zamknięcia")), el("p", "passage", message)),
     comments.length > 0 && el("details", "task-history", el("summary", "", t("Latest comments", "Ostatnie komentarze"), el("small", "", String(comments.length))),

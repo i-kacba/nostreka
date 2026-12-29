@@ -69,7 +69,9 @@ function sha256File(path) {
   });
 }
 
-async function callMcp(origin, token, tool, args, threadId) {
+async function callMcp(origin, token, tool, input, threadId) {
+  // Where a new document comes from has its own test in document-links.test.mjs.
+  const args = tool === "write_document" && [null, "null"].includes(input.baseRevisionId) ? { source: "none", ...input } : input;
   const res = await fetch(`${origin}/mcp`, {
     method: "POST",
     headers: {

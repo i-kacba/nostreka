@@ -482,6 +482,13 @@ export function createLibrary(db, sourceThread = ref => ref, options = {}) {
     return row?.spaceId ?? (thread.source === 'seszat' ? 'personal' : null);
   }
   const canRead = (s, ref) => allowed(s, spaceOf(ref));
+  // The computer of a thread that names only itself, when exactly one has it.
+  function environmentOf(threadId) {
+    if (typeof threadId !== 'string' || !threadId) return null;
+    const rows = sql.all`SELECT DISTINCT key->>'environmentId' AS id FROM lib_threads
+      WHERE key->>'threadId'=${threadId} AND key->>'source'='seszat' LIMIT 2`;
+    return rows.length === 1 ? rows[0].id : null;
+  }
 
   // A restored Tet conversation sits in Personal, and only the person's signed posts keep the Space they were written in.
   // Its other messages count where nothing is hidden. No other restored conversation has signed posts.
@@ -1434,7 +1441,7 @@ export function createLibrary(db, sourceThread = ref => ref, options = {}) {
     return { space: space(id), status: storageStatus(id, { all: true }) };
   }
 
-  return { spaces, space, allSpaces, assignments, reserveHandoff, finishHandoff, moveContinuation, handoffs, linkProjects, renameProject, createSpace, updateSpace, spaceDeletePreview, deleteSpace, move, assign, keep, unplaced, place, spaceOf, canRead, canReadRestored, page,
+  return { spaces, space, allSpaces, assignments, reserveHandoff, finishHandoff, moveContinuation, handoffs, linkProjects, renameProject, createSpace, updateSpace, spaceDeletePreview, deleteSpace, move, assign, keep, unplaced, place, spaceOf, environmentOf, canRead, canReadRestored, page,
     continuation, linkContinuation, importConversation, inventory, remove, threads, open, file, fileSize,
     search, readHit, items, item, documents, versions, versionHistory, note, save, undo,
     spaceFiles, reconcileSpaceFiles, storageBindings, storageStatus, setDefaultStorage, setSpaceStorage, recreateSpaceFolder, uncreatedSpaces, markSpaceFolderCreated };

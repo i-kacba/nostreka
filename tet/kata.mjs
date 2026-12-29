@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 import { parallel } from "../shared/parallel.mjs";
 import { fail } from "../shared/seszat.mjs";
+import { sourceOf } from "./document-links.mjs";
 import { deliveryOf, pullsOf } from "./pull-reviews.mjs";
 import { askedOf, awaitsPerson, digest, labelsOf, taskChange, taskState } from "./task-board.mjs";
 
@@ -497,7 +498,7 @@ export function createKata(tasks) {
         const pending = proposal(result);
         if (!result) fail(404, "Task unavailable.");
         const [row] = await underPlans([boardRow(result, space.id)], project, signal);
-        return { ...row, ...task(result), body: result.body, proposal: pending,
+        return { ...row, ...task(result), body: result.body, proposal: pending, source: sourceOf(result.metadata) ?? undefined,
           comments: result.comments.map(({ author, body, created_at }) => ({ author, body, createdAt: created_at })) };
       }
       return { open: project.stats?.open, ...await lists(space, project, signal) };
@@ -581,6 +582,18 @@ export function createKata(tasks) {
         { signal, body: { actor: "caretaker", patch: { "nostreka.now": now } } });
     },
 
+    // Every task that names this document as its source, in any project, also closed ones.
+    async fromSource(key, signal) {
+      const [{ data }, active] = await Promise.all([
+        tasks.request("GET", "/api/v1/issues?meta=" + encodeURIComponent("nostreka.source=" + key), { signal }), activeProjects(signal)]);
+      if (!Array.isArray(data?.issues)) fail(502, "Invalid Tasks list.");
+      return data.issues.flatMap(issue => {
+        const owner = active.find(row => row.id === issue.project_id || row.name === issue.project_name);
+        const { ref, title } = task(issue);
+        const blocked = (issue.blocked_by ?? []).some(row => row.status === "open");
+        return owner ? [{ project: spaceId(owner.uid), ref, uid: issue.uid, title, stage: taskState({ ...issue, blocked }).stage }] : [];
+      });
+    },
     // Every task with a pull request that was handed over and is not merged yet.
     async handed(signal) {
       const { data } = await tasks.request("GET", "/api/v1/issues?meta=nostreka.pulls", { signal });

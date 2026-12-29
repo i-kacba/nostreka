@@ -32,6 +32,22 @@ waits when the blocker's `nostreka.involve` is `accept`: the person asked to
 see that one first. Claim the ticket before work so concurrent sessions skip
 it. Resolve an existing claim with its owner before taking over.
 
+A task that comes from a document names it when you create it:
+
+```sh
+ntsk --project <project> create "<title>" --meta nostreka.source=<space>/<path> \
+  --meta nostreka.sourceRevision=<revisionId>
+```
+
+Name the plan, or the idea when there is no plan. The home checks both and
+stores `<space>/<itemId>`, which survives a new name. To open the source of a
+task, pass that ID and revision to `read_document`. Without a revision it takes
+the current one. In a conversation that opened documents, a create without a
+source is refused and nothing is saved. Use `nostreka.source=none` for a task
+that comes from none of them. `ntsk list --all --status all --meta
+nostreka.source=<space>/<itemId>` lists what came from a document. To link an
+existing task use `ntsk meta set <ref> nostreka.source <space>/<path>`.
+
 Close with the delivered outcome and evidence for the agreed acceptance
 criteria. Use typed evidence where useful, such as a test command and its
 result. Confirm prerequisites before closing a blocker. For example, an

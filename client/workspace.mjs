@@ -2778,6 +2778,7 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
     if (method === "spaceStorageBindings") return library(method, spaceId, {}, v.cancel.signal);
     if (method === "spaceStorageStatus" || method === "recreateSpaceFolder") return storageCall(v, method, {});
     if (method === "taskBoard") return library(method, spaceId, {}, v.cancel.signal);
+    if (method === "documentLinks") return library(method, spaceId, { name: params.name }, v.cancel.signal);
     // What the person just did shows without waiting for word from the home.
     if (method === "createTask") {
       if (readOnly(v)) fail(403, "Read-only Space.");

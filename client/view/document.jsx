@@ -2,6 +2,7 @@
 import { memo, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { ChevronLeft, Download, FileText, RefreshCw } from "lucide-react";
+import { linksPanel } from "./document-links.js";
 import { decode, DocumentText, Page, Pdf } from "./artifacts.jsx";
 import { documentImage, parentPath } from "./space-path.js";
 import { editable, LargeText, SpaceEditor } from "./space-editor.jsx";
@@ -65,6 +66,23 @@ const Preview = memo(function Preview({ file, text, source, position, openDocume
   return <DocumentText file={file} text={text} position={position} links={{ openDocument, path: position.name, project }} />;
 });
 
+// What the document comes from and what came from it. An older home knows neither, and then nothing shows.
+function Links({ name, revisionId, attempt }) {
+  const place = useRef(null);
+  useEffect(() => {
+    let active = true;
+    const show = links => {
+      if (!active) return;
+      const panel = links && linksPanel(links);
+      if (panel && place.current.firstChild?.open) panel.open = true;
+      place.current.replaceChildren(...(panel ? [panel] : []));
+    };
+    request("documentLinks", { name }).then(show, () => show());
+    return () => { active = false; };
+  }, [name, revisionId, attempt]);
+  return <div ref={place} />;
+}
+
 function ProjectDocument({ state }) {
   const { spaceId, document: position } = state;
   const { name, revisionId } = position;
@@ -102,7 +120,7 @@ function ProjectDocument({ state }) {
     setFile(next);
   }
   const reload = () => retry(attempt + 1);
-  const heading = (controls, busy) =>
+  const heading = (controls, busy) => <>
     <header className="top row document-heading">
       <button className="accent" onClick={event => run(event.currentTarget, () => openDocument({ folder, fileList: state.fileList }))}>
         <ChevronLeft /><span className="truncate">{folder || space?.name || "Space"}</span>
@@ -119,7 +137,9 @@ function ProjectDocument({ state }) {
       {available && file && !canEdit && !revisionId && !file.separate &&
         <Tool icon={Download} label={t("Download", "Pobierz")} action={() => download(file)} />}
       {!busy && <Tool icon={RefreshCw} label={t("Reload file", "Odśwież plik")} action={reload} />}
-    </header>;
+    </header>
+    {available && file && <Links name={name} revisionId={file.revisionId} attempt={attempt} />}
+  </>;
   const preview = (text, current = file) => <Preview file={current} text={text} source={source} position={position}
     project={space?.kataProject} openDocument={openDocument} />;
   if (canEdit) return <SpaceEditor key={JSON.stringify([spaceId, name])} doc={file} heading={heading} preview={preview}
