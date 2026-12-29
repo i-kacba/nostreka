@@ -10,6 +10,24 @@ const markdown = source("client/view/markdown.jsx").replace("export function tas
 const uid = "01H00000000000000000000999";
 const legacy = "https://work.nostreka.dev/kata?issue=" + uid;
 
+// Catches a source in another project opening a file of the same name in the task's own project.
+test("the Tasks tab of a conversation opens a task's source in the project that has it", async () => {
+  const opened = [], view = { threadTab: { kind: "tasks", spaceId: "a" } };
+  const task = { source: { spaceId: "b", name: "plan.md", revisionId: "r1" } };
+  const handle = runInNewContext("(" + source("overlay/src/zen/urlbar/Nostreka.sys.mjs").match(/^async function handle\([\s\S]*?^}/m)[0] + ")", {
+    ownerOf: () => ({}), panels: new Map(), threadTabDescriptor: () => true, broker: async () => task,
+    openSpace: (_, spaceId, document) => opened.push([spaceId, document.name, document.revisionId]) });
+  const open = (spaceId, document) => handle({ win: {}, view }, "openSpace", { spaceId, document }, () => true);
+  await open("b", { name: "plan.md" });
+  assert.equal(await handle({ win: {}, view }, "projectTasks", { issue: "abcd" }, () => true), task);
+  await open("b", { name: "plan.md" });
+  await open("b", { name: "plan.md", revisionId: "r1" });
+  // Anything else stays in the project of the tab.
+  await open("b", { name: "other.md" });
+  await open("c", { name: "plan.md" });
+  assert.deepEqual(opened, [["a", "plan.md", undefined], ["b", "plan.md", undefined], ["b", "plan.md", "r1"], ["a", "other.md", undefined], ["a", "plan.md", undefined]]);
+});
+
 // Catches task links escaping to the browser or opening an issue in the current Space instead of the resolved one.
 test("task links resolve and open the task in its Space on desktop and web", async () => {
   const opened = [];

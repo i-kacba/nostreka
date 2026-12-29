@@ -41,8 +41,8 @@ ntsk --project <project> create "<title>" --meta nostreka.source=<space>/<path> 
 
 Name the plan, or the idea when there is no plan. The home checks both and
 stores `<space>/<itemId>`, which survives a new name. To open the source of a
-task, pass that ID and revision to `read_document`. Without a revision it takes
-the current one. In a conversation that opened documents, a create without a
+task, pass that ID and revision to `read_document`. Without a revision the link
+keeps the version this conversation read last, or the current one. In a conversation that opened documents, a create without a
 source is refused and nothing is saved. Use `nostreka.source=none` for a task
 that comes from none of them. `ntsk list --all --status all --meta
 nostreka.source=<space>/<itemId>` lists what came from a document. To link an

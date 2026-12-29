@@ -119,21 +119,27 @@ async function streamUploadChunks(readable, chunkSize, onChunk, signal) {
 }
 
 export const SOURCE_HINT = "The document this one comes from, as '<space>/<path>' or '<space>/<itemId>', such as the idea behind a plan. It is checked before anything is saved and never changed. 'none' when it comes from no document.";
-export const SOURCE_REVISION_HINT = "The revisionId of the source you worked from. Omit for its current revision.";
+export const SOURCE_REVISION_HINT = "The revisionId of the source you worked from. Without it the link keeps the version this conversation read last, or the current one if it read none.";
+
+// How a home refuses a method it doesn't have, see guidanceGrant.
+const UNKNOWN_TO_HOME = "Guidance access unavailable.";
 
 // Saves a document only after its source was checked, then records the link. `ask` puts both to the home.
 export async function linkedWrite(ask, { name, source, sourceRevisionId, create }, write) {
   let checked;
-  try {
-    checked = (await ask("check", { name, source, sourceRevisionId, create }))?.source;
-  } catch (error) {
-    if (source !== undefined || error.status === 409) throw error;
+  if (source !== undefined || create) {
+    try {
+      checked = (await ask("check", { name, source, sourceRevisionId, create }))?.source;
+    } catch (error) {
+      // An older home doesn't know the question. Any other failure leaves open whether a source is missing.
+      if (source !== undefined || error.message !== UNKNOWN_TO_HOME) throw error;
+    }
   }
   const saved = await write();
   const lost = why => checked ? { ...saved, warning: "Saved, but the link to the source could not be recorded. " + why } : saved;
   if (!saved.itemId) return lost("This storage gives the document no ID.");
   try {
-    const { source: linked } = await ask("record", { itemId: saved.itemId, source: undefined, sourceRevisionId: undefined,
+    const { source: linked } = await ask("record", { itemId: saved.itemId, revisionId: saved.revisionId, source: undefined, sourceRevisionId: undefined,
       ...(checked ? { source: `${checked.space}/${checked.itemId}`, sourceRevisionId: checked.revisionId } : source === "none" && { source }) });
     return linked ? { ...saved, source: linked } : saved;
   } catch {
@@ -459,7 +465,7 @@ export function createAgentFilesBackend({
   async function readDocument(input) {
     const document = await readFile(input);
     if (!callHome || !document.itemId) return document;
-    const answer = await documentSource("opened", { space: input.space, itemId: document.itemId }, input.ctx, input.signal).catch(() => null);
+    const answer = await documentSource("opened", { space: input.space, itemId: document.itemId, revisionId: document.revisionId }, input.ctx, input.signal).catch(() => null);
     return answer?.source ? { ...document, source: answer.source } : document;
   }
 

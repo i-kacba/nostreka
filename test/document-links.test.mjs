@@ -53,12 +53,16 @@ async function openHomes(t) {
   remote.registerSpace(ref, { throwOnError: true });
   remote.spaceFiles.ensureSpaceFolder(ref);
   const client = Object.fromEntries(["stat", "read", "write", "move"].map(name => [name, async (space, path, options) => remote.spaceFiles[name](ref, path, options)]));
-  home.workHosts.storage.call = (_host, use) => use(client);
+  const box = { away: false };
+  home.workHosts.storage.call = async (_host, use) => {
+    if (box.away) throw Object.assign(new Error("Box is offline."), { status: 503 });
+    return use(client);
+  };
 
   const off = new Set();
   const sync = { access: "sync", homeEnvironmentId: "home", spaceId: "personal", environmentId: "paired" };
   const guidance = guidanceGrant({ homeEnvironmentId: "home", async guidance({ method, spaceId, params }, signal) {
-    if (off.has(method)) return { status: 403, data: { error: "This access is unavailable." } };
+    if (off.has(method)) return { status: 403, data: { error: "Guidance access unavailable." } };
     try { return { status: 200, data: { value: await home.call(method, spaceId, params, signal, true) } }; }
     catch (error) { return { status: error.status ?? 502, data: { error: error.message } }; }
   } }, { device: "device", guidance: sync, current: () => true, signal: t.signal });
@@ -84,7 +88,7 @@ async function openHomes(t) {
     } catch (error) { return { error: error.stderr + error.stdout }; }
   };
   const create = (threadId, project, title, ...args) => ntsk(threadId, "--project", project, "create", title, ...args);
-  return { home, own, spaces, assign, docs, ntsk, create, tasks, off };
+  return { home, own, spaces, assign, docs, ntsk, create, tasks, off, box };
 }
 
 const source = (...value) => ["--meta", "nostreka.source=" + value[0], ...(value[1] ? ["--meta", "nostreka.sourceRevision=" + value[1]] : [])];
@@ -175,6 +179,53 @@ test("a wrong or missing source is refused before anything is saved, and work wi
   assert.ok((await docs("reader", "write_document", { space: "studio", name: "note.md", text: "x", baseRevisionId: null })).revisionId);
   assert.ok((await docs("reader", "write_document", { space: "studio", name: "note2.md", text: "x", baseRevisionId: null, source: "Ideas/boat.md" })).error);
   assert.match((await docs("author", "read_document", { space: "studio", name: "note2.md" })).error, /not found/i);
+});
+
+test("a link without a revision keeps the version the conversation read", { timeout: 60_000 }, async t => {
+  const { own, docs, create, ntsk, spaces } = await openHomes(t);
+  const first = await docs("author", "write_document", { space: "garden", name: "pond.md", text: "# Pond", baseRevisionId: null });
+  const second = await docs("author", "write_document", { space: "garden", name: "pond.md", text: "# Pond 2", baseRevisionId: first.revisionId });
+  // One conversation reads the old version on purpose, another reads the current one before somebody edits it.
+  await docs("past", "read_document", { space: "garden", itemId: first.itemId, revisionId: first.revisionId });
+  await docs("late", "read_document", { space: "garden", name: "pond.md" });
+  const third = await docs("author", "write_document", { space: "garden", name: "pond.md", text: "# Pond 3", baseRevisionId: second.revisionId });
+  for (const [thread, revisionId] of [["past", first.revisionId], ["late", second.revisionId], ["fresh", third.revisionId]]) {
+    const plan = await docs(thread, "write_document", { space: "studio", name: thread + ".md", text: "# Plan", baseRevisionId: null, source: "garden/pond.md" });
+    assert.equal(plan.source?.revisionId, revisionId, JSON.stringify(plan));
+    const task = await create(thread, "studio", "Dig for " + thread, ...source("garden/pond.md"));
+    assert.equal(task.issue?.metadata["nostreka.sourceRevision"], revisionId, JSON.stringify(task));
+  }
+  assert.equal((await own("documentLinks", spaces.garden, { name: "pond.md" })).tasks.length, 3);
+  // The person can still choose another version.
+  const chosen = await create("past", "studio", "Fill it", ...source("garden/pond.md", third.revisionId));
+  assert.equal(chosen.issue.metadata["nostreka.sourceRevision"], third.revisionId);
+});
+
+test("a source stays required while its storage or the home does not answer", { timeout: 60_000 }, async t => {
+  const { docs, create, tasks, off, box, home } = await openHomes(t);
+  const count = async () => (await tasks.request("GET", "/api/v1/issues")).data.issues.length;
+  await docs("author", "write_document", { space: "garden", name: "shed.md", text: "# Shed", baseRevisionId: null });
+  await docs("reader", "read_document", { space: "garden", name: "shed.md" });
+  box.away = true;
+  const missing = [await create("reader", "studio", "Paint it"), await docs("reader", "write_document", { space: "studio", name: "plan.md", text: "# Plan", baseRevisionId: null })];
+  for (const { error } of missing) {
+    assert.match(error, /doesn't answer now/);
+    assert.doesNotMatch(error, /shed/);
+  }
+  assert.match((await create("reader", "studio", "Paint it", ...source("garden/shed.md"))).error, /offline/);
+  assert.equal(await count(), 0);
+  assert.ok((await create("reader", "studio", "Sweep", ...source("none"))).issue);
+  box.away = false;
+  assert.match((await create("reader", "studio", "Paint it")).error, /garden\/shed\.md/);
+
+  // A failure of the check itself is no older home.
+  const { call } = home;
+  home.call = (method, ...rest) => method === "agentDocumentSource" ? Promise.reject(Object.assign(new Error("Tet is offline."), { status: 503 })) : call(method, ...rest);
+  assert.match((await docs("reader", "write_document", { space: "studio", name: "plan.md", text: "# Plan", baseRevisionId: null })).error, /offline/);
+  home.call = call;
+  assert.match((await docs("author", "read_document", { space: "studio", name: "plan.md" })).error, /not found/i);
+  off.add("agentDocumentSource");
+  assert.ok((await docs("reader", "write_document", { space: "studio", name: "plan.md", text: "# Plan", baseRevisionId: null })).revisionId);
 });
 
 test("a hidden Space never gives away the title of a source or of the work that came from it", { timeout: 60_000 }, async t => {

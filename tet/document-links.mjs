@@ -33,7 +33,7 @@ export function createDocumentLinks(db, { lib, storage, kata, findSpace, callerO
     CREATE INDEX IF NOT EXISTS lib_document_derived ON lib_document_sources(sourceSpaceId, sourceItemId);
     CREATE TABLE IF NOT EXISTS lib_opened_documents(
       threadId TEXT NOT NULL, spaceId TEXT NOT NULL REFERENCES lib_spaces(id) ON DELETE CASCADE, itemId TEXT NOT NULL,
-      openedAt INTEGER NOT NULL, PRIMARY KEY(threadId, spaceId, itemId));
+      revisionId TEXT NOT NULL, openedAt INTEGER NOT NULL, PRIMARY KEY(threadId, spaceId, itemId));
   `);
   const sql = db.createTagStore();
   const spaceById = id => lib.spaces().find(row => row.id === id);
@@ -63,8 +63,9 @@ export function createDocumentLinks(db, { lib, storage, kata, findSpace, callerO
       currentRevisionId: file.currentRevisionId ?? file.revisionId };
   }
 
-  // `source` is "<space>/<path>" or "<space>/<itemId>".
-  async function check(caller, source, revisionId, signal) {
+  // `source` is "<space>/<path>" or "<space>/<itemId>". Without a revision it is the one the conversation read, because the
+  // document can have changed since, and otherwise the current one.
+  async function check(caller, source, revisionId, threadIds, signal) {
     const at = short(source) ? source.indexOf("/") : -1;
     if (at < 1 || at === source.length - 1 || (revisionId != null && !short(revisionId)))
       fail(400, "Name the source as <space>/<path> or <space>/<itemId>.");
@@ -78,37 +79,50 @@ export function createDocumentLinks(db, { lib, storage, kata, findSpace, callerO
         "This revision of the source is not available. Read the document again, or leave the revision out to use the current one." :
         "The source document was not found. Nothing was saved.");
     }
+    const read = revisionId ? undefined : known(threadIds).find(row => keyOf(row) === keyOf(found))?.revisionId;
+    if (read && read !== found.revisionId) {
+      try { found = await inspect(space, { itemId: found.itemId, revisionId: read }, signal); }
+      catch (error) {
+        if (error.status !== 404) throw error;
+        fail(409, "The source changed since this conversation read it, and that version is no longer kept. " +
+          "Read it again, or name the revision it comes from. Nothing was saved.");
+      }
+    }
     // The Space can be hidden while its storage answers.
     findSpace(caller, space.id);
     return found;
   }
 
-  // What the conversation worked from, latest first, as far as it may still see it.
-  async function opened(caller, threadIds, signal) {
+  // What the conversation worked from, latest first.
+  function known(threadIds) {
     const rows = new Map();
     for (const id of threadIds)
-      for (const row of sql.all`SELECT spaceId, itemId, openedAt FROM lib_opened_documents WHERE threadId=${id} AND openedAt>${now() - OPENED_FOR}`)
+      for (const row of sql.all`SELECT spaceId, itemId, revisionId, openedAt FROM lib_opened_documents WHERE threadId=${id} AND openedAt>${now() - OPENED_FOR}`)
         if (!(rows.get(keyOf(row))?.openedAt > row.openedAt)) rows.set(keyOf(row), row);
-    const latest = [...rows.values()].sort((a, b) => b.openedAt - a.openedAt)
-      .filter(row => { const space = spaceById(row.spaceId); return space && sees(caller, space); }).slice(0, 5);
-    const names = [];
-    await parallel(latest, 5, async (row, index) => {
-      const space = spaceById(row.spaceId);
-      try { names[index] = `${space.kataProject ?? space.id}/${(await inspect(space, { itemId: row.itemId }, signal)).name}`; }
-      catch { signal?.throwIfAborted(); }
-    });
-    return names.filter(Boolean);
+    return [...rows.values()].sort((a, b) => b.openedAt - a.openedAt);
   }
+  // A deleted or hidden document asks for nothing. One whose storage doesn't answer still counts, only without its name.
   async function requireSource(caller, threadIds, how, signal) {
-    const names = await opened(caller, threadIds, signal);
-    if (names.length) fail(409, `This conversation worked from ${names.join(", ")}. Say where this comes from with ${how}. ` +
+    const rows = known(threadIds).filter(row => { const space = spaceById(row.spaceId); return space && sees(caller, space); });
+    const names = [];
+    let unread = false;
+    for (let at = 0; at < rows.length && !names.length && !unread; at += 5)
+      names.push(...(await Promise.all(rows.slice(at, at + 5).map(async row => {
+        const space = spaceById(row.spaceId);
+        try { return `${space.kataProject ?? space.id}/${(await inspect(space, { itemId: row.itemId }, signal)).name}`; }
+        catch (error) {
+          signal?.throwIfAborted();
+          unread ||= error.status !== 404;
+        }
+      }))).filter(Boolean));
+    if (names.length || unread) fail(409, `This conversation worked from ${names.join(", ") || "a document whose storage doesn't answer now"}. Say where this comes from with ${how}. ` +
       'Use "none" when it comes from none of them. Nothing was saved.');
   }
-  function remember(threadId, { spaceId, itemId }) {
+  function remember(threadId, { spaceId, itemId, revisionId }) {
     if (!short(threadId)) return;
     sql.run`DELETE FROM lib_opened_documents WHERE openedAt<${now() - OPENED_FOR}`;
-    sql.run`INSERT INTO lib_opened_documents VALUES (${threadId},${spaceId},${itemId},${now()})
-      ON CONFLICT DO UPDATE SET openedAt=excluded.openedAt`;
+    sql.run`INSERT INTO lib_opened_documents VALUES (${threadId},${spaceId},${itemId},${revisionId},${now()})
+      ON CONFLICT DO UPDATE SET revisionId=excluded.revisionId, openedAt=excluded.openedAt`;
   }
 
   // For a person's page or an agent's answer. What the reader may not see is only said to be unavailable.
@@ -136,7 +150,7 @@ export function createDocumentLinks(db, { lib, storage, kata, findSpace, callerO
     if (p.op === "check") {
       if (p.source === undefined && p.create) await requireSource(caller, threads, "source: \"<space>/<path>\"", signal);
       if (p.source === undefined || none) return { source: null };
-      const source = await check(caller, p.source, p.sourceRevisionId, signal);
+      const source = await check(caller, p.source, p.sourceRevisionId, threads, signal);
       const own = p.create ? null : await inspect(space, { name: p.name }, signal);
       for (let next = source, seen = new Set(); own && next && !seen.has(keyOf(next)); next = recorded(next)) {
         if (keyOf(next) === keyOf(own)) fail(409, "A document cannot come from itself. Nothing was saved.");
@@ -144,12 +158,13 @@ export function createDocumentLinks(db, { lib, storage, kata, findSpace, callerO
       }
       return { source: { space: source.spaceId, itemId: source.itemId, revisionId: source.revisionId } };
     }
-    const { itemId, name } = await inspect(space, { itemId: p.itemId }, signal);
-    const document = { spaceId: space.id, itemId };
+    const { itemId, name, revisionId } = await inspect(space, { itemId: p.itemId }, signal);
+    // The version the agent has seen, which need not be the current one.
+    const document = { spaceId: space.id, itemId, revisionId: short(p.revisionId) ? p.revisionId : revisionId };
     if (p.op === "record") {
       if (none) sql.run`DELETE FROM lib_document_sources WHERE spaceId=${space.id} AND itemId=${itemId}`;
       else if (p.source !== undefined) {
-        const source = await check(caller, p.source, p.sourceRevisionId, signal);
+        const source = await check(caller, p.source, p.sourceRevisionId, threads, signal);
         sql.run`INSERT INTO lib_document_sources VALUES (${space.id},${itemId},${source.spaceId},${source.itemId},${source.revisionId},${new Date(now()).toISOString()})
           ON CONFLICT DO UPDATE SET sourceSpaceId=excluded.sourceSpaceId, sourceItemId=excluded.sourceItemId, sourceRevisionId=excluded.sourceRevisionId`;
       }
@@ -185,7 +200,7 @@ export function createDocumentLinks(db, { lib, storage, kata, findSpace, callerO
         // The ledger compares a repeated create with the first one, and the current revision can change in between.
         if (create && !revision && (headers?.["idempotency-key"] || headers?.["x-idempotency-key"]))
           fail(400, `Add --meta ${REVISION}=<revisionId> when you use an idempotency key, so that a retry names the same source.`);
-        const source = await check(caller, named, revision, signal);
+        const source = await check(caller, named, revision, [threadId].filter(short), signal);
         link = { [KEY]: keyOf(source), [REVISION]: source.revisionId };
       }
       return Buffer.from(JSON.stringify({ ...input, [create ? "metadata" : "patch"]: { ...rest, ...link } }));
