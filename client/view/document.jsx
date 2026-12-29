@@ -210,7 +210,8 @@ function ProjectDocument({ state }) {
     request("spaceDecisions", {}).then(
       data => {
         if (!active) return;
-        const match = data?.decisions?.find(d => d.spaceId === spaceId && d.slug === position.anchor);
+        const target = position.anchor.toLowerCase();
+        const match = data?.decisions?.find(d => d.spaceId === spaceId && d.slug === target);
         const scope = data?.scopes?.find(s => s.spaceId === spaceId);
         if (match) setDecisionState({ match, scope });
         else if (scope) setDecisionState({ missing: true });

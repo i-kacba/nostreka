@@ -873,9 +873,9 @@ export function spacePage(main) {
 
   return {
     flushDraft: flushAll,
-    show({ tab, stage, category, projectFilter, query, topicId, scroll, reports: openReports } = {}) {
+    show({ tab, stage, view, category, projectFilter, query, topicId, scroll, reports: openReports } = {}) {
       if (tab === "topics") {
-        const next = { category, projectFilter, query, topicId };
+        const next = { view, category, projectFilter, query, topicId };
         if (topicsView) topicsView.apply(next);
         else topicsPlace = { ...topicsPlace, ...next };
       }
@@ -979,6 +979,7 @@ export function spacePage(main) {
             if (showing === "topics") {
               topicsPlace = {
                 ...topicsPlace,
+                ...(state.show.view !== undefined && { view: state.show.view }),
                 ...(state.show.category !== undefined && { category: state.show.category }),
                 ...(state.show.projectFilter !== undefined && { projectFilter: state.show.projectFilter }),
                 ...(state.show.query !== undefined && { query: state.show.query }),
