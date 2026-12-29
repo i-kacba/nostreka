@@ -562,11 +562,11 @@ export class Connect {
     return this.#directory?.contactOnly?.includes(id) === true;
   }
 
-  async status(signal, { version, wait, sessionManage } = {}) {
+  async status(signal, { version, wait, sessionManage, summary, overview } = {}) {
     // Polls ask every few seconds, and every sidebar edit asks too. Connect repeats the list only after a change.
     // Read it in full now and then, because the last activity of a device, kept to the hour, is no change.
-    const known = Date.now() - this.#listed?.at < 30 * 60_000 ? this.#listed.list : null;
-    const result = await this.#request("status", { sync: 2, version, wait, sessionManage, contactOnly: 1, browserSessions: 1, overview: (this.#overview || !!this.#vault) || undefined, directory: known?.directory }, signal);
+    const known = !overview && !summary && Date.now() - this.#listed?.at < 30 * 60_000 ? this.#listed.list : null;
+    const result = await this.#request("status", { sync: 2, version, wait, sessionManage, summary, contactOnly: 1, browserSessions: 1, overview: (overview || this.#overview || !!this.#vault) || undefined, directory: known?.directory }, signal);
     if (!result) return null;
     if (result.unchanged) {
       requireValid(known && result.directory === known.directory);
@@ -922,9 +922,9 @@ export class Connect {
 
   get fleetSalt() { return this.#vault && encode(this.#vault.salt); }
 
-  async phraseKind(signal, observe) {
-    const salt = decode((await this.#request("vault", {}, signal)).box).slice(0, 32);
-    observe?.(encode(salt));
+  async phraseKind(signal, observe, fleet) {
+    const salt = decode((await this.#request("vault", fleet ? { fleet } : {}, signal)).box).slice(0, 32);
+    if (!fleet) observe?.(encode(salt));
     return phraseKind(salt);
   }
 
@@ -1563,6 +1563,11 @@ export class Connect {
           await manager.#request("move", { op: "end", id: entry.id }, signal).catch(() => {});
         }
       }
+    }
+    if (this.#moves === state && state.guesses.size >= 3 && !moves.some(m => state.guesses.has(m.id))) {
+      state.spent += state.guesses.size;
+      state.guesses.clear();
+      state.code = state.spent >= 9 ? null : moveCode();
     }
     return { code: state.code, moved };
   }

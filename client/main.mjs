@@ -320,15 +320,40 @@ async function command(method, args, transfer) {
     // The browser proves the code. Its own local operators then accept the new owner here.
     case "localMove":
     case "agreeLocalMove":
-    case "completeLocalMove": {
-      if (managed || !localService) throw new Error();
-      const { home, root } = localService;
-      const move = await import(pathToFileURL(join(root, "connect/move.mjs")));
+    case "completeLocalMove":
+    case "moveLocalHosts": {
+      if (managed) throw new Error();
+      const home = localService?.home ?? args.personalHome;
+      const root = localService?.root ?? args.root;
+      if (!root) {
+        if (method === "localMove") return [];
+        fail(426, "Update Nostreka on this computer first.");
+      }
+      const move = await import(pathToFileURL(join(root, "connect/move.mjs"))).catch(error => {
+        if (error?.code === "ERR_MODULE_NOT_FOUND" || error?.code === "ENOENT") {
+          fail(426, "Update Nostreka on this computer first.");
+        }
+        throw error;
+      });
+      if (typeof move.movable !== "function" || typeof move.describe !== "function" || typeof move.agree !== "function") {
+        fail(426, "Update Nostreka on this computer first.");
+      }
       const { binding } = await import(pathToFileURL(join(root, "connect/pair.mjs")));
-      const { waiting } = await move.movable([home, binding(join(dirname(root), "hosting.json"))?.operator].filter(Boolean));
+      const { waiting } = await move.movable([home, binding(join(dirname(root), "hosting.json"))?.operator].filter(Boolean))
+        .catch(error => {
+          if (error?.status) throw error;
+          fail(503, "Couldn’t reach Connect.");
+        });
       if (method === "localMove") return waiting.map(move.describe);
-      if (method === "agreeLocalMove") return move.agree(waiting, args);
-      return undefined;
+      if (method === "agreeLocalMove") return move.agree(waiting, { id: args.id, owner: args.owner });
+      if (method === "moveLocalHosts") {
+        if (!waiting.length) return [];
+        const hosts = waiting.map(move.describe);
+        await waiting[0].client.moveComputer(args.code, { hosts, agree: entry => move.agree(waiting, entry) });
+        await move.movable([home, binding(join(dirname(root), "hosting.json"))?.operator].filter(Boolean));
+        return hosts;
+      }
+      return { waiting: waiting.map(move.describe) };
     }
     case "register": {
       if (managed || verified?.hosts.some(h => h.environmentId === args.host.environmentId)) throw new Error();
