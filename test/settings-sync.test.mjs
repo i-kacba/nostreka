@@ -100,6 +100,21 @@ test("a paired computer exchanges preferences over its sync grant and stops when
   await assert.rejects(ask());
 });
 
+test("managed settings follow the adopted engine even when the operator has an old environment marker", t => {
+  const base = folder(t), operator = join(base, "host"), engine = join(base, "existing");
+  const secrets = join(operator, "userdata/secrets");
+  mkdirSync(secrets, { recursive: true });
+  writeFileSync(join(operator, "userdata/environment-id"), "old");
+  const config = join(base, "hosting.json");
+  const managed = { operator, home: engine, external: true, role: "agent", environmentId: "active" };
+  writeFileSync(config, JSON.stringify(managed), { mode: 0o600 });
+  const saved = { home: engine, environmentId: "active" };
+  writeFileSync(join(secrets, "seszat.json"), JSON.stringify(saved), { mode: 0o600 });
+  assert.deepEqual(installation(operator, config), { engine, saved });
+  writeFileSync(config, JSON.stringify({ ...managed, environmentId: "other" }));
+  assert.throws(() => installation(operator, config), /binding/);
+});
+
 test("only the owner of the engine can share its settings", async t => {
   const home = folder(t), secrets = join(home, "userdata/secrets"), id = "a".repeat(43);
   mkdirSync(secrets, { recursive: true, mode: 0o700 });
