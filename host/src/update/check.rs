@@ -406,7 +406,10 @@ async fn arm_browser<'p>(
         }
         current.now &= ai.is_some();
         current.waiting = None;
-        current.latest = None;
+        // AI follows after the restart, still in the same night.
+        if ai.is_none() {
+            current.latest = None;
+        }
         write(base, &current)?;
         if let Some(build) = component {
             browser::arm(base, root, build)?;
@@ -640,6 +643,7 @@ async fn browser_reserves_before_connect() {
         let actions = [
             "status", "status", "status", "drain", "release", // an open, then no slot
             "status", "status", "status", "drain", "release", // tabs in use, then the night
+            "status", "drain", "status", // a runtime that goes first
         ];
         for (i, expected) in actions.iter().enumerate() {
             assert!(
@@ -650,9 +654,9 @@ async fn browser_reserves_before_connect() {
             BufReader::new(&client).read_line(&mut line).unwrap();
             let asked: Value = serde_json::from_str(&line).unwrap();
             assert_eq!(asked["action"], *expected);
-            assert_eq!(asked["force"] == true, i == 8);
+            assert_eq!(asked["force"] == true, i == 8 || i == 11);
             let meta = json!({"liveTabs":u8::from(i>4),"pendingOpens":u8::from(i==0),"tabSet":"set",
-                "draining":i==3||i==8,"unused":false,"night":if i > 4 { json!(4_000_000_000u64) } else { json!(null) }})
+                "draining":i==3||i==8||i==11||i==12,"unused":false,"night":if i > 4 { json!(4_000_000_000u64) } else { json!(null) }})
             .to_string();
             let len = meta.len() as u32;
             client.write_all(&(len + 4).to_be_bytes()).unwrap();
@@ -691,6 +695,16 @@ async fn browser_reserves_before_connect() {
         .await
         .unwrap();
     assert!(matches!(night, Armed::Later));
+    // A runtime goes first. It must not send AI to the next night.
+    for file in ["node", "browser"] {
+        symlink(base.join("ai-next").join(file), root.join(file)).unwrap();
+    }
+    symlink("runtime", base.join("runtime-next")).unwrap();
+    let both = arm_browser(&base, &root, &config, || &pairing, None, None)
+        .await
+        .unwrap();
+    assert!(matches!(both, Armed::Yes));
+    assert_eq!(read(&base).unwrap().latest, held.latest);
     listener.join().unwrap();
     assert!(read(&base).unwrap().slot.is_none());
 }
