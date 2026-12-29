@@ -18,6 +18,7 @@ use tokio::sync::mpsc;
 use super::api::{ApiError, ConnectClient, owner_block_target};
 use super::binding::{check_operator, read_binding, require_binding};
 use super::control::{CanOpen, Control, ControlEvent};
+use super::direct_tcp::{AddressKind, DirectAddress, DirectTcpListener, IncomingDirect};
 use super::routes::{OwnerBlock, Routes};
 use super::{Route, Stop, now_ms, valid_id};
 
@@ -43,10 +44,109 @@ impl History {
         db.busy_timeout(Duration::from_secs(1)).map_err(|_| internal("Cannot open the Fleet history."))?;
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS routes (id TEXT PRIMARY KEY, operator TEXT, retired INTEGER);
-             CREATE TABLE IF NOT EXISTS blocked (id TEXT PRIMARY KEY)",
+             CREATE TABLE IF NOT EXISTS blocked (id TEXT PRIMARY KEY);
+             CREATE TABLE IF NOT EXISTS grants (id TEXT PRIMARY KEY, operator TEXT, envelope TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
         )
         .map_err(|_| internal("Cannot open the Fleet history."))?;
         Ok(Self { db, operator: operator.to_owned() })
+    }
+
+    /// Persist sealed permanent grant envelopes and minimal status metadata so the
+    /// host can authenticate direct LAN/tailnet peers after a restart without Connect.
+    fn save_grants(&self, status: &Value, wanted: &[Route], vaulted: bool) -> rusqlite::Result<()> {
+        let own = status
+            .get("devices")
+            .and_then(Value::as_array)
+            .and_then(|list| list.iter().find(|d| d.get("id").and_then(Value::as_str) == Some(&self.operator)))
+            .cloned();
+        let meta = serde_json::json!({
+            "fleet": status.get("fleet"),
+            "wire": status.get("wire"),
+            "instance": status.get("instance"),
+            "salt": status.get("salt"),
+            "stun": status.get("stun"),
+            "devices": own.into_iter().collect::<Vec<_>>(),
+            "browser": status.get("browser"),
+        });
+        let raw_routes: HashMap<&str, &Value> = status
+            .get("routes")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|r| Some((r.get("id")?.as_str()?, r)))
+            .collect();
+        let kept_ids: HashSet<&str> = wanted.iter().filter(|r| r.installed()).map(|r| r.id.as_str()).collect();
+        self.db.execute_batch("BEGIN IMMEDIATE")?;
+        let res = (|| -> rusqlite::Result<()> {
+            self.db.execute(
+                "INSERT OR REPLACE INTO meta VALUES ('status_meta', ?)",
+                [meta.to_string()],
+            )?;
+            self.db.execute(
+                "INSERT OR REPLACE INTO meta VALUES ('vaulted', ?)",
+                [if vaulted { "1" } else { "0" }],
+            )?;
+            let mut existing = self.db.prepare("SELECT id FROM grants WHERE operator=?")?;
+            let old_ids: Vec<String> = existing.query_map([&self.operator], |r| r.get(0))?.collect::<Result<_, _>>()?;
+            for id in old_ids {
+                if !kept_ids.contains(id.as_str()) {
+                    self.db.execute("DELETE FROM grants WHERE id=?", [&id])?;
+                }
+            }
+            for route in wanted {
+                if !route.installed() {
+                    continue;
+                }
+                if let Some(raw) = raw_routes.get(route.id.as_str()) {
+                    self.db.execute(
+                        "INSERT OR REPLACE INTO grants VALUES (?, ?, ?)",
+                        params![route.id, self.operator, raw.to_string()],
+                    )?;
+                }
+            }
+            Ok(())
+        })();
+        if let Err(e) = res.and_then(|()| self.db.execute_batch("COMMIT")) {
+            let _ = self.db.execute_batch("ROLLBACK");
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Reconstruct a synthetic status object from persisted sealed grant envelopes
+    /// (still encrypted to this host's private key) and persisted `vaulted` flag.
+    fn load_cached_status(&self) -> rusqlite::Result<Option<(Value, bool)>> {
+        if self.blocked(&self.operator)? {
+            return Ok(None);
+        }
+        let meta_str: Option<String> = self
+            .db
+            .query_row("SELECT value FROM meta WHERE key='status_meta'", [], |r| r.get(0))
+            .optional()?;
+        let Some(meta_str) = meta_str else { return Ok(None) };
+        let Ok(mut status) = serde_json::from_str::<Value>(&meta_str) else { return Ok(None) };
+        let vaulted = self
+            .db
+            .query_row("SELECT value FROM meta WHERE key='vaulted'", [], |r| r.get::<_, String>(0))
+            .optional()?
+            .as_deref()
+            == Some("1");
+        let mut stmt = self.db.prepare("SELECT id, envelope FROM grants WHERE operator=?")?;
+        let rows: Vec<(String, String)> = stmt
+            .query_map([&self.operator], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        let mut routes = Vec::new();
+        for (id, env) in rows {
+            if self.retired(&id)? {
+                continue;
+            }
+            if let Ok(val) = serde_json::from_str::<Value>(&env) {
+                routes.push(val);
+            }
+        }
+        status["routes"] = Value::Array(routes);
+        Ok(Some((status, vaulted)))
     }
 
     fn block(&self, id: &str) -> rusqlite::Result<usize> {
@@ -185,6 +285,8 @@ struct State {
     generation: u64,
     requested: Vec<String>,
     allowed: Vec<Route>,
+    cached: Vec<Route>,
+    direct_listener: Option<DirectTcpListener>,
     browser: bool,
     checked: i64,
     mono: Option<Instant>,
@@ -321,7 +423,127 @@ impl Directory {
         if self.0.stopped.swap(true, Ordering::SeqCst) {
             return;
         }
+        if let Some(listener) = self.0.state.lock().unwrap().direct_listener.take() {
+            listener.close();
+        }
         self.reset();
+    }
+
+    /// Load sealed permanent grants from `.fleet.sqlite` so direct LAN/tailnet
+    /// connections work immediately after restart even when Connect is unreachable.
+    pub async fn load_cached_grants(&self) {
+        let manager = self.0.saved.get("managerId").and_then(Value::as_str).unwrap_or("").to_owned();
+        if self.check_binding().is_err() {
+            return;
+        }
+        let cached = {
+            let local = self.0.local.lock().unwrap();
+            if local.blocked(&self.0.client.id).unwrap_or(true) || local.blocked(&manager).unwrap_or(true) {
+                return;
+            }
+            local.load_cached_status().ok().flatten()
+        };
+        let Some((status, vaulted)) = cached else { return };
+        let Ok(list) = self.0.client.routes(&status, &manager).await else { return };
+        let mut usable = Vec::new();
+        {
+            let local = self.0.local.lock().unwrap();
+            for route in list {
+                if !route.installed() || !(self.0.options.select)(&route) {
+                    continue;
+                }
+                if !local.withdrawn(&route).unwrap_or(true) {
+                    usable.push(route);
+                }
+            }
+        }
+        self.0.state.lock().unwrap().cached = usable;
+        if vaulted {
+            let directory = Arc::downgrade(&self.0);
+            self.0.routes.set_owner_block(Some(Arc::new(move |block| {
+                directory.upgrade().is_some_and(|d| Directory(d).owner_block(block))
+            })));
+        }
+    }
+
+    /// Start the private LAN/tailnet direct TCP listener for this host.
+    pub async fn start_direct(&self) -> Vec<DirectAddress> {
+        self.load_cached_grants().await;
+        if std::env::var("NOSTREKA_DIRECT_LISTEN").ok().as_deref() == Some("0")
+            || self.0.saved.get("directDisabled").is_some_and(truthy)
+        {
+            return Vec::new();
+        }
+        let (tx, rx) = mpsc::unbounded_channel();
+        let listener = DirectTcpListener::start_private(self.direct_grant_lookup(), self.direct_attach_check(), tx).await;
+        self.attach_direct_listener(listener, rx)
+    }
+
+    /// Start the direct TCP listener on explicit socket addresses (for tests).
+    pub async fn start_direct_explicit(&self, targets: Vec<(std::net::SocketAddr, AddressKind)>) -> std::io::Result<Vec<DirectAddress>> {
+        self.load_cached_grants().await;
+        let (tx, rx) = mpsc::unbounded_channel();
+        let listener = DirectTcpListener::bind_explicit(targets, self.direct_grant_lookup(), self.direct_attach_check(), tx).await?;
+        Ok(self.attach_direct_listener(listener, rx))
+    }
+
+    fn direct_grant_lookup(&self) -> Arc<dyn Fn() -> Vec<Route> + Send + Sync> {
+        let directory = Arc::downgrade(&self.0);
+        Arc::new(move || {
+            let Some(inner) = directory.upgrade() else { return Vec::new() };
+            let dir = Directory(inner);
+            if dir.stopped() || dir.check_binding().is_err() {
+                return Vec::new();
+            }
+            let candidates = {
+                let state = dir.0.state.lock().unwrap();
+                if !state.allowed.is_empty() { state.allowed.clone() } else { state.cached.clone() }
+            };
+            let local = dir.0.local.lock().unwrap();
+            let manager = dir.0.saved.get("managerId").and_then(Value::as_str).unwrap_or("");
+            if local.blocked(&dir.0.client.id).unwrap_or(true) || local.blocked(manager).unwrap_or(true) {
+                return Vec::new();
+            }
+            candidates
+                .into_iter()
+                .filter(|r| r.side == "host" && r.installed() && !local.withdrawn(r).unwrap_or(true))
+                .collect()
+        })
+    }
+
+    fn direct_attach_check(&self) -> Arc<dyn Fn(&str, &str) -> bool + Send + Sync> {
+        let routes = self.0.routes.clone();
+        Arc::new(move |route_id, token| routes.has_attach_token(route_id, token))
+    }
+
+    fn attach_direct_listener(
+        &self,
+        listener: DirectTcpListener,
+        mut rx: mpsc::UnboundedReceiver<IncomingDirect>,
+    ) -> Vec<DirectAddress> {
+        let addrs = listener.addresses();
+        self.0.routes.set_direct_addresses(addrs.clone());
+        let routes_cb = self.0.routes.clone();
+        listener.set_on_addresses_changed(Arc::new(move |next| routes_cb.set_direct_addresses(next)));
+        if let Some(old) = self.0.state.lock().unwrap().direct_listener.replace(listener) {
+            old.close();
+        }
+        let dir = self.clone();
+        tokio::spawn(async move {
+            while let Some(incoming) = rx.recv().await {
+                if dir.stopped() || dir.check_local().is_err() {
+                    continue;
+                }
+                let route_id = match &incoming {
+                    IncomingDirect::Open { route, .. } | IncomingDirect::Attach { route, .. } => route.id.clone(),
+                };
+                if dir.0.local.lock().unwrap().retired(&route_id).unwrap_or(true) {
+                    continue;
+                }
+                dir.0.routes.incoming_direct(incoming);
+            }
+        });
+        addrs
     }
 
     fn watch(&self, requested: Vec<String>) {
@@ -452,12 +674,19 @@ impl Directory {
             self.0.state.lock().unwrap().terminal = Some(internal("Cannot record a withdrawal."));
             return self.reset();
         }
-        let allowed = {
+        let keep = {
             let mut state = self.0.state.lock().unwrap();
             state.allowed.retain(|r| r.id != id && r.tet_route_id.as_deref() != Some(id));
-            state.allowed.clone()
+            state.cached.retain(|r| r.id != id && r.tet_route_id.as_deref() != Some(id));
+            let mut union = state.allowed.clone();
+            for r in &state.cached {
+                if !union.iter().any(|u| u.id == r.id) {
+                    union.push(r.clone());
+                }
+            }
+            union
         };
-        self.0.routes.prune(&allowed);
+        self.0.routes.prune(&keep);
         self.watch_allowed();
         let has_control = {
             let mut state = self.0.state.lock().unwrap();
@@ -614,16 +843,33 @@ impl Directory {
     }
 
     fn apply_withdrawals(&self) -> Result<(), ApiError> {
-        let allowed = self.0.state.lock().unwrap().allowed.clone();
-        let withdrawn = {
+        let (allowed, cached) = {
+            let state = self.0.state.lock().unwrap();
+            (state.allowed.clone(), state.cached.clone())
+        };
+        let (withdrawn_allowed, withdrawn_cached) = {
             let local = self.0.local.lock().unwrap();
-            allowed.iter().map(|route| local.withdrawn(route)).collect::<Result<Vec<_>, _>>()
-        }
-        .map_err(|_| internal("Cannot read the Fleet history."))?;
-        if withdrawn.contains(&true) {
-            let kept: Vec<_> = allowed.into_iter().zip(withdrawn).filter(|(_, gone)| !gone).map(|(route, _)| route).collect();
-            self.0.state.lock().unwrap().allowed.retain(|r| kept.iter().any(|k| k.id == r.id));
-            self.0.routes.prune(&kept);
+            let a = allowed.iter().map(|route| local.withdrawn(route)).collect::<Result<Vec<_>, _>>()
+                .map_err(|_| internal("Cannot read the Fleet history."))?;
+            let c = cached.iter().map(|route| local.withdrawn(route)).collect::<Result<Vec<_>, _>>()
+                .map_err(|_| internal("Cannot read the Fleet history."))?;
+            (a, c)
+        };
+        if withdrawn_allowed.contains(&true) || withdrawn_cached.contains(&true) {
+            let kept_allowed: Vec<_> = allowed.into_iter().zip(withdrawn_allowed).filter(|(_, gone)| !gone).map(|(route, _)| route).collect();
+            let kept_cached: Vec<_> = cached.into_iter().zip(withdrawn_cached).filter(|(_, gone)| !gone).map(|(route, _)| route).collect();
+            {
+                let mut state = self.0.state.lock().unwrap();
+                state.allowed.retain(|r| kept_allowed.iter().any(|k| k.id == r.id));
+                state.cached.retain(|r| kept_cached.iter().any(|k| k.id == r.id));
+            }
+            let mut keep = kept_allowed;
+            for route in kept_cached {
+                if !keep.iter().any(|r| r.id == route.id) {
+                    keep.push(route);
+                }
+            }
+            self.0.routes.prune(&keep);
         }
         Ok(())
     }
@@ -690,12 +936,19 @@ impl Directory {
             let live = self.0.local.lock().unwrap().observe(&status, &manager)?;
             check_operator(&self.0.saved, &self.0.client.id, &status)?;
             // A slow or malformed unrelated envelope cannot delay a withdrawal.
-            let allowed = {
+            let keep = {
                 let mut state = self.0.state.lock().unwrap();
                 state.allowed.retain(|r| live.contains(&r.id) && r.tet_route_id.as_ref().is_none_or(|t| live.contains(t)));
-                state.allowed.clone()
+                state.cached.retain(|r| live.contains(&r.id) && r.tet_route_id.as_ref().is_none_or(|t| live.contains(t)));
+                let mut union = state.allowed.clone();
+                for r in &state.cached {
+                    if !union.iter().any(|u| u.id == r.id) {
+                        union.push(r.clone());
+                    }
+                }
+                union
             };
-            self.0.routes.prune(&allowed);
+            self.0.routes.prune(&keep);
             self.watch_allowed();
             if self.0.state.lock().unwrap().dirty {
                 continue;
@@ -716,12 +969,19 @@ impl Directory {
                     wanted.push(route);
                 }
             }
-            let allowed = {
+            let keep = {
                 let mut state = self.0.state.lock().unwrap();
                 state.allowed.retain(|r| wanted.iter().any(|w| w.id == r.id));
-                state.allowed.clone()
+                state.cached.retain(|r| wanted.iter().any(|w| w.id == r.id));
+                let mut union = state.allowed.clone();
+                for r in &state.cached {
+                    if !union.iter().any(|u| u.id == r.id) {
+                        union.push(r.clone());
+                    }
+                }
+                union
             };
-            self.0.routes.prune(&allowed);
+            self.0.routes.prune(&keep);
             self.watch_allowed();
             if let Some(reconcile) = &self.0.options.reconcile {
                 reconcile(wanted.clone()).await?;
@@ -813,6 +1073,7 @@ impl Directory {
                     return Err(internal("Stale directory."));
                 }
                 state.allowed = wanted.clone();
+                state.cached = wanted.iter().filter(|r| r.installed()).cloned().collect();
                 state.browser = wanted.iter().any(|r| r.side == "device" && r.service == "browser");
                 // Before the update: outbound channels check canOpen() as they open.
                 state.retry_at = 0;
@@ -837,6 +1098,7 @@ impl Directory {
                 })
             };
             let owner_block = self.owner_block_policy(&status);
+            let _ = self.0.local.lock().unwrap().save_grants(&status, &wanted, owner_block.is_some());
             let subscriptions: Vec<_> = wanted.iter().filter(|r| r.side == "device" && r.service == "browser")
                 .map(|r| r.id.as_str()).collect();
             control.subscribe(&subscriptions);
@@ -1003,5 +1265,158 @@ mod tests {
         let accepted: Vec<&str> = all.iter().filter(|r| live.contains(&r.id) && history.allow(r).unwrap()).map(|r| r.id.as_str()).collect();
         assert_eq!(accepted, [fresh.id.as_str()]);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn cached_sealed_grants_survive_restart_without_connect_and_accept_direct_tcp() {
+        use p256::elliptic_curve::sec1::ToEncodedPoint;
+        use p256::pkcs8::EncodePrivateKey;
+        use aes_gcm::{Aes256Gcm, Nonce, aead::{Aead, KeyInit, Payload}};
+        use hkdf::Hkdf;
+        use sha2::{Digest, Sha256};
+        use crate::connect::direct_tcp::dial_direct_open;
+
+        let dir = std::env::temp_dir().join(format!("nostreka-direct-cache-{}", id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("connect.json");
+        let origin = "https://connect.example";
+        let owner_sk = p256::SecretKey::from_slice(&[11u8; 32]).unwrap();
+        let owner_pub = super::super::encode(owner_sk.public_key().to_encoded_point(false).as_bytes());
+        let owner_id = super::super::encode(&Sha256::digest(owner_pub.as_bytes()));
+        let host_sk = p256::SecretKey::from_slice(&[22u8; 32]).unwrap();
+        let host_pub = super::super::encode(host_sk.public_key().to_encoded_point(false).as_bytes());
+        let host_id = super::super::encode(&Sha256::digest(host_pub.as_bytes()));
+        let device_id = id();
+        let route_id = id();
+        let route_secret = id();
+        let route_token = id();
+
+        // Seal grant envelope as owner for host operator.
+        let shared = p256::ecdh::diffie_hellman(owner_sk.to_nonzero_scalar(), host_sk.public_key().as_affine());
+        let mut wrap_key = [0u8; 32];
+        Hkdf::<Sha256>::new(Some(origin.as_bytes()), shared.raw_secret_bytes())
+            .expand(format!("nostreka/connect/1/{owner_id}/{host_id}").as_bytes(), &mut wrap_key)
+            .unwrap();
+        let cipher = Aes256Gcm::new_from_slice(&wrap_key).unwrap();
+        let iv = [5u8; 12];
+        let purpose = format!("fleet/1/route/{route_id}/{host_id}/{device_id}/host/host");
+        let plain = serde_json::to_vec(&json!({ "secret": route_secret, "token": route_token, "desktop": true })).unwrap();
+        let sealed = cipher.encrypt(Nonce::from_slice(&iv), Payload { msg: &plain, aad: purpose.as_bytes() }).unwrap();
+        let mut raw_box = iv.to_vec();
+        raw_box.extend_from_slice(&sealed);
+
+        let saved = json!({
+            "managerId": owner_id,
+            "environmentId": "env-rust-1",
+            "credentials": {
+                "origin": origin,
+                "pinnedOrigin": origin,
+                "instance": "inst-1",
+                "salt": origin,
+                "publicKey": host_pub,
+                "privateKey": super::super::encode(host_sk.to_pkcs8_der().unwrap().as_bytes()),
+                "access": id(),
+                "name": "Rust Host",
+            }
+        });
+        std::fs::write(&file, saved.to_string()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let status = json!({
+            "fleet": 1,
+            "wire": 2,
+            "instance": "inst-1",
+            "salt": origin,
+            "devices": [
+                { "id": host_id, "publicKey": host_pub, "operator": true, "approvedBy": owner_id, "services": ["host", "tools"] }
+            ],
+            "routes": [{
+                "id": route_id,
+                "host": host_id,
+                "device": device_id,
+                "service": "host",
+                "mode": "control",
+                "issuer": owner_id,
+                "sender": owner_pub,
+                "box": super::super::encode(&raw_box),
+            }],
+        });
+        let route = Route {
+            id: route_id.clone(),
+            host: host_id.clone(),
+            device: device_id.clone(),
+            service: "host".into(),
+            side: "host".into(),
+            web: None,
+            desktop: Some(true),
+            session_manager: None,
+            guidance: None,
+            browser: None,
+            tet_route_id: None,
+            mode: "control".into(),
+            origin: origin.into(),
+            stun: None,
+            secret: route_secret.clone(),
+            token: route_token.clone(),
+            expires: None,
+            fleet_unlocked: true,
+        };
+        let hist = History::open(&file, &host_id).unwrap();
+        hist.allow(&route).unwrap();
+        hist.save_grants(&status, std::slice::from_ref(&route), true).unwrap();
+        drop(hist);
+
+        // Restart Directory with Connect completely absent and accept a direct TCP connection.
+        struct EchoService;
+        impl super::super::routes::Service for EchoService {
+            fn open(
+                &self,
+                _route: Route,
+                _channel: super::super::channel::Channel,
+                _events: mpsc::UnboundedReceiver<super::super::channel::ChannelEvent>,
+                _current: super::super::routes::Current,
+            ) -> BoxFuture<'static, bool> {
+                Box::pin(async { true })
+            }
+            fn down(&self, _route: &Route, _removed: bool) {}
+        }
+
+        let client = ConnectClient::restore(&saved["credentials"]).unwrap();
+        let routes = Routes::new(Arc::new(EchoService));
+        let directory = Directory::new(
+            saved,
+            &file,
+            client,
+            routes,
+            Options {
+                services: vec!["host".into()],
+                peer: Arc::new(AtomicBool::new(false)),
+                select: Arc::new(|r| r.side == "host" && r.service == "host"),
+                reconcile: None,
+                observer: None,
+            },
+        )
+        .unwrap();
+        let addrs = directory
+            .start_direct_explicit(vec![("127.0.0.1:0".parse().unwrap(), AddressKind::Lan)])
+            .await
+            .unwrap();
+        let sock: std::net::SocketAddr = format!("{}:{}", addrs[0].host, addrs[0].port).parse().unwrap();
+        let device_route = Route { side: "device".into(), ..route.clone() };
+        let dialed = dial_direct_open(sock, &device_route, json!({ "hello": "device", "window": 32, "bulk": true }))
+            .await
+            .unwrap();
+        assert!(!dialed.attach_token.is_empty());
+
+        // Revoking the grant immediately refuses new direct connections.
+        directory.revoked(&route_id);
+        assert!(dial_direct_open(sock, &device_route, json!({ "hello": "device" })).await.is_err());
+
+        directory.close();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

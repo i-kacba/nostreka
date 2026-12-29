@@ -386,7 +386,7 @@ async function loadRemotes() {
   if (usingConnect && !verified) throw new Error("Missing verified host assignments.");
   if (verified || selectedHome) await broker("routes", { ...initial, local: undefined });
   await restoreSaved();
-  if (initial.local) void connectRoutes(initial).catch(() => {});
+  if (initial.local || initial.routes?.length) void connectRoutes(initial).catch(() => {});
   if (!(await IOUtils.exists(registry))) return;
   const saved = await IOUtils.readJSON(registry);
   // Drop legacy Connect invitations before any network access. Keep
@@ -627,6 +627,7 @@ function receive(frame) {
     return;
   }
   if (event === "directory") return callbacks.directory(frame.lost);
+  if (event === "directState") return callbacks.directState?.(frame);
   let owner = hostFor(environmentId);
   if (routeId && (managed || (owner && owner.routeId !== routeId))) return;
   if (!routeId && owner?.routeId && (event === "removed" || event === "disconnected")) return;

@@ -8,6 +8,7 @@ pub mod binding;
 pub mod channel;
 pub mod control;
 pub mod direct;
+pub mod direct_tcp;
 pub mod directory;
 pub mod existing;
 pub mod listener;
