@@ -66,8 +66,8 @@ function serverOrigin(value) {
   return url.origin;
 }
 
-async function aes(secret) {
-  return crypto.subtle.importKey("raw", decode(secret), "AES-GCM", false, ["encrypt", "decrypt"]);
+async function aes(secret, extractable = false) {
+  return crypto.subtle.importKey("raw", decode(secret), "AES-GCM", extractable, ["encrypt", "decrypt"]);
 }
 
 async function readBytes(stream, limit) {
@@ -285,12 +285,27 @@ export const phraseWords = text => text.normalize("NFKC").toLowerCase().split(/[
 const phraseText = (passphrase, salt) => typeof passphrase === "string" && phraseKind(salt) === "words"
   ? phraseWords(passphrase).join(" ") : passphrase;
 
-// The second key opens the owner's own credentials. It is never saved, and the
-// saved key for automatic unlock cannot be turned into it.
-async function vaultKeys(typed, salt, extractable) {
+// The second key opens the owner's own credentials. It is never saved on
+// computers, and the saved key for automatic unlock cannot be turned into it.
+async function vaultKeys(typed, salt, extractable, ownerExtractable = false) {
   const passphrase = phraseText(typed, salt);
   const owner = new Uint8Array(await crypto.subtle.digest("SHA-256", new Uint8Array([...utf8.encode("owner"), ...salt])));
-  return Promise.all([vaultKey(passphrase, salt, extractable), vaultKey(passphrase, owner)]);
+  return Promise.all([vaultKey(passphrase, salt, extractable), vaultKey(passphrase, owner, ownerExtractable)]);
+}
+
+const phoneAddPrefix = "nostreka-fleet-add:1";
+
+// Plain lines keep the code small enough for a camera to read from a screen.
+export function parsePhoneAddRequest(text) {
+  if (typeof text !== "string") return null;
+  const [prefix, kind, id, nonce, origin, name, ...rest] = text.split("\n");
+  if (prefix !== phoneAddPrefix || rest.length || (kind !== "web" && kind !== "browser")) return null;
+  if (!validId(id) || !/^[\w-]{16,43}$/.test(nonce) || !name?.trim() || name.length > 60) return null;
+  try {
+    return { id, kind, name: name.trim(), origin: serverOrigin(origin), nonce };
+  } catch {
+    return null;
+  }
 }
 
 const vaultDigest = ({ vaultRevision, hosts, devices }) => fingerprint(JSON.stringify([vaultRevision, hosts, devices]));
@@ -840,8 +855,9 @@ export class Connect {
     return phraseKind(salt);
   }
 
-  async #decodeVault(box, passphrase, { remembered, remember, keys } = {}) {
+  async #decodeVault(box, passphrase, { remembered, remember, keys, exportPhoneKey = false } = {}) {
     requireValid(!this.#credentials.mobile || !remembered, 403);
+    requireValid(!exportPhoneKey || this.#credentials.mobile === true, 403);
     requireValid(typeof box === "string" && box.length <= 65536, 403);
     const bytes = decode(box);
     requireValid(bytes.length > 60 && encode(bytes) === box, 403);
@@ -856,7 +872,7 @@ export class Connect {
       }
     }
     if (remembered) keys = [await aes(remembered.key)];
-    let [key, ownerKey] = keys ?? await vaultKeys(passphrase, salt, !!remember);
+    let [key, ownerKey] = keys ?? await vaultKeys(passphrase, salt, !!remember || exportPhoneKey, exportPhoneKey);
     const wrong = () => {
       if (this.#vault && this.fleetSalt !== encode(salt)) {
         throw Object.assign(new Error("Fleet passphrase changed."), { status: 403, code: "passphrase-changed" });
@@ -958,6 +974,157 @@ export class Connect {
       syncAvailable: status.sidebar && !!status.devices.find(d => d.id === this.id && d.pending) };
   }
 
+  async #phoneKey(owner, salt, key, ownerKey) {
+    const raw = async value => encode(await crypto.subtle.exportKey("raw", value));
+    return { owner, recipient: this.id, context: this.#vaultContext(), salt: encode(salt),
+      key: await raw(key), ownerKey: await raw(ownerKey) };
+  }
+
+  // The open Fleet stays the same.
+  async exportPhoneKey(passphrase, signal) {
+    requireValid(this.#credentials.mobile === true, 403);
+    const { owner, salt, key, manager, legacy } = await this.#openVault(passphrase, signal, { exportPhoneKey: true });
+    requireValid(manager && !legacy, 403);
+    return this.#phoneKey(owner, salt, key, manager.#ownerKey);
+  }
+
+  // Only a phone keeps these keys, behind its biometrics. The vault always comes
+  // from Connect, so a blocked phone cannot use them.
+  async unlockFleetWithPhoneKey(phoneKey, signal) {
+    requireValid(this.#credentials.mobile === true, 403);
+    requireValid(phoneKey && typeof phoneKey === "object" && validId(phoneKey.owner) &&
+      phoneKey.recipient === this.id && phoneKey.context === this.#vaultContext() &&
+      validId(phoneKey.salt) && validId(phoneKey.key) && validId(phoneKey.ownerKey), 403);
+    const { box } = await this.#request("vault", {}, signal);
+    requireValid(typeof box === "string" && box.length <= 65536, 403);
+    const bytes = decode(box);
+    requireValid(bytes.length > 60 && encode(bytes) === box, 403);
+    if (encode(bytes.slice(0, 32)) !== phoneKey.salt) {
+      throw Object.assign(new Error("Fleet passphrase changed."), { status: 403, code: "passphrase-changed" });
+    }
+    const until = Date.now() + ownerWindow;
+    const keys = [await aes(phoneKey.key, true), await aes(phoneKey.ownerKey)];
+    const opened = await this.#openVault(undefined, signal, { keys });
+    requireValid(opened.manager && opened.owner === phoneKey.owner, 403);
+    const { manager, owner, hosts, devices, key, salt, previous } = opened;
+    const vault = { owner, hosts, devices, key, salt, previous };
+    // The scope this phone was given stays as it is.
+    if (this.#fleet) this.#fleet.vault = vault;
+    else this.#fleet = { ...vault, installed: false, vault };
+    this.#authorize({ manager, until });
+  }
+
+  setPhoneKeyStatus({ enabled, biometry, salt }, signal) {
+    return this.#request("phonekey", enabled ? { biometry, salt } : { enabled: false }, signal);
+  }
+
+  clearFleetBox(signal) {
+    return this.#request("fleetbox", {}, signal);
+  }
+
+  createPhoneAddRequest({ web = false } = {}) {
+    const nonce = encode(crypto.getRandomValues(new Uint8Array(16)));
+    const name = this.name?.replace(/\s+/g, " ").trim().slice(0, 60) || (web ? "Web" : "Nostreka");
+    const payload = [phoneAddPrefix, web ? "web" : "browser", this.id, nonce, this.origin, name].join("\n");
+    return { nonce, payload };
+  }
+
+  async approveScannedDevice(request, signal) {
+    const fleet = this.#fleet, vault = this.#vault, manager = this.#manager;
+    requireValid(this.#credentials.mobile === true && this.authorized && fleet && vault, 403);
+    requireValid(request && request.origin === this.origin && validId(request.id) &&
+      (request.kind === "web" || request.kind === "browser") &&
+      typeof request.nonce === "string" && /^[\w-]{16,43}$/.test(request.nonce), 403);
+    const web = request.kind === "web";
+    const desktop = !web;
+    const status = await manager.status(signal, web ? { sessionManage: 1 } : {});
+    const target = status.devices.find(d => d.id === request.id);
+    requireValid(status.manager && target && target.pending && !target.operator && !target.blocked &&
+      await fingerprint(target.publicKey) === request.id, 404);
+    const { selected, pins } = this.#missing(status, target, { web, session: web, desktop });
+    const check = () => {
+      signal?.throwIfAborted();
+      requireValid(this.#fleet === fleet && this.#manager === manager, 403);
+    };
+    check();
+    const devices = {
+      ...vault.devices,
+      [target.id]: {
+        name: request.name.trim().slice(0, 60),
+        kind: "browser",
+        ...(web ? { browserAccess: true } : { native: true }),
+      },
+    };
+    const previous = await manager.#writeVault(vault.key, vault.salt, vault.hosts, devices, vault.previous, check);
+    check();
+    Object.assign(vault, { devices, previous });
+    let handoffPayload;
+    if (web) {
+      const scope = vault.hosts.map(({ id, name }) => {
+        const grants = pins.filter(s => s.host === id);
+        const manage = grants.find(s => s.sessionGrant)?.sessionGrant;
+        return { id, name, services: grants.filter(s => !s.sessionGrant).map(s => s.service), ...(manage && { manage }) };
+      }).filter(h => h.services.length || h.manage);
+      handoffPayload = { owner: vault.owner, hosts: scope };
+    } else {
+      const rawKey = new Uint8Array(await crypto.subtle.exportKey("raw", vault.key));
+      handoffPayload = { owner: vault.owner, salt: encode(vault.salt), key: encode(rawKey) };
+      rawKey.fill(0);
+    }
+    const fleetBox = await manager.#wrap(target, "fleet/1/phone-add/" + request.nonce, handoffPayload);
+    check();
+    await manager.#approve(
+      { ...target, name: request.name },
+      { services: selected, sidebar: false, session: web, fleetBox, actorId: this.id },
+      check,
+    );
+    // Without this route the device still works. The next reconciliation adds it.
+    await this.#browserPolicy(vault, vault.hosts, vault.devices, null, target.id).catch(() => {});
+    return { id: target.id, name: request.name, kind: request.kind };
+  }
+
+  async acceptPhoneApproval(status, nonce, { web = false, installed = false, localOperators, remember, system } = {}, signal) {
+    requireValid(status?.status === "connected" && status.fleetBox?.box && status.fleetBox?.sender &&
+      typeof nonce === "string" && /^[\w-]{16,43}$/.test(nonce), 403);
+    const payload = await this.#unwrap(status.fleetBox, "fleet/1/phone-add/" + nonce);
+    requireValid(payload && typeof payload === "object" && validId(payload.owner), 403);
+    requireValid(await fingerprint(status.fleetBox.sender) === payload.owner, 403);
+    const self = status.devices?.find(d => d.id === this.id);
+    requireValid(self && !self.operator && !self.blocked && self.approvedBy === payload.owner, 403);
+    if (web) {
+      const hosts = payload.hosts;
+      requireValid(Array.isArray(hosts) && hosts.every(h => validId(h?.id) && Array.isArray(h.services) &&
+        (h.manage === undefined || validId(h.manage)) && (h.services.length || h.manage) &&
+        h.services.every(s => ["host", "tet", "storage"].includes(s))), 403);
+      this.#credentials.owner = payload.owner;
+      this.#credentials.sealed = true;
+      this.#credentials.web = true;
+      this.#fleet = { owner: payload.owner, hosts, web: true, edits: new Map() };
+      await this.clearFleetBox(signal).catch(() => {});
+      return { owner: payload.owner, recipient: this.id, hosts: structuredClone(hosts) };
+    }
+    requireValid(installed && validId(payload.salt) && validId(payload.key), 403);
+    this.#credentials.owner = payload.owner;
+    this.#credentials.sealed = true;
+    const saved = {
+      owner: payload.owner,
+      recipient: this.id,
+      context: this.#vaultContext(),
+      salt: payload.salt,
+      key: payload.key,
+    };
+    const result = await this.unlockFleet(undefined, signal, {
+      remembered: saved,
+      localOperators,
+      installed: true,
+      system,
+    });
+    if (remember) remember(saved);
+    // The code opens Fleet once. Until that worked, another try needs the envelope.
+    await this.clearFleetBox(signal).catch(() => {});
+    return result;
+  }
+
   // Changing access later asks for the passphrase again. The open Fleet stays
   // the same, so the choice the person was making is still there.
   async confirmFleet(passphrase, signal, { remember } = {}) {
@@ -1004,10 +1171,11 @@ export class Connect {
   #replacement;
 
   async changeFleetPassphrase(next, repeated, kind, signal, { pending, remember } = {}) {
-    const fleet = this.#fleet, manager = this.#manager;
-    requireValid(fleet.installed && !this.#credentials.web && !this.#credentials.mobile, 403);
+    const fleet = this.#fleet, vault = this.#vault, manager = this.#manager;
+    const isMobile = this.#credentials.mobile === true;
+    requireValid((fleet?.installed && !this.#credentials.web && !isMobile) || (isMobile && !!manager && !!vault), 403);
     requireValid(kind === "own" || kind === "words" && phraseWords(next).length === 6);
-    const { previous, hosts, devices } = fleet;
+    const { previous, hosts, devices } = vault;
     const salt = crypto.getRandomValues(new Uint8Array(32));
     if (kind === "words") salt.set(wordsMark);
     const [key, ownerKey] = await vaultKeys(next, salt);
@@ -1015,19 +1183,29 @@ export class Connect {
     // Exercise both layers and restore the owner exactly as a fresh client
     // would, using only what the person typed from their saved copy.
     requireValid(phraseText(next, salt) === phraseText(repeated, salt), 403);
-    const opened = await this.#decodeVault(box, repeated, { remember: !!remember });
-    requireValid(opened.manager?.id === fleet.owner && opened.vaultRevision === manager.#nextVault, 409);
+    const opened = await this.#decodeVault(box, repeated, {
+      remember: !!remember,
+      exportPhoneKey: isMobile,
+    });
+    requireValid(opened.manager?.id === vault.owner && opened.vaultRevision === manager.#nextVault, 409);
     const change = { before: this.fleetSalt, after: encode(salt), previous };
     const replacement = { key: opened.key, salt, previous: await fingerprint(box), revision: opened.vaultRevision };
     signal?.throwIfAborted();
-    await pending?.(change);
+    // A phone saves its new key only once the change is certain, which may take another check.
+    await pending?.(change, isMobile ? await this.#phoneKey(vault.owner, salt, opened.key, opened.ownerKey) : undefined);
     signal?.throwIfAborted();
-    requireValid(this.#fleet === fleet && this.#manager === manager && previous === fleet.previous, 409);
+    requireValid(this.#fleet === fleet && this.#manager === manager && previous === vault.previous, 409);
     this.#replacement = replacement;
     const generation = manager.#directory.browser?.generation;
     let rejected = false;
     try {
-      await manager.#request("vault", { box, previous, generation, rekey: true }, signal);
+      await manager.#request("vault", {
+        box,
+        previous,
+        generation,
+        rekey: true,
+        ...(isMobile && { actorId: this.id }),
+      }, signal);
     } catch (error) {
       rejected = error.status >= 400 && error.status < 500 && error.status !== 408;
     }
@@ -1076,7 +1254,7 @@ export class Connect {
       }
       if (previous !== current) this.#authorize(null);
       else if (this.#overview && this.id !== fleet.owner) this.#cacheVerified(box);
-      Object.assign(fleet, { key, salt: replacement.salt, previous });
+      Object.assign(this.#vault, { key, salt: replacement.salt, previous });
       this.#credentials.vaultRevision = revision;
       if (secret) {
         remember({ owner: fleet.owner, recipient: this.id, context: this.#vaultContext(), salt, key: encode(secret) });
@@ -2292,8 +2470,13 @@ export class Connect {
     await this.#request("approve", { id, trustOperator: true });
   }
 
-  async #approve(device, { sidebar, services, session }, check) {
-    const body = { id: device.id, session: session || undefined };
+  async #approve(device, { sidebar, services, session, fleetBox, actorId }, check) {
+    const body = {
+      id: device.id,
+      session: session || undefined,
+      ...(fleetBox && { fleetBox }),
+      ...(actorId && { actorId }),
+    };
     let update;
     if (services.length) {
       body.routes = await Promise.all(services.map(service => this.#route(this.#directory.devices, device, service)));

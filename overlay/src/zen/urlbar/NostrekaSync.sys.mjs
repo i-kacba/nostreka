@@ -58,6 +58,7 @@ class SidebarSync {
   #deferredThreads = [];
   #stopping = false;
   #roster = [];
+  #fleetEvents = [];
   #sought = new Set();
   #routes = [];
   #editors = [];
@@ -261,6 +262,71 @@ class SidebarSync {
       canRemove: (this.canApprove || id === this.#client.id) && (!sidebar || canRotate) &&
         (!manager || this.#roster.some(d => !d.pending && d.manager && d.id !== id)),
     }));
+  }
+  get phoneKeys() {
+    const names = this.fleet?.devices ?? {};
+    return this.#roster
+      .filter(d => !d.pending && !d.blocked && !d.operator && d.phoneKey)
+      .map(d => ({
+        id: d.id,
+        name: names[d.id]?.name || d.id.slice(0, 12),
+        biometry: d.phoneKey,
+      }));
+  }
+  get fleetEvents() {
+    const seen = this.#local?.seenFleetEvents ?? [];
+    return this.#fleetEvents.filter(e => !seen.includes(e.id));
+  }
+  async dismissFleetEvent(id) {
+    if (!this.#local) return;
+    // Keep only what Connect still lists.
+    this.#local.seenFleetEvents = this.#fleetEvents.map(e => e.id)
+      .filter(e => e === id || this.#local.seenFleetEvents?.includes(e));
+    await this.#save();
+    this.#status(this.status);
+  }
+  createPhoneAddRequest() {
+    return this.#client?.createPhoneAddRequest({ web: false }) ?? null;
+  }
+  async acceptPhoneApproval(nonce, chosen, signal) {
+    const stop = AbortSignal.any([this.#unlock.signal, signal]);
+    let status;
+    // Waiting may take minutes, so it must not hold up other changes.
+    while (!status?.fleetBox) {
+      status = await this.#client.status(stop, { wait: true }).catch(error => {
+        stop.throwIfAborted();
+        if (error.status >= 400 && error.status < 500 && ![408, 429].includes(error.status)) throw error;
+      });
+      if (!status?.fleetBox) await new Promise(resolve => setTimeout(resolve, 1500));
+      stop.throwIfAborted();
+    }
+    return this.#run(async () => {
+      stop.throwIfAborted();
+      // The person can still change this while the code is on the screen.
+      const remember = chosen();
+      let saved;
+      try {
+        const fleet = await this.#client.acceptPhoneApproval(status, nonce, {
+          installed: true, localOperators, system,
+          remember: remember ? key => { saved = key; } : undefined,
+        }, stop);
+        await this.#forgetUnlock();
+        status = await this.#enroll(fleet, stop, true);
+      } catch (error) {
+        this.#client.lock();
+        throw error;
+      }
+      this.#local.autoUnlock = !!remember;
+      this.#remembered = saved && protectLocal(saved);
+      if (!this.#local.phrase) await this.#recordPhrase();
+      if (!this.connected) await this.#activate(status);
+      else {
+        await this.#save();
+        await this.#members(status);
+      }
+      this.#status(this.status);
+      return this.fleet;
+    });
   }
   get canDisconnect() {
     return this.status === "denied" || (!this.#local?.manager && !this.#local?.sidebar) ||
@@ -604,6 +670,7 @@ class SidebarSync {
     this.#directPaths = {};
     this.#legacyManager = this.#verified = this.#statusKey = this.#ticket = null;
     this.#roster = [];
+    this.#fleetEvents = [];
     this.#routes = [];
     this.#editors = [];
     this.#deferredThreads = [];
@@ -741,6 +808,7 @@ class SidebarSync {
       await this.#refreshFleet().then(() => sessions.forEach(d => this.#sought.add(d.id)), () => {});
     }
     this.#setRoster(result.devices);
+    this.#fleetEvents = result.fleetEvents ?? [];
     this.browserSessions = result.browserSessions === 1;
     // Direct invitations from the previous release are no longer authority.
     const issued = Object.values(this.#local.issued);
@@ -1169,7 +1237,11 @@ class SidebarSync {
   // asks for it once.
   get phraseCheck() {
     const { since, checked, typed, dismissed } = this.#local?.phrase ?? {};
-    return { checked, due: !!this.fleet && !!since && !typed && !dismissed && Date.now() - since >= 7 * 24 * 60 * 60_000 };
+    return {
+      checked,
+      due: !!this.fleet && !!since && !typed && !dismissed && !this.phoneKeys.length &&
+        Date.now() - since >= 7 * 24 * 60 * 60_000,
+    };
   }
 
   async #recordPhrase(change) {

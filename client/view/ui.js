@@ -467,3 +467,188 @@ export function passphraseField({ submit, manager = false, title = t("Fleet pass
   field.show();
   return field;
 }
+
+export function phoneBiometryLabel(biometry) {
+  return biometry === "face-id" ? "Face ID" : t("fingerprint or face", "odcisk palca lub twarz");
+}
+
+// Minimal ISO/IEC 18004 QR Code (Byte mode, EC level L, versions 1-14) rendered as an inline SVG.
+const QR_EC_L = [
+  null,
+  [19, 7, 1, 0], [34, 10, 1, 0], [55, 15, 1, 0], [80, 20, 1, 0],
+  [108, 26, 1, 0], [136, 18, 2, 0], [156, 20, 2, 0], [194, 24, 2, 0],
+  [232, 30, 2, 0], [274, 18, 2, 2], [324, 20, 4, 0], [370, 24, 2, 2],
+  [428, 26, 4, 0], [461, 30, 3, 1],
+];
+const QR_ALIGN = [
+  null, [], [6, 18], [6, 22], [6, 26], [6, 30], [6, 34],
+  [6, 22, 38], [6, 24, 42], [6, 26, 46], [6, 28, 50],
+  [6, 30, 54], [6, 32, 58], [6, 34, 62], [6, 26, 46, 66],
+];
+const QR_EXP = new Uint8Array(512);
+const QR_LOG = new Uint8Array(256);
+for (let i = 0, x = 1; i < 255; i++) {
+  QR_EXP[i] = QR_EXP[i + 255] = x;
+  QR_LOG[x] = i;
+  x = (x << 1) ^ (x & 128 ? 0x11d : 0);
+}
+function qrRs(data, ecLen) {
+  let gen = [1];
+  for (let i = 0; i < ecLen; i++) {
+    const next = new Array(gen.length + 1).fill(0);
+    for (let j = 0; j < gen.length; j++) {
+      next[j] ^= gen[j];
+      next[j + 1] ^= gen[j] ? QR_EXP[QR_LOG[gen[j]] + i] : 0;
+    }
+    gen = next;
+  }
+  const rem = new Uint8Array(ecLen);
+  for (const byte of data) {
+    const factor = byte ^ rem[0];
+    rem.copyWithin(0, 1);
+    rem[ecLen - 1] = 0;
+    if (factor) {
+      for (let i = 0; i < ecLen; i++) rem[i] ^= QR_EXP[QR_LOG[gen[i + 1]] + QR_LOG[factor]];
+    }
+  }
+  return rem;
+}
+function qrMatrix(text) {
+  const bytes = new TextEncoder().encode(text);
+  let ver = 1;
+  for (; ver < QR_EC_L.length; ver++) {
+    const hdr = ver < 10 ? 2 : 3;
+    if (bytes.length + hdr <= QR_EC_L[ver][0]) break;
+  }
+  if (ver >= QR_EC_L.length) throw new Error("QR payload too long.");
+  const [totalData, ecPerBlock, g1, g2] = QR_EC_L[ver];
+  const bits = [];
+  const push = (v, n) => { for (let i = n - 1; i >= 0; i--) bits.push((v >>> i) & 1); };
+  push(0b0100, 4);
+  push(bytes.length, ver < 10 ? 8 : 16);
+  for (const b of bytes) push(b, 8);
+  const cap = totalData * 8;
+  for (let i = 0; i < 4 && bits.length < cap; i++) bits.push(0);
+  while (bits.length % 8) bits.push(0);
+  for (let pad = 0; bits.length < cap; pad ^= 1) push(pad ? 0x11 : 0xec, 8);
+  const code = new Uint8Array(totalData);
+  for (let i = 0; i < totalData; i++) {
+    let b = 0;
+    for (let j = 0; j < 8; j++) b = (b << 1) | bits[i * 8 + j];
+    code[i] = b;
+  }
+  const blocks = g1 + g2;
+  const shortLen = Math.floor(totalData / blocks);
+  const dBlocks = [], eBlocks = [];
+  let pos = 0;
+  for (let i = 0; i < blocks; i++) {
+    const len = shortLen + (i >= g1 ? 1 : 0);
+    const slice = code.subarray(pos, pos + len);
+    pos += len;
+    dBlocks.push(slice);
+    eBlocks.push(qrRs(slice, ecPerBlock));
+  }
+  const stream = [];
+  for (let i = 0; i < shortLen + 1; i++) for (const b of dBlocks) if (i < b.length) stream.push(b[i]);
+  for (let i = 0; i < ecPerBlock; i++) for (const b of eBlocks) stream.push(b[i]);
+  const size = ver * 4 + 17;
+  const grid = Array.from({ length: size }, () => new Int8Array(size));
+  const fixed = Array.from({ length: size }, () => new Uint8Array(size));
+  const set = (r, c, v) => { grid[r][c] = v ? 1 : 0; fixed[r][c] = 1; };
+  const finder = (r0, c0) => {
+    for (let r = -1; r <= 7; r++) for (let c = -1; c <= 7; c++) {
+      if (r0 + r < 0 || r0 + r >= size || c0 + c < 0 || c0 + c >= size) continue;
+      const on = r >= 0 && r <= 6 && c >= 0 && c <= 6 &&
+        (r === 0 || r === 6 || c === 0 || c === 6 || (r >= 2 && r <= 4 && c >= 2 && c <= 4));
+      set(r0 + r, c0 + c, on);
+    }
+  };
+  finder(0, 0); finder(0, size - 7); finder(size - 7, 0);
+  const ap = QR_ALIGN[ver];
+  for (const r0 of ap) for (const c0 of ap) {
+    if (fixed[r0][c0]) continue;
+    for (let r = -2; r <= 2; r++) for (let c = -2; c <= 2; c++) {
+      set(r0 + r, c0 + c, Math.max(Math.abs(r), Math.abs(c)) !== 1);
+    }
+  }
+  for (let i = 8; i < size - 8; i++) {
+    if (!fixed[6][i]) set(6, i, i % 2 === 0);
+    if (!fixed[i][6]) set(i, 6, i % 2 === 0);
+  }
+  set(size - 8, 8, 1);
+  for (let i = 0; i < 9; i++) {
+    if (i !== 6) { fixed[8][i] = 1; fixed[i][8] = 1; }
+    if (i < 8) { fixed[8][size - 1 - i] = 1; fixed[size - 1 - i][8] = 1; }
+  }
+  if (ver >= 7) {
+    let rem = ver;
+    for (let i = 0; i < 12; i++) rem = (rem << 1) ^ ((rem >>> 11) * 0x1f25);
+    const vBits = (ver << 12) | rem;
+    for (let i = 0; i < 18; i++) {
+      const bit = (vBits >>> i) & 1;
+      set(Math.floor(i / 3), size - 11 + (i % 3), bit);
+      set(size - 11 + (i % 3), Math.floor(i / 3), bit);
+    }
+  }
+  // Place data bits with mask 0 ((r + c) % 2 === 0)
+  let bitIdx = 0;
+  for (let right = size - 1; right >= 1; right -= 2) {
+    if (right === 6) right = 5;
+    const upward = ((right + 1) & 2) === 0;
+    for (let step = 0; step < size; step++) {
+      const r = upward ? size - 1 - step : step;
+      for (let d = 0; d < 2; d++) {
+        const c = right - d;
+        if (fixed[r][c]) continue;
+        const bit = bitIdx < stream.length * 8 ? (stream[bitIdx >>> 3] >>> (7 - (bitIdx & 7))) & 1 : 0;
+        bitIdx++;
+        grid[r][c] = bit ^ ((r + c) % 2 === 0 ? 1 : 0);
+      }
+    }
+  }
+  // Format info: EC level L (01), mask 0 (000) -> 0b01000 = 8 -> BCH + XOR 0x5412 = 0x77c4
+  const fmt = 0x77c4;
+  for (let i = 0; i <= 5; i++) set(8, i, (fmt >>> (14 - i)) & 1);
+  set(8, 7, (fmt >>> 8) & 1);
+  set(8, 8, (fmt >>> 7) & 1);
+  set(7, 8, (fmt >>> 6) & 1);
+  for (let i = 9; i < 15; i++) set(14 - i, 8, (fmt >>> (14 - i)) & 1);
+  for (let i = 0; i < 8; i++) set(8, size - 1 - i, (fmt >>> i) & 1);
+  for (let i = 8; i < 15; i++) set(size - 15 + i, 8, (fmt >>> i) & 1);
+  return { size, grid };
+}
+
+export function qrSvg(text, label = t("QR code", "Kod QR")) {
+  const { size, grid } = qrMatrix(text);
+  const pad = 4;
+  const total = size + pad * 2;
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", `0 0 ${total} ${total}`);
+  svg.setAttribute("shape-rendering", "crispEdges");
+  // Whole pixels for each module. A camera cannot read uneven ones.
+  svg.style.width = total * 5 + "px";
+  svg.style.height = "auto";
+  svg.style.maxWidth = "100%";
+  svg.style.borderRadius = "12px";
+  svg.setAttribute("role", "img");
+  svg.setAttribute("aria-label", label);
+  // Pages outline every icon, which would fill the gaps of the code.
+  svg.style.stroke = "none";
+  const bg = document.createElementNS(ns, "rect");
+  bg.setAttribute("width", String(total));
+  bg.setAttribute("height", String(total));
+  bg.setAttribute("fill", "#ffffff");
+  svg.append(bg);
+  let d = "";
+  for (let r = 0; r < size; r++) {
+    for (let c = 0; c < size; c++) {
+      if (grid[r][c]) d += `M${c + pad},${r + pad}h1v1h-1z`;
+    }
+  }
+  const path = document.createElementNS(ns, "path");
+  path.setAttribute("d", d);
+  path.setAttribute("fill", "#000000");
+  svg.append(path);
+  return svg;
+}

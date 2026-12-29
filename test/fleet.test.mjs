@@ -7,9 +7,10 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, w
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { isDeepStrictEqual } from "node:util";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { runInNewContext } from "node:vm";
-import { Connect, fleetHosts } from "../overlay/src/zen/urlbar/NostrekaConnect.sys.mjs";
+import { Connect, fleetHosts, parsePhoneAddRequest } from "../overlay/src/zen/urlbar/NostrekaConnect.sys.mjs";
 import { openBrowserChannel } from "../client/browser-channel.mjs";
 import { routes } from "../shared/routes.mjs";
 
@@ -446,6 +447,138 @@ test("either owner withdraws a contact between two accounts by name, in the brow
 
 // Computers and phones update later than Connect. b549295a is the last client that seals the vault under the old
 // key, and Connect has to refuse that write.
+// CONNECT_SRC=/path/to/connect node --test --test-name-pattern="phone key" test/fleet.test.mjs
+test("phone key approves web and desktop devices, resets passphrase, notifies others, and stops when blocked", {
+  skip: !process.env.CONNECT_SRC,
+}, async t => {
+  const { start } = await import(pathToFileURL(join(process.env.CONNECT_SRC, "test/server.mjs")));
+  const srv = await start(t);
+  const enroll = async (name, options) => {
+    const client = await Connect.begin(srv.origin, name, undefined, options);
+    const response = await fetch(srv.origin + "/v1/identify", {
+      method: "POST",
+      body: JSON.stringify({ id: client.id }),
+      headers: { Origin: srv.origin, Authorization: "Bearer " + srv.token(), "Content-Type": "application/json" },
+    });
+    assert.ok(response.ok);
+    return client;
+  };
+  const first = await enroll("First");
+  await first.start(null);
+  const owner = await Connect.restore(first.credentials(), { originalOwner: true });
+  const host = await enroll("Host", { operator: true, services: ["host"] });
+  await owner.status();
+  await owner.trustOperator(host.id);
+  const phrase = "alpha bravo charlie delta echo foxtrot";
+  await owner.createFleetVault(phrase, [{ id: host.id, name: "Host", services: ["host"] }], {}, "words");
+  await owner.unlockFleet(phrase, undefined, { installed: true });
+  const desktop = await owner.successor();
+  await owner.adopt(desktop);
+  owner.moveFleet(desktop);
+  await desktop.finishHandOver();
+
+  // Computers can never export the owner key.
+  await assert.rejects(
+    desktop.exportPhoneKey(phrase),
+    { status: 403 },
+  );
+
+  // Enroll a phone, unlock with passphrase, approve mobile profile, and export phone key.
+  const phoneRaw = await enroll("Kacper’s iPhone");
+  const phone = await Connect.restore({ ...phoneRaw.credentials(), mobile: true });
+  await phone.unlockFleet(phrase);
+  await phone.allowFleet({ recipient: phone.id, mobile: true });
+  const phoneKey = await phone.exportPhoneKey(phrase);
+  await phone.setPhoneKeyStatus({ enabled: true, biometry: "face-id", salt: phoneKey.salt });
+
+  // Desktop sees phoneKey on the phone in Connect status.
+  const desktopStatus1 = await desktop.status(undefined, { overview: true });
+  const phoneRow1 = desktopStatus1.devices.find(d => d.id === phone.id);
+  assert.equal(phoneRow1?.phoneKey, "face-id");
+
+  // 1) Phone scans and approves a new web browser without passphrase.
+  const webRaw = await enroll("Firefox · macOS");
+  const web = await Connect.restore({ ...webRaw.credentials(), web: true });
+  const webReq = web.createPhoneAddRequest({ web: true });
+  const parsedWeb = parsePhoneAddRequest(webReq.payload);
+  assert.equal(parsedWeb?.id, web.id);
+  assert.equal(parsedWeb?.kind, "web");
+
+  const phoneSession = await Connect.restore(phone.credentials());
+  await phoneSession.unlockFleetWithPhoneKey(phoneKey);
+  await phoneSession.approveScannedDevice(parsedWeb);
+
+  const webStatus = await web.status(undefined, { sessionManage: 1 });
+  assert.equal(webStatus.status, "connected");
+  assert.ok(webStatus.fleetBox?.box);
+  const acceptedWeb = await web.acceptPhoneApproval(webStatus, webReq.nonce, { web: true });
+  assert.equal(acceptedWeb.hosts.length, 1);
+  assert.equal(acceptedWeb.hosts[0].id, host.id);
+
+  // Desktop receives a device-added notice for the new web browser.
+  const desktopStatus2 = await desktop.status(undefined, { overview: true });
+  assert.ok(desktopStatus2.fleetEvents?.some(e => e.kind === "device-added" && e.deviceId === web.id && e.actorId === phone.id));
+
+  // 2) Phone scans and approves a new desktop browser (receives outer vault key ONLY, never owner key).
+  const newDesk = await enroll("MacBook Air");
+  const profile = { credentials: newDesk.credentials(), local: { active: false, joinPending: true, items: {}, revision: 0, issued: {} } };
+  let unlocks = 0, saved, remember = true;
+  const browser = await desktopSync({
+    protectLocal: value => { value.context ? unlocks++ : saved = value; return structuredClone(value); },
+    AbortSignal, structuredClone, setTimeout: (fn, delay) => delay === 1500 && setImmediate(fn), system: "linux", same: isDeepStrictEqual,
+    broker: async () => [], connectRoutes: async () => {}, usingConnect: () => false, allHosts: () => [], canSwitch: () => false,
+    IOUtils: { async getChildren() { return []; }, async exists(file) { return file.includes("device"); }, async setPermissions() {},
+      async readJSON() { return { value: profile }; }, async writeJSON() {}, async remove() {} },
+  });
+  const deskReq = browser.createPhoneAddRequest();
+  const opening = browser.acceptPhoneApproval(deskReq.nonce, () => remember, new AbortController().signal);
+  // The person turns automatic unlock off while the code is on the screen.
+  remember = false;
+  const parsedDesk = parsePhoneAddRequest(deskReq.payload);
+  assert.equal(parsedDesk?.kind, "browser");
+  await phoneSession.approveScannedDevice(parsedDesk);
+  await opening;
+  assert.equal(browser.connected, true);
+  assert.equal(unlocks, 0);
+  assert.equal(saved.local.autoUnlock, false);
+  assert.equal(browser.fleet.hosts.map(h => h.id).join(), host.id);
+  assert.equal(browser.phoneKeys.map(({ id, biometry }) => id + " " + biometry).join(), phone.id + " face-id");
+  assert.equal((await newDesk.status()).fleetBox, undefined);
+  // Desktop unlocked via phone cannot change passphrase without entering passphrase (no owner key).
+  await assert.rejects(
+    browser.changeFleetPassphrase("one two three four five six", "one two three four five six", "words"),
+    { status: 403 },
+  );
+
+  // 3) Phone sets a new passphrase using its biometric key.
+  const nextPhrase = "acid acorn acre acts afar affix";
+  let nextPhoneKey;
+  const changed = await phoneSession.changeFleetPassphrase(nextPhrase, nextPhrase, "words", undefined, {
+    pending: (_change, key) => { nextPhoneKey = key; },
+  });
+  assert.equal(changed, "changed");
+  assert.ok(nextPhoneKey?.salt && nextPhoneKey.salt !== phoneKey.salt);
+  await phoneSession.setPhoneKeyStatus({ enabled: true, biometry: "face-id", salt: nextPhoneKey.salt });
+
+  // Old phone key stops matching after passphrase change.
+  const stalePhone = await Connect.restore(phone.credentials());
+  await assert.rejects(stalePhone.unlockFleetWithPhoneKey(phoneKey), { code: "passphrase-changed" });
+  // New phone key works.
+  await stalePhone.unlockFleetWithPhoneKey(nextPhoneKey);
+
+  // Desktop receives a passphrase-changed notice.
+  const desktopStatus3 = await desktop.status(undefined, { overview: true });
+  assert.ok(desktopStatus3.fleetEvents?.some(e => e.kind === "passphrase-changed" && e.actorId === phone.id));
+
+  // 4) Blocking the phone in Fleet ends its phone key immediately.
+  await desktop.unlockFleet(nextPhrase, undefined, { installed: true });
+  await desktop.removeComputer(phone.id);
+  const blockedPhone = await Connect.restore(phone.credentials());
+  await assert.rejects(blockedPhone.unlockFleetWithPhoneKey(nextPhoneKey), { status: 401 });
+  const desktopStatus4 = await desktop.status(undefined, { overview: true });
+  assert.ok(!desktopStatus4.devices.some(d => d.id === phone.id && d.phoneKey));
+});
+
 // CONNECT_SRC=/path/to/connect node --test --test-name-pattern="older client cannot" test/fleet.test.mjs
 test("an older client cannot destroy the vault after a passphrase change", { skip: !process.env.CONNECT_SRC }, async t => {
   const { start } = await import(pathToFileURL(join(process.env.CONNECT_SRC, "test/server.mjs")));
@@ -750,6 +883,41 @@ test("the locked desktop persists the block before sending, then retries after r
   await restart();
   await tick();
   assert.equal(attempts, 2);
+});
+
+test("a device notice stays until the block goes through", async () => {
+  const settings = readFileSync(new URL("../overlay/src/zen/migration/settings.js", import.meta.url), "utf8");
+  const part = (from, to) => settings.slice(settings.indexOf(from), settings.indexOf(to, settings.indexOf(from)));
+  const node = (tag, text) => ({ tag, text, children: [], append(...items) { this.children.push(...items); },
+    replaceChildren(...items) { this.children = items; } });
+  const root = node("section");
+  let authorized = false, answer = "cancelled", removed = 0, dismissed = 0;
+  const sync = {
+    fleetEvents: [{ id: 1, kind: "device-added", deviceId: "lost", at: 0 }],
+    devices: [{ id: "lost", canRemove: true }],
+    async remove() {
+      if (!authorized) throw Object.assign(new Error(), { code: "passphrase", status: 403 });
+      removed++;
+    },
+    async dismissFleetEvent() { dismissed++; },
+  };
+  const { render, state } = runInNewContext("let busy, timer, error, done, pollError, polling, noticeKey;\n" +
+    part("  async function confirmed(", "  function openTab(") + part("  function renderFleetNotices(", "  let remindedFleet") +
+    "({ render: renderFleetNotices, state: () => ({ error }) })", {
+    sync, get: () => root, element: node, t: text => text, locale: "en", messages: {}, message() {}, update() {}, poll() {},
+    setBusy() {}, clearTimeout() {}, controller: new AbortController(),
+    button: (label, action) => ({ label, action }),
+    askPassphrase: async () => { authorized = answer === "confirmed"; return answer; },
+  });
+  render(null);
+  const block = root.children[0].children.at(-1).children.find(b => b.label === "Block");
+  block.action();
+  await new Promise(setImmediate);
+  assert.deepEqual([removed, dismissed], [0, 0]);
+  answer = "confirmed";
+  block.action();
+  await new Promise(setImmediate);
+  assert.deepEqual([removed, dismissed, state().error], [1, 1, ""]);
 });
 
 test("the emergency panel keeps same-name devices separate and hides names on lock", async () => {

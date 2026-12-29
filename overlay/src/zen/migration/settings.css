@@ -485,3 +485,5 @@ fieldset { margin: 0; padding: 0; border: 0; }
   #zen-settings-shortcuts-art, #zen-settings-shortcuts-little, [hidden] { display: none; }
   @media (max-width: 700px) { #zen-settings-pane-shortcuts { flex-direction: column-reverse; align-items: stretch; } #zen-settings-shortcuts-aside { position: static; flex: none; } }
 }
+#fleetNotice > div + div, #phoneUnlockQr { margin-top: 16px; }
+#lostPhrase ol { list-style: decimal; }

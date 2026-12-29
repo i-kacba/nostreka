@@ -72,6 +72,7 @@
   </section>
   <section id="computerPair" class="box" hidden="hidden"></section>
   <div id="roster">
+    <section id="fleetNotice" class="note" hidden="hidden"></section>
     <section id="phraseReminder" class="note" hidden="hidden">
       <h2 id="reminderTitle"></h2>
       <p id="reminderHint"></p>
@@ -79,9 +80,11 @@
       <p id="reminderError" class="error" role="alert"></p>
       <div class="actions">
         <button class="primary" id="checkPhrase" data-pl="Sprawdź">Check</button>
+        <button class="plain" id="noPhrase" data-pl="Nie mam jej">I don’t have it</button>
         <button class="plain" id="dismissPhrase" data-pl="Nie pytaj więcej">Don’t ask again</button>
       </div>
     </section>
+    <section id="lostPhrase" class="box" hidden="hidden"></section>
     <section id="add" class="note" hidden="hidden">
       <h2 data-pl="Prośba o zaufanie operatorowi">Incoming operator request</h2>
       <label for="request" data-pl="Komputer proszący o dostęp">Computer requesting access</label>
@@ -111,7 +114,11 @@
         <p id="unlockError" class="error" role="alert"></p>
         <label class="choice" id="rememberChoice"><input type="checkbox" id="rememberFleet" checked="checked" aria-describedby="rememberHint"/><span data-pl="Odblokowuj Flotę automatycznie na tym komputerze">Unlock Fleet automatically on this computer</span></label>
         <p id="rememberHint" data-pl="Każdy, kto używa tego profilu, otworzy Teta, wątki i pliki. O frazę zapytamy ponownie przy zmianie dostępu. „Zablokuj Flotę” czyści zapisane odblokowanie, a Synchronizacja wstrzymuje się osobno.">Anyone using this profile can open Tet, threads and files. We’ll ask for the passphrase again when access changes. Lock Fleet clears the saved unlock; Browser Sync pauses separately.</p>
-        <button class="primary" id="unlock"></button>
+        <div class="actions">
+          <button class="primary" id="unlock"></button>
+          <button id="unlockWithPhone" hidden="hidden" data-pl="Użyj telefonu">Use your phone</button>
+        </div>
+        <div id="phoneUnlockQr" hidden="hidden"></div>
       </div>
       <p id="blockHint"><span data-pl="Jeśli urządzenie trafiło w niepowołane ręce, zablokuj je na swoim koncie. Nie potrzebujesz do tego frazy.">If a device falls into the wrong hands, block it in your account. You don’t need the passphrase for that.</span> <button class="plain" id="blockAccount" dir="ltr"></button></p>
     </section>
@@ -173,6 +180,13 @@
           <small data-pl="Otworzysz nią Flotę na nowym urządzeniu. Nie możemy jej odzyskać.">You’ll need it to open Fleet on a new device. We can’t recover it.</small>
         </div>
         <button id="changePhrase" data-pl="Zmień">Change</button>
+      </div>
+      <div class="box row" id="recoveryPhone">
+        <div class="grow">
+          <strong data-pl="Telefon">Phone</strong>
+          <small id="recoveryPhoneHint"></small>
+        </div>
+        <small id="recoveryPhoneState" class="working" hidden="hidden" data-pl="Włączony">On</small>
       </div>
     </section>
     <section id="contacts" hidden="hidden">

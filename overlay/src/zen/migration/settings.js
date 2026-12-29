@@ -3,7 +3,7 @@
 import { addonText, computerSettings } from "./computer-settings.js";
 import { askedWords, suggestPhrase } from "./fleet-words.mjs";
 import { showNotifications } from "./notifications.js";
-import { passphraseField, phraseUnchecked } from "./ui.js";
+import { passphraseField, phoneBiometryLabel, phraseUnchecked, qrSvg } from "./ui.js";
 
 const { phrase } = ChromeUtils.importESModule("resource:///modules/NostrekaConnect.sys.mjs");
 const { guidanceAccess, manageGuidance } = ChromeUtils.importESModule("resource:///modules/NostrekaGuidance.sys.mjs");
@@ -488,7 +488,11 @@ export function start(mark) {
       next.className = "primary";
       const hint = element("p");
       hint.id = "currentHint";
-      box.append(element("h2", t("Change passphrase", "Zmień frazę")), hint, current.node, wrong, actions(next, cancel()));
+      const missingBtn = plain(t("I don’t have it", "Nie mam jej"), () => {
+        forgetNewFleet();
+        showLostPhrase();
+      });
+      box.append(element("h2", t("Change passphrase", "Zmień frazę")), hint, current.node, wrong, actions(next, missingBtn, cancel()));
       root.replaceChildren(box, element("p", t("If someone knows your passphrase, changing it isn’t enough. You need to start a new Fleet.",
         "Jeśli ktoś zna Twoją frazę, zmiana nie wystarczy. Trzeba założyć nową Flotę.")));
       renderPhraseHints();
@@ -672,10 +676,104 @@ export function start(mark) {
       "Connect zwrócił starsze ustawienia Floty niż ostatnio używane w tej przeglądarce. Dostęp się nie zmienił. Spróbuj ponownie później.");
   }
 
+  let lostPhraseOpen = false;
+  function showLostPhrase(open = true) {
+    lostPhraseOpen = open;
+    const root = get("lostPhrase");
+    root.hidden = !open;
+    if (!open) return root.replaceChildren();
+    const phones = sync.phoneKeys;
+    const sub = phones.length
+      ? t(`Use ${phones[0].name}.`, `Użyj telefonu ${phones[0].name}.`)
+      : t("You need a phone with Face ID or fingerprint turned on for Fleet.",
+        "Potrzebujesz telefonu z włączonym Face ID lub odciskiem palca dla Floty.");
+    const list = element("ol");
+    list.append(
+      element("li", t("On the phone, open Settings → Fleet.", "Otwórz w nim Ustawienia → Flota.")),
+      element("li", t("Choose Set a new passphrase.", "Wybierz Ustaw nową frazę.")),
+    );
+    const back = button(t("Back", "Wróć"), () => showLostPhrase(false));
+    back.className = "plain";
+    const row = element("div");
+    row.className = "actions";
+    row.append(back);
+    root.replaceChildren(
+      element("h2", t("Set a new passphrase on your phone", "Ustaw nową frazę telefonem")),
+      element("p", sub),
+      list,
+      row,
+    );
+  }
+
+  let noticeKey = "";
+  function renderFleetNotices(fleet) {
+    const events = sync.fleetEvents;
+    const key = JSON.stringify([events, !!fleet]);
+    if (key === noticeKey) return;
+    noticeKey = key;
+    const root = get("fleetNotice");
+    if (!events.length) {
+      root.hidden = true;
+      return root.replaceChildren();
+    }
+    root.hidden = false;
+    const items = [];
+    for (const ev of events) {
+      const card = element("div");
+      if (ev.kind === "device-added") {
+        const name = (ev.deviceId && fleet?.devices?.[ev.deviceId]?.name) ||
+          ev.deviceId?.slice(0, 12) || t("New device", "Nowe urządzenie");
+        card.append(
+          element("h2", t("New device in your Fleet", "Nowe urządzenie we Flocie")),
+          element("p", `${name}, ${new Date(ev.at).toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit" })}`),
+        );
+        const actions = element("div");
+        actions.className = "actions";
+        if (ev.deviceId && sync.devices.some(d => d.id === ev.deviceId && !d.blocked && d.canRemove)) {
+          const blockBtn = button(t("Block", "Zablokuj"), () => run(async () => {
+            // `run` asks for the passphrase. Without it the device keeps its access and the notice stays.
+            await sync.remove(ev.deviceId);
+            await sync.dismissFleetEvent(ev.id);
+          }));
+          blockBtn.className = "danger";
+          actions.append(blockBtn);
+        }
+        const okBtn = button(t("It’s me", "To ja"), () => run(() => sync.dismissFleetEvent(ev.id)));
+        okBtn.className = "plain";
+        actions.append(okBtn);
+        card.append(actions);
+      } else if (ev.kind === "passphrase-changed") {
+        const actor = ev.actorId && fleet?.devices?.[ev.actorId]?.name;
+        card.append(
+          element("h2", t("Fleet passphrase was changed", "Fraza Floty została zmieniona")),
+          element("p", actor
+            ? t(`Changed on ${actor}.`, `Zmieniona na urządzeniu ${actor}.`)
+            : t("Changed on another device.", "Zmieniona na innym urządzeniu.")),
+        );
+        const actions = element("div");
+        actions.className = "actions";
+        const okBtn = button(t("OK", "OK"), () => run(() => sync.dismissFleetEvent(ev.id)));
+        okBtn.className = "plain";
+        actions.append(okBtn);
+        card.append(actions);
+      }
+      items.push(card);
+    }
+    root.replaceChildren(...items);
+  }
+
   let remindedFleet, remindedChange;
   function renderPhraseCheck(fleet) {
+    renderFleetNotices(fleet);
     const { checked, due } = sync.phraseCheck;
     get("recovery").hidden = !fleet;
+    const phones = sync.phoneKeys;
+    message("recoveryPhoneHint", phones.length
+      ? phones.map(p => `${p.name}, ${phoneBiometryLabel(p.biometry)}`).join(" · ")
+      : t("Sets a new passphrase if you lose this one. Turn it on in Settings → Fleet on your phone.",
+        "Ustawi nową frazę, gdy zgubisz obecną. Włącz w Ustawienia → Flota na telefonie."));
+    get("recoveryPhoneState").hidden = !phones.length;
+    if (lostPhraseOpen && !fleet) showLostPhrase(false);
     const changed = !!sync.passphraseChanged, ask = !!fleet && (due || changed);
     if (fleet && !busy) {
       if (sync.passphraseUnsure && !newFleet.page) changeResult("unsure");
@@ -702,6 +800,7 @@ export function start(mark) {
     }
     if (!get("phraseReminder").hidden) reminder.focus();
   });
+  get("noPhrase").addEventListener("click", () => showLostPhrase(true));
   get("dismissPhrase").addEventListener("click", () => run(() => sync.dismissPhraseCheck()));
 
   // The new computer advertises sync only after pairing and connecting its tools to Tet.
@@ -922,6 +1021,8 @@ export function start(mark) {
       get("fleetSetup").hidden = !setup;
       for (const part of ["unlockField", "rememberChoice", "rememberHint"]) get(part).hidden = setup;
       get("fleetLocked").hidden = !id || !!fleet || (setup && !operators.length);
+      get("unlockWithPhone").hidden = setup || !pending;
+      if (fleet || setup) stopPhoneUnlock();
       get("addComputer").hidden = !fleet || pending;
       message("unlock", setup ? t("Continue", "Dalej") : t("Unlock Fleet", "Odblokuj Flotę"));
       get("fleetHosts").replaceChildren();
@@ -973,6 +1074,50 @@ export function start(mark) {
     if (fleet) get("autoUnlock").checked = sync.autoUnlock;
     get("unlock").disabled = !id || (!!pollError && !sync.canUnlockLocal) || (setup && !pins.length);
   }
+
+  let phoneUnlockAbort = null;
+  function stopPhoneUnlock() {
+    phoneUnlockAbort?.abort();
+    phoneUnlockAbort = null;
+    const box = get("phoneUnlockQr");
+    if (box) {
+      box.hidden = true;
+      box.replaceChildren();
+    }
+  }
+  get("unlockWithPhone").addEventListener("click", () => {
+    const req = sync.createPhoneAddRequest();
+    if (!req) return;
+    stopPhoneUnlock();
+    const controller = new AbortController();
+    phoneUnlockAbort = controller;
+    const box = get("phoneUnlockQr");
+    const svg = qrSvg(req.payload, t("QR code to scan with your phone", "Kod QR do zeskanowania telefonem"));
+    const back = button(t("Enter passphrase", "Wpisz frazę"), stopPhoneUnlock);
+    back.className = "plain";
+    const actions = element("div");
+    actions.className = "actions";
+    actions.append(back);
+    box.replaceChildren(
+      element("h3", t("Scan the code with your phone", "Zeskanuj kod telefonem")),
+      svg,
+      element("p", t("On your phone, open Settings → Fleet → Add a device. Face ID or fingerprint must be on for Fleet.",
+        "W telefonie otwórz Ustawienia → Flota → Dodaj urządzenie. Telefon musi mieć włączone Face ID lub odcisk palca dla Floty.")),
+      actions,
+    );
+    box.hidden = false;
+    sync.acceptPhoneApproval(req.nonce, () => get("rememberFleet").checked, controller.signal).then(() => {
+      if (controller.signal.aborted) return;
+      stopPhoneUnlock();
+      update();
+    }, e => {
+      if (controller.signal.aborted) return;
+      stopPhoneUnlock();
+      message("unlockError", unlockProblem(e) ??
+        t("Couldn’t unlock Fleet with your phone. Try again or enter your passphrase.",
+          "Nie udało się odblokować Floty telefonem. Spróbuj ponownie albo wpisz frazę."), true);
+    });
+  });
 
   get("unlock").addEventListener("click", async () => {
     const setup = !get("fleetSetup").hidden;
