@@ -3504,7 +3504,10 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
         const host = online(hosts, v.environmentId);
         checkMove(v, host);
         if (params.threadId !== v.ref.threadId) fail(409, "This conversation changed.");
-        const options = await cardReads.handoff(host, params.threadId);
+        const options = await cardReads.handoff(host, params.threadId).catch(error => {
+          if (error._tag === "ThreadHandoffError" || isEnvironmentAuthorizationError(error)) fail(409, error.message);
+          throw error;
+        });
         ensure(v);
         return cardChoices({ kind: "handoff", manual: true }, options, hosts, host);
       }
