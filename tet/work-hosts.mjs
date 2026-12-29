@@ -6,6 +6,7 @@ import { Connect } from "../overlay/src/zen/urlbar/NostrekaConnect.sys.mjs";
 import { binding, bindingPath, requireBinding } from "../connect/pair.mjs";
 import { observe, serve } from "../connect/listener.mjs";
 import { localPullActions } from "../connect/pull-actions.mjs";
+import { localReleaseJobs, releaseJobs } from "../connect/release-jobs.mjs";
 import { requireWorkHost } from "../shared/host-grant.mjs";
 import { operator } from "../connect/directory.mjs";
 import { routingDocument } from "../client/model-routing.mjs";
@@ -34,6 +35,7 @@ export function workHosts(file, home, changed, tet, people, onImportGrants, onSt
   // outbound work. The local Tet supervisor already lives as long as that host.
   const local = file && !tet ? resolve(dirname(file), "../..") : null;
   const pullAction = local && db ? localPullActions(db, local, home.environmentId, home.person?.subject) : null;
+  const releaseJob = local && db ? localReleaseJobs(db, local) : null;
   const browser = local && !home.person ? executorBridge(local, home.environmentId) : null;
   let saved;
   function idle(target) {
@@ -248,9 +250,10 @@ export function workHosts(file, home, changed, tet, people, onImportGrants, onSt
       const target = targets.get(route.id);
       if (current() && target?.request === request) jobSettled?.(space, liveRef(target.environmentId, threadId));
     });
-    const { environmentId, name, result, adopt, prepare, guidanceSync, gitSources, modelRouting, modelChoices, history, threadStates, settle, machine, pullActions } = await request("hello");
+    const { environmentId, name, result, adopt, prepare, guidanceSync, gitSources, modelRouting, modelChoices, history, threadStates, settle, machine, pullActions, releaseJobs: offered } = await request("hello");
     // An older computer names nothing it can do on a pull request.
     const actions = Array.isArray(pullActions) ? pullActions.filter(action => typeof action === "string") : [];
+    const jobs = Array.isArray(offered) ? offered.filter(job => typeof job === "string") : [];
     if (!current()) return;
     // A home that moved onto its work host still holds the grant to it. Only closing the channel would dial it again
     // every few seconds for good, and each time the host prepares a whole session.
@@ -268,10 +271,10 @@ export function workHosts(file, home, changed, tet, people, onImportGrants, onSt
     const refresh = reconnect || target.name !== name || target.result !== (result >= 3) || target.adopt !== (adopt === true) ||
       target.guidanceSync !== (guidanceSync === true) || target.gitSources !== (gitSources === true) ||
       target.modelRouting !== (modelRouting === true) || target.modelChoices !== (modelChoices === true) || target.history !== (history === 1) || target.threadStates !== (threadStates === true) || target.machine !== machine ||
-      target.delivery?.join() !== actions.join();
+      target.delivery?.join() !== actions.join() || target.releaseJobs?.join() !== jobs.join();
     Object.assign(target, { name, machine, request, ready: true, lazy: route.mode === "control", result: result >= 3, adopt: adopt === true, prepare,
       modelRouting: modelRouting === true, modelChoices: modelChoices === true, guidanceSync: guidanceSync === true, gitSources: gitSources === true,
-      history: history === 1, threadStates: threadStates === true, settle: settle === true, delivery: actions });
+      history: history === 1, threadStates: threadStates === true, settle: settle === true, delivery: actions, releaseJobs: jobs });
     connectReader(target, route.id);
     if (reconnect && target.modelRouting && home.ready) {
       void pushRouting(target).catch(() => {}).then(() => {
@@ -474,9 +477,11 @@ export function workHosts(file, home, changed, tet, people, onImportGrants, onSt
     },
     // The person's computers and what each can do on a pull request for them.
     deliveryHosts() {
-      const hosts = Array.from(targets.values(), ({ environmentId, name, ready, delivery }) => ({ environmentId, name, ready, actions: delivery ?? [] }));
+      const hosts = Array.from(targets.values(), ({ environmentId, name, ready, delivery, releaseJobs }) =>
+        ({ environmentId, name, ready, actions: delivery ?? [], jobs: releaseJobs ?? [] }));
       if (!home.tetOnly && (!home.person || home.environmentOwnerSubject === home.person.subject))
-        hosts.unshift({ environmentId: home.environmentId, name: home.name, ready: home.ready, actions: pullAction ? deliveryActions(home.config) : [] });
+        hosts.unshift({ environmentId: home.environmentId, name: home.name, ready: home.ready, actions: pullAction ? deliveryActions(home.config) : [],
+          jobs: releaseJob ? releaseJobs(local).jobs : [] });
       return hosts;
     },
     deliveryTargets(environmentId, input, signal) {
@@ -492,6 +497,11 @@ export function workHosts(file, home, changed, tet, people, onImportGrants, onSt
     pullAction(environmentId, { action, ...input }, signal) {
       if (environmentId !== home.environmentId) return this.call(environmentId, "pullAction", { ...input, kind: action }, signal);
       return pullAction ? pullAction({ ...input, action }, signal) : fail(503, "This computer can’t do that yet.");
+    },
+    // Asked only after the consent (tet/release-jobs.mjs), and never on another computer.
+    releaseJob(environmentId, input, signal) {
+      if (environmentId !== home.environmentId) return this.call(environmentId, "releaseJob", input, signal);
+      return releaseJob ? releaseJob(input, signal) : fail(503, "This computer can’t do that yet.");
     },
     list() {
       const hosts = Array.from(targets.values(), ({ environmentId, name, ready, result, adopt, machine }) =>
