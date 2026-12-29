@@ -1513,7 +1513,7 @@ async function handle(entry, method, params, current = () => valid(entry)) {
       // Only the native picker supplies a filesystem destination to the broker.
       return broker(method, { id, file, destination: picker.file.path, replace: result === Ci.nsIFilePicker.returnReplace });
     }
-    if (method.startsWith("spaceFiles") || ["spaceTasks", "spaceDocuments", "projectTasks", "projectDocuments", "resolveTaskProposal", "taskBoard", "createTask", "changeTasks", "answerTask", "caretaker", "delivery", "frictionReports"].includes(method))
+    if (method.startsWith("spaceFiles") || ["spaceTasks", "spaceDocuments", "spaceTopics", "editSpaceTopics", "projectTasks", "projectDocuments", "resolveTaskProposal", "taskBoard", "createTask", "changeTasks", "answerTask", "caretaker", "delivery", "frictionReports"].includes(method))
       return call(method, params);
     if (method === "openTet" && view.mode === "space") {
       const target = params.spaceId && listedSpace(params.spaceId) ? params.spaceId : spaceId;

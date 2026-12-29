@@ -5,6 +5,7 @@ import { caretaker } from "./caretaker.js";
 import { allSpaces, heldSpaces, pageLost, pageNeed, pageSite, threadKey, threadLines } from "./integration.js";
 import { details } from "./project.js";
 import { spaceFiles } from "./space-files.js";
+import { spaceTopics } from "./space-topics.js";
 import { currentSpace } from "./spaces.js";
 import { storageView } from "./storage.js";
 import { stageMark, taskBoard } from "./task-board.js";
@@ -94,7 +95,7 @@ export function spacePage(main) {
   // `all` is the page of every Space at once. It keeps the place and the draft of Personal.
   let state, space, all, revision, isProject, selection = 0, generation = 0, refreshing = false;
   // The empty place is Start.
-  let tab = "inProgress", filter = "", limit = 5, tasks, taskError, documents, files, board, boardPlace, showing = "", entered = "", parentCareMode;
+  let tab = "inProgress", filter = "", limit = 5, tasks, taskError, documents, files, topicsView, topicsPlace, board, boardPlace, showing = "", entered = "", parentCareMode;
   // `left` is the row the person used last, `back` the place to return to, `closed` the thread whose Undo is on offer.
   let left, back, opened, closed, awaited;
   const done = new Set(), closing = new Set();
@@ -232,9 +233,16 @@ export function spacePage(main) {
   const outdated = el("p", "warning", t("Update Nostreka AI on the computer with Tet to see all Spaces on one page. This is the page of Personal.",
     "Zaktualizuj Nostreka AI na komputerze z Tetem, żeby zobaczyć wszystkie Spaces na jednej stronie. To jest strona Personal."));
   const allFiles = button(t("All files", "Wszystkie pliki"), () => browse("files"), "space-more", "folder");
-  const pair = el("div", "space-pair", el("div", "", recent.node, allFiles), projects.node);
+  const browseTopics = button(t("Browse topics", "Przeglądaj tematy"), () => {
+    if (isProject && space.parentId) {
+      return request("openSpace", { spaceId: space.parentId, show: { tab: "topics", projectFilter: space.id } });
+    }
+    return browse("topics");
+  }, "space-more");
+  const pair = el("div", "space-pair", el("div", "", recent.node, el("div", "row wrap space-doc-links", browseTopics, allFiles)), projects.node);
   const areas = { "": t("Home", "Start"), tasks: t("Tasks", "Zadania"), prs: t("PRs", "PR-y"),
-    releases: t("Releases", "Wydania"), files: t("Files", "Pliki") };
+    releases: t("Releases", "Wydania"), topics: t("Topics", "Tematy"), files: t("Files", "Pliki") };
+  const boardAreas = new Set(["tasks", "prs", "releases"]);
   const nav = el("nav", "space-nav");
   const count = el("span", "");
   const links = Object.entries(areas).map(([key, name]) => {
@@ -309,6 +317,18 @@ export function spacePage(main) {
     threads();
     void load(true);
   }
+  function syncNav(hasBoard) {
+    const showNav = !isProject || hasBoard;
+    for (const [key, link] of links) {
+      if (boardAreas.has(key)) link.hidden = !hasBoard;
+      else if (key === "topics") link.hidden = isProject;
+    }
+    if (nav.hidden === showNav) {
+      nav.hidden = !showNav;
+      title.textContent = nav.hidden && placeName() || pageName();
+      drawPath();
+    }
+  }
   function resetOverview() {
     newBox?.close();
     queue.reset();
@@ -344,8 +364,9 @@ export function spacePage(main) {
   }
   resetOverview();
   const fileArea = el("div", "project-documents");
+  const topicsArea = el("div", "space-topics-area");
   const boardArea = el("div", "");
-  const page = el("div", "space-page", crumbs, el("header", "row", title, switcher, nav, refresh, manage), outdated, lead, storage.bar, overview, fileArea, boardArea, delivery.prs, delivery.releases);
+  const page = el("div", "space-page", crumbs, el("header", "row", title, switcher, nav, refresh, manage), outdated, lead, storage.bar, overview, fileArea, topicsArea, boardArea, delivery.prs, delivery.releases);
   const scroller = el("div", "scroll", page);
   main.append(scroller);
   page.addEventListener("click", event => {
@@ -567,11 +588,7 @@ export function spacePage(main) {
       tasks.tasks = current;
       for (const project of rows) project.open = current.filter(row => row.project === project.id && row.stage !== "done").length;
       if (newBox?.open && [...newBox.querySelectorAll("option[data-project]")].some(option => !shown.has(option.value))) newBox.close();
-      if (nav.hidden === any) {
-        nav.hidden = !any;
-        title.textContent = nav.hidden && placeName() || pageName();
-        drawPath();
-      }
+      syncNav(any);
       taskSection.node.hidden = true;
       delivery.summary.hidden = !any;
       quickFilters.hidden = !any || all;
@@ -618,6 +635,7 @@ export function spacePage(main) {
     !more.hidden || !chosen.some(row => row.truncated) ? "" : t("Only the first 100 tasks of a project are listed.", "Lista pokazuje pierwsze 100 zadań projektu."),
     ].filter(Boolean).join(" ");
     taskNote.hidden = !taskNote.textContent;
+    syncNav(false);
     drawProjects();
   }
 
@@ -753,7 +771,7 @@ export function spacePage(main) {
   function browse(place, focus = true) {
     const from = showing;
     showing = place;
-    const isFiles = place === "files", isBoard = place === "tasks";
+    const isFiles = place === "files", isTopics = place === "topics", isBoard = place === "tasks";
     const created = isFiles && !files;
     if (created && all) {
       // Files belong to one Space, so here it is chosen first.
@@ -761,6 +779,36 @@ export function spacePage(main) {
       fileArea.replaceChildren(...state.spaces.filter(s => !s.parentId && !s.archived).map(s => button(el("span", "grow", s.name), () => go(s.id), "space-row", "folder")));
     } else if (created) files = spaceFiles(fileArea, space, state.folder, state.fileList, storage.refresh,
       () => state.spaces.filter(s => s.parentId === space.id && (space.archived || !s.archived)));
+    const newTopics = isTopics && !topicsView;
+    if (newTopics && all) {
+      topicsView = {
+        load: async () => {},
+        apply: () => {},
+        place: () => ({}),
+        focusTopic: () => false,
+        isOrganizing: () => false,
+        exitOrganize: () => {},
+      };
+      topicsArea.replaceChildren(...state.spaces.filter(s => !s.parentId && !s.archived).map(s =>
+        button(el("span", "grow", s.name), () => go(s.id, { tab: "topics" }), "space-row")));
+    } else if (newTopics) {
+      const initial = topicsPlace ?? {};
+      topicsPlace = undefined;
+      topicsView = spaceTopics({
+        space,
+        readOnly: !!state.readOnly,
+        initialPlace: initial,
+        openDocument: (topic, current) => request("openSpace", {
+          spaceId: topic.targetSpaceId,
+          document: {
+            name: topic.targetPath,
+            returnTo: { spaceId: space.id, tab: "topics", ...current, scroll: scroller.scrollTop },
+          },
+        }),
+        openFiles: () => browse("files"),
+      });
+      topicsArea.replaceChildren(topicsView.node);
+    }
     const newBoard = isBoard && !board;
     if (newBoard) {
       board = taskBoard({ keyed, openTask: taskLink, newTask: state.readOnly ? undefined : newTask, place: boardPlace });
@@ -770,11 +818,13 @@ export function spacePage(main) {
     for (const [key, area] of Object.entries(extraAreas)) area.hidden = key !== showing;
     for (const [key, link] of links) link.ariaPressed = String(key === showing);
     fileArea.hidden = !isFiles;
+    topicsArea.hidden = !isTopics;
     boardArea.hidden = !isBoard;
     overview.hidden = lead.hidden = !!place;
     lead.hidden ||= !lead.textContent;
     refresh.hidden = !isFiles || all;
     page.classList.toggle("files", isFiles);
+    page.classList.toggle("topics", isTopics);
     page.classList.toggle("board", isBoard);
     title.textContent = nav.hidden && placeName() || pageName();
     drawPath();
@@ -783,11 +833,17 @@ export function spacePage(main) {
       scroller.scrollTop = 0;
       (nav.hidden ? crumbs.lastChild : links.find(([key]) => key === showing)[1])?.focus({ preventScroll: true });
     } else if (focus) {
-      if (!goBack()) (nav.hidden ? from === "tasks" ? allTasks : allFiles : links[0][1]).focus({ preventScroll: true });
+      if (!goBack()) (nav.hidden ? from === "tasks" ? allTasks : from === "topics" ? browseTopics : allFiles : links[0][1]).focus({ preventScroll: true });
       if (from === "tasks") void load(true);
     }
     if (from === "tasks" && focus && place && !isBoard) void load(true);
     if (created || (isFiles && focus)) void files();
+    if (newTopics || (isTopics && focus)) {
+      const pendingTopic = topicsView.place().topicId;
+      void topicsView.load().then(() => {
+        if (pendingTopic && showing === "topics") topicsView.focusTopic(pendingTopic);
+      });
+    }
     if (newBoard || (isBoard && focus)) void board.load();
   }
 
@@ -813,14 +869,21 @@ export function spacePage(main) {
 
   return {
     flushDraft: flushAll,
-    show({ tab, stage, reports: openReports } = {}) {
+    show({ tab, stage, category, projectFilter, query, topicId, scroll, reports: openReports } = {}) {
+      if (tab === "topics") {
+        const next = { category, projectFilter, query, topicId };
+        if (topicsView) topicsView.apply(next);
+        else topicsPlace = { ...topicsPlace, ...next };
+      }
       if (tab !== undefined && areas[tab] !== undefined && tab !== showing) browse(tab, false);
+      if (tab === "topics" && typeof scroll === "number") scroller.scrollTop = scroll;
       if (stage) board?.filter({ stage });
       if (openReports) reports.expand();
     },
     // The browser's Back, before it leaves the page. A task the page was opened for goes with it.
     back() {
       if (opened && !opened.direct) opened.box.close();
+      else if (showing === "topics" && topicsView?.isOrganizing()) topicsView.exitOrganize();
       else browse(entered);
     },
     // Another tab of this Space changed the text.
@@ -839,6 +902,7 @@ export function spacePage(main) {
       window.removeEventListener("pagehide", flushAll, true);
       const known = lines.stop();
       if (space) places.set(all ? allSpaces : space.id, { access: revision, tab, filter, limit, tasks, taskError, documents, known, care: care.place(),
+        topics: showing === "topics" && topicsView ? { ...topicsView.place(), scroll: scroller.scrollTop } : undefined,
         board: showing === "tasks" ? { ...board.place(), scroll: scroller.scrollTop } : undefined, back: showing ? back : left && { scroll: scroller.scrollTop, left } });
       resetOverview();
       reports.dispose();
@@ -863,7 +927,7 @@ export function spacePage(main) {
           reset();
           title.textContent = space?.name || "Space";
           resetOverview();
-          overview.hidden = fileArea.hidden = boardArea.hidden = crumbs.hidden = switcher.hidden = manage.hidden = refresh.hidden = true;
+          overview.hidden = fileArea.hidden = topicsArea.hidden = boardArea.hidden = crumbs.hidden = switcher.hidden = manage.hidden = refresh.hidden = true;
           title.classList.remove("spoken");
           lead.hidden = false;
           lead.textContent = t("Space unavailable.", "Space jest niedostępny.");
@@ -877,15 +941,18 @@ export function spacePage(main) {
         generation++;
         selection++;
         refreshing = false;
-        tasks = taskError = documents = files = board = undefined;
+        tasks = taskError = documents = files = topicsView = board = undefined;
         if (!first) showing = entered = "";
         resetOverview();
         care.reset();
         lines.restart();
         fileArea.replaceChildren();
+        topicsArea.replaceChildren();
         boardArea.replaceChildren();
         reset();
         compose.hidden = !!space.parentId;
+        browseTopics.textContent = isProject ? t("Project topics", "Tematy projektu") : t("Browse topics", "Przeglądaj tematy");
+        browseTopics.hidden = isProject && !space.parentId;
         manage.hidden = false;
         target.hidden = !all;
         if (state.folder !== undefined && first) showing = "files";
@@ -897,12 +964,24 @@ export function spacePage(main) {
           // With other access it may name what the person can no longer see.
           if (place?.access !== access) place = undefined;
           else {
-            ({ limit, tasks, taskError, documents, back, board: boardPlace } = place);
+            ({ limit, tasks, taskError, documents, back, board: boardPlace, topics: topicsPlace } = place);
             if (boardPlace) showing = "tasks";
+            else if (topicsPlace) showing = "topics";
             care.reset(place.care);
             lines.restart(place.known);
           }
-          if (state.show?.tab !== undefined) showing = state.show.tab;
+          if (state.show?.tab !== undefined) {
+            showing = state.show.tab;
+            if (showing === "topics") {
+              topicsPlace = {
+                ...topicsPlace,
+                ...(state.show.category !== undefined && { category: state.show.category }),
+                ...(state.show.projectFilter !== undefined && { projectFilter: state.show.projectFilter }),
+                ...(state.show.query !== undefined && { query: state.show.query }),
+                ...(state.show.topicId !== undefined && { topicId: state.show.topicId }),
+              };
+            }
+          }
           entered = showing;
         }
         void load();
@@ -923,7 +1002,9 @@ export function spacePage(main) {
       drawDocuments();
       if (!all) storage.update(state);
       if (showing === "tasks" && place?.board) scroller.scrollTop = place.board.scroll;
-      else if (place?.back && !showing) goBack();
+      else if (showing === "topics" && (typeof state.show?.scroll === "number" || typeof place?.topics?.scroll === "number")) {
+        scroller.scrollTop = typeof state.show?.scroll === "number" ? state.show.scroll : place.topics.scroll;
+      } else if (place?.back && !showing) goBack();
     },
   };
 }

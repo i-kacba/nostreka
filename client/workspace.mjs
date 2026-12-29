@@ -2803,7 +2803,8 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
       // An answer goes out as the person leaves the page, so it outlives the view.
       return library(method, spaceId, { project, ref, action, text, asked }, access.signal).finally(scheduleRefresh);
     }
-    if (["spaceTasks", "spaceDocuments"].includes(method) && !space.kataProject) return library(method, spaceId, {}, v.cancel.signal);
+    if (["spaceTasks", "spaceDocuments", "spaceTopics", "editSpaceTopics"].includes(method) && !space.kataProject)
+      return library(method, spaceId, method === "spaceTopics" ? { includeDocuments: !!params.includeDocuments } : method === "editSpaceTopics" ? params : {}, v.cancel.signal);
     // The page of a Space opens the tasks of its projects in place.
     const project = params.project === undefined ? space :
       catalog.spaces.find(s => s.id === params.project && s.parentId === spaceId);

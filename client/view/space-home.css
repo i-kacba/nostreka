@@ -177,6 +177,38 @@
   .space-counts .task-stage svg { display: none; }
   .reply-actions button { padding-inline: 6px; font-size: 12px; }
 }
+.space-doc-links { gap: 4px 12px; }
+.space-topics { gap: 14px; margin-top: 8px; }
+.topic-categories { margin: 0; }
+.topic-toolbar { gap: 8px; align-items: center; }
+.topic-search { min-width: 180px; }
+.topic-project-filter { max-width: 240px; }
+.topic-status:empty { display: none; }
+.topic-area { margin-top: 12px; }
+.topic-area:first-child { margin-top: 0; }
+.topic-area-head { align-items: center; gap: 8px; flex-wrap: wrap; }
+.topic-area-title { margin: 0; font: 600 16px/1.35 var(--heading); }
+.topic-area-desc { margin: 3px 0 8px; font-size: 14px; line-height: 1.45; }
+.topic-list { border-top: 1px solid var(--line); }
+.topic-item { align-items: center; gap: 6px; border-bottom: 1px solid var(--line); }
+.topic-row-btn { flex: 1; min-width: 0; border: 0; padding: 10px 4px; align-items: center; gap: 10px; text-align: start; }
+.topic-row-body { gap: 2px; min-width: 0; }
+.topic-row-title { font-size: 14.5px; font-weight: 530; color: var(--ink); }
+.topic-row-desc { font-size: 13px; line-height: 1.4; }
+.topic-source { flex: none; max-width: 140px; color: var(--muted); font-size: 12px; }
+.topic-chevron { flex: none; color: var(--muted); font-size: 16px; line-height: 1; }
+.topic-controls { gap: 4px; flex: none; flex-wrap: wrap; }
+.topic-step { min-width: 30px; min-height: 30px; padding: 2px 6px; font-size: 13px; }
+.topic-action { min-height: 30px; padding: 3px 8px; font-size: 12.5px; }
+.topic-empty { padding: 18px 0; gap: 8px; }
+.topic-footer-actions { gap: 8px; margin-top: 12px; }
+.topic-form { gap: 10px; min-width: min(440px, 84vw); }
+.topic-form label > span { font-size: 13px; color: var(--muted); }
+.topic-doc-picker { max-height: 220px; overflow: auto; border: 1px solid var(--line); border-radius: 8px; padding: 6px; gap: 2px; }
+.topic-doc-group { padding: 6px 6px 2px; color: var(--muted); font-weight: 600; font-size: 11.5px; }
+.topic-doc-option { padding: 6px 8px; border-radius: 6px; font-size: 13.5px; }
+.topic-doc-option[aria-pressed=true] { background: var(--tint); color: var(--blue); font-weight: 560; }
+.document-context:empty { display: none; }
 @media (pointer: coarse) {
   .task-reply .reply-field textarea { font-size: 16px; }
   .task-shortcut, .reply-choice kbd { display: none; }
