@@ -9,8 +9,13 @@
 #description { color:var(--muted); line-height:1.55; text-wrap:pretty }
 #actions { margin-top:24px }
 #actions button, #actions a { min-height:44px; font-size:15px; border-radius:11px; display:flex; justify-content:center; align-items:center; text-decoration:none }
+#actions .fleet-pick { justify-content:space-between; border-radius:0; min-height:52px; padding:12px 14px; font-size:14px; background:transparent; color:inherit }
+#actions .fleet-pick:hover { background:var(--tint) }
+#actions .passphrase button { min-height:28px; font-size:13px; border-radius:8px }
+#actions .fleet-box button { min-height:36px; font-size:14px }
 #actions .primary { background:var(--ink); color:var(--paper) }
 #actions code { background:none; padding:0; font-size:14px; user-select:all; text-align:left }
+#actions code.fleet-code { background:var(--tint); padding:8px 12px; border-radius:8px; display:block }
 #actions .command { border-radius:12px; padding:10px 8px 10px 16px; background:var(--fog); gap:8px }
 #actions .command button { min-height:32px; font-size:13px }
 #actions small { margin-top:2px }

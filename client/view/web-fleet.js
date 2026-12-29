@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-import { button, date, dialog, el, icon, locale, passphraseField, phoneBiometryLabel, phraseUnchecked, t } from "./ui.js";
+import { button, date, dialog, el, formatMoveCode, icon, locale, passphraseField, phoneBiometryLabel, phraseUnchecked, relTime, t, untilDate } from "./ui.js";
 import { addonText } from "./computer-settings.js";
 import { webAddons } from "./web-addons.js";
 
@@ -209,8 +209,11 @@ export function webFleet({ fleet, computers: managed, openComputerSettings, init
   let noticeText = "";
   let driftText = "";
   let contactsState = { loaded: false, loading: false, error: false, items: [] };
-  let step = initialStep || "list"; // "list" | "add-choose" | "add-host" | "add-browser"
+  let step = initialStep || "list"; // "list" | "add-choose" | "add-host" | "add-browser" | "move" | "notme" | "restore" | "lost" | "device" | "devask" | "blocked" | "lostphrase"
   let addWizard = null;
+  let moveState = null; // { code, moved: Map, abort: AbortController, expired: boolean }
+  let restoreTarget = null;
+  let lostDevice = null;
   const openKeys = new Set();
   const draftNames = new Map();
   const readings = new Map();
@@ -220,6 +223,13 @@ export function webFleet({ fleet, computers: managed, openComputerSettings, init
 
   function clearReadings() {
     readings.clear();
+  }
+
+  function stopMove() {
+    if (!moveState) return;
+    moveState.abort?.abort();
+    moveState = null;
+    try { fleet.hideMoveCode?.(); } catch {}
   }
 
   async function runAuthorized(target, action) {
@@ -620,7 +630,374 @@ export function webFleet({ fleet, computers: managed, openComputerSettings, init
     heading.focus();
   }
 
+  function renderMoveStep() {
+    content.replaceChildren();
+    const back = button(t("← Back", "← Wstecz"), () => { stopMove(); step = "list"; void reload(); }, "plain");
+    if (!moveState || moveState.expired) {
+      const heading = el("h3", "", t("Move your computers", "Przenieś komputery"));
+      heading.tabIndex = -1;
+      const err = el("p", "warning");
+      err.role = "alert";
+      const submit = el("button", "primary", t("Continue", "Dalej"));
+      const field = passphraseField({ submit: () => form.requestSubmit(), manager: true });
+      const form = el("form", "stack",
+        el("div", "row", back),
+        heading,
+        el("p", "muted", t("Enter your Fleet passphrase to show a code for moving your computers.",
+          "Wpisz frazę Floty, żeby pokazać kod do przenoszenia komputerów.")),
+        field.node,
+        err,
+        el("div", "row end",
+          button(t("Cancel", "Anuluj"), () => { stopMove(); step = "list"; render(); }, "secondary"),
+          submit));
+      const attempt = new AbortController();
+      const stop = AbortSignal.any([signal, attempt.signal]);
+      void fleet.phraseKind(stop).then(kind => {
+        if (stop.aborted || step !== "move") return;
+        field.show(kind);
+        field.focus();
+      }).catch(() => {
+        if (stop.aborted || step !== "move") return;
+        field.show("own");
+        field.focus();
+      });
+      form.onsubmit = async event => {
+        event.preventDefault();
+        if (submit.disabled) return;
+        err.textContent = field.problem;
+        if (err.textContent) return field.focus();
+        submit.disabled = field.disabled = true;
+        err.textContent = "";
+        try {
+          const code = await fleet.showMoveCode(field.value, stop);
+          if (stop.aborted) return;
+          field.clear();
+          const pollAbort = new AbortController();
+          moveState = { code, moved: moveState?.moved ?? new Map(), abort: pollAbort, expired: false, error: "" };
+          renderMoveStep();
+          startMovePoll(moveState);
+        } catch (e) {
+          if (stop.aborted) return;
+          err.textContent = e.status === 403 ? field.wrong
+            : e.status === 426 ? t("Update Nostreka on this computer first.", "Najpierw zaktualizuj Nostrekę na tym komputerze.")
+              : phraseUnchecked;
+          submit.disabled = field.disabled = false;
+          field.focus();
+        }
+      };
+      content.append(form);
+      heading.focus();
+      return;
+    }
+
+    const heading = el("h3", "", t("Move your computers", "Przenieś komputery"));
+    heading.tabIndex = -1;
+    const movedList = [...moveState.moved.values()];
+    content.append(
+      heading,
+      el("p", "muted", t("On each computer with agents, open Nostreka and enter this code:",
+        "Na każdym komputerze z agentami otwórz Nostrekę i wpisz kod:")),
+      moveState.code
+        ? el("div", "fleet-move-code", formatMoveCode(moveState.code))
+        : el("div", "actions", button(t("Show a new code", "Pokaż nowy kod"), () => {
+          try {
+            moveState.code = fleet.nextMoveCode();
+            renderMoveStep();
+          } catch {
+            moveState.expired = true;
+            renderMoveStep();
+          }
+        }, "primary")),
+      el("p", "muted", t("On a server, run this over SSH:", "Na serwerze uruchom przez SSH:")),
+      el("pre", "fleet-code", "nostreka-ai connect move"),
+      movedList.length
+        ? el("div", "fleet-rows", ...movedList.map(m =>
+          el("div", "fleet-row-item",
+            el("span", "", el("strong", "", m.name), el("small", "fleet-ok", t("Moved", "Przeniesiony"))))))
+        : el("small", "muted", t("Computers you move will appear here.", "Przeniesione komputery pojawią się tutaj.")),
+      moveState.error && el("p", "warning", moveState.error),
+      el("div", "row end",
+        button(t("Finish later", "Dokończ później"), () => {
+          stopMove();
+          step = "list";
+          void reload();
+        }, "secondary")));
+    heading.focus();
+  }
+
+  function startMovePoll(state) {
+    const stop = AbortSignal.any([signal, state.abort.signal]);
+    (async () => {
+      while (!stop.aborted && moveState === state && !state.expired) {
+        try {
+          const res = await fleet.checkMoves(stop);
+          if (stop.aborted || moveState !== state) return;
+          let changed = false;
+          if (res.code !== state.code) {
+            state.code = res.code;
+            changed = true;
+          }
+          if (res.moved?.length) {
+            for (const m of res.moved) state.moved.set(m.id, m);
+            changed = true;
+          }
+          if (state.error) {
+            state.error = "";
+            changed = true;
+          }
+          if (changed && step === "move") renderMoveStep();
+        } catch (e) {
+          if (stop.aborted || moveState !== state) return;
+          if (e.code === "passphrase") {
+            state.expired = true;
+            if (step === "move") renderMoveStep();
+            return;
+          }
+          state.error = t("Waiting for connection…", "Czekam na połączenie…");
+          if (step === "move") renderMoveStep();
+        }
+        await new Promise(resolve => {
+          const timer = setTimeout(resolve, 1500);
+          stop.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
+        });
+      }
+    })();
+  }
+
+  function renderNotMe() {
+    content.replaceChildren();
+    const back = button(t("← Back", "← Wstecz"), () => { step = "list"; render(); }, "plain");
+    const heading = el("h3", "", t("Someone has access to your account", "Ktoś ma dostęp do Twojego konta"));
+    heading.tabIndex = -1;
+    const oldFleet = dirStatus?.oldFleets?.[0];
+    const rows = el("div", "fleet-rows",
+      el("div", "fleet-row-item",
+        el("span", "grow",
+          el("strong", "", t("Change your account password", "Zmień hasło do konta")),
+          el("small", "muted", t("This signs them out", "Wyloguje tę osobę"))),
+        button(t("Change", "Zmień"), () => {
+          window.open(fleet.origin + "/login#password", "_blank", "noopener,noreferrer");
+        }, "primary")),
+      oldFleet && el("div", "fleet-row-item",
+        el("span", "grow",
+          el("strong", "", t("Restore your Fleet", "Przywróć swoją Flotę")),
+          el("small", "muted", t(`With your passphrase, until ${untilDate(oldFleet.until)}`,
+            `Swoją frazą, do ${untilDate(oldFleet.until)}`))),
+        button(t("Restore", "Przywróć"), () => {
+          restoreTarget = oldFleet;
+          step = "restore";
+          render();
+        }, "secondary")));
+    content.append(
+      el("div", "row", back),
+      heading,
+      el("p", "", t("They can’t move your computers without a code entered at each one.",
+        "Nie przeniesie Twoich komputerów bez kodu wpisanego przy każdym z nich.")),
+      rows);
+    heading.focus();
+  }
+
+  function renderRestore() {
+    content.replaceChildren();
+    const target = restoreTarget ?? dirStatus?.oldFleets?.[0];
+    if (!target) {
+      if (loading && !dirStatus) {
+        content.append(el("p", "muted", t("Loading Fleet…", "Wczytuję Flotę…")));
+        return;
+      }
+      step = "list";
+      render();
+      return;
+    }
+    const heading = el("h3", "", t("Restore the old Fleet", "Przywróć starą Flotę"));
+    heading.tabIndex = -1;
+    const field = passphraseField({ submit: () => form.requestSubmit(), title: t("Old Fleet passphrase", "Fraza starej Floty") });
+    const err = el("p", "warning");
+    err.role = "alert";
+    const submit = el("button", "primary", t("Restore", "Przywróć"));
+    const cancel = button(t("Cancel", "Anuluj"), () => { restoreTarget = null; step = "list"; render(); }, "secondary");
+    const form = el("form", "stack",
+      heading,
+      el("p", "muted", t("Its devices come back too. Computers you moved to the new one have to be moved back.",
+        "Wrócą też jej urządzenia. Komputery przeniesione do nowej trzeba przenieść z powrotem.")),
+      field.node,
+      err,
+      el("div", "row end", cancel, submit));
+    const attempt = new AbortController();
+    const stop = AbortSignal.any([signal, attempt.signal]);
+    if (dirStatus?.replacement) {
+      void fleet.phraseKind(stop).then(kind => {
+        if (stop.aborted || step !== "restore") return;
+        field.show(kind);
+        field.focus();
+      }).catch(() => {
+        if (stop.aborted || step !== "restore") return;
+        field.show("own");
+        field.focus();
+      });
+    } else {
+      field.show("own");
+      queueMicrotask(() => field.focus());
+    }
+    form.onsubmit = async event => {
+      event.preventDefault();
+      if (submit.disabled) return;
+      err.textContent = field.problem;
+      if (err.textContent) return field.focus();
+      submit.disabled = field.disabled = true;
+      err.textContent = "";
+      try {
+        await fleet.restoreFleet(field.value, target.id, stop);
+        if (stop.aborted) return;
+        field.clear();
+        restoreTarget = null;
+        noticeText = t("Old Fleet restored.", "Przywrócono starą Flotę.");
+        step = "list";
+        await reload();
+      } catch (e) {
+        if (stop.aborted) return;
+        err.textContent = e.status === 403 ? field.wrong : phraseUnchecked;
+        submit.disabled = field.disabled = false;
+        field.focus();
+      }
+    };
+    content.append(form);
+    heading.focus();
+  }
+
+  function renderLostSteps() {
+    content.replaceChildren();
+    const unlocked = fleet.canManage() && !needsUnlock;
+    const devicesMeta = fleetView?.devices ?? {};
+    const knownNames = fleet.knownNames();
+    const selfId = fleet.selfId();
+    const dirDevices = (dirStatus?.devices ?? []).filter(d => !d.vaulted && !d.blocked && !d.pending && d.id !== selfId);
+    const kindLabel = d => {
+      if (d.operator && d.services?.includes("browser")) return t("Remote browser", "Zdalna przeglądarka");
+      if (d.operator) return t("Computer with agents", "Komputer z agentami");
+      if (d.kind === "mobile") return t("Phone", "Telefon");
+      if (d.session) return t("Web browser", "Przeglądarka");
+      return t("Nostreka on a computer", "Nostreka na komputerze");
+    };
+    const devName = d => {
+      if (unlocked) return devicesMeta[d.id]?.name || knownNames.get(d.id) || `${kindLabel(d)} (${d.id.slice(0, 4).toUpperCase()})`;
+      return `${kindLabel(d)} (${d.id.slice(0, 4).toUpperCase()})`;
+    };
+    const pick = (title, sub, action) => {
+      const btn = el("button", "fleet-pick",
+        el("span", "fleet-pick-text", el("strong", "", title), sub && el("small", "muted", sub)),
+        Object.assign(el("span", "muted", "›"), { ariaHidden: "true" }));
+      btn.type = "button";
+      btn.addEventListener("click", action);
+      return btn;
+    };
+
+    if (step === "lost") {
+      const heading = el("h3", "", t("What did you lose?", "Co zginęło?"));
+      heading.tabIndex = -1;
+      content.append(
+        heading,
+        el("div", "fleet-rows",
+          pick(t("A device", "Urządzenie"), t("Block it without the passphrase", "Zablokujesz je bez frazy"),
+            () => { step = "device"; render(); }),
+          pick(t("My passphrase", "Fraza"), t("Set a new one", "Ustawisz nową"),
+            () => { step = "lostphrase"; render(); })),
+        el("div", "row end", button(t("Back", "Wróć"), () => { step = "list"; render(); }, "secondary")));
+      heading.focus();
+      return;
+    }
+
+    if (step === "device") {
+      const heading = el("h3", "", t("Which device?", "Które urządzenie?"));
+      heading.tabIndex = -1;
+      const rows = dirDevices.length
+        ? el("div", "fleet-rows", ...dirDevices.map(d => {
+          const title = unlocked ? (devicesMeta[d.id]?.name || knownNames.get(d.id) || kindLabel(d)) : kindLabel(d);
+          const seen = d.online ? "Online" : d.lastUsed ? t("Last seen ", "Ostatnio ") + relTime(d.lastUsed) : "Offline";
+          const sub = [seen, !unlocked && "ID " + d.id.slice(0, 4).toUpperCase()].filter(Boolean).join(", ");
+          return pick(title, sub, () => { lostDevice = d; step = "devask"; render(); });
+        }))
+        : el("p", "muted", t("No other devices in Fleet.", "Brak innych urządzeń we Flocie."));
+      content.append(
+        heading,
+        rows,
+        !unlocked && el("small", "muted", t("Unlock Fleet to see the names.", "Nazwy zobaczysz po odblokowaniu Floty.")),
+        el("div", "row end", button(t("Back", "Wróć"), () => { step = "lost"; render(); }, "secondary")));
+      heading.focus();
+      return;
+    }
+
+    if (step === "devask") {
+      const d = lostDevice;
+      if (!d) { step = "device"; render(); return; }
+      const name = devName(d);
+      const plName = name.replace(/^Komputer/, "komputer").replace(/^Telefon/, "telefon");
+      const heading = el("h3", "", t(`Block ${name}?`, `Zablokować ${plName}?`));
+      heading.tabIndex = -1;
+      content.append(
+        heading,
+        el("p", "", t("This device will lose access to Fleet, Tet and your computers. Data on its disk will stay.",
+          "To urządzenie straci dostęp do Floty, Teta i Twoich komputerów. Dane na jego dysku zostaną.")),
+        el("div", "row end",
+          button(t("Back", "Wróć"), () => { step = "device"; render(); }, "secondary"),
+          button(t("Block", "Zablokuj"), () => {
+            window.open(fleet.origin + "/login#block=" + d.id, "_blank", "noopener,noreferrer");
+            step = "blocked";
+            render();
+          }, "primary")));
+      heading.focus();
+      return;
+    }
+
+    if (step === "blocked") {
+      const d = lostDevice;
+      if (!d) { step = "list"; render(); return; }
+      const name = devName(d);
+      const hasOfflineHost = (dirStatus?.devices ?? []).some(x => x.operator && !x.blocked && !x.online && x.id !== d.id);
+      const heading = el("h3", "", t(`Blocked: ${name}`, `Zablokowano: ${name}`));
+      heading.tabIndex = -1;
+      content.append(
+        heading,
+        hasOfflineHost && el("p", "muted", t("One of your computers is offline. It will block this device when it reconnects.",
+          "Jeden z Twoich komputerów jest offline. Zablokuje to urządzenie, gdy się połączy.")),
+        d.operator && el("div", "fleet-note stack",
+          el("strong", "", t("Sign it out of other services", "Wyloguj go z innych usług")),
+          el("p", "", t("Agents may have left sign-ins to GitHub, model providers and other services on it. This block doesn’t cover them.",
+            "Agenci mogli zostawić na nim loginy do GitHuba, dostawców modeli i innych usług. Ta blokada ich nie obejmuje."))),
+        el("div", "fleet-box stack",
+          el("div", "",
+            el("strong", "", t("Was your Fleet passphrase on it?", "Czy była na nim fraza Floty?")),
+            el("small", "muted", t("In a note or a photo, for example.", "Na przykład w notatce lub na zdjęciu."))),
+          el("div", "actions",
+            button(t("No", "Nie"), () => { lostDevice = null; step = "list"; void reload(); }, "secondary"),
+            button(t("Yes, or not sure", "Tak lub nie wiem"), () => { step = "lostphrase"; render(); }, "secondary"))),
+        el("small", "muted", t("If you find the device, unblock it with your passphrase.",
+          "Jeśli urządzenie się znajdzie, odblokujesz je frazą.")));
+      heading.focus();
+      return;
+    }
+
+    if (step === "lostphrase") {
+      const heading = el("h3", "", t("Set a new passphrase on your phone", "Ustaw nową frazę telefonem"));
+      heading.tabIndex = -1;
+      content.append(
+        heading,
+        el("p", "muted", t("You need a phone with Face ID or fingerprint turned on for Fleet.",
+          "Potrzebujesz telefonu z włączonym Face ID lub odciskiem palca dla Floty.")),
+        el("ol", "fleet-todo",
+          el("li", "", t("On the phone, open Settings → Fleet.", "Otwórz w nim Ustawienia → Flota.")),
+          el("li", "", t("Choose ", "Wybierz "), el("strong", "", t("Set a new passphrase", "Ustaw nową frazę")), ".")),
+        el("div", "row end",
+          button(t("Back", "Wróć"), () => { step = "lost"; render(); }, "secondary")));
+      heading.focus();
+    }
+  }
+
   function render() {
+    if (step === "move") return renderMoveStep();
+    if (step === "notme") return renderNotMe();
+    if (step === "restore") return renderRestore();
+    if (["lost", "device", "devask", "blocked", "lostphrase"].includes(step)) return renderLostSteps();
     if (step !== "list") return renderAddWizard();
     const activeEl = document.activeElement;
     const focusKey = activeEl?.dataset?.focusKey;
@@ -654,6 +1031,43 @@ export function webFleet({ fleet, computers: managed, openComputerSettings, init
     }
     if (noticeText) content.append(el("p", "fleet-notice", noticeText));
     if (driftText) content.append(el("p", "warning", driftText));
+
+    // Replacement notice (another Fleet was started on this account)
+    if (dirStatus?.replacement) {
+      content.append(el("section", "fleet-banner fleet-note stack",
+        el("strong", "", t("A new Fleet was started on your account", "Na Twoim koncie założono nową Flotę")),
+        el("p", "muted", relTime(dirStatus.replacement.at)),
+        el("div", "actions",
+          button(t("It wasn’t me", "To nie ja"), () => { step = "notme"; render(); }, "danger"))));
+    }
+
+    // New Fleet / Old Fleet actions
+    const oldFleets = dirStatus?.oldFleets ?? [];
+    const showNewFleetRow = dirStatus?.newFleet === 1 && !offline && !dirStatus?.replacement &&
+      (computers.filter(c => c.hosts.length > 0).length === 0 || oldFleets.length > 0);
+    if (showNewFleetRow || (oldFleets.length > 0 && !offline)) {
+      const fleetRows = el("div", "fleet-rows");
+      if (showNewFleetRow) {
+        fleetRows.append(el("div", "fleet-row-item",
+          el("span", "grow",
+            el("strong", "", t("New Fleet", "Nowa Flota")),
+            el("small", "muted", t("Move your computers", "Przenieś komputery"))),
+          button(t("Finish", "Dokończ"), () => { step = "move"; render(); }, "primary")));
+      }
+      for (const oldFleet of oldFleets) {
+        fleetRows.append(el("div", "fleet-row-item",
+          el("span", "grow",
+            el("strong", "", t("Old Fleet", "Stara Flota")),
+            el("small", "muted", t(`Can be restored until ${untilDate(oldFleet.until)}`,
+              `Do przywrócenia do ${untilDate(oldFleet.until)}`))),
+          button(t("Restore", "Przywróć"), () => {
+            restoreTarget = oldFleet;
+            step = "restore";
+            render();
+          }, "secondary")));
+      }
+      content.append(fleetRows);
+    }
 
     // Locked state banner + new computer check
     if (!unlocked && supported && !offline) {
@@ -1122,16 +1536,34 @@ export function webFleet({ fleet, computers: managed, openComputerSettings, init
         ? phoneKeyDevs.map(d => `${devicesMeta[d.id]?.name || t("Phone", "Telefon")}, ${phoneBiometryLabel(d.phoneKey)}`).join(" · ")
         : t("Sets a new passphrase if you lose this one. Turn it on in Settings → Fleet on your phone.",
           "Ustawi nową frazę, gdy zgubisz obecną. Włącz w Ustawienia → Flota na telefonie.");
+      const agentHostsCount = hosts.filter(h => h.services.includes("host")).length;
       content.append(el("section", "stack",
         el("h3", "", t("Getting back in", "Odzyskiwanie dostępu")),
-        el("div", "", el("strong", "", t("Passphrase", "Fraza")),
-          el("p", "muted", t("You’ll need it to open Fleet on a new device. We can’t recover it.",
-            "Otworzysz nią Flotę na nowym urządzeniu. Nie możemy jej odzyskać."))),
-        el("div", "row wrap",
-          el("div", "grow",
-            el("strong", "", t("Phone", "Telefon")),
-            el("p", "muted", phoneSummary)),
-          phoneKeyDevs.length > 0 && el("span", "badge", t("On", "Włączony")))));
+        el("div", "fleet-rows",
+          el("div", "fleet-row-item",
+            el("span", "grow",
+              el("strong", "", t("Passphrase", "Fraza")),
+              el("small", "muted", t("You’ll need it to open Fleet on a new device. We can’t recover it.",
+                "Otworzysz nią Flotę na nowym urządzeniu. Nie możemy jej odzyskać.")))),
+          el("div", "fleet-row-item",
+            el("span", "grow",
+              el("strong", "", t("Phone", "Telefon")),
+              el("small", "muted", phoneSummary)),
+            phoneKeyDevs.length > 0 && el("span", "badge", t("On", "Włączony"))),
+          el("div", "fleet-row-item",
+            el("span", "grow",
+              el("strong", "", t("Without either", "Bez frazy i telefonu")),
+              el("small", "muted", t("You start a new Fleet. Conversations stay on your computers.",
+                "Założysz nową Flotę. Rozmowy zostaną na komputerach."))))),
+        agentHostsCount === 1 && el("div", "fleet-note stack",
+          el("strong", "", t("You have one computer with agents", "Masz jeden komputer z agentami")),
+          el("p", "", t("If you lose it, your conversations and files are gone. Back it up.",
+            "Jeśli go stracisz, przepadną rozmowy i pliki. Rób jego kopię zapasową."))),
+        el("div", "actions",
+          button(t("I lost something", "Coś zginęło"), () => { step = "lost"; render(); }, "secondary"))));
+    } else if (dirDevices.length > 0) {
+      content.append(el("div", "actions",
+        button(t("I lost something", "Coś zginęło"), () => { step = "lost"; render(); }, "secondary")));
     }
 
     // Missing from Connect
@@ -1267,8 +1699,8 @@ export function webFleet({ fleet, computers: managed, openComputerSettings, init
     }
   }, { signal });
   fleet.subscribe(() => { if (!signal.aborted && step === "list") void reload(); }, signal);
-  fleet.signal.addEventListener("abort", () => { clearReadings(); box.close(); }, { signal });
-  box.addEventListener("close", () => { controller.abort(); clearReadings(); closed?.(); }, { once: true });
+  fleet.signal.addEventListener("abort", () => { stopMove(); clearReadings(); box.close(); }, { signal });
+  box.addEventListener("close", () => { stopMove(); controller.abort(); clearReadings(); closed?.(); }, { once: true });
 
   render();
   void reload();

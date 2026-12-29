@@ -192,7 +192,11 @@ subscribe(event => {
     if (!view || previous?.loading) pendingHandoff = true;
     else if (previous?.moveAction) openHandoff(previous);
   } else if (event.type === "keptSignIns") signInsDialog(event.signIns);
-  else if (!view) {
+  else if (event.type === "fleetSettings") {
+    import("./web-fleet.js").then(({ webFleet }) => {
+      if (!event.fleet.signal.aborted) webFleet(event);
+    }).catch(report);
+  } else if (!view) {
     // The first push can race ready(), which also supplies the persisted draft.
     if (event.type === "guidanceSettings") pendingSettings = true;
     if (event.type === "state") pendingState = event.state;
@@ -205,11 +209,6 @@ subscribe(event => {
   else if (event.type === "computerSettings") {
     import("./web-computers.js").then(({ webComputers }) => {
       if (!cleared && !event.computers.signal.aborted) webComputers(event);
-    }).catch(report);
-  }
-  else if (event.type === "fleetSettings") {
-    import("./web-fleet.js").then(({ webFleet }) => {
-      if (!cleared && !event.fleet.signal.aborted) webFleet(event);
     }).catch(report);
   }
   else if (event.type === "usageSettings") {
