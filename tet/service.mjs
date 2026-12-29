@@ -13,6 +13,7 @@ import { createPullDelivery } from "./pull-delivery.mjs";
 import { createPullHandovers } from "./pull-handovers.mjs";
 import { createSeszatPreferences } from "./seszat-preferences.mjs";
 import { spaceStatus } from "./space-status.mjs";
+import { createSpaceTopics, listAssignableTopicDocuments } from "./space-topics.mjs";
 import { createCaretaker, threadActivity } from "./caretaker.mjs";
 import { createDeliveryGrants } from "./delivery-grants.mjs";
 import { createBackup } from "./backup.mjs";
@@ -307,6 +308,7 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
     }
   }
   const catalog = createCatalog(lib, hosts, readers, ref => assistant.background.spaceOfThread(ref));
+  const spaceTopics = createSpaceTopics(db, lib);
   embeddings = createEmbeddings(db, { lib, hosts: readers, home, config, directory: dirname(path),
     contact: () => conversation.contact() });
   const memory = createMemory({ db, contact: () => conversation.contact(), lib, hosts: readers, home, embeddings });
@@ -427,6 +429,21 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
   }
 
   const projectsIn = (s, archived) => heldProjects(lib.spaces(), s, archived);
+
+  // All assignable documents in a Space and its projects, including subfolders, without reading contents.
+  async function spaceTopicDocuments(space, signal) {
+    return listAssignableTopicDocuments({
+      space,
+      projects: projectsIn(space.id, space.archived),
+      spaceFiles: lib.spaceFiles,
+      listRemote: (storageHostId, target, path, scope) =>
+        work.storage.call(storageHostId, client => client.list(target, { path }, scope)),
+      documentType,
+      projectDocument,
+      items: id => lib.items(id),
+      signal,
+    });
+  }
 
   // The latest documents of a Space and its projects. A folder that cannot be read makes the answer partial.
   async function spaceDocuments(space, signal) {
@@ -1389,6 +1406,33 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
           title: visible ? resolved.title : undefined,
           ...(visible && { stage, ...(paused && { paused }), ...(go && { go }) }),
         };
+      }
+      case "spaceTopics": {
+        available(!space.kataProject);
+        const projects = projectsIn(s, space.archived);
+        const allowedSpaces = [space, ...projects];
+        const result = spaceTopics.read(space, { allowedSpaces, projects });
+        if (p.includeDocuments) {
+          const listedDocs = await spaceTopicDocuments(space, signal);
+          signal.throwIfAborted();
+          available(granted(home) && lib.spaces().some(row => row.id === s));
+          const currentProjects = projectsIn(s, space.archived);
+          const currentAllowed = new Set([s, ...currentProjects.map(row => row.id)]);
+          return {
+            ...spaceTopics.read(space, { allowedSpaces: [space, ...currentProjects], projects: currentProjects }),
+            documents: listedDocs.documents.filter(doc => currentAllowed.has(doc.spaceId)),
+            documentsPartial: listedDocs.partial,
+          };
+        }
+        return result;
+      }
+      case "editSpaceTopics": {
+        available(!space.kataProject);
+        const projects = projectsIn(s, space.archived);
+        const allowedSpaces = [space, ...projects];
+        const result = spaceTopics.edit(space, p, { allowedSpaces, projects });
+        changed();
+        return result;
       }
       // What goes on in a whole Space. A project answers with projectTasks and projectDocuments.
       case "spaceTasks": case "spaceDocuments": {

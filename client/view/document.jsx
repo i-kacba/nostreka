@@ -120,12 +120,21 @@ function ProjectDocument({ state }) {
     setFile(next);
   }
   const reload = () => retry(attempt + 1);
+  const returnTo = position?.returnTo;
+  const goBack = () => returnTo?.tab === "topics"
+    ? request("openSpace", { spaceId: returnTo.spaceId, show: returnTo })
+    : openDocument({ folder, fileList: state.fileList });
   const heading = (controls, busy) => <>
     <header className="top row document-heading">
-      <button className="accent" onClick={event => run(event.currentTarget, () => openDocument({ folder, fileList: state.fileList }))}>
-        <ChevronLeft /><span className="truncate">{folder || space?.name || "Space"}</span>
+      <button
+        className="accent"
+        aria-label={returnTo?.tab === "topics" ? t("Back to topics", "Wróć do tematów") : undefined}
+        onClick={event => run(event.currentTarget, goBack)}
+      >
+        <ChevronLeft /><span className="truncate">{returnTo?.tab === "topics" ? t("Topics", "Tematy") : (folder || space?.name || "Space")}</span>
       </button>
       <FileText /><span className="grow truncate" title={name}>{name.split("/").at(-1)}</span>
+      <span className="document-context" data-document-space={spaceId} data-document-path={name} />
       {controls}
       {!canEdit && available && file?.mime === "text/html" && !file.separate && <button onClick={() => setSource(!source)}>
         {source ? t("Preview", "Podgląd") : t("Source", "Źródło")}
