@@ -227,3 +227,43 @@ test("spaceTopics filters with Polish diacritics, opens reader with place, and s
   assert.equal(view.node.querySelectorAll(".topic-row-btn").length, 1);
   assert.ok(calls.some(([m]) => m === "spaceTopics"));
 });
+
+test("spaceTopics keeps initialPlace.projectFilter across async load()", async () => {
+  const topicsState = {
+    spaceId: "ops",
+    revision: 1,
+    projects: [
+      { id: "p-mail", name: "mail-app", archived: false },
+      { id: "p-db", name: "server-ops", archived: false },
+    ],
+    areas: [
+      { id: "a1", category: "current", title: "Kopie zapasowe", description: "Gdzie trafiają kopie.", sortOrder: 0 },
+    ],
+    topics: [
+      { id: "t1", areaId: "a1", category: "current", title: "Łączenie skrzynek", description: "Kopia poczty.", targetSpaceId: "p-mail", targetProjectName: "mail-app", targetPath: "mail.md", available: true, sortOrder: 0 },
+      { id: "t2", areaId: "a1", category: "current", title: "Do decyzji", description: "Pytania o kopie.", targetSpaceId: "ops", targetProjectName: null, targetPath: "to-decide.md", available: true, sortOrder: 1 },
+    ],
+  };
+
+  const { factory } = loadSpaceTopics({
+    spaceTopics: async () => {
+      await tick();
+      return topicsState;
+    },
+  });
+
+  const view = factory({
+    space: { id: "ops", name: "Operations" },
+    initialPlace: { projectFilter: "p-mail" },
+    openDocument: () => {},
+    openFiles: () => {},
+  });
+
+  await view.load();
+  await tick();
+
+  assert.equal(view.place().projectFilter, "p-mail");
+  const rows = view.node.querySelectorAll(".topic-row-btn");
+  assert.equal(rows.length, 1);
+  assert.ok(rows[0].textContent.includes("Łączenie skrzynek"));
+});

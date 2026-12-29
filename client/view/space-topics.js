@@ -107,7 +107,7 @@ export function spaceTopics({ space, readOnly = false, initialPlace = {}, openDo
   function drawProjectOptions() {
     const projects = data?.projects ?? [];
     projectSelect.hidden = organizing || !projects.length;
-    if (projectFilter && projectFilter !== "__space__" && !projects.some(p => p.id === projectFilter)) {
+    if (data && projectFilter && projectFilter !== "__space__" && !projects.some(p => p.id === projectFilter)) {
       projectFilter = "";
     }
     const options = [
