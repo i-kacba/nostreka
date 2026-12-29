@@ -3251,9 +3251,10 @@ function computerSettings(section, operator = view?.route?.operator) {
     closed: () => { if (current.mode === "tet") portal.findVoices(); } });
 }
 
-function fleetSettings(initialStep) {
+async function fleetSettings(initialStep, initialMove) {
   browse(false);
-  publish({ type: "fleetSettings", fleet: portal.fleet, computers: portal.computers, initialStep,
+  await loadApp();
+  publish({ type: "fleetSettings", fleet: portal.fleet, computers: portal.computers, initialStep, initialMove,
     openComputerSettings: id => computerSettings("providers", id),
     closed: () => { if (current?.mode === "tet") portal.findVoices(); } });
 }
@@ -3405,6 +3406,7 @@ if (callback) {
 } else if (isPortal) {
   const { connectPortal } = await import("./portal.js");
   portal = connectPortal({ gate, resetView, renderNav: showNavigation, open, active: () => view, guidanceChanged, modes, notifying,
+    openFleet: fleetSettings,
     aside() {
       if (!alone && !view && tabLink() && portal.remoteTabs()) void showTabs();
       renderTabs();

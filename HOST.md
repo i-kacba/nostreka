@@ -413,6 +413,16 @@ If the Connect server offers STUN, it tells each device its public address, so c
 
 To use an existing Seszat installation, [pair the running host](connect/OWNER.md#add-a-shared-seszat-host). Select the original roster subject on a shared installation. Keep the owner’s pairing key private. [Check an assigned profile](connect/README.md#switch-an-assigned-profile) against its original hosts and Tet before switching.
 
+### Move a computer to a new Fleet
+
+If you lost the Fleet passphrase and started a new Fleet on the same account, each computer stays in the old one until you move it. Open Nostreka on the computer and enter the code from the device where you started the new Fleet. On a server, run this over SSH while that code is on the screen:
+
+```sh
+nostreka-ai connect move
+```
+
+For a computer that runs only Browser, use `nostreka-ai-browser connect move`. Conversations, keys and other people’s access on the computer stay. Your old devices lose access to it. Never enter a code that someone else gave you. If the command is interrupted, run it again. It finishes without another code once the move went through.
+
 ### Manage a computer
 
 On the desktop, open **Settings → Providers**. The personal local host works without Fleet. For a remote computer, unlock Fleet. On the Connect web app, sign in, enter the Fleet passphrase and open **Account → Computer settings**. Choose a computer under **Providers**, **Limits & usage**, **MCP & Tools** or **Threads & storage**. On a shared installation only the environment owner's pairing can manage the host.

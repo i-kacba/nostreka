@@ -446,6 +446,32 @@ export async function localOperators() {
   return broker("localOperators", { root, personalHome: home });
 }
 
+export async function localMove() {
+  if (managed || !localAvailable || !(await ensureClient())) return [];
+  return broker("localMove", { root, personalHome: home });
+}
+
+export async function agreeLocalMove(move) {
+  if (managed || !localAvailable || !(await ensureClient())) {
+    throw Object.assign(new Error("Update Nostreka on this computer first."), { status: 426 });
+  }
+  return broker("agreeLocalMove", { ...move, root, personalHome: home });
+}
+
+export async function completeLocalMove() {
+  if (managed || !localAvailable || !(await ensureClient())) {
+    throw Object.assign(new Error("Couldn’t reach Nostreka AI on this computer."), { status: 503 });
+  }
+  return broker("completeLocalMove", { root, personalHome: home });
+}
+
+export async function moveLocalHosts(code) {
+  if (managed || !localAvailable || !(await ensureClient())) {
+    throw Object.assign(new Error("Update Nostreka on this computer first."), { status: 426 });
+  }
+  return broker("moveLocalHosts", { code, root, personalHome: home });
+}
+
 // An assigned host, including one still connecting, owns its environment.
 // Wait for the encrypted registry before offering a network route to it.
 export async function connectRoutes(args) {

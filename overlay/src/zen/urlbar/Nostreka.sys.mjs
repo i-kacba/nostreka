@@ -4690,8 +4690,9 @@ export async function openSettingsLink(win, kind, ids = []) {
   const install = kind === "install";
   // The account page of the Connect server this browser is paired with, not the default one.
   const account = kind === "devices" && sync.origin
-    ? sync.origin + "/login" + (ids.length ? "#block=" + ids.join(".") : "") : null;
-  const link = kind === "signIn" ? sync.signIn : kind === "localPair" ? sync.localPair : null;
+    ? sync.origin + "/login" + (ids.length ? "#block=" + ids.join(".") : "")
+    : kind === "password" && sync.origin ? sync.origin + "/login#password" : null;
+  const link = kind === "signIn" ? sync.signIn : kind === "localPair" ? sync.localPair : kind === "freshSignIn" ? sync.freshSignIn : null;
   if (!install && !account && (!link || link.url !== sync.origin + "/sign-in#" + link.id)) return;
   const url = install ? "https://github.com/nostreka/nostreka/blob/main/HOST.md#install-nostreka-ai" : account ?? link.url;
   const tab = win.gBrowser.addTab(url, {
