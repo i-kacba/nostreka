@@ -244,11 +244,10 @@ impl Routes {
                 .values()
                 .filter(|e| e.route.side == "host" && e.route.installed())
                 .flat_map(|e| e.sessions.iter().filter_map(|s| s.channel.clone()))
-                .filter(|ch| ch.active() && ch.accepts_addresses())
                 .collect()
         };
         let msg = json!({ "type": "direct-addresses", "addresses": addresses });
-        for channel in channels {
+        for channel in channels.into_iter().filter(|ch| ch.active() && ch.accepts_addresses()) {
             let msg = msg.clone();
             tokio::spawn(async move {
                 let _ = channel.send(&msg).await;
@@ -261,14 +260,17 @@ impl Routes {
     }
 
     pub fn has_attach_token(&self, route_id: &str, token: &str) -> bool {
-        let state = self.0.state.lock().unwrap();
-        state.active.get(route_id).is_some_and(|entry| {
-            entry
-                .sessions
-                .iter()
-                .filter_map(|s| s.channel.as_ref())
-                .any(|ch| ch.active() && ch.attach_token().as_deref() == Some(token))
-        })
+        self.attachable(route_id, token).is_some()
+    }
+
+    /// The live channel of a grant that issued `token`. `Channel::active` checks the
+    /// directory lease through `authorized`, which takes the routes lock: release it first.
+    fn attachable(&self, route_id: &str, token: &str) -> Option<Channel> {
+        let channels: Vec<Channel> = {
+            let state = self.0.state.lock().unwrap();
+            state.active.get(route_id)?.sessions.iter().filter_map(|s| s.channel.clone()).collect()
+        };
+        channels.into_iter().find(|ch| ch.active() && ch.attach_token().as_deref() == Some(token))
     }
 
     /// Accept an authenticated incoming direct TCP connection (either `open` a new
@@ -276,18 +278,7 @@ impl Routes {
     pub fn incoming_direct(&self, incoming: IncomingDirect) {
         match incoming {
             IncomingDirect::Attach { route, kind, token, stream } => {
-                let target = {
-                    let state = self.0.state.lock().unwrap();
-                    state.active.get(&route.id).and_then(|entry| {
-                        entry
-                            .sessions
-                            .iter()
-                            .filter_map(|s| s.channel.as_ref())
-                            .find(|ch| ch.active() && ch.attach_token().as_deref() == Some(token.as_str()))
-                            .cloned()
-                    })
-                };
-                if let Some(channel) = target {
+                if let Some(channel) = self.attachable(&route.id, &token) {
                     channel.attach_tcp(kind, stream);
                 }
             }
@@ -688,7 +679,7 @@ mod tests {
     fn session(side: &str, web: Option<bool>, expires: Option<i64>) -> (Routes, Channel, mpsc::UnboundedSender<ChannelEvent>) {
         let routes = Routes::new(Arc::new(HelloService));
         let route = Route {
-            id: "route-storage-1".into(),
+            id: "route-storage-A".into(),
             host: "host-1".into(),
             device: "device-1".into(),
             service: "storage".into(),
@@ -710,6 +701,7 @@ mod tests {
         let serial = 1;
         let session = Arc::new(AtomicBool::new(true));
         let (tx, rx) = mpsc::unbounded_channel();
+        let guard = routes.clone();
         let channel = Channel::new(
             ChannelRoute {
                 id: route.id.clone(),
@@ -721,7 +713,8 @@ mod tests {
                 stun: None,
                 brief: false,
                 direct: false,
-                expires: Arc::new(|| None),
+                // As in `dial`: the lease check takes the routes lock.
+                expires: Arc::new(move || if guard.authorized() { None } else { Some(0) }),
             },
             encode(&[1u8; 16]),
             Arc::new(DummyLink),
@@ -771,6 +764,43 @@ mod tests {
         }
     }
 
+    /// Catches a channel check under the routes lock, which takes that lock again for the
+    /// directory lease. It hung the listener when a device moved an open channel to direct TCP.
+    #[tokio::test]
+    async fn direct_attach_checks_leased_channels_without_relocking_routes() {
+        let (routes, channel, _tx) = session("host", None, None);
+        channel.connected(1, encode(&[2u8; 32]), false);
+        let token = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(token) = channel.attach_token() {
+                    break token;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _peer = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let route = routes.0.state.lock().unwrap().active["route-storage-A"].route.clone();
+
+        // A deadlock blocks its thread and any task that needs the same channel, so
+        // wait outside the runtime.
+        let (done, finished) = std::sync::mpsc::channel();
+        let runtime = tokio::runtime::Handle::current();
+        std::thread::spawn(move || {
+            let _runtime = runtime.enter();
+            let kind = crate::connect::direct_tcp::AddressKind::Lan;
+            let found = routes.has_attach_token(&route.id, &token) && !routes.has_attach_token(&route.id, "other");
+            routes.set_direct_addresses(vec![DirectAddress { host: "192.168.1.2".into(), port: 1, kind }]);
+            routes.incoming_direct(IncomingDirect::Attach { route, kind, token, stream });
+            let _ = done.send(found);
+        });
+        assert!(finished.recv_timeout(Duration::from_secs(5)).expect("the routes lock was taken twice"));
+        channel.close();
+    }
+
     // Catches regressions where Routes::dial awaited Service::open inline inside events.recv(),
     // deadlocking device-side storage channels that exchange `hello` before acknowledging open.
     #[tokio::test]
@@ -782,7 +812,7 @@ mod tests {
 
         let accepted = tokio::time::timeout(Duration::from_secs(2), reply_rx).await.unwrap().unwrap();
         assert!(accepted);
-        assert_eq!(routes.0.state.lock().unwrap().active["route-storage-1"].delay, 500);
+        assert_eq!(routes.0.state.lock().unwrap().active["route-storage-A"].delay, 500);
         channel.close();
     }
 }
