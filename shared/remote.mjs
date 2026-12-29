@@ -197,7 +197,7 @@ export function receiveFiles(metadata, signal) {
 const homeMethods = new Set([
   ...spaceFileMethods,
   "identity", "changes", "catalog", "panel", "projectTasks", "projectDocuments", "spaceTasks", "spaceDocuments", "spaceTopics", "editSpaceTopics", "resolveTaskProposal", "resolveTask",
-  "taskBoard", "createTask", "changeTasks", "answerTask", "caretaker", "delivery",
+  "taskBoard", "createTask", "changeTasks", "answerTask", "caretaker", "delivery", "frictionReports",
   "history", "search", "similarThreads", "reference", "library", "openFile", "openSaved",
   "createSpace", "editSpace", "spaceDeletePreview", "deleteSpace", "previewMove", "move", "moveSaved", "saveFile", "saveNote", "undoSave",
   "spaceStorageBindings", "spaceStorageStatus", "setSpaceStorage", "recreateSpaceFolder",
