@@ -135,6 +135,7 @@ impl Routes {
                         let entry = state.active.get_mut(&id).unwrap();
                         let changed = if entry.independent() {
                             entry.route.mode = route.mode.clone();
+                            entry.route.stun = route.stun.clone();
                             **route != entry.route
                         } else {
                             replaced || **route != entry.route

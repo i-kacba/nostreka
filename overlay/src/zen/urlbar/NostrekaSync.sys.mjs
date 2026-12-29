@@ -726,7 +726,6 @@ class SidebarSync {
         r.service === "host" && !r.pending && r.device === this.#client.id)) {
       this.#localGrant = null;
       delete this.#local.localGrant;
-    delete this.#local.directGrants;
       // An unlocked Fleet applies the full route set below, including other hosts.
       if (!this.fleet) await connectRoutes(await this.initialRoutes()).catch(() => {});
       await this.#save();

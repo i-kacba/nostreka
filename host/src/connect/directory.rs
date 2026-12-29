@@ -65,6 +65,7 @@ impl History {
             "wire": status.get("wire"),
             "instance": status.get("instance"),
             "salt": status.get("salt"),
+            "stun": status.get("stun"),
             "devices": own.into_iter().collect::<Vec<_>>(),
             "browser": status.get("browser"),
         });
@@ -673,12 +674,19 @@ impl Directory {
             self.0.state.lock().unwrap().terminal = Some(internal("Cannot record a withdrawal."));
             return self.reset();
         }
-        let allowed = {
+        let keep = {
             let mut state = self.0.state.lock().unwrap();
             state.allowed.retain(|r| r.id != id && r.tet_route_id.as_deref() != Some(id));
-            state.allowed.clone()
+            state.cached.retain(|r| r.id != id && r.tet_route_id.as_deref() != Some(id));
+            let mut union = state.allowed.clone();
+            for r in &state.cached {
+                if !union.iter().any(|u| u.id == r.id) {
+                    union.push(r.clone());
+                }
+            }
+            union
         };
-        self.0.routes.prune(&allowed);
+        self.0.routes.prune(&keep);
         self.watch_allowed();
         let has_control = {
             let mut state = self.0.state.lock().unwrap();
@@ -928,12 +936,19 @@ impl Directory {
             let live = self.0.local.lock().unwrap().observe(&status, &manager)?;
             check_operator(&self.0.saved, &self.0.client.id, &status)?;
             // A slow or malformed unrelated envelope cannot delay a withdrawal.
-            let allowed = {
+            let keep = {
                 let mut state = self.0.state.lock().unwrap();
                 state.allowed.retain(|r| live.contains(&r.id) && r.tet_route_id.as_ref().is_none_or(|t| live.contains(t)));
-                state.allowed.clone()
+                state.cached.retain(|r| live.contains(&r.id) && r.tet_route_id.as_ref().is_none_or(|t| live.contains(t)));
+                let mut union = state.allowed.clone();
+                for r in &state.cached {
+                    if !union.iter().any(|u| u.id == r.id) {
+                        union.push(r.clone());
+                    }
+                }
+                union
             };
-            self.0.routes.prune(&allowed);
+            self.0.routes.prune(&keep);
             self.watch_allowed();
             if self.0.state.lock().unwrap().dirty {
                 continue;
@@ -954,12 +969,19 @@ impl Directory {
                     wanted.push(route);
                 }
             }
-            let allowed = {
+            let keep = {
                 let mut state = self.0.state.lock().unwrap();
                 state.allowed.retain(|r| wanted.iter().any(|w| w.id == r.id));
-                state.allowed.clone()
+                state.cached.retain(|r| wanted.iter().any(|w| w.id == r.id));
+                let mut union = state.allowed.clone();
+                for r in &state.cached {
+                    if !union.iter().any(|u| u.id == r.id) {
+                        union.push(r.clone());
+                    }
+                }
+                union
             };
-            self.0.routes.prune(&allowed);
+            self.0.routes.prune(&keep);
             self.watch_allowed();
             if let Some(reconcile) = &self.0.options.reconcile {
                 reconcile(wanted.clone()).await?;

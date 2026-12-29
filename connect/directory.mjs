@@ -67,6 +67,7 @@ function history(file, operator, contact) {
         wire: status.wire,
         instance: status.instance,
         salt: status.salt,
+        stun: status.stun,
         devices: own ? [own] : [],
         browser: status.browser,
       };
@@ -282,7 +283,9 @@ export function operator(saved, client, update, { file, services, select, reconc
       for (const route of allowed) if (route.tetRouteId === id) local.revoke(route.id);
     } catch (error) { terminal = error; reset(); return; }
     allowed = allowed.filter(r => r.id !== id && r.tetRouteId !== id);
-    update.prune(allowed);
+    cached = cached.filter(r => r.id !== id && r.tetRouteId !== id);
+    const keepIds = new Set(allowed.map(r => r.id));
+    update.prune([...allowed, ...cached.filter(r => !keepIds.has(r.id))]);
     watchAllowed();
     if (control && !stopped.aborted) {
       dirty = true;
@@ -365,7 +368,9 @@ export function operator(saved, client, update, { file, services, select, reconc
       }
       // A slow or malformed unrelated envelope cannot delay a withdrawal.
       allowed = allowed.filter(r => live.has(r.id) && (!r.tetRouteId || live.has(r.tetRouteId)));
-      update.prune(allowed);
+      cached = cached.filter(r => live.has(r.id) && (!r.tetRouteId || live.has(r.tetRouteId)));
+      const liveKeepIds = new Set(allowed.map(r => r.id));
+      update.prune([...allowed, ...cached.filter(r => !liveKeepIds.has(r.id))]);
       watchAllowed();
       if (dirty) continue;
       stun = status.stun;
@@ -379,7 +384,9 @@ export function operator(saved, client, update, { file, services, select, reconc
       });
       const wantedIds = new Set(wanted.map(r => r.id));
       allowed = allowed.filter(r => wantedIds.has(r.id));
-      update.prune(allowed);
+      cached = cached.filter(r => wantedIds.has(r.id));
+      const wantedKeepIds = new Set(allowed.map(r => r.id));
+      update.prune([...allowed, ...cached.filter(r => !wantedKeepIds.has(r.id))]);
       watchAllowed();
       if (reconcile) await reconcile(wanted);
       if (!current()) return;

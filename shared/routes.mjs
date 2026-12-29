@@ -243,9 +243,9 @@ export function routes(open, down, { direct } = {}) {
       const kept = route && independent(entry);
       if (!route) detach(entry, true);
       // The other computer may return to Connect later. Its direct channel doesn't wait for that.
-      else if (!kept && (replaced || route.mode !== entry.route.mode) ||
+      else if (!kept && (replaced || route.mode !== entry.route.mode || route.stun !== entry.route.stun) ||
           route.token !== entry.route.token || route.secret !== entry.route.secret ||
-          route.expires !== entry.route.expires || route.stun !== entry.route.stun ||
+          route.expires !== entry.route.expires ||
           route.service !== entry.route.service || route.device !== entry.route.device ||
           route.host !== entry.route.host || route.side !== entry.route.side ||
           route.web !== entry.route.web || route.desktop !== entry.route.desktop ||

@@ -414,3 +414,60 @@ test("host and installed client persist encrypted grants and reconnect after res
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("live direct TCP channel survives Connect returning with updated mode and stun", async () => {
+  const { host: hostRoute, device: deviceRoute } = makeRoutePair({ mode: "offline", stun: undefined });
+  let detached = false;
+  const hostReady = Promise.withResolvers();
+  const hostRoutes = makeRoutes((_route, ch) => {
+    ch.onmessage = msg => { void ch.send({ ok: msg.n }); };
+    hostReady.resolve(ch);
+  }, () => { detached = true; });
+
+  const listener = await startDirectTcpListener({
+    explicitTargets: [{ host: "127.0.0.1", port: 0, kind: "lan" }],
+    grants: () => [hostRoute],
+    attachCheck: (rid, token) => hostRoutes.hasAttachToken(rid, token),
+    onIncoming: incoming => hostRoutes.incomingDirect(incoming),
+  });
+  try {
+    const addrs = listener.addresses();
+    let clientDetached = false;
+    const replies = [];
+    let activeClientCh = null;
+    const clientReady = Promise.withResolvers();
+    const clientRoutes = makeRoutes((_route, ch) => {
+      activeClientCh = ch;
+      ch.onmessage = msg => replies.push(msg.ok);
+      clientReady.resolve(ch);
+    }, () => { clientDetached = true; }, {
+      direct: { addressesFor: h => h === hostRoute.host ? addrs : [] },
+    });
+
+    clientRoutes([deviceRoute], null);
+    await Promise.all([hostReady.promise, clientReady.promise]);
+    await activeClientCh.send({ n: 1 });
+    await new Promise(r => setTimeout(r, 30));
+    assert.deepEqual(replies, [1]);
+
+    // Simulate Connect returning with a live control endpoint, mode="control", and a STUN URL.
+    const fakeControl = { active: true };
+    hostRoutes([{ ...hostRoute, mode: "control", stun: "stun:stun.example:3478" }], fakeControl);
+    clientRoutes([{ ...deviceRoute, mode: "control", stun: "stun:stun.example:3478" }], fakeControl);
+
+    // Channel must remain open on LAN without detaching.
+    assert.equal(detached, false, "host direct channel must not detach when Connect returns");
+    assert.equal(clientDetached, false, "client direct channel must not detach when Connect returns");
+    assert.equal(activeClientCh.active, true);
+    assert.equal(activeClientCh.path, "lan");
+
+    await activeClientCh.send({ n: 2 });
+    await new Promise(r => setTimeout(r, 30));
+    assert.deepEqual(replies, [1, 2]);
+
+    clientRoutes([], null);
+    hostRoutes([], null);
+  } finally {
+    listener.close();
+  }
+});

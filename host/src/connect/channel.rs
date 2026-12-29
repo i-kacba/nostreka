@@ -548,8 +548,8 @@ impl Channel {
                 traffic::count(&pkt_ch.0.route.service, true, bytes.len());
                 pkt_ch.received(bytes);
             },
-            move || {
-                close_ch.on_tcp_closed(kind);
+            move |cancel| {
+                close_ch.on_tcp_closed(kind, cancel);
             },
         );
         channel.0.state.lock().unwrap().tcp = Some(transport);
@@ -592,7 +592,7 @@ impl Channel {
         if !state.ready || !self.live_locked(&state) {
             return false;
         }
-        if state.path.is_some_and(|p| p.rank() > next.rank()) {
+        if state.path.is_some_and(|p| p.rank() >= next.rank()) {
             return false;
         }
         if let Some(old) = state.tcp.take() {
@@ -607,8 +607,8 @@ impl Channel {
                 traffic::count(&pkt_ch.0.route.service, true, bytes.len());
                 pkt_ch.received(bytes);
             },
-            move || {
-                close_ch.on_tcp_closed(kind);
+            move |cancel| {
+                close_ch.on_tcp_closed(kind, cancel);
             },
         );
         state.tcp = Some(transport);
@@ -619,9 +619,9 @@ impl Channel {
         true
     }
 
-    fn on_tcp_closed(&self, kind: AddressKind) {
+    fn on_tcp_closed(&self, kind: AddressKind, cancel: Arc<super::Stop>) {
         let mut state = self.0.state.lock().unwrap();
-        let matching = state.tcp.as_ref().is_some_and(|t| t.kind == kind);
+        let matching = state.tcp.as_ref().is_some_and(|t| Arc::ptr_eq(&t.cancel, &cancel));
         if !matching {
             return;
         }

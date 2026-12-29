@@ -307,12 +307,13 @@ pub struct TcpTransport {
 
 impl TcpTransport {
     /// Spawn reader/writer tasks for an authenticated TCP stream.
-    /// `on_packet` is invoked for each incoming framed packet; `on_close` once on EOF/error.
+    /// `on_packet` is invoked for each incoming framed packet; `on_close` once on EOF/error
+    /// with this transport's unique `cancel` token.
     pub fn spawn(
         stream: TcpStream,
         kind: AddressKind,
         on_packet: impl Fn(Vec<u8>) + Send + 'static,
-        on_close: impl FnOnce() + Send + 'static,
+        on_close: impl FnOnce(Arc<Stop>) + Send + 'static,
     ) -> Self {
         let _ = stream.set_nodelay(true);
         let (mut reader, mut writer) = stream.into_split();
@@ -364,7 +365,7 @@ impl TcpTransport {
                 on_packet(buf);
             }
             read_cancel.stop();
-            on_close();
+            on_close(read_cancel);
         });
 
         Self { tx, cancel, kind }
