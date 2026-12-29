@@ -310,12 +310,6 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
   }
   const catalog = createCatalog(lib, hosts, readers, ref => assistant.background.spaceOfThread(ref));
   const spaceTopics = createSpaceTopics(db, lib);
-  const spaceDecisions = createSpaceDecisions({
-    lib,
-    storage: work.storage,
-    projectsIn,
-    spaceById: id => lib.spaces().find(row => row.id === id),
-  });
   embeddings = createEmbeddings(db, { lib, hosts: readers, home, config, directory: dirname(path),
     contact: () => conversation.contact() });
   const memory = createMemory({ db, contact: () => conversation.contact(), lib, hosts: readers, home, embeddings });
@@ -436,6 +430,12 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
   }
 
   const projectsIn = (s, archived) => heldProjects(lib.spaces(), s, archived);
+  const spaceDecisions = createSpaceDecisions({
+    lib,
+    storage: work.storage,
+    projectsIn,
+    spaceById: id => lib.spaces().find(row => row.id === id),
+  });
 
   // All assignable documents in a Space and its projects, including subfolders, without reading contents.
   async function spaceTopicDocuments(space, signal) {
