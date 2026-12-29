@@ -471,3 +471,88 @@ test("live direct TCP channel survives Connect returning with updated mode and s
     listener.close();
   }
 });
+
+test("direct TCP listener reuses persisted preferredPort and falls back when busy", async () => {
+  const { createServer } = await import("node:net");
+  // Pick a free loopback port, then close and re-bind via explicitTargets/preferredPort.
+  const first = await startDirectTcpListener({
+    explicitTargets: [{ host: "127.0.0.1", port: 0, kind: "lan" }],
+    grants: () => [],
+    attachCheck: () => false,
+    onIncoming: incoming => incoming.transport.close(),
+  });
+  const port = first.addresses()[0].port;
+  assert.ok(port > 0);
+  first.close();
+
+  // Rebinding the same port succeeds.
+  const second = await startDirectTcpListener({
+    explicitTargets: [{ host: "127.0.0.1", port, kind: "lan" }],
+    grants: () => [],
+    attachCheck: () => false,
+    onIncoming: incoming => incoming.transport.close(),
+  });
+  try {
+    assert.equal(second.addresses()[0].port, port);
+    // When the preferred port is already held, bindOne falls back to an ephemeral port.
+    const third = await startDirectTcpListener({
+      explicitTargets: [{ host: "127.0.0.1", port, kind: "lan" }],
+      grants: () => [],
+      attachCheck: () => false,
+      onIncoming: incoming => incoming.transport.close(),
+    });
+    try {
+      assert.ok(third.addresses()[0].port > 0);
+      assert.notEqual(third.addresses()[0].port, port);
+    } finally {
+      third.close();
+    }
+  } finally {
+    second.close();
+  }
+
+  // Operator persists direct_port in .fleet.sqlite when binding private addresses.
+  const dir = mkdtempSync(join(tmpdir(), "nostreka-direct-port-"));
+  const bindingFile = join(dir, "connect.json");
+  try {
+    const pair = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]);
+    const pub = encode(new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey)));
+    const priv = encode(new Uint8Array(await crypto.subtle.exportKey("pkcs8", pair.privateKey)));
+    const ownerId = id();
+    const origin = "https://connect.example";
+    const saved = {
+      managerId: ownerId,
+      environmentId: "env-port-test",
+      credentials: {
+        origin, pinnedOrigin: origin, instance: "inst-port", salt: origin,
+        publicKey: pub, privateKey: priv, access: id(), name: "Port Host",
+      },
+    };
+    writeFileSync(bindingFile, JSON.stringify(saved), { mode: 0o600 });
+    const hostClient = await Connect.restore(saved.credentials);
+    const noopRoutes = makeRoutes(() => {}, () => {});
+    const op1 = operator(saved, hostClient, noopRoutes, {
+      file: bindingFile,
+      services: ["host"],
+      select: () => true,
+      signal: new AbortController().signal,
+    });
+    const addrs1 = await op1.startDirect();
+    op1.close();
+    await new Promise(r => setTimeout(r, 50));
+    if (addrs1.length > 0) {
+      const op2 = operator(saved, hostClient, noopRoutes, {
+        file: bindingFile,
+        services: ["host"],
+        select: () => true,
+        signal: new AbortController().signal,
+      });
+      const addrs2 = await op2.startDirect();
+      op2.close();
+      assert.equal(addrs2[0].port, addrs1[0].port, "restarted operator must reuse persisted direct_port");
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    void createServer;
+  }
+});
