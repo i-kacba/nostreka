@@ -5,7 +5,7 @@ import { granted } from "../shared/seszat.mjs";
 // The bubble beside Tet says what a turn is about. A tool without an entry leaves the three dots of a forming reply.
 const tools = [
   [/^(ask_memory|search_history)$/, "🧠"],
-  [/^(read_skill|run_skill|edit_guidance)$/, "📚"],
+  [/^(read_skill|run_skill|edit_guidance|lookup_context)$/, "📚"],
   [/^(find|call|edit)_helper$/, "🧩"],
   [/^(remind|postpone_reminder|change_matter)$/, "⏰"],
   [/^(monitor|watch_release)$/, "👀"],

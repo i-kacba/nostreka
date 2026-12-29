@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { connectHost, fail, granted, liveRef, online } from "../shared/seszat.mjs";
@@ -14,6 +14,7 @@ import { createPullHandovers } from "./pull-handovers.mjs";
 import { createSeszatPreferences } from "./seszat-preferences.mjs";
 import { spaceStatus } from "./space-status.mjs";
 import { createSpaceTopics, listAssignableTopicDocuments } from "./space-topics.mjs";
+import { lookupContext } from "./context-lookup.mjs";
 import { createSpaceDecisions } from "./decisions.mjs";
 import { createCaretaker, threadActivity } from "./caretaker.mjs";
 import { createDeliveryGrants } from "./delivery-grants.mjs";
@@ -1053,7 +1054,7 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
     }
     if ([
       "getGuidance", "editGuidance", "syncSnapshot", "agentEditGuidance", "tasksProxy", "spaceFilesResolve", "spaceFilesHomeOp",
-      "integrationsFind", "integrationsCall", "integrationsTransfer", "agentListSpaces", "agentSpaceStatus", "agentSpaceReport", "agentEditSpace", "agentMoveToSpace", "agentHandOverPull", "agentClaimPull", "agentPullStatus", "agentRecordReview", "agentReadModelPolicy", "agentEditModelPolicy", "recordFrictionReport", "agentDocumentSource", "placeThread", "addonState", "seszatPreferences", "undoGuidance", "resolveGuidanceProposal",
+      "integrationsFind", "integrationsCall", "integrationsTransfer", "agentContextAccess", "agentLookupContext", "agentListSpaces", "agentSpaceStatus", "agentSpaceReport", "agentEditSpace", "agentMoveToSpace", "agentHandOverPull", "agentClaimPull", "agentPullStatus", "agentRecordReview", "agentReadModelPolicy", "agentEditModelPolicy", "recordFrictionReport", "agentDocumentSource", "placeThread", "addonState", "seszatPreferences", "undoGuidance", "resolveGuidanceProposal",
       "importRepoSource", "removeRepoSource", "listGitSources", "attachGitSource", "updateGitSourceScope", "refreshGitSource", "detachGitSource",
     ].includes(method)) {
       if (!ownerRequest) fail(403, "Guidance access unavailable.");
@@ -1076,6 +1077,67 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
             return documentLinks.taskWrite({ ...write, environmentId: p.environmentId }, signal);
           },
         });
+      }
+      if (method === "agentLookupContext" || method === "agentContextAccess") {
+        const fromTet = p.environmentId === undefined;
+        if (!fromTet && (s !== "personal" || typeof p.environmentId !== "string" || !p.environmentId ||
+            typeof p.threadId !== "string" || !p.threadId)) fail(403, "Conversation unavailable.");
+        let originUnavailable = false, denied = false;
+        if (!fromTet) {
+          // A fresh cross-host delegate can be listed before the parent host has been read.
+          let ref = liveRef(p.environmentId, p.threadId);
+          const seen = new Set();
+          while (ref && !seen.has(ref)) {
+            seen.add(ref);
+            await loadThreads(readers, [ref]).catch(() => { originUnavailable = true; });
+            signal.throwIfAborted();
+            const host = readers.get(ref.environmentId);
+            if (host && !granted(host)) { denied = true; break; }
+            if (!host?.ready || !host.lineage || host.lineage.config !== host.config) {
+              originUnavailable = true;
+              break;
+            }
+            ref = host.lineage.parents.get(ref.threadId);
+          }
+        }
+        const access = () => {
+          if (denied || !granted(home)) return null;
+          // Discovery can temporarily omit empty projects. Their stored access rules still apply.
+          const rows = method === "agentContextAccess" ? lib.allSpaces() : lib.spaces();
+          let id = s, helper = fromTet;
+          if (!fromTet) {
+            const ref = liveRef(p.environmentId, p.threadId);
+            const root = sourceThread(readers, ref);
+            // Only the owner's verified main thread is in Personal by default. A delegation needs the saved
+            // assignment of its verified root, and an unlisted thread its own. A parent in arguments grants nothing.
+            if (root === null) return null;
+            id = lib.spaceOf(ref, { requireAssignment: root !== ref });
+            const source = root ?? ref;
+            helper = assistant.background.holds(source) || conversation.isContact(source);
+            const matter = assistant.background.spaceOfThread(source);
+            if (matter && !lib.canRead(matter, ref)) return null;
+          }
+          const caller = rows.find(row => row.id === id);
+          if (!caller || !helper) return { rows, caller };
+          const personal = rows.find(row => row.id === "personal");
+          if (!personal || !sees(personal, caller)) return null;
+          return { caller, rows: rows.filter(row => sees(personal, row)) };
+        };
+        if (method === "agentContextAccess") {
+          // The engine compares these at turn start, so do not fetch any documents here.
+          const state = fromTet ? null : access();
+          // A saved assignment can stand on its own. Otherwise an unreachable host anywhere
+          // in the parent chain tells us nothing about a change of access.
+          if (originUnavailable && !denied && !state?.caller) fail(503, "Thread origin temporarily unavailable.");
+          return {
+            owner: createHash("sha256").update(JSON.stringify([owner, contactId])).digest("hex"),
+            spaces: state?.caller ? state.rows.filter(row => sees(state.caller, row)).map(row => row.id).sort() : [],
+          };
+        }
+        const { scope, query, ids, cursor } = p;
+        const { args } = parseCall("lookup_context", { scope, query, ids, cursor });
+        return lookupContext({ access, topics: spaceTopics, read: spaceDecisions.readTextFile,
+          kata: assistant.kata, owner }, args, signal);
       }
       if (method === "agentDocumentSource") {
         if (s !== "personal") fail(403, "Space files bridge requires the Personal sync scope.");

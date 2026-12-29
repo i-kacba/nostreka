@@ -12,6 +12,7 @@ import { join, resolve } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { contextDescription, contextInput } from "../shared/context-tool.mjs";
 import { z } from "zod";
 import { SOURCE_HINT, SOURCE_REVISION_HINT } from "../shared/agent-files.mjs";
 import { readPrivateBridgeFile } from "../shared/bridge.mjs";
@@ -370,6 +371,18 @@ async function runStdioMcp(env = process.env) {
     },
     async args => {
       const { value, error } = await callHome("/spaces/status", args);
+      return error ? failed(error) : { content: [{ type: "text", text: JSON.stringify(value) }] };
+    },
+  );
+  server.registerTool(
+    "lookup_context",
+    {
+      description: contextDescription,
+      inputSchema: contextInput,
+      annotations: { readOnlyHint: true },
+    },
+    async args => {
+      const { value, error } = await callHome("/spaces/context", args);
       return error ? failed(error) : { content: [{ type: "text", text: JSON.stringify(value) }] };
     },
   );

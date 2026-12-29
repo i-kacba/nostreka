@@ -27,6 +27,7 @@ async function openHome(t, count) {
     await new Promise(resolve => setTimeout(resolve, 2));
     ledger.running--;
     const { pathname, searchParams } = new URL(path, "http://ledger");
+    if (pathname === "/api/v1/projects" && ledger.offline) throw new Error("Tasks unavailable");
     if (pathname === "/api/v1/projects") return { status: 200, data: { projects: ledger.projects } };
     const n = Number(pathname.match(/projects\/(\d+)\//)?.[1]);
     if (n && n === ledger.broken) throw Object.assign(new Error("Tasks ledger request failed."), { status: 502 });
@@ -39,9 +40,18 @@ async function openHome(t, count) {
     return { status: 200, data: { issues: [], rows: [] } };
   } };
   const found = Promise.withResolvers();
-  const home = createHome(join(dir, "tet.sqlite"), { owner: "owner", homeEnvironmentId: "home", storageDir: dir, hosts: [
+  const create = changed => createHome(join(dir, "tet.sqlite"), { owner: "owner", homeEnvironmentId: "home", storageDir: dir, hosts: [
     { environmentId: "home", name: "Home", url: "http://127.0.0.1:1", auth: { type: "bearer", token: randomUUID() } },
-  ] }, () => { if (home?.getSpace(kata(count))) found.resolve(); }, tasks);
+  ] }, changed, tasks);
+  const missing = Promise.withResolvers();
+  let home = create(() => {
+    if (home.getSpace(kata(count))) found.resolve();
+    else if (ledger.offline) missing.resolve();
+  });
+  const restart = async () => {
+    await home.close();
+    home = create(() => {});
+  };
   t.after(() => home.close());
   home.start();
   await found.promise;
@@ -50,8 +60,101 @@ async function openHome(t, count) {
     return { status: 200, data: { value: await home.call(method, spaceId, params, signal) } };
   } });
   const ask = async (method, spaceId) => (await grant.request({ method, spaceId }, t.signal)).data.value;
-  return { dir, home, ledger, own, ask };
+  return { dir, home, ledger, own, ask, restart, missing: missing.promise };
 }
+
+test("an assigned thread keeps access to an empty project through a Tasks outage and a cold start until revoked", { timeout: 15000 }, async t => {
+  const { home, ledger, own, restart, missing } = await openHome(t, 1);
+  const space = await own("createSpace", "personal", { name: "Garden" });
+  const environmentId = "paired";
+  const { threadId } = await own("reserve", space.id, { environmentId });
+  const access = () => own("agentContextAccess", "personal", { environmentId, threadId });
+  const initial = await access();
+  assert.ok(initial.spaces.includes(kata(1)));
+
+  ledger.offline = true;
+  home.refreshProjects();
+  await missing;
+  assert.deepEqual(await access(), initial);
+  await restart();
+  assert.deepEqual(await access(), initial);
+
+  await own("editSpace", "personal", { id: space.id, seesOthers: false });
+  assert.deepEqual((await access()).spaces, [space.id]);
+});
+
+test("Tet and a paired thread read the same current context, and lose it on a move or revocation", { timeout: 15000 }, async t => {
+  const { own, home } = await openHome(t, 2);
+  const space = await own("createSpace", "personal", { name: "p1" });
+  for (const id of [kata(1), kata(2)]) await own("editSpace", "personal", { id, parentId: space.id });
+  const { threadId } = await own("reserve", space.id, { environmentId: "paired" });
+  const method = "agentLookupContext";
+  const agent = args => own(method, "personal", { environmentId: "paired", threadId, ...args });
+  const tet = args => own(method, space.id, args);
+  const write = (id, path, text, baseRevisionId = null) => own("spaceFilesWrite", id, { path, text, baseRevisionId });
+  await write(space.id, "decisions.md", "**Gate hours.** Open at noon.");
+  const rules = Array.from({ length: 210 }, (_, i) => `**Gate rule ${i}.** Check the gate.`);
+  rules[209] += "\n\nExcept during the winter festival.";
+  const book = await write(kata(1), "decisions.md", rules.join("\n\n"));
+  const longRule = "**Quiet zone.** " + "Walk slowly. ".repeat(2200) + "Except on parade days.";
+  await write(kata(2), "decisions.md", longRule);
+  const note = await write(kata(1), "gate.md", "# Gate\n\nUse the north entrance.");
+  const { areaId } = await own("editSpaceTopics", space.id, { action: "upsertArea", title: "Access", category: "current" });
+  await own("editSpaceTopics", space.id, { action: "upsertTopic", areaId, title: "Gate", targetSpaceId: kata(1), targetPath: "gate.md" });
+  const scope = { projects: ["p1"] };
+  const first = await agent({ scope, query: "gate" });
+  assert.deepEqual(first, await tet({ scope, query: "gate" }));
+  assert.equal(first.status, "ok");
+  assert.equal(first.index.total, 211);
+  assert.equal(first.descriptions[0].revisionId, note.revisionId);
+  assert.equal(new Set(first.decisions.map(item => item.project)).size, 2);
+  for (const read of [agent, tet]) {
+    assert.equal((await read({})).status, "ambiguous");
+    assert.equal((await read({ scope: { space: "p1" } })).index.total, 1);
+    assert.equal((await read({ scope, query: "sailboat" })).status, "no_match");
+    const hit = await read({ scope, query: "festival" });
+    const last = hit.decisions[0];
+    assert.match(last.text, /winter festival/);
+    assert.ok(!first.index.sources[1].entries.some(row => row.id === last.id));
+    assert.ok(!first.decisions.some(item => item.id === last.id));
+    const ids = [...first.index.sources[1].entries.slice(0, 4).map(row => row.id), last.id];
+    const opened = await read({ scope, ids });
+    assert.equal(opened.decisions.length, 5);
+    assert.equal(opened.decisions.at(-1).text, last.text);
+    const other = { projects: ["p2"] };
+    const preview = await read({ scope: other, query: "quiet" });
+    assert.equal(preview.decisions[0].complete, false);
+    let cursor = preview.cursor, full = "";
+    while (cursor && full.length <= longRule.length) {
+      const page = await read({ scope: other, cursor });
+      full += page.decisions[0].text;
+      assert.equal(page.decisions[0].part.end, !page.cursor);
+      cursor = page.cursor;
+    }
+    assert.equal(full, longRule);
+  }
+  await write(kata(1), "gate.md", "# Gate\n\nUse the west entrance.", note.revisionId);
+  assert.equal((await agent({ scope, ids: [first.descriptions[0].id] })).status, "stale");
+  assert.match((await tet({ scope, query: "entrance" })).descriptions[0].text, /west/);
+  await assert.rejects(home.call(method, space.id, { scope }, t.signal, false), { status: 403 });
+  assert.equal((await agent({ threadId: "unplaced", parentThreadId: threadId })).status, "unavailable");
+  await own("editSpace", "personal", { id: kata(1), parentId: "personal" });
+  for (const read of [agent, tet]) {
+    assert.equal((await read({ scope, cursor: first.index.cursor })).status, "stale");
+    assert.equal((await read({ scope, ids: [first.index.sources[1].entries[0].id] })).status, "stale");
+  }
+  const moved = await agent({ scope });
+  await write(kata(1), "decisions.md", rules.slice(1).join("\n\n"), book.revisionId);
+  for (const read of [agent, tet]) {
+    const ids = [moved.index.sources.find(row => row.project).entries[0].id];
+    assert.equal((await read({ scope, ids })).status, "stale");
+    assert.equal((await read({ scope, cursor: moved.index.cursor })).status, "stale");
+  }
+  await own("editSpace", "personal", { id: space.id, visibleToOthers: false, seesOthers: false });
+  assert.equal((await tet({})).status, "unavailable");
+  assert.equal((await agent({ scope })).status, "unavailable");
+  assert.equal((await agent({ scope: { space: space.id } })).index.total, 1);
+});
 
 // Catches a page that asks the ledger project by project, floods it, loses every task to one broken project,
 // or shows tasks from an archived project or another Space.

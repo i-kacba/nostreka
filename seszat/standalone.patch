@@ -383,7 +383,7 @@ index d610e54cda..1452ce5b08 100644
  import { DatabaseSync } from "node:sqlite";
  import {
    AuthPersonClientScopes,
-@@ -8,6 +9,7 @@ import {
+@@ -8,6 +9,7 @@
    GuidanceEntry,
    GuidanceError,
    isDelegatedAppThread,
@@ -391,7 +391,7 @@ index d610e54cda..1452ce5b08 100644
    type OrchestrationV2AppThread,
    type OrchestrationV2ConversationMessage,
    type ProviderInstanceId,
-@@ -18,6 +20,7 @@ import { T3_MCP_SERVER_NAME } from "@seszat/contracts/t3McpNaming";
+@@ -18,6 +20,7 @@
  import { isMaintenanceThread } from "@seszat/shared/maintenanceThread";
  import * as Context from "effect/Context";
  import * as Effect from "effect/Effect";
@@ -399,7 +399,7 @@ index d610e54cda..1452ce5b08 100644
  import * as Schema from "effect/Schema";
  import type * as SqlClient from "effect/sql/SqlClient";
  import type { AuthenticatedSession } from "../auth/EnvironmentAuth.ts";
-@@ -26,6 +29,8 @@ import type { ProviderInstanceRegistry } from "../provider/ProviderInstanceRegis
+@@ -26,6 +29,8 @@
  // An embedding application may scope local guidance to a host-owned set of personal threads.
  // No cache: moves and removals must also affect later resource reads within the same turn.
  const personalThreadsDb = process.env.SESZAT_PERSONAL_THREADS_DB;
@@ -408,10 +408,12 @@ index d610e54cda..1452ce5b08 100644
  export const requiresThread = personalThreadsDb !== undefined;
  
  export function personalThread(environmentId: string, threadId: string, path = personalThreadsDb) {
-@@ -179,6 +184,155 @@ export const eligibleSenderThread = Effect.fnUntraced(function* (input: {
+@@ -177,6 +182,236 @@
+     return eligibleForOwnerLibrary(sender) && eligibleParentForOwnerLibrary(sender, senderParent);
+   }
    return eligibleOwnerThread(sender, input.environmentId, senderParent, input.path);
- });
- 
++});
++
 +/** Local single-computer Tasks ledger eligibility: owner turns in any Space and same-owner subagents. */
 +export const eligibleOwnerTasksThread = (
 +  thread: OrchestrationV2AppThread,
@@ -445,6 +447,87 @@ index d610e54cda..1452ce5b08 100644
 +        : yield* input.getThread(senderParentId);
 +  }
 +  return eligibleOwnerTasksThread(sender, senderParent);
++});
++
++// A missing response leaves the last confirmed scope intact. A denied turn cannot use it.
++type SpaceAccess = { owner: string; spaces: string[] };
++export async function contextAccess(
++  env: Readonly<Record<string, string>>,
++  threadId: string,
++): Promise<SpaceAccess | null | undefined> {
++  try {
++    const response = await fetch(env.NTSK_SERVER!.replace(/\/tasks$/, "/spaces/context-access"), {
++      method: "POST",
++      redirect: "error",
++      headers: { authorization: `Bearer ${env.NTSK_AUTH_TOKEN}`, "x-seszat-thread-id": threadId },
++      body: "{}",
++      signal: AbortSignal.timeout(1500),
++    });
++    if (response.status === 401 || response.status === 403) return null;
++    if (!response.ok) return undefined;
++    const { owner, spaces } = (await response.json()) as SpaceAccess;
++    if (typeof owner === "string" && Array.isArray(spaces) && spaces.every(id => typeof id === "string")) {
++      return { owner, spaces };
++    }
++  } catch {
++    // The local bridge or the home can be offline.
++  }
++  return undefined;
++}
++
++// Keep the two checks independent inside one private-session record. Older records contain
++// just the guidance revision. Scanners and native forks still see and copy the private marker.
++export function historyBinding(value: string | undefined): { revision?: string | undefined; access?: SpaceAccess } {
++  return value?.startsWith("scope:") ? JSON.parse(value.slice(6)) : { revision: value };
++}
++
++export function canResumeAccess(saved: SpaceAccess | undefined, current: SpaceAccess | null | undefined) {
++  if (!saved || current === undefined) return true;
++  if (!current || saved.owner !== current.owner) return false;
++  const visible = new Set(current.spaces);
++  return saved.spaces.every(id => visible.has(id));
++}
++
++export function historyRecord(revision: string | undefined, access: SpaceAccess | null | undefined) {
++  return access ? `scope:${JSON.stringify({ revision, access })}` : revision;
++}
++
++// Only an accepted resume can extend an existing binding. Keep the actual rules of a
++// continuing session, including when a provider wake was allowed to drain under older rules.
++export const rememberAccess = Effect.fn("LocalGuidance.rememberAccess")(function* (
++  sql: SqlClient.SqlClient,
++  nativeId: string,
++  access: SpaceAccess,
++) {
++  const previous = yield* nativeRevision(sql, nativeId);
++  const saved = historyBinding(previous);
++  if (!canResumeAccess(saved.access, access)) {
++    return yield* new GuidanceError({ message: "Space access changed during resume." });
++  }
++  const next = historyRecord(saved.revision, access);
++  if (next === previous) return;
++  if (previous === undefined) return yield* bindNative(sql, nativeId, next);
++  yield* sql`UPDATE guidance_sessions SET revision = ${next}
++    WHERE native_id = ${sessionKey(nativeId)} AND revision = ${previous}`.pipe(Effect.mapError(storageError));
++  if ((yield* nativeRevision(sql, nativeId)) !== next) {
++    return yield* new GuidanceError({ message: "Private provider history changed during resume." });
++  }
++});
++
++// Claude copies the source binding to the new native ID before the first turn.
++// Check the copied record with the same policy as a resume before extending its scope.
++export const bindLoadedHistory = Effect.fn("LocalGuidance.bindLoadedHistory")(function* (
++  sql: SqlClient.SqlClient,
++  nativeId: string | null | undefined,
++  record: string | undefined,
++  acceptsFork?: Effect.Effect<boolean, GuidanceError>,
++) {
++  if (nativeId && acceptsFork && (yield* nativeRevision(sql, nativeId)) !== undefined && (yield* acceptsFork)) {
++    const { access } = historyBinding(record);
++    if (access) yield* rememberAccess(sql, nativeId, access);
++    return;
++  }
++  yield* bindNative(sql, nativeId, record);
 +});
 +
 +/** Reads the local Tet home's private loopback Tasks proxy credentials when live. */
@@ -559,11 +642,9 @@ index d610e54cda..1452ce5b08 100644
 +    parent = yield* getThread(parentId);
 +  }
 +  return eligibleOwnerTasksThread(thread, parent);
-+});
-+
+ });
+ 
  /** Returns true when a triggering message must withhold the thread owner's library. */
- export function messageExcludesOwnerLibrary(
-   thread: Pick<OrchestrationV2AppThread, "ownerSubject" | "linkOrigin">,
 diff --git a/apps/server/src/orchestration-v2/ProviderSessionManager.ts b/apps/server/src/orchestration-v2/ProviderSessionManager.ts
 index f07a26f76a..61cf1a5c2a 100644
 --- a/apps/server/src/orchestration-v2/ProviderSessionManager.ts
@@ -653,7 +734,7 @@ diff --git a/apps/server/src/orchestration-v2/ProviderTurnStartService.ts b/apps
 index 602830d1a2..6e97192305 100644
 --- a/apps/server/src/orchestration-v2/ProviderTurnStartService.ts
 +++ b/apps/server/src/orchestration-v2/ProviderTurnStartService.ts
-@@ -44,6 +44,7 @@ import * as FileSystem from "effect/FileSystem";
+@@ -44,6 +44,7 @@
  import * as Layer from "effect/Layer";
  import * as Path from "effect/Path";
  import * as Option from "effect/Option";
@@ -661,7 +742,7 @@ index 602830d1a2..6e97192305 100644
  import * as Predicate from "effect/Predicate";
  import * as Schema from "effect/Schema";
  import * as Semaphore from "effect/Semaphore";
-@@ -1754,6 +1755,45 @@ export const layer: Layer.Layer<
+@@ -1754,6 +1755,45 @@
          return;
        }
        let baseRuntimePolicy = resolvedPolicy.success;
@@ -707,6 +788,67 @@ index 602830d1a2..6e97192305 100644
        if (ownerRegistration !== undefined) {
          const snapshotResult = yield* ownerRegistration
            .snapshot({
+@@ -1845,11 +1885,19 @@
+           : keysOwnerInstructions
+             ? LocalGuidance.ownerInstructionsRevision(baseRuntimePolicy.ownerInstructions)
+             : baseRuntimePolicy.localGuidance?.revision;
++      const access = !ownerTasksEligible ? null : localTasksEnv
++        ? yield* Effect.promise(() => LocalGuidance.contextAccess(localTasksEnv, threadId))
++        : undefined;
++      const historyRecord = LocalGuidance.historyRecord(guidanceRevision, access);
+       const acceptsHistory = (source: OrchestrationV2ProviderThread) =>
+         source.nativeThreadRef?.nativeId == null
+           ? Effect.succeed(true)
+           : LocalGuidance.nativeRevision(sql, source.nativeThreadRef.nativeId).pipe(
+-              Effect.flatMap((revision) => {
++              Effect.flatMap((record) => {
++                const { revision, access: saved } = LocalGuidance.historyBinding(record);
++                // An offline turn can keep its own session, but cannot take another thread's private fork.
++                if ((saved && access === undefined && source.appThreadId !== threadId) ||
++                    !LocalGuidance.canResumeAccess(saved, access)) return Effect.succeed(false);
+                 if (revision === guidanceRevision) return Effect.succeed(true);
+                 // A provider wake drains in the session that owes it even after an owner edit or
+                 // when owner instructions are added to a session that had none, and the next turn
+@@ -2707,7 +2755,7 @@
+                   item.runId === null ? boundary === 0 : includedRunIds.has(item.runId),
+                 ),
+               ),
+-            ],
++            ].filter((item) => !guidanceChanged || item.type === "user_message" || item.type === "assistant_message"),
+             createdAt,
+           });
+           return { handoff, transferId, createdAt };
+@@ -3408,13 +3456,18 @@
+         !application &&
+         (loadedProviderThread.nativeThreadRef?.nativeId !==
+           providerThread.nativeThreadRef?.nativeId ||
+-          (guidanceRevision !== undefined && !loadedProviderThread.nativeThreadRef?.nativeId))
++          (historyRecord !== undefined && !loadedProviderThread.nativeThreadRef?.nativeId))
+       ) {
+-        yield* LocalGuidance.bindNative(
++        yield* LocalGuidance.bindLoadedHistory(
+           sql,
+           loadedProviderThread.nativeThreadRef?.nativeId,
+-          guidanceRevision,
++          historyRecord,
++          nativeForkTransfer && !portableForkFallback && session.driver === "claudeAgent"
++            ? acceptsHistory(loadedProviderThread)
++            : undefined,
+         );
++      } else if (access && loadedProviderThread.nativeThreadRef?.nativeId) {
++        yield* LocalGuidance.rememberAccess(sql, loadedProviderThread.nativeThreadRef.nativeId, access);
+       }
+       if (!(yield* isCurrentAttemptInStatus("starting"))) {
+         return;
+@@ -3969,7 +4022,7 @@
+             yield* LocalGuidance.bindNative(
+               sql,
+               replacement.nativeThreadRef.nativeId,
+-              guidanceRevision,
++              historyRecord,
+             );
+           }
+           const { nativeMetadata: _lostMetadata, ...running } = runningProviderThread;
 diff --git a/apps/server/src/provider/ClaudeCodeModelRoutes.ts b/apps/server/src/provider/ClaudeCodeModelRoutes.ts
 index 67c2f6751b..a18861129f 100644
 --- a/apps/server/src/provider/ClaudeCodeModelRoutes.ts

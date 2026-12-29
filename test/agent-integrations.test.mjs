@@ -100,7 +100,7 @@ async function setup(t, tasks) {
     t.after(() => client.close());
     const names = (await client.listTools()).tools.map(tool => tool.name).sort();
     assert.deepEqual(names, ["call_integration", "edit_model_policy", "edit_space", "find_integration_tools", "hand_over_pull_request", "list_documents",
-      "list_spaces", "move_to_space", "read_document", "read_model_policy", "record_review", "report_friction", "space_report", "space_status", "write_document"]);
+      "list_spaces", "lookup_context", "move_to_space", "read_document", "read_model_policy", "record_review", "report_friction", "space_report", "space_status", "write_document"]);
     return async (name, args) => {
       const result = await client.callTool({ name, arguments: args });
       responses.push(JSON.stringify(result));
@@ -251,7 +251,7 @@ test("a turn without the owner bridge environment is refused integrations and ke
   const call = await connect({});
 
   for (const [name, args] of [["find_integration_tools", {}], ["call_integration", { integration: "house", tool: "forecast", args: { city: "Jasionna" } }],
-    ["list_spaces", {}], ["space_status", {}], ["space_report", {}], ["edit_space", { space: null, name: "Intruder" }], ["move_to_space", { to: "personal" }],
+    ["list_spaces", {}], ["space_status", {}], ["lookup_context", {}], ["space_report", {}], ["edit_space", { space: null, name: "Intruder" }], ["move_to_space", { to: "personal" }],
     ["hand_over_pull_request", { pull: "https://github.com/studio/app/pull/1", head: "a".repeat(40), title: "Faster start" }],
     ["report_friction", { symptom: "Stale link", impact: "Extra search" }],
     ["read_model_policy", {}], ["edit_model_policy", { expectedRevision: null, policy: {} }]]) {

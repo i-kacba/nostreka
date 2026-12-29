@@ -181,7 +181,7 @@ export function createAssistant(db, { home, hosts, readers = hosts, lib, helpers
     backgroundWork, ideas: () => matters.ideas, ideaReadable });
 
   const emptySession = () => ({
-    lastSpaceId: null, invalidationDigest: null, readThreads: {},
+    lastSpaceId: null, lastOwner: null, dispatchedOwner: null, invalidationDigest: null, readThreads: {},
     lastSnapshot: null, lastNotificationId: null, forceFresh: 0,
   });
   function readSession() {
@@ -199,11 +199,15 @@ export function createAssistant(db, { home, hosts, readers = hosts, lib, helpers
     // A retry can replay an older receipt without moving the turn to the end of the queue.
     const retry = commandId !== undefined && sql.run`UPDATE tet_posts SET delivered=NULL
       WHERE commandId=${commandId} AND delivered=0`.changes === 0;
+    const postRow = commandId !== undefined
+      ? sql.get`SELECT messageId FROM tet_posts WHERE commandId=${commandId}`
+      : null;
+    const owner = Boolean(postRow?.messageId && turns.get(postRow.messageId)?.ownerRequest);
     const state = readSession();
-    if (!retry && !freshContext && state.dispatchedSpaceId === s) return send(false);
-    writeSession({ ...state, dispatchedSpaceId: null });
+    if (!retry && !freshContext && state.dispatchedSpaceId === s && state.dispatchedOwner === owner) return send(false);
+    writeSession({ ...state, dispatchedSpaceId: null, dispatchedOwner: null });
     await send(true);
-    if (!retry && canRotate) writeSession({ ...readSession(), dispatchedSpaceId: s });
+    if (!retry && canRotate) writeSession({ ...readSession(), dispatchedSpaceId: s, dispatchedOwner: owner });
   }
   function invalidateSession() {
     const state = readSession();
@@ -301,6 +305,8 @@ export function createAssistant(db, { home, hosts, readers = hosts, lib, helpers
     if (!state.invalidationDigest) return false;
     if (state.forceFresh) return true;
     if (state.lastSpaceId && state.lastSpaceId !== s) return true;
+    const owner = Boolean(turn?.ownerRequest);
+    if (state.lastOwner !== null && state.lastOwner !== owner) return true;
     if (invalidationDigest(s) !== state.invalidationDigest) return true;
     if (await hasDeletedReadThread(state.readThreads, signal)) return true;
     if (sessionTokenThreshold > 0 && ref?.threadId) {
@@ -1371,7 +1377,7 @@ export function createAssistant(db, { home, hosts, readers = hosts, lib, helpers
 
   // A fresh session gets the whole state and a bounded replay of the conversation; a warm one only what
   // changed since the last turn. The session state records what was told, so the next turn continues from it.
-  async function turnContext(s, messageId, turn, fresh, followUp, words) {
+  async function turnContext(s, messageId, turn, fresh, followUp, words, { owner = false, guest = false } = {}) {
     if (fresh && !turn.pagesChecked) await pages.prune();
     const before = readSession();
     const digestBefore = invalidationDigest(s);
@@ -1413,8 +1419,10 @@ export function createAssistant(db, { home, hosts, readers = hosts, lib, helpers
       : buildWarmDelta(before.lastSnapshot, snapshot, newEvents, messageTail, followUp);
     const latest = readSession();
     writeSession({
-      dispatchedSpaceId: latest.dispatchedSpaceId,
+      dispatchedSpaceId: guest ? null : latest.dispatchedSpaceId,
+      dispatchedOwner: guest ? null : latest.dispatchedOwner,
       lastSpaceId: fresh ? s : (latest.lastSpaceId ?? s),
+      lastOwner: fresh ? owner : (latest.lastOwner ?? owner),
       invalidationDigest: fresh ? digestBefore : (latest.invalidationDigest ?? digestBefore),
       readThreads: fresh ? mergeThreadMaps({}, turn.readThreads) : mergeThreadMaps(latest.readThreads, turn.readThreads),
       lastSnapshot: { ...currentSnapshot, matters: delivered.matters,
@@ -1423,7 +1431,7 @@ export function createAssistant(db, { home, hosts, readers = hosts, lib, helpers
         (delivered.eventId && notifications.findLast(n => n.eventId === delivered.eventId)?.id) ?? before.lastNotificationId,
       forceFresh: fresh ? (latest.forceFresh === before.forceFresh ? 0 : latest.forceFresh) : latest.forceFresh,
     });
-    if (delivered.rotate) invalidateSession();
+    if (delivered.rotate || guest) invalidateSession();
     return { context: delivered.text, messageTail };
   }
 
@@ -1466,6 +1474,7 @@ export function createAssistant(db, { home, hosts, readers = hosts, lib, helpers
     }
     check(s, ref, signal);
     const turn = turns.get(messageId);
+    const isGuest = Boolean(target?.context?.guest);
     if (starting) {
       // Only the engine calls this. It formats the person's choice as a new user message.
       if (post.kind === "answer") signRequest(messageId, target.text);
@@ -1473,6 +1482,16 @@ export function createAssistant(db, { home, hosts, readers = hosts, lib, helpers
           AND (runId IS NULL OR runId=${runId})`.changes) fail(403, "Unknown Tet run.");
       const current = turn ?? { space: s, ownerRequest: false, visible: [] };
       if (current.space !== s) fail(403, "The Space changed.");
+      const effectiveOwner = Boolean(current.ownerRequest && !isGuest);
+      if (input?.sessionState === "warm") {
+        const session = readSession();
+        // Visibility can change while an owner turn is queued behind a private lookup.
+        if (isGuest || (session.lastOwner !== null && session.lastOwner !== effectiveOwner) ||
+            (session.lastOwner && (session.lastSpaceId !== s || session.invalidationDigest !== invalidationDigest(s)))) {
+          invalidateSession();
+          fail(409, "This Space needs a fresh session.");
+        }
+      }
       current.guidance = skills.snapshot(s);
       current.runId = runId;
       remember(messageId, current);
@@ -1481,7 +1500,8 @@ export function createAssistant(db, { home, hosts, readers = hosts, lib, helpers
         WHERE p.threadId=${threadId} AND r.runId IS NOT NULL AND r.kind!='event' AND r.rowid <
           (SELECT rowid FROM tet_runs WHERE messageId=${messageId}) ORDER BY r.rowid DESC LIMIT 1`;
       return turnContext(s, messageId, current, input?.sessionState !== "warm", previous?.deferred
-        ? "The previous action waited for this message. Handle both requests together, applying any correction." : undefined, words);
+        ? "The previous action waited for this message. Handle both requests together, applying any correction." : undefined, words,
+        { owner: effectiveOwner, guest: isGuest });
     }
     const { args, change } = parseCall(name, input);
     // The run already identifies this matter. Resolve the reference before signing a write.
@@ -1532,6 +1552,7 @@ export function createAssistant(db, { home, hosts, readers = hosts, lib, helpers
     if (name === "entrust_matter" && !ownerTurn) fail(403, "Only the owner’s current request can entrust a matter.");
     if (name === "standing_rules" && !ownerTurn) fail(403, "Only the owner’s current request can use their rules.");
     if (["list_spaces", "space_status", "space_report", "edit_space", "move_to_space"].includes(name) && !ownerTurn) fail(403, "Only the owner’s current request can list or change Spaces.");
+    if (name === "lookup_context" && !ownerTurn) fail(403, "Only the owner’s current request can look up project context.");
     if (name === "report_friction" && !ownerTurn) fail(403, "Reports can be saved only while answering the owner.");
     if (name === "connect_integration" && (target.context?.guest || !thisTurn || !turn.ownerRequest)) {
       fail(403, "Only the owner can start connecting an integration.");
@@ -1584,6 +1605,7 @@ export function createAssistant(db, { home, hosts, readers = hosts, lib, helpers
         return { ...data, helpers: panel.helpers, helperSpaces, watches: watchesVisible, jobs };
       }
       case "space_status": return call("agentSpaceStatus", s, args, signal, ownerTurn);
+      case "lookup_context": return call("agentLookupContext", s, args, signal, ownerTurn);
       case "space_report": return call("agentSpaceReport", s, args, signal, ownerTurn);
       // Not a change: a side note must not be refused because the person has written again.
       case "report_friction": {
