@@ -164,6 +164,7 @@ window.addEventListener("beforeunload", warnBeforeLeaving);
 window.addEventListener("focus", reconnect);
 document.addEventListener("visibilitychange", reconnect);
 
+export { showNewFleet, showHosts } from "./new-fleet.js";
 export { remoteTab } from "./thread-media.jsx";
 
 subscribe(event => {
@@ -174,6 +175,12 @@ subscribe(event => {
     pendingState = pendingDraft = pendingComment = pendingHelp = pendingRequest = null;
     previous = null;
     return render(event.state);
+  }
+  // Fleet also opens without a conversation, including just after switching Fleets.
+  if (event.type === "fleetSettings") {
+    return import("./web-fleet.js").then(({ webFleet }) => {
+      if (!event.fleet.signal.aborted) webFleet(event);
+    }).catch(report);
   }
   if (cleared) return;
   if (event.type === "clear") {
@@ -192,11 +199,7 @@ subscribe(event => {
     if (!view || previous?.loading) pendingHandoff = true;
     else if (previous?.moveAction) openHandoff(previous);
   } else if (event.type === "keptSignIns") signInsDialog(event.signIns);
-  else if (event.type === "fleetSettings") {
-    import("./web-fleet.js").then(({ webFleet }) => {
-      if (!event.fleet.signal.aborted) webFleet(event);
-    }).catch(report);
-  } else if (!view) {
+  else if (!view) {
     // The first push can race ready(), which also supplies the persisted draft.
     if (event.type === "guidanceSettings") pendingSettings = true;
     if (event.type === "state") pendingState = event.state;

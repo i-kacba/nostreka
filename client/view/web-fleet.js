@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
-import { button, date, dialog, el, formatMoveCode, icon, locale, passphraseField, phoneBiometryLabel, phraseUnchecked, relTime, t, untilDate } from "./ui.js";
+import { button, date, dialog, el, icon, locale, passphraseField, phoneBiometryLabel, phraseUnchecked, relTime, t, untilDate } from "./ui.js";
+import { showHosts, showNewFleet } from "./new-fleet.js";
 import { addonText } from "./computer-settings.js";
 import { webAddons } from "./web-addons.js";
 
@@ -194,7 +195,7 @@ function readingNode(reading, detailed = false) {
     detailed && el("small", "muted", t(`Sampled at ${time}`, `Odczyt o ${time}`)));
 }
 
-export function webFleet({ fleet, computers: managed, openComputerSettings, initialStep, closed }) {
+export function webFleet({ fleet, computers: managed, openComputerSettings, initialStep, initialMove, closed }) {
   const controller = new AbortController();
   const { signal } = controller;
   const content = el("div", "stack fleet-root");
@@ -209,9 +210,9 @@ export function webFleet({ fleet, computers: managed, openComputerSettings, init
   let noticeText = "";
   let driftText = "";
   let contactsState = { loaded: false, loading: false, error: false, items: [] };
-  let step = initialStep || "list"; // "list" | "add-choose" | "add-host" | "add-browser" | "move" | "notme" | "restore" | "lost" | "device" | "devask" | "blocked" | "lostphrase"
+  let step = initialStep || "list"; // "list" | "add-choose" | "add-host" | "add-browser" | "move" | "notme" | "restore" | "lost" | "device" | "devask" | "blocked" | "lostphrase" | "fresh"
   let addWizard = null;
-  let moveState = null; // { code, moved: Map, abort: AbortController, expired: boolean }
+  let moveAbort = null;
   let blockPoll = null; // { id, abort: AbortController }
   let restoreTarget = null;
   let lostDevice = null;
@@ -227,9 +228,9 @@ export function webFleet({ fleet, computers: managed, openComputerSettings, init
   }
 
   function stopMove() {
-    if (!moveState) return;
-    moveState.abort?.abort();
-    moveState = null;
+    if (!moveAbort) return;
+    moveAbort.abort();
+    moveAbort = null;
     try { fleet.hideMoveCode?.(); } catch {}
   }
 
@@ -637,138 +638,91 @@ export function webFleet({ fleet, computers: managed, openComputerSettings, init
     heading.focus();
   }
 
-  function renderMoveStep() {
-    content.replaceChildren();
-    const back = button(t("← Back", "← Wstecz"), () => { stopMove(); step = "list"; void reload(); }, "plain");
-    if (!moveState || moveState.expired) {
-      const heading = el("h3", "", t("Move your computers", "Przenieś komputery"));
-      heading.tabIndex = -1;
-      const err = el("p", "warning");
-      err.role = "alert";
-      const submit = el("button", "primary", t("Continue", "Dalej"));
-      const field = passphraseField({ submit: () => form.requestSubmit(), manager: true });
-      const form = el("form", "stack",
-        el("div", "row", back),
-        heading,
-        el("p", "muted", t("Enter your Fleet passphrase to show a code for moving your computers.",
-          "Wpisz frazę Floty, żeby pokazać kod do przenoszenia komputerów.")),
-        field.node,
-        err,
-        el("div", "row end",
-          button(t("Cancel", "Anuluj"), () => { stopMove(); step = "list"; render(); }, "secondary"),
-          submit));
-      const attempt = new AbortController();
-      const stop = AbortSignal.any([signal, attempt.signal]);
-      void fleet.phraseKind(stop).then(kind => {
-        if (stop.aborted || step !== "move") return;
-        field.show(kind);
-        field.focus();
-      }).catch(() => {
-        if (stop.aborted || step !== "move") return;
-        field.show("own");
-        field.focus();
-      });
-      form.onsubmit = async event => {
-        event.preventDefault();
-        if (submit.disabled) return;
-        err.textContent = field.problem;
-        if (err.textContent) return field.focus();
-        submit.disabled = field.disabled = true;
-        err.textContent = "";
-        try {
-          const code = await fleet.showMoveCode(field.value, stop);
-          if (stop.aborted) return;
-          field.clear();
-          const pollAbort = new AbortController();
-          moveState = { code, moved: moveState?.moved ?? new Map(), abort: pollAbort, expired: false, error: "" };
-          renderMoveStep();
-          startMovePoll(moveState);
-        } catch (e) {
-          if (stop.aborted) return;
-          err.textContent = e.status === 403 ? field.wrong
-            : e.status === 426 ? t("Update Nostreka on this computer first.", "Najpierw zaktualizuj Nostrekę na tym komputerze.")
-              : phraseUnchecked;
-          submit.disabled = field.disabled = false;
-          field.focus();
-        }
-      };
-      content.append(form);
-      heading.focus();
-      return;
-    }
-
-    const heading = el("h3", "", t("Move your computers", "Przenieś komputery"));
+  function gate(title, text, ...nodes) {
+    const heading = el("h3", "", title);
     heading.tabIndex = -1;
-    const movedList = [...moveState.moved.values()];
-    content.append(
-      heading,
-      el("p", "muted", t("On each computer with agents, open Nostreka and enter this code:",
-        "Na każdym komputerze z agentami otwórz Nostrekę i wpisz kod:")),
-      moveState.code
-        ? el("div", "fleet-move-code", formatMoveCode(moveState.code))
-        : el("div", "actions", button(t("Show a new code", "Pokaż nowy kod"), () => {
-          try {
-            moveState.code = fleet.nextMoveCode();
-            renderMoveStep();
-          } catch {
-            moveState.expired = true;
-            renderMoveStep();
-          }
-        }, "primary")),
-      el("p", "muted", t("On a server, run this over SSH:", "Na serwerze uruchom przez SSH:")),
-      el("pre", "fleet-code", "nostreka-ai connect move"),
-      movedList.length
-        ? el("div", "fleet-rows", ...movedList.map(m =>
-          el("div", "fleet-row-item",
-            el("span", "", el("strong", "", m.name), el("small", "fleet-ok", t("Moved", "Przeniesiony"))))))
-        : el("small", "muted", t("Computers you move will appear here.", "Przeniesione komputery pojawią się tutaj.")),
-      moveState.error && el("p", "warning", moveState.error),
-      el("div", "row end",
-        button(t("Finish later", "Dokończ później"), () => {
-          stopMove();
-          step = "list";
-          void reload();
-        }, "secondary")));
+    content.replaceChildren(heading, el("p", "muted", text), ...nodes);
     heading.focus();
   }
 
-  function startMovePoll(state) {
-    const stop = AbortSignal.any([signal, state.abort.signal]);
-    (async () => {
-      while (!stop.aborted && moveState === state && !state.expired) {
-        try {
-          const res = await fleet.checkMoves(stop);
-          if (stop.aborted || moveState !== state) return;
-          let changed = false;
-          if (res.code !== state.code) {
-            state.code = res.code;
-            changed = true;
-          }
-          if (res.moved?.length) {
-            for (const m of res.moved) state.moved.set(m.id, m);
-            changed = true;
-          }
-          if (state.error) {
-            state.error = "";
-            changed = true;
-          }
-          if (changed && step === "move") renderMoveStep();
-        } catch (e) {
-          if (stop.aborted || moveState !== state) return;
-          if (e.code === "passphrase") {
-            state.expired = true;
-            if (step === "move") renderMoveStep();
-            return;
-          }
-          state.error = t("Waiting for connection…", "Czekam na połączenie…");
-          if (step === "move") renderMoveStep();
-        }
-        await new Promise(resolve => {
-          const timer = setTimeout(resolve, 1500);
-          stop.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
-        });
+  function beginFresh(leak) {
+    step = "fresh";
+    showNewFleet({
+      gate, leak, signal, signIn: fleet.signInForNewFleet,
+      back() {
+        step = leak ? "blocked" : "lost";
+        render();
+      },
+    });
+  }
+
+  function renderMoveStep() {
+    if (moveAbort) return;
+    moveAbort = new AbortController();
+    const stop = AbortSignal.any([signal, moveAbort.signal]);
+    function finish() {
+      stopMove();
+      step = "list";
+      void reload();
+    }
+    function showCode(initialCode, kind) {
+      showHosts({ gate, fleet, stop, kind, initialCode, finish });
+    }
+    if (initialMove) {
+      showCode(initialMove.code, initialMove.kind);
+      initialMove = null;
+      return;
+    }
+    content.replaceChildren();
+    const back = button(t("← Back", "← Wstecz"), finish, "plain");
+    const heading = el("h3", "", t("Move your computers", "Przenieś komputery"));
+    heading.tabIndex = -1;
+    const err = el("p", "warning");
+    err.role = "alert";
+    const submit = el("button", "primary", t("Continue", "Dalej"));
+    const field = passphraseField({ submit: () => form.requestSubmit(), manager: true });
+    const form = el("form", "stack",
+      el("div", "row", back),
+      heading,
+      el("p", "muted", t("Enter your Fleet passphrase to show a code for moving your computers.",
+        "Wpisz frazę Floty, żeby pokazać kod do przenoszenia komputerów.")),
+      field.node,
+      err,
+      el("div", "row end",
+        button(t("Cancel", "Anuluj"), () => { stopMove(); step = "list"; render(); }, "secondary"),
+        submit));
+    void fleet.phraseKind(stop).then(kind => {
+      if (stop.aborted || step !== "move") return;
+      field.show(kind);
+      field.focus();
+    }).catch(() => {
+      if (stop.aborted || step !== "move") return;
+      field.show("own");
+      field.focus();
+    });
+    form.onsubmit = async event => {
+      event.preventDefault();
+      if (submit.disabled) return;
+      err.textContent = field.problem;
+      if (err.textContent) return field.focus();
+      submit.disabled = field.disabled = true;
+      err.textContent = "";
+      try {
+        const code = await fleet.showMoveCode(field.value, stop);
+        if (stop.aborted) return;
+        field.clear();
+        showCode(code, field.kind);
+      } catch (e) {
+        if (stop.aborted) return;
+        err.textContent = e.status === 403 ? field.wrong
+          : e.status === 426 ? t("Update Nostreka on this computer first.", "Najpierw zaktualizuj Nostrekę na tym komputerze.")
+            : phraseUnchecked;
+        submit.disabled = field.disabled = false;
+        field.focus();
       }
-    })();
+    };
+    content.append(form);
+    heading.focus();
   }
 
   function renderNotMe() {
@@ -1040,7 +994,7 @@ export function webFleet({ fleet, computers: managed, openComputerSettings, init
             el("small", "muted", t("In a note or a photo, for example.", "Na przykład w notatce lub na zdjęciu."))),
           el("div", "actions",
             button(t("No", "Nie"), () => { lostDevice = null; step = "list"; void reload(); }, "secondary"),
-            button(t("Yes, or not sure", "Tak lub nie wiem"), () => { step = "lostphrase"; render(); }, "secondary"))),
+            dirStatus?.newFleet === 1 && button(t("Yes, or not sure", "Tak lub nie wiem"), () => beginFresh(true), "secondary"))),
         el("small", "muted", t("If you find the device, unblock it with your passphrase.",
           "Jeśli urządzenie się znajdzie, odblokujesz je frazą.")));
       heading.focus();
@@ -1057,7 +1011,8 @@ export function webFleet({ fleet, computers: managed, openComputerSettings, init
         el("ol", "fleet-todo",
           el("li", "", t("On the phone, open Settings → Fleet.", "Otwórz w nim Ustawienia → Flota.")),
           el("li", "", t("Choose ", "Wybierz "), el("strong", "", t("Set a new passphrase", "Ustaw nową frazę")), ".")),
-        el("div", "row end",
+        el("div", "actions",
+          dirStatus?.newFleet === 1 && button(t("I don’t have such a phone", "Nie mam takiego telefonu"), () => beginFresh(false), "secondary"),
           button(t("Back", "Wróć"), () => { step = "lost"; render(); }, "secondary")));
       heading.focus();
     }
@@ -1065,6 +1020,8 @@ export function webFleet({ fleet, computers: managed, openComputerSettings, init
 
   function render() {
     if (step !== "devask") stopBlockPoll();
+    // The setup screen owns the draft across visibility changes and status refreshes.
+    if (step === "fresh") return;
     if (step === "move") return renderMoveStep();
     if (step === "notme") return renderNotMe();
     if (step === "restore") return renderRestore();

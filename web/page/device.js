@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 import { Connect } from "./connect.mjs";
-import { askedWords, button, el, formatMoveCode, notice, passphraseField, phraseUnchecked, qrSvg, relTime, suggestPhrase, t, untilDate } from "./ui.js";
+import { button, el, notice, passphraseField, phraseUnchecked, qrSvg, relTime, t } from "./ui.js";
 import { browserSlot, claimTemporaryTab, clearTemporaryTab, forgetDevice, loadDevice, replaceDevice, saveDevice, signInSlot } from "./profile.js";
 
 const service = document.querySelector('meta[name="public-service"]')?.content;
 
-function browserName() {
+export function browserName() {
   const ua = navigator.userAgent;
   const browser = /Edg(e|A|iOS)?\//.test(ua) ? "Edge" : /Firefox|FxiOS/.test(ua) ? "Firefox"
     : /OPR\//.test(ua) ? "Opera" : /Chrome|CriOS/.test(ua) ? "Chrome" : /Safari/.test(ua) ? "Safari" : "Web";
@@ -87,8 +87,6 @@ async function chooseAccess(gate, client, initialStatus, signal) {
   let qrAbort = null;
   let moveAbort = null;
   let blockAbort = null;
-  let draftPhrase = "";
-  let draftOwn = false;
   let pickedDevice = null;
   function stopPolls() {
     qrAbort?.abort();
@@ -101,7 +99,6 @@ async function chooseAccess(gate, client, initialStatus, signal) {
   signal.addEventListener("abort", () => {
     stopPolls();
     field.clear();
-    draftPhrase = "";
     ready.reject(signal.reason);
   }, { once: true });
   const unlock = el("button", "primary", t("Unlock Fleet", "Odblokuj Flotę"));
@@ -294,266 +291,34 @@ async function chooseAccess(gate, client, initialStatus, signal) {
       ...(initialStatus?.newFleet === 1 ? [button(t("I don’t have such a phone", "Nie mam takiego telefonu"), () => showFresh(false), "secondary")] : []),
       button(t("Back", "Wróć"), showLost), cancel);
   }
-  function showFresh(leak = false) {
+  async function showFresh(leak) {
     stopPolls();
-    const until = untilDate(Date.now() + 30 * 86_400_000);
-    const steps = el("ol", "fleet-todo",
-      el("li", "", t("Save a new passphrase.", "Zapisz nową frazę.")),
-      el("li", "", t("Enter a code at each computer with agents.", "Wpisz kod przy każdym komputerze z agentami.")));
-    const contactsNote = el("p", "muted",
-      t("Contacts with other people's Tets have to be confirmed again on both sides.",
-        "Kontakty z Tetami innych osób trzeba będzie potwierdzić ponownie po obu stronach."));
-    const sub = el("p", "muted", leak
-      ? t("Move your computers right away. Until then, the old passphrase works on them.",
-        "Przenieś komputery od razu. Do tego czasu działa na nich stara fraza.")
-      : t(`Computers work as before until you move them. If you find the old passphrase, you can restore the old Fleet until ${until}.`,
-        `Do czasu przeniesienia komputery działają jak dotąd. Jeśli znajdziesz starą frazę, do ${until} przywrócisz nią starą Flotę.`));
-    gate(t("Start a new Fleet", "Załóż nową Flotę"),
-      leak ? t("Whoever knows your passphrase may already have the key to your Fleet. Changing the passphrase won’t revoke it.",
-        "Kto zna Twoją frazę, może mieć już klucz do Floty. Zmiana frazy go nie unieważni.")
-        : t("You can’t open the old Fleet without its passphrase. Conversations and files stay on your computers.",
-          "Bez frazy nie otworzysz starej Floty. Rozmowy i pliki zostaną na Twoich komputerach."),
-      steps, contactsNote, sub,
-      button(t("Start a new Fleet", "Załóż nową Flotę"), () => {
-        draftPhrase = suggestPhrase();
-        draftOwn = false;
-        showSave(leak);
-      }, "primary"),
-      button(t("Back", "Wróć"), () => leak && pickedDevice
+    const { showNewFleet, showHosts } = await import("./app.js");
+    if (signal.aborted) return;
+    showNewFleet({
+      gate, signal, leak, revoked: ready.reject,
+      back: () => leak && pickedDevice
         ? showBlocked(pickedDevice, (initialStatus?.blockDevices ?? []).filter(d => !d.blocked && d.id !== client.id))
-        : showLost()));
-  }
-  function showSave(leak = false) {
-    const words = el("ol", "fleet-words", ...draftPhrase.split(" ").map((word, i) =>
-      el("li", "", el("span", "", String(i + 1)), word)));
-    words.translate = false;
-    const copyBtn = button(t("Copy", "Kopiuj"), () => {
-      navigator.clipboard?.writeText(draftPhrase).catch(() => {});
-      copyBtn.textContent = t("Copied", "Skopiowano");
-    }, "secondary");
-    gate(t("Save your new passphrase", "Zapisz nową frazę"),
-      t("You’ll need it to open Fleet on a new device. We can’t recover it.",
-        "Otworzysz nią Flotę na nowym urządzeniu. Nie możemy jej odzyskać."),
-      words,
-      button(t("I’ve saved it", "Mam ją zapisaną"), () => showCheck(leak), "primary"),
-      copyBtn,
-      button(t("Use your own", "Użyj własnej"), () => showOwn(leak), "secondary"),
-      button(t("Back", "Wróć"), () => showFresh(leak)));
-  }
-  function showOwn(leak = false) {
-    const ownField = passphraseField({ submit: () => ownForm.requestSubmit(), title: t("Fleet passphrase", "Fraza Floty") });
-    ownField.show("own");
-    const ownErr = el("p", "warning");
-    ownErr.role = "alert";
-    const submit = el("button", "primary", t("Continue", "Dalej"));
-    const ownForm = el("form", "stack", ownField.node, ownErr, submit);
-    ownForm.onsubmit = event => {
-      event.preventDefault();
-      const v = ownField.value.trim();
-      if (v.length < 15) {
-        ownErr.textContent = t(`Too short. Characters missing: ${15 - v.length}.`, `Za krótka. Brakujące znaki: ${15 - v.length}.`);
-        return ownField.focus();
-      }
-      draftPhrase = v;
-      draftOwn = true;
-      ownField.clear();
-      showCheck(leak);
-    };
-    gate(t("Your own passphrase", "Własna fraza"),
-      t("At least 15 characters. Don’t reuse a password.", "Co najmniej 15 znaków. Nie używaj hasła z innego miejsca."),
-      ownForm,
-      button(t("Use six words", "Użyj sześciu słów"), () => {
-        draftPhrase = suggestPhrase();
-        draftOwn = false;
-        showSave(leak);
-      }, "secondary"));
-    ownField.focus();
-  }
-  function showCheck(leak = false) {
-    const ask = draftOwn ? null : askedWords();
-    const checkField = passphraseField({ submit: () => checkForm.requestSubmit(), title: t("Fleet passphrase", "Fraza Floty") });
-    if (draftOwn) checkField.show("own");
-    else checkField.show("words", ask);
-    const checkErr = el("p", "warning");
-    checkErr.role = "alert";
-    const submit = el("button", "primary", t("Start a new Fleet", "Załóż nową Flotę"));
-    const checkForm = el("form", "stack", checkField.node, checkErr, submit);
-    checkForm.onsubmit = async event => {
-      event.preventDefault();
-      if (submit.disabled) return;
-      checkErr.textContent = checkField.problem;
-      if (checkErr.textContent) return checkField.focus();
-      const matches = draftOwn
-        ? checkField.value.trim() === draftPhrase
-        : checkField.value === ask.map(i => draftPhrase.split(" ")[i]).join(" ");
-      if (!matches) {
-        checkErr.textContent = checkField.wrong;
-        return checkField.focus();
-      }
-      submit.disabled = checkField.disabled = true;
-      checkErr.textContent = "";
-      try {
-        const phrase = draftPhrase;
-        const kindUsed = draftOwn ? "own" : "words";
-        const next = await client.startNewFleet(phrase, kindUsed, {
+        : showLost(),
+      async start(phrase, kind) {
+        const next = await client.startNewFleet(phrase, kind, {
           session: "web",
           save: created => replaceDevice(created, false, client.id, signal),
         }, signal);
+        const initialCode = await next.showMoveCode(phrase, signal).catch(() => null);
         signal.throwIfAborted();
-        const code = await next.showMoveCode(phrase, signal);
-        signal.throwIfAborted();
-        draftPhrase = "";
-        checkField.clear();
-        showHosts(next, code);
-      } catch (e) {
-        if (signal.aborted) return;
-        if (e.code === "revoked" || e.status === 401) return ready.reject(e);
-        checkErr.textContent = e.status === 426
-          ? t("Update Nostreka on this computer first.", "Najpierw zaktualizuj Nostrekę na tym komputerze.")
-          : phraseUnchecked;
-        submit.disabled = checkField.disabled = false;
-        checkField.focus();
-      }
-    };
-    gate(draftOwn ? t("Repeat your passphrase", "Powtórz frazę") : t("Check your copy", "Sprawdź zapis"),
-      draftOwn ? t("Enter it from your saved copy.", "Wpisz ją ze swojego zapisu.")
-        : t("Enter two words from your saved copy.", "Wpisz dwa słowa ze swojego zapisu."),
-      checkForm,
-      button(draftOwn ? t("Back", "Wróć") : t("Show passphrase", "Pokaż frazę"),
-        () => draftOwn ? showOwn(leak) : showSave(leak), "secondary"));
-    checkField.focus();
-  }
-  function showHosts(next, initialCode) {
-    stopPolls();
-    const attempt = new AbortController();
-    moveAbort = attempt;
-    const stop = AbortSignal.any([signal, attempt.signal]);
-    const moved = new Map();
-    let code = initialCode;
-    let expired = false;
-    const codeBox = el("div", "fleet-move-code");
-    const newCodeWrap = el("div", "stack");
-    const movedBox = el("div", "stack");
-    const moveErr = el("p", "warning");
-    moveErr.role = "alert";
-    const reauthBox = el("div", "stack");
-
-    function drawCode() {
-      codeBox.hidden = !code || expired;
-      codeBox.textContent = formatMoveCode(code);
-      newCodeWrap.replaceChildren();
-      if (!code && !expired) {
-        newCodeWrap.append(button(t("Show a new code", "Pokaż nowy kod"), () => {
-          try {
-            code = next.nextMoveCode();
-            drawCode();
-          } catch {
-            expired = true;
-            drawReauth();
-          }
-        }, "primary"));
-      }
-    }
-    function drawMoved() {
-      movedBox.replaceChildren();
-      if (!moved.size) {
-        movedBox.append(el("small", "muted", t("Computers you move will appear here.", "Przeniesione komputery pojawią się tutaj.")));
-        return;
-      }
-      movedBox.append(el("div", "fleet-rows", ...[...moved.values()].map(m =>
-        el("div", "fleet-row-item",
-          el("span", "", el("strong", "", m.name), el("small", "fleet-ok", t("Moved", "Przeniesiony")))))));
-    }
-    function drawReauth() {
-      drawCode();
-      reauthBox.replaceChildren();
-      if (!expired) return;
-      const reField = passphraseField({ submit: () => reForm.requestSubmit(), title: t("Fleet passphrase", "Fraza Floty") });
-      reField.show(draftOwn ? "own" : "words");
-      const reBtn = el("button", "primary", t("Continue", "Dalej"));
-      const reForm = el("form", "stack", reField.node, reBtn);
-      reForm.onsubmit = async event => {
-        event.preventDefault();
-        if (reBtn.disabled) return;
-        moveErr.textContent = reField.problem;
-        if (moveErr.textContent) return reField.focus();
-        reBtn.disabled = reField.disabled = true;
-        try {
-          code = await next.showMoveCode(reField.value, stop);
-          reField.clear();
-          expired = false;
-          moveErr.textContent = "";
-          reauthBox.replaceChildren();
-          drawCode();
-          startLoop();
-        } catch (e) {
-          if (stop.aborted) return;
-          moveErr.textContent = e.status === 403 ? reField.wrong : phraseUnchecked;
-          reBtn.disabled = reField.disabled = false;
-          reField.focus();
-        }
-      };
-      reauthBox.append(reForm);
-      reField.focus();
-    }
-    let looping = false;
-    function startLoop() {
-      if (looping) return;
-      looping = true;
-      (async () => {
-        try {
-          while (!stop.aborted && !expired) {
-            try {
-              const res = await next.checkMoves(stop);
-              if (stop.aborted) return;
-              if (res.code !== code) {
-                code = res.code;
-                drawCode();
-              }
-              if (res.moved?.length) {
-                for (const m of res.moved) moved.set(m.id, m);
-                drawMoved();
-                void saveDevice(next, false, signal, true).catch(() => {});
-              }
-              moveErr.textContent = "";
-            } catch (e) {
-              if (stop.aborted) return;
-              if (e.code === "passphrase") {
-                expired = true;
-                drawReauth();
-                return;
-              }
-              if (e.code === "revoked" || e.status === 401) {
-                ready.reject(e);
-                return;
-              }
-              moveErr.textContent = t("Waiting for connection…", "Czekam na połączenie…");
-            }
-            await new Promise(resolve => {
-              const timer = setTimeout(resolve, 1500);
-              stop.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
-            });
-          }
-        } finally {
-          looping = false;
-        }
-      })();
-    }
-    drawCode();
-    drawMoved();
-    gate(t("Move your computers", "Przenieś komputery"),
-      t("On each computer with agents, open Nostreka and enter this code:",
-        "Na każdym komputerze z agentami otwórz Nostrekę i wpisz kod:"),
-      codeBox, newCodeWrap, reauthBox,
-      el("p", "muted", t("On a server, run this over SSH:", "Na serwerze uruchom przez SSH:")),
-      el("code", "fleet-code", "nostreka-ai connect move"),
-      movedBox, moveErr,
-      button(t("Finish later", "Dokończ później"), () => {
-        attempt.abort();
-        next.hideMoveCode();
-        showRemember(next.id, false, { newClient: next, restored: true });
-      }, "secondary"));
-    startLoop();
+        moveAbort = new AbortController();
+        showHosts({
+          gate, fleet: next, kind, initialCode, stop: AbortSignal.any([signal, moveAbort.signal]),
+          revoked: ready.reject,
+          onMoved: () => void saveDevice(next, false, signal, true).catch(() => {}),
+          finish() {
+            next.hideMoveCode();
+            showRemember(next.id, false, { newClient: next });
+          },
+        });
+      },
+    });
   }
   function showRestore(oldFleet) {
     stopPolls();

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
-import { device, leaveDevice } from "./device.js";
+import { Connect } from "./connect.mjs";
+import { browserName, device, leaveDevice } from "./device.js";
 import { browserSlot, choices, claimTemporaryTab, defaultHost, forgetDevice, loadDevice, markTemporaryTabHidden, replaceDevice, saveChoice, saveDefaultHost, saveDevice, saveThreadView, signInSlot, threadViews } from "./profile.js";
 import { connectRoute, joinParts, readHosts, reconcileHandoffs, storageRoute } from "./transport.mjs";
 import { attachControl } from "./control.mjs";
@@ -1679,8 +1680,59 @@ export function connectPortal({ gate, resetView, renderNav, open, active, restor
     await saveDevice(client, trusted, signal, true).catch(() => {});
     if (trusted) localStorage.setItem("nostreka.scope." + client.id, String(Date.now()));
   }
+  async function switchClient(next) {
+    disconnect();
+    client.lock();
+    client = next;
+    signal.addEventListener("abort", () => next.lock(), { once: true });
+    names = new Map(next.webProfile().hosts.map(h => [h.id, h.name]));
+    if (!trusted) await claimTemporaryTab(next.id, signal, { fresh: true });
+    saved = restore(client.id);
+  }
+
+  // Keep the current browser or tab credential in its slot until the replacement is saved.
+  async function signInForNewFleet(attempt, openSignIn) {
+    const stop = AbortSignal.any([signal, attempt]);
+    const previous = client;
+    // Even if the dialog closes during begin(), get the handle needed to cancel the link.
+    const pending = await Connect.begin(location.origin, browserName(), signal);
+    const cancel = () => void pending.cancel().catch(() => {});
+    if (stop.aborted) {
+      cancel();
+      throw stop.reason;
+    }
+    stop.addEventListener("abort", cancel, { once: true });
+    openSignIn(pending.signIn.url);
+    while (true) {
+      await new Promise(resolve => setTimeout(resolve, 1500));
+      stop.throwIfAborted();
+      const result = await pending.status(stop).catch(error => {
+        if (stop.aborted || error.status && error.status < 500) throw error;
+        return null;
+      });
+      if (!result) continue;
+      const { status } = result;
+      if (status === "pending") break;
+      if (status !== "sign-in") throw failure(410);
+    }
+    return async (phrase, kind) => {
+      const next = await pending.startNewFleet(phrase, kind, {
+        session: "web",
+        save: created => replaceDevice(created, trusted, previous.id, stop),
+      }, stop);
+      stop.removeEventListener("abort", cancel);
+      signal.throwIfAborted();
+      await switchClient(next);
+      verify();
+      // Clearing the old view closed its dialogs. Open the code on the new session.
+      const code = await next.showMoveCode(phrase, signal).catch(() => null);
+      if (!signal.aborted && client === next) openFleet("move", { code, kind });
+    };
+  }
+
   const fleet = {
     signal,
+    signInForNewFleet,
     origin: typeof location === "object" ? location.origin : "",
     selfId: () => client?.id,
     trusted: () => trusted,
@@ -1797,12 +1849,7 @@ export function connectPortal({ gate, resetView, renderNav, open, active, restor
             ` Komputery w nowej: ${movedInCurrent}. Przenieś je z powrotem.`)
           : "");
       if (switched) {
-        disconnect();
-        previous.lock();
-        client = next;
-        names = new Map(next.webProfile().hosts.map(h => [h.id, h.name]));
-        if (!trusted) await claimTemporaryTab(next.id, signal, { fresh: true });
-        saved = restore(client.id);
+        await switchClient(next);
         if (typeof document === "object" && typeof notice === "function") notice(message);
       }
       verify();
