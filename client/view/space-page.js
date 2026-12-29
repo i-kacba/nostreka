@@ -14,6 +14,7 @@ import { clearReplyDrafts } from "./task-drafts.js";
 import { spaceQueue } from "./space-queue.js";
 import { spaceDelivery } from "./space-delivery.js";
 import { spaceLines } from "./space-lines.js";
+import { spaceReports } from "./space-reports.js";
 import { button, el, icon, locale, noConfirmation, notice, report, request, reset, run, t, tool } from "./ui.js";
 
 const tabs = [
@@ -94,7 +95,7 @@ export function spacePage(main) {
   // `all` is the page of every Space at once. It keeps the place and the draft of Personal.
   let state, space, all, revision, isProject, selection = 0, generation = 0, refreshing = false;
   // The empty place is Start.
-  let tab = "inProgress", filter = "", limit = 5, tasks, taskError, documents, files, topicsView, topicsPlace, board, boardPlace, showing = "", entered = "";
+  let tab = "inProgress", filter = "", limit = 5, tasks, taskError, documents, files, topicsView, topicsPlace, board, boardPlace, showing = "", entered = "", parentCareMode;
   // `left` is the row the person used last, `back` the place to return to, `closed` the thread whose Undo is on offer.
   let left, back, opened, closed, awaited;
   const done = new Set(), closing = new Set();
@@ -224,7 +225,7 @@ export function spacePage(main) {
   const work = section(t("Agents at work", "Agenci pracują"));
   const status = el("p", "muted");
   status.role = "status";
-  const care = caretaker();
+  const care = caretaker(undefined, false, undefined, () => updateReportsContext());
   const taskSection = section(t("Tasks", "Zadania"));
   const recent = section(t("Recent documents", "Ostatnie dokumenty"));
   const projects = section(t("Projects", "Projekty"));
@@ -257,12 +258,47 @@ export function spacePage(main) {
     placeOf: item => all ? state.spaces.find(s => s.id === (item.spaceId ?? holderOf(item.project))) : undefined });
   const across = spaceLines((id, show) => go(id, show ?? { tab: "" }));
   const delivery = spaceDelivery({ openTask: taskLink, browse });
+  const reports = spaceReports({
+    openTask: task => {
+      if (isProject && task.projectId === space.id) return openTask({ ref: task.ref });
+      if (inside(task.projectId)) return openTask({ project: task.projectId, ref: task.ref });
+      if (task.projectId) return request("openSpace", { spaceId: task.projectId, document: { issue: task.ref } });
+      if (task.uid) return request("openTask", { uid: task.uid });
+    },
+    openSource: source => {
+      if (source?.kind === "thread" && source.environmentId && source.threadId)
+        return request("openTaskThread", { environmentId: source.environmentId, threadId: source.threadId });
+      if (source?.kind === "tet")
+        return request("openTet", { spaceId: source.spaceId || space.id, ...(source.threadId && { threadId: source.threadId }) });
+    },
+    openSpace: (id, show) => go(id, show),
+    spaceName: id => state?.spaces?.find(s => s.id === id)?.name ?? "",
+    isProject: () => isProject,
+    readOnly: () => !!state?.readOnly,
+  });
+  function updateReportsContext() {
+    if (!state || !space) return;
+    const spaces = state.spaces.filter(s => !s.parentId && !s.archived);
+    let mode;
+    if (all) mode = undefined;
+    else if (isProject) {
+      const parent = space.parentId && state.spaces.find(s => s.id === space.parentId);
+      mode = space.archived || parent?.archived ? "none" : parentCareMode;
+    } else {
+      const hasProjects = held().size > 1;
+      mode = space.archived || !hasProjects ? "none" : care.mode;
+    }
+    const visibility = JSON.stringify(state.spaces
+      .map(s => [s.id, s.parentId ?? "", !!s.archived, s.visibleToOthers !== false, s.seesOthers !== false, s.kataProject ?? ""])
+      .sort((a, b) => a[0].localeCompare(b[0])));
+    reports.setContext({ all, spaces, mode, visibility });
+  }
   const summary = el("div", "space-totals");
   care.node.append(summary);
   const columns = el("div", "space-columns", care.node, across.node, delivery.summary);
   const quickFilters = el("section", "space-filters");
   const overview = el("div", "space-overview", el("div", "space-start", compose, ask), fieldNote,
-    queue.node, status, work.node, turn.node, columns, quickFilters, taskSection.node, update, pair);
+    queue.node, status, work.node, turn.node, columns, quickFilters, taskSection.node, update, reports.node, pair);
   const extraAreas = { prs: delivery.prs, releases: delivery.releases };
   let newBox, taskVersion = 0, lastTotals;
   function showTasks(criteria) {
@@ -301,6 +337,8 @@ export function spacePage(main) {
     queue.reset();
     delivery.reset();
     across.reset();
+    reports.reset();
+    parentCareMode = undefined;
     summary.replaceChildren();
     lastTotals = undefined;
     nav.hidden = quickFilters.hidden = delivery.summary.hidden = across.node.hidden = true;
@@ -544,6 +582,7 @@ export function spacePage(main) {
     const any = isProject || shown.size > 1;
     // The caretaker rests while the Space is archived.
     care.show(any && !isProject && !space.archived && !all);
+    updateReportsContext();
     tellable = any && !isProject;
     drawField();
     if (tasks?.tasks) {
@@ -693,9 +732,16 @@ export function spacePage(main) {
         drawTasks();
         if (!tasks?.tasks) threads();
       }),
-      all ? across.load() : !isProject && !space.archived && care.load(),
+      all ? across.load() : !isProject && !space.archived ? care.load() : isProject && space.parentId && !space.archived && settle(
+        () => request("caretaker", { spaceId: space.parentId }),
+        (value, failure) => {
+          parentCareMode = value?.mode ?? (failure && (failure.status === 403 || failure.status === 404) ? "none" : undefined);
+          updateReportsContext();
+        },
+      ),
       settle(readDocuments, value => { if (value) { documents = value; drawDocuments(); } }),
     ]);
+    if (current === generation) reports.refresh();
     if (current === generation && version === taskVersion) refreshing = false;
   }
 
@@ -826,7 +872,7 @@ export function spacePage(main) {
 
   return {
     flushDraft: flushAll,
-    show({ tab, stage, category, projectFilter, query, topicId, scroll } = {}) {
+    show({ tab, stage, category, projectFilter, query, topicId, scroll, reports: openReports } = {}) {
       if (tab === "topics") {
         const next = { category, projectFilter, query, topicId };
         if (topicsView) topicsView.apply(next);
@@ -835,6 +881,7 @@ export function spacePage(main) {
       if (tab !== undefined && areas[tab] !== undefined && tab !== showing) browse(tab, false);
       if (tab === "topics" && typeof scroll === "number") scroller.scrollTop = scroll;
       if (stage) board?.filter({ stage });
+      if (openReports) reports.expand();
     },
     // The browser's Back, before it leaves the page. A task the page was opened for goes with it.
     back() {
@@ -861,6 +908,7 @@ export function spacePage(main) {
         topics: showing === "topics" && topicsView ? { ...topicsView.place(), scroll: scroller.scrollTop } : undefined,
         board: showing === "tasks" ? { ...board.place(), scroll: scroller.scrollTop } : undefined, back: showing ? back : left && { scroll: scroller.scrollTop, left } });
       resetOverview();
+      reports.dispose();
       timers.forEach(clearInterval);
       storage.dispose();
       document.removeEventListener("visibilitychange", resume);
@@ -949,7 +997,9 @@ export function spacePage(main) {
       if (all) drawTarget();
       drawField();
       browse(showing, false);
+      updateReportsContext();
       if (first && state.show?.stage) board?.filter({ stage: state.show.stage });
+      if (first && state.show?.reports) reports.expand();
       if (!tasks?.tasks) threads();
       drawTasks();
       drawDocuments();

@@ -214,4 +214,58 @@
   .task-shortcut, .reply-choice kbd { display: none; }
   .space-switch button, .space-nav button, .reply-choice, .reply-choices.single > button, .reply-actions button, .queue-nav button, .queue-select, .space-line-number { min-height: 44px; }
   .space-line-name .accent { min-height: 32px; }
+  .report-fold, .report-group-toggle, .report-menu-wrap > .tool, .report-delete-btn { min-height: 44px; }
 }
+
+/* Friction reports (Stage A): quiet on-demand section without badges or alerts. */
+.space-reports { margin-top: 24px; }
+.report-head { align-items: center; gap: 6px; }
+.report-head h2 { margin: 0; }
+.report-fold {
+  width: 100%; justify-content: flex-start; padding: 6px 0; min-height: 36px;
+  font: inherit; color: var(--ink); background: none; border-radius: 6px;
+}
+.report-fold:hover:enabled { background: none; color: var(--blue); }
+.report-fold svg, .report-group-toggle svg { width: 15px; height: 15px; color: var(--muted); flex: none; transform: rotate(180deg); transition: transform .12s ease; }
+.report-fold[aria-expanded=true] svg, .report-group-toggle[aria-expanded=true] svg { transform: rotate(-90deg); }
+.report-body { margin-top: 4px; }
+.report-note { padding: 8px 0; border-top: 1px solid var(--line); font-size: 13.5px; }
+.report-item { padding: 12px 0; border-top: 1px solid var(--line); display: grid; gap: 4px; }
+.report-symptom { font-weight: 560; font-size: 14.5px; line-height: 1.4; overflow-wrap: anywhere; }
+.report-impact { font-size: 14px; line-height: 1.45; overflow-wrap: anywhere; }
+.report-location, .report-project, .report-meta, .report-no-task { font-size: 13px; overflow-wrap: anywhere; }
+.report-actions { align-items: center; justify-content: space-between; gap: 8px; margin-top: 4px; }
+.report-source-btn { padding: 4px 0; min-height: 32px; font-size: 13.5px; }
+.report-source-missing { font-size: 13px; }
+.report-task { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin-top: 2px; }
+.report-task-link { font-size: 13.5px; font-weight: 500; }
+.report-task-ref { color: var(--muted); font-family: ui-monospace, monospace; font-size: 12.5px; }
+.report-flags { display: inline-flex; flex-wrap: wrap; gap: 5px; }
+.report-flag {
+  display: inline-block; padding: 1px 7px; border-radius: 999px;
+  border: 1px solid var(--line); color: var(--muted); font-size: 12px; font-weight: 480;
+}
+.report-group-toggle {
+  justify-content: flex-start; padding: 4px 0; min-height: 32px; margin-top: 2px;
+  color: var(--muted); font-size: 13px; font-weight: 470; text-align: start; background: none;
+}
+.report-group-toggle:hover:enabled { background: none; color: var(--blue); }
+.report-group-tasks { display: grid; gap: 4px; margin-top: 2px; }
+.report-entries { margin: 6px 0 0 14px; padding-inline-start: 12px; border-inline-start: 2px solid var(--line); display: grid; gap: 8px; }
+.report-entry { padding-top: 8px; border-top: 1px solid var(--line); display: grid; gap: 3px; }
+.report-entry:first-child { padding-top: 2px; border-top: 0; }
+.report-entry-head { align-items: center; gap: 8px; }
+.report-menu-wrap { position: relative; flex: none; }
+.report-menu {
+  position: absolute; inset-block-start: calc(100% + 4px); inset-inline-end: 0; z-index: 20;
+  width: min(260px, 78vw); padding: 10px 12px; border: 1px solid var(--edge); border-radius: 11px;
+  background: var(--raised); box-shadow: var(--shadow); display: grid; gap: 6px;
+}
+.report-delete-btn {
+  justify-content: flex-start; padding: 6px 8px; margin-inline: -8px; border-radius: 7px;
+  color: var(--danger); font-size: 13.5px; font-weight: 540; background: none; text-align: start;
+}
+.report-delete-btn:hover:enabled { background: var(--fog); }
+.report-entry-error { font-size: 13px; color: var(--danger); margin-top: 2px; }
+.report-entry-status { font-size: 13px; margin-top: 2px; }
+.report-space-row::after { content: "›"; color: var(--muted); margin-inline-start: auto; }

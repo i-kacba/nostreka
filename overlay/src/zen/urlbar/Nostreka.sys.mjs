@@ -1519,8 +1519,12 @@ async function handle(entry, method, params, current = () => valid(entry)) {
       view.taskSource = task?.source;
       return task;
     }
-    if (method.startsWith("spaceFiles") || ["spaceTasks", "spaceDocuments", "spaceTopics", "editSpaceTopics", "projectTasks", "projectDocuments", "resolveTaskProposal", "documentLinks", "taskBoard", "createTask", "changeTasks", "answerTask", "caretaker", "delivery"].includes(method))
+    if (method.startsWith("spaceFiles") || ["spaceTasks", "spaceDocuments", "spaceTopics", "editSpaceTopics", "projectTasks", "projectDocuments", "resolveTaskProposal", "documentLinks", "taskBoard", "createTask", "changeTasks", "answerTask", "caretaker", "delivery", "frictionReports"].includes(method))
       return call(method, params);
+    if (method === "openTet" && view.mode === "space") {
+      const target = params.spaceId && listedSpace(params.spaceId) ? params.spaceId : spaceId;
+      return openTet(win, target, params.threadId ? { threadId: params.threadId } : undefined);
+    }
     // The page of a Space links to its projects.
     const { taskSource: source } = view, { document } = params;
     const opensSource = !!source?.spaceId && params.spaceId === source.spaceId && document?.name === source.name &&

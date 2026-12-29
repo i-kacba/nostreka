@@ -4,7 +4,7 @@ import { deliveryGrants } from "./delivery-grants.js";
 import { button, el, locale, report, request, t } from "./ui.js";
 
 const modes = {
-  off: [t("Off", "Wyłączony"), t("Nothing starts by itself. You hand tasks to agents.", "Nic nie rusza samo. Zadania przekazujesz agentom ręcznie.")],
+  off: [t("Off", "Wyłączony"), t("Nothing starts by itself. Ongoing conversations can still record observations. You hand tasks to agents.", "Nic nie rusza samo. W trwających rozmowach nadal można zapisywać obserwacje. Zadania przekazujesz agentom ręcznie.")],
   care: [t("Looks after", "Pilnuje"), t("Finishes what was started, checks what looks done, tidies up old tasks and releases changes. Of new tasks it starts only the ones first in line.",
     "Kończy zaczęte prace, sprawdza to, co wygląda na gotowe, porządkuje stare zadania i wydaje zmiany. Z nowych zadań zaczyna tylko te z pierwszeństwem.")],
   act: [t("Gets on with it", "Działa"), t("Does the same and picks the next tasks from the list by itself, until you switch it back.",
@@ -15,7 +15,7 @@ const countOf = n => t(n + (n === 1 ? " task" : " tasks"), n + " " + ({ one: "za
 const hour = new Intl.DateTimeFormat(locale, { timeStyle: "short" });
 
 // `ask` reads the caretaker of one Space and changes it, and `askDelivery` where it acts on pull requests. In a line of `compact` size its mode opens the settings.
-export function caretaker(ask = change => request("caretaker", change), compact = false, askDelivery) {
+export function caretaker(ask = change => request("caretaker", change), compact = false, askDelivery, onChange) {
   let state, useful = false, saving = false;
   // An answer from before a choice or from another Space is out of date.
   let version = 0;
@@ -56,6 +56,7 @@ export function caretaker(ask = change => request("caretaker", change), compact 
 
   function draw() {
     node.hidden = !state || !useful;
+    onChange?.(state);
     if (!state) return;
     for (const [key, choice] of choices) {
       choice.ariaPressed = String(key === state.mode);
@@ -105,7 +106,7 @@ export function caretaker(ask = change => request("caretaker", change), compact 
     }
   }
 
-  return { node, head, settings, get on() { return !!state && state.mode !== "off"; },
+  return { node, head, settings, get on() { return !!state && state.mode !== "off"; }, get mode() { return state?.mode; },
     async load() {
       if (saving) return;
       const mine = ++version;
