@@ -83,6 +83,8 @@ class SidebarSync {
   #offlineVault;
   #separateOwner;
   #localGrant;
+  #directGrants;
+  #directPaths = {};
   #desktopHosts = new Map();
   desktopHost(id) {
     const route = this.#desktopHosts.get(id);
@@ -91,9 +93,57 @@ class SidebarSync {
       this.#routes.some(r => r.id === id && !r.pending && r.host === route.host && r.device === route.device)
       ? route.host : undefined;
   }
-  get canUnlockLocal() { return !managed && this.connected && !this.#local.denied && !!this.#local.localGrant; }
-  get localUnlocked() { return !!this.#localGrant && !this.fleet; }
+  get canUnlockLocal() { return !managed && this.connected && !this.#local.denied && !!(this.#local.localGrant || this.#local.directGrants); }
+  get localUnlocked() { return !!(this.#localGrant || this.#directGrants) && !this.fleet; }
   hasLocalHost(id) { return this.#localGrant?.id === id; }
+  get directPaths() { return { ...this.#directPaths }; }
+  directSettingsFor(hostId) {
+    const entry = this.#local?.directHosts?.[hostId];
+    return {
+      enabled: entry?.enabled !== false,
+      custom: typeof entry?.custom === "string" ? entry.custom : "",
+      learned: Array.isArray(entry?.learned) ? entry.learned : [],
+    };
+  }
+  async setDirectEnabled(hostId, enabled) {
+    if (!this.#local || !hostId) return;
+    const hosts = (this.#local.directHosts ??= {});
+    const prev = hosts[hostId] ?? { enabled: true, custom: "", learned: [], lastWorked: null };
+    hosts[hostId] = { ...prev, enabled: !!enabled };
+    await this.#save();
+    if (!managed) await broker("directConfig", { hosts: { [hostId]: hosts[hostId] } }).catch(() => {});
+    Services.obs.notifyObservers(null, statusTopic);
+  }
+  async setDirectCustomAddress(hostId, address) {
+    if (!this.#local || !hostId) return;
+    const hosts = (this.#local.directHosts ??= {});
+    const prev = hosts[hostId] ?? { enabled: true, custom: "", learned: [], lastWorked: null };
+    hosts[hostId] = { ...prev, custom: String(address ?? "").trim() };
+    await this.#save();
+    if (!managed) await broker("directConfig", { hosts: { [hostId]: hosts[hostId] } }).catch(() => {});
+    Services.obs.notifyObservers(null, statusTopic);
+  }
+  directStateChanged(event) {
+    if (!event || !this.#local) return;
+    if (event.type === "paths") {
+      this.#directPaths = event.paths ?? {};
+      Services.obs.notifyObservers(null, statusTopic);
+      return;
+    }
+    if (event.type === "learned" && event.hostId && Array.isArray(event.addresses)) {
+      const hosts = (this.#local.directHosts ??= {});
+      const prev = hosts[event.hostId] ?? { enabled: true, custom: "", learned: [], lastWorked: null };
+      hosts[event.hostId] = { ...prev, learned: event.addresses };
+      void this.#save().catch(() => {});
+      return;
+    }
+    if (event.type === "worked" && event.hostId && event.address) {
+      const hosts = (this.#local.directHosts ??= {});
+      const prev = hosts[event.hostId] ?? { enabled: true, custom: "", learned: [], lastWorked: null };
+      hosts[event.hostId] = { ...prev, lastWorked: event.address };
+      void this.#save().catch(() => {});
+    }
+  }
   #unlock = new AbortController();
   get autoUnlock() { return this.#local?.autoUnlock !== false; }
   get localPair() { return this.#local?.pair; }
@@ -219,8 +269,18 @@ class SidebarSync {
 
   async initialRoutes() {
     await this.#loading;
-    return { routes: [], verified: usingConnect ? this.#local?.verified : undefined, tetRouteId: this.tetRouteId,
-      local: this.connected && !this.#local.denied ? this.#localGrant : undefined };
+    const allowed = this.connected && !this.#local?.denied;
+    const cached = allowed ? this.#directGrants : null;
+    const blockedTargets = new Set((this.#local?.blocks ?? []).map(item => item.block?.target).filter(Boolean));
+    const routes = (cached?.routes ?? []).filter(r => !blockedTargets.has(r.host));
+    return {
+      routes,
+      names: cached?.names ?? {},
+      verified: usingConnect ? this.#local?.verified : undefined,
+      tetRouteId: this.tetRouteId ?? cached?.tetRouteId,
+      local: allowed ? this.#localGrant : undefined,
+      direct: allowed ? { hosts: this.#local?.directHosts ?? {} } : undefined,
+    };
   }
 
   #status(status) {
@@ -362,6 +422,12 @@ class SidebarSync {
             const access = await this.#client.openLocalGrant(local.localGrant, { remembered: readLocal(this.#remembered) });
             if (!signal.aborted) this.#localGrant = access;
           } catch { /* Online unlock can refresh a stale local selection. */ }
+        }
+        if (!managed && this.#remembered && local.directGrants) {
+          try {
+            const direct = await this.#client.openDirectGrants(local.directGrants, { remembered: readLocal(this.#remembered) });
+            if (!signal.aborted) this.#directGrants = direct;
+          } catch { /* Online unlock can refresh stale cached grants. */ }
         }
       }
       this.#status(local.denied ? "denied" : "connecting");
@@ -534,7 +600,8 @@ class SidebarSync {
     this.#unlock = new AbortController();
     this.#closeManagement();
     this.#client?.lock();
-    this.#client = this.#local = this.#latest = this.#fleet = this.#localGrant = this.#remembered = null;
+    this.#client = this.#local = this.#latest = this.#fleet = this.#localGrant = this.#directGrants = this.#remembered = null;
+    this.#directPaths = {};
     this.#legacyManager = this.#verified = this.#statusKey = this.#ticket = null;
     this.#roster = [];
     this.#routes = [];
@@ -774,8 +841,26 @@ class SidebarSync {
           local.localGrant = sealed;
           await this.#save();
         }
+        // Keep encrypted permanent grants for all paired computers so they reconnect over LAN/tailnet after restart without Connect.
+        const permanentRoutes = fleet ? routes.filter(r =>
+          r.side === "device" && r.fleetUnlocked && !r.web && r.expires === undefined &&
+          ["host", "tet", "storage", "browser", "guidance", "manage"].includes(r.service)) : [];
+        const directPayload = fleet && permanentRoutes.length
+          ? { routes: permanentRoutes, names: this.computerNames, tetRouteId: this.tetRouteId ?? null }
+          : null;
+        if (directPayload && (local.directGrants?.salt !== this.#client.fleetSalt || !same(this.#directGrants ?? null, directPayload))) {
+          const sealed = await this.#client.sealDirectGrants(directPayload);
+          if (this.#stopping || this.fleet !== fleet) return;
+          this.#directGrants = directPayload;
+          local.directGrants = sealed;
+          await this.#save();
+        } else if (!directPayload && local.directGrants && fleet) {
+          this.#directGrants = null;
+          delete local.directGrants;
+          await this.#save();
+        }
         const directory = await this.#endpoint(result, this.#attached);
-        const snapshot = { ...await this.initialRoutes(), routes, names: this.computerNames, directory };
+        const snapshot = { ...await this.initialRoutes(), routes, names: this.computerNames, directory, direct: { hosts: local.directHosts ?? {} } };
         if (this.#stopping || this.fleet !== fleet) return;
         this.#editors = snapshot.routes.filter(r => r.side === "device" && r.service === "guidance" &&
           r.guidance?.access === "edit" && r.fleetUnlocked && r.expires === undefined)
@@ -788,7 +873,9 @@ class SidebarSync {
         this.routeError = true;
         if (error.code !== "unauthorized" && [401, 403].includes(error.status)) {
           this.#localGrant = null;
+          this.#directGrants = null;
           delete local.localGrant;
+          delete local.directGrants;
           await this.#save();
         }
         await connectRoutes(await this.initialRoutes()).catch(() => {});
@@ -1159,11 +1246,18 @@ class SidebarSync {
   #forgetUnlock() {
     this.#remembered = null;
     this.#localGrant = null;
+    this.#directGrants = null;
+    this.#directPaths = {};
     return IOUtils.remove(unlockFile, { ignoreAbsent: true });
   }
 
   async #unlockLocal(passphrase, signal, remember = true) {
-    const access = await this.#client.openLocalGrant(this.#local.localGrant, { passphrase });
+    const access = this.#local.localGrant
+      ? await this.#client.openLocalGrant(this.#local.localGrant, { passphrase })
+      : null;
+    const direct = this.#local.directGrants
+      ? await this.#client.openDirectGrants(this.#local.directGrants, { passphrase })
+      : null;
     signal.throwIfAborted();
     this.#local.autoUnlock = !!remember;
     if (!remember) {
@@ -1172,6 +1266,7 @@ class SidebarSync {
     }
     await this.#save();
     this.#localGrant = access;
+    this.#directGrants = direct;
     await connectRoutes(await this.initialRoutes());
     this.#status("offline");
   }
@@ -1285,6 +1380,9 @@ class SidebarSync {
     if (this.#localGrant && this.#local.localGrant?.salt !== this.#client.fleetSalt) {
       this.#local.localGrant = await this.#client.sealLocalGrant(this.#localGrant);
     }
+    if (this.#directGrants && this.#local.directGrants?.salt !== this.#client.fleetSalt) {
+      this.#local.directGrants = await this.#client.sealDirectGrants(this.#directGrants);
+    }
   }
 
   changeFleetPassphrase(next, repeated, kind) {
@@ -1396,7 +1494,7 @@ class SidebarSync {
       const old = before.find(r => r.id === id);
       return old && routes.find(r => r.host === old.host && r.service === old.service)?.id;
     };
-    const { next: _, localGrant, tetRouteId, verified, ...local } = this.#local;
+    const { next: _, localGrant, directGrants, tetRouteId, verified, ...local } = this.#local;
     if (moved(tetRouteId)) local.tetRouteId = moved(tetRouteId);
     if (verified) {
       const pin = value => ({ ...value, routeId: moved(value.routeId) ?? value.routeId });
@@ -1784,6 +1882,7 @@ class SidebarSync {
     this.#attached = false;
     this.#local.denied = true;
     delete this.#local.localGrant;
+    delete this.#local.directGrants;
     this.#statusKey = null;
     this.#failures = 0;
     this.#verified = null;
