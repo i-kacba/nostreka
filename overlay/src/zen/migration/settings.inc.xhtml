@@ -72,6 +72,10 @@
   </section>
   <section id="computerPair" class="box" hidden="hidden"></section>
   <div id="roster">
+    <section id="replacementNotice" class="box warn-note" hidden="hidden"></section>
+    <section id="movedDoneNotice" class="box" hidden="hidden"></section>
+    <section id="fleetBanner" class="rows" hidden="hidden"></section>
+    <section id="fleetFlow" hidden="hidden"></section>
     <section id="fleetNotice" class="note" hidden="hidden"></section>
     <section id="phraseReminder" class="note" hidden="hidden">
       <h2 id="reminderTitle"></h2>
@@ -117,8 +121,12 @@
         <div class="actions">
           <button class="primary" id="unlock"></button>
           <button id="unlockWithPhone" hidden="hidden" data-pl="Użyj telefonu">Use your phone</button>
+          <button class="plain" id="noUnlockPhrase" hidden="hidden" data-pl="Nie mam frazy">I don’t have my passphrase</button>
         </div>
         <div id="phoneUnlockQr" hidden="hidden"></div>
+      </div>
+      <div class="actions" id="lockedLostActions" hidden="hidden">
+        <button id="lostLocked" data-pl="Coś zginęło">I lost something</button>
       </div>
       <p id="blockHint"><span data-pl="Jeśli urządzenie trafiło w niepowołane ręce, zablokuj je na swoim koncie. Nie potrzebujesz do tego frazy.">If a device falls into the wrong hands, block it in your account. You don’t need the passphrase for that.</span> <button class="plain" id="blockAccount" dir="ltr"></button></p>
     </section>
@@ -173,20 +181,35 @@
     <div id="missingHosts"></div>
     <section id="recovery" hidden="hidden">
       <h2 data-pl="Odzyskiwanie dostępu">Getting back in</h2>
-      <div class="box row">
-        <div class="grow">
-          <strong data-pl="Fraza">Passphrase</strong>
-          <small id="phraseChecked" class="working"></small>
-          <small data-pl="Otworzysz nią Flotę na nowym urządzeniu. Nie możemy jej odzyskać.">You’ll need it to open Fleet on a new device. We can’t recover it.</small>
+      <div class="rows">
+        <div class="row">
+          <div class="grow">
+            <strong data-pl="Fraza">Passphrase</strong>
+            <small id="phraseChecked" class="working"></small>
+            <small data-pl="Otworzysz nią Flotę na nowym urządzeniu. Nie możemy jej odzyskać.">You’ll need it to open Fleet on a new device. We can’t recover it.</small>
+          </div>
+          <button id="changePhrase" data-pl="Zmień">Change</button>
         </div>
-        <button id="changePhrase" data-pl="Zmień">Change</button>
+        <div class="row" id="recoveryPhone">
+          <div class="grow">
+            <strong data-pl="Telefon">Phone</strong>
+            <small id="recoveryPhoneHint"></small>
+          </div>
+          <small id="recoveryPhoneState" class="working" hidden="hidden" data-pl="Włączony">On</small>
+        </div>
+        <div class="row" id="recoveryWithout">
+          <div class="grow">
+            <strong data-pl="Bez frazy i telefonu">Without either</strong>
+            <small data-pl="Założysz nową Flotę. Rozmowy zostaną na komputerach.">You start a new Fleet. Conversations stay on your computers.</small>
+          </div>
+        </div>
       </div>
-      <div class="box row" id="recoveryPhone">
-        <div class="grow">
-          <strong data-pl="Telefon">Phone</strong>
-          <small id="recoveryPhoneHint"></small>
-        </div>
-        <small id="recoveryPhoneState" class="working" hidden="hidden" data-pl="Włączony">On</small>
+      <div class="box warn-note" id="soloHostNote" hidden="hidden">
+        <strong data-pl="Masz jeden komputer z agentami">You have one computer with agents</strong>
+        <p data-pl="Jeśli go stracisz, przepadną rozmowy i pliki. Rób jego kopię zapasową.">If you lose it, your conversations and files are gone. Back it up.</p>
+      </div>
+      <div class="actions">
+        <button id="lostSomething" data-pl="Coś zginęło">I lost something</button>
       </div>
     </section>
     <section id="contacts" hidden="hidden">

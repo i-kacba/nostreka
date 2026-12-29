@@ -476,6 +476,7 @@ fn stage_pkg(dest: &Path, release_json: &str, inputs: &str, ai_bin: Option<&Path
         "ai-release.mjs",
         "connect/listener.mjs",
         "connect/worker.mjs",
+        "connect/move.mjs",
         "connect/pair.mjs",
         "node_modules/@seszat/server/dist/bin.mjs",
         "node_modules/@seszat/sdk/dist/index.js",

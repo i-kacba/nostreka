@@ -46,7 +46,7 @@ export function requireBinding(saved) {
   }
 }
 
-function offeredServices(owner, hostOnly, storageOnly = false, browserOnly = false) {
+export function offeredServices(owner, hostOnly, storageOnly = false, browserOnly = false) {
   if (browserOnly) return ["browser"];
   return storageOnly ? ["storage"] : owner ? ["tet"] : hostOnly ? ["host", "tools"] : ["host", "tet"];
 }
@@ -65,7 +65,7 @@ export function checkOperator(saved, client, status) {
   }
 }
 
-function listen(home, external) {
+export function listen(home, external) {
   const child = spawn(fileURLToPath(new URL("../nostreka-ai", import.meta.url)), ["listen", home,
     ...(external ? ["--seszat"] : [])],
     { detached: true, stdio: "ignore" });

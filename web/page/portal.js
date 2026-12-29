@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
-import { device, leaveDevice } from "./device.js";
-import { browserSlot, choices, defaultHost, forgetDevice, loadDevice, markTemporaryTabHidden, saveChoice, saveDefaultHost, saveDevice, saveThreadView, signInSlot, threadViews } from "./profile.js";
+import { Connect } from "./connect.mjs";
+import { browserName, device, leaveDevice } from "./device.js";
+import { browserSlot, choices, claimTemporaryTab, defaultHost, forgetDevice, loadDevice, markTemporaryTabHidden, replaceDevice, saveChoice, saveDefaultHost, saveDevice, saveThreadView, signInSlot, threadViews } from "./profile.js";
 import { connectRoute, joinParts, readHosts, reconcileHandoffs, storageRoute } from "./transport.mjs";
 import { attachControl } from "./control.mjs";
 import { binaryExchange, continuationDeleted, excludesPersonalGuidance, guidanceSpace, dictationHosts, portalNavigation, remoteTabPlace, searchResults, storageExchange } from "./exchange.js";
 import { guidanceSession } from "./channel.mjs";
-import { button, date, t } from "./ui.js";
+import { button, date, notice, t, withdraw } from "./ui.js";
 
 const failure = (status, message) => Object.assign(new Error(message), { status });
 const offline = () => failure(503, t("This computer is offline. Try again when it reconnects.",
@@ -16,12 +17,18 @@ const loadLimit = 20_000;
 const storageEnded = () => failure(401, "Storage access ended.");
 const serviceFor = route => ["tet", "spaces", "space"].includes(route.mode) || route.originRef ? "tet" : "host";
 
-export function connectPortal({ gate, resetView, renderNav, open, active, restore, forget, pause, guidanceChanged, browsersChanged, modes, notifying, aside = () => false }) {
+export function connectPortal({ gate, resetView, renderNav, open, active, restore, forget, pause, guidanceChanged, browsersChanged, modes, notifying, aside = () => false, openFleet }) {
   const hosts = new Map();
   const management = new Map();
   const panels = new Map();
   const settings = new Set();
   let sessionManage;
+  let supportsNewFleet = false;
+  let fleetDialogs = 0;
+  let heldOpening = false;
+  let lastOldFleets = [];
+  let lastReplacement = null;
+  let dismissedReplacement = null;
   // Browser routes by Browser, and the module that shows their tabs once somebody opens one.
   let browsers = new Map(), browserSessions, shownAccess, browser, browserModule;
   const views = new Map();
@@ -46,6 +53,7 @@ export function connectPortal({ gate, resetView, renderNav, open, active, restor
     control = null;
     previousControl?.close();
     waitForHome = opening = null;
+    heldOpening = false;
     const previous = [...hosts.values()];
     hosts.clear();
     revokedStorage.clear();
@@ -1137,6 +1145,9 @@ export function connectPortal({ gate, resetView, renderNav, open, active, restor
       return gate(t("No access to Tet", "Brak dostępu do Teta"), noTetAccess(), available(), exit());
     }
     if (ready) {
+      // A conversation that opens by itself closes every dialog. Someone in Fleet may be showing a
+      // code to a computer or typing the passphrase, so it waits until they are done there.
+      if (fleetDialogs) return void (heldOpening = true);
       if (!nav.home && !saved.operator && waitForHome !== null && grants("tet").length) {
         waitForHome ??= setTimeout(() => { waitForHome = null; refresh(); }, 2000);
         return;
@@ -1152,7 +1163,19 @@ export function connectPortal({ gate, resetView, renderNav, open, active, restor
     } else if (hosts.size) {
       gate(t("Waiting for your computers", "Czekam na połączenie z komputerami"),
         t("Your threads will open when a computer comes online.",
-          "Wątki otworzą się, gdy któryś z komputerów będzie dostępny."), exit());
+          "Wątki otworzą się, gdy któryś z komputerów będzie dostępny."),
+        ...(openFleet ? [button(t("Open Fleet", "Otwórz Flotę"), () => openFleet(), "secondary")] : []),
+        exit());
+    } else if (client.webProfile().hosts.length === 0) {
+      const actions = [];
+      if (supportsNewFleet) actions.push(button(t("Move your computers", "Przenieś komputery"), () => openFleet?.("move"), "primary"));
+      actions.push(button(t("Open Fleet", "Otwórz Flotę"), () => openFleet?.(), supportsNewFleet ? "secondary" : "primary"));
+      if (lastOldFleets.length) actions.push(button(t("Restore the old Fleet", "Przywróć starą Flotę"), () => openFleet?.("restore"), "secondary"));
+      actions.push(exit());
+      gate(t("Move your computers", "Przenieś komputery"),
+        t("No computers in this Fleet yet. Move your computers here or open Fleet to manage access.",
+          "W tej Flocie nie ma jeszcze komputerów. Przenieś tu swoje komputery lub otwórz Flotę, żeby zarządzać dostępem."),
+        ...actions);
     } else {
       // Losing the last host does not prove that the device was removed.
       denied();
@@ -1391,7 +1414,7 @@ export function connectPortal({ gate, resetView, renderNav, open, active, restor
   }
 
   // Without an answer the single field opens every Fleet.
-  const phraseKind = stop => client.phraseKind(stop).catch(() => "own");
+  const phraseKind = (stop, fleetId) => client.phraseKind(stop, undefined, fleetId).catch(() => "own");
   const computers = {
     signal,
     subscribe(update, signal) {
@@ -1488,6 +1511,22 @@ export function connectPortal({ gate, resetView, renderNav, open, active, restor
     }
   }
 
+  const replacementMessage = () => t("A new Fleet was started on your account", "Na Twoim koncie założono nową Flotę");
+  function updateReplacementNotice(replacement) {
+    if (typeof document !== "object" || typeof notice !== "function") return;
+    if (replacement) {
+      if (dismissedReplacement !== replacement.at && lastReplacement?.at !== replacement.at) {
+        notice(replacementMessage(), button(t("It wasn’t me", "To nie ja"), () => openFleet?.("notme"), "danger"));
+        const bar = document.querySelector("#notice");
+        bar?.lastElementChild?.addEventListener("click", () => { dismissedReplacement = replacement.at; }, { once: true });
+      }
+      lastReplacement = replacement;
+    } else if (lastReplacement) {
+      lastReplacement = null;
+      withdraw(replacementMessage());
+    }
+  }
+
   async function watch() {
     clearTimeout(timer);
     if (watching) { dirty = true; return; }
@@ -1500,8 +1539,11 @@ export function connectPortal({ gate, resetView, renderNav, open, active, restor
       if (signal.aborted || current !== revision) return;
       const routes = await client.routes(status).catch(() => { if (current === revision) end(); });
       if (signal.aborted || current !== revision) return;
-      if (!routes.some(navigable) || routes.some(r => !r.web ||
+      if (!routes.some(navigable) && client.webProfile().hosts.length > 0 || routes.some(r => !r.web ||
           r.expires <= Date.now() || r.service === "guidance" && !r.expires)) return end();
+      supportsNewFleet = status.newFleet === 1;
+      lastOldFleets = status.oldFleets ?? [];
+      updateReplacementNotice(status.replacement);
       const initial = !control;
       if (!control) {
         const info = await client.attach(signal);
@@ -1643,8 +1685,68 @@ export function connectPortal({ gate, resetView, renderNav, open, active, restor
     await saveDevice(client, trusted, signal, true).catch(() => {});
     if (trusted) localStorage.setItem("nostreka.scope." + client.id, String(Date.now()));
   }
+  async function switchClient(next) {
+    disconnect();
+    client.lock();
+    client = next;
+    signal.addEventListener("abort", () => next.lock(), { once: true });
+    names = new Map(next.webProfile().hosts.map(h => [h.id, h.name]));
+    if (!trusted) await claimTemporaryTab(next.id, signal, { fresh: true });
+    saved = restore(client.id);
+  }
+
+  // Keep the current browser or tab credential in its slot until the replacement is saved.
+  async function signInForNewFleet(attempt, openSignIn) {
+    const stop = AbortSignal.any([signal, attempt]);
+    const previous = client;
+    // Even if the dialog closes during begin(), get the handle needed to cancel the link.
+    const pending = await Connect.begin(location.origin, browserName(), signal);
+    const cancel = () => void pending.cancel().catch(() => {});
+    if (stop.aborted) {
+      cancel();
+      throw stop.reason;
+    }
+    stop.addEventListener("abort", cancel, { once: true });
+    openSignIn(pending.signIn.url);
+    while (true) {
+      await new Promise(resolve => setTimeout(resolve, 1500));
+      stop.throwIfAborted();
+      const result = await pending.status(stop).catch(error => {
+        if (stop.aborted || error.status && error.status < 500) throw error;
+        return null;
+      });
+      if (!result) continue;
+      const { status } = result;
+      if (status === "pending") break;
+      if (status !== "sign-in") throw failure(410);
+    }
+    return async (phrase, kind) => {
+      const next = await pending.startNewFleet(phrase, kind, {
+        session: "web",
+        save: created => replaceDevice(created, trusted, previous.id, stop),
+      }, stop);
+      stop.removeEventListener("abort", cancel);
+      signal.throwIfAborted();
+      await switchClient(next);
+      verify();
+      // Clearing the old view closed its dialogs. Open the code on the new session.
+      const code = await next.showMoveCode(phrase, signal).catch(() => null);
+      if (!signal.aborted && client === next) openFleet("move", { code, kind });
+    };
+  }
+
   const fleet = {
     signal,
+    signInForNewFleet,
+    hold() {
+      fleetDialogs++;
+      return () => {
+        fleetDialogs--;
+        if (fleetDialogs || !heldOpening) return;
+        heldOpening = false;
+        refresh();
+      };
+    },
     origin: typeof location === "object" ? location.origin : "",
     selfId: () => client?.id,
     trusted: () => trusted,
@@ -1726,6 +1828,48 @@ export function connectPortal({ gate, resetView, renderNav, open, active, restor
     },
     personContacts: () => client.personContacts(),
     withdrawPerson: id => client.withdrawPerson(id),
+    async showMoveCode(phrase, attempt) {
+      const stop = AbortSignal.any([signal, attempt]);
+      if (!client.canManageFleet) await fleet.unlock(phrase, stop);
+      return client.showMoveCode(phrase, stop);
+    },
+    async checkMoves(attempt) {
+      const stop = AbortSignal.any([signal, attempt]);
+      const res = await client.checkMoves(stop);
+      if (res.moved?.length) {
+        names = new Map(client.webProfile().hosts.map(h => [h.id, h.name]));
+        await saveDevice(client, trusted, signal, true).catch(() => {});
+        if (trusted) localStorage.setItem("nostreka.scope." + client.id, String(Date.now()));
+        verify();
+        for (const update of settings) update();
+      }
+      return res;
+    },
+    nextMoveCode: () => client.nextMoveCode(),
+    hideMoveCode: () => client.hideMoveCode(),
+    async restoreFleet(phrase, oldFleetId, attempt, otherComputers = 0) {
+      const stop = AbortSignal.any([signal, attempt]);
+      const previous = client;
+      const movedInCurrent = Math.max(previous.webProfile().hosts.length, otherComputers);
+      const next = await client.restoreFleet(phrase, oldFleetId, {
+        session: "web",
+        save: created => replaceDevice(created, trusted, previous.id, stop),
+      }, stop);
+      stop.throwIfAborted();
+      const switched = next !== previous;
+      const message = t("Old Fleet restored.", "Przywrócono starą Flotę.") +
+        (switched && movedInCurrent > 0
+          ? t(` Computers still in the new one: ${movedInCurrent}. Move them back.`,
+            ` Komputery w nowej: ${movedInCurrent}. Przenieś je z powrotem.`)
+          : "");
+      if (switched) {
+        await switchClient(next);
+        if (typeof document === "object" && typeof notice === "function") notice(message);
+      }
+      verify();
+      for (const update of settings) update();
+      return { switched, message };
+    },
     hostLoad(hostId, stop) {
       const match = [...hosts.values()].find(h => h.route.host === hostId &&
         ["host", "tet", "storage"].includes(h.route.service) && h.request);
