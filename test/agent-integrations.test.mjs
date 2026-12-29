@@ -296,6 +296,11 @@ test("an agent quietly saves a difficulty in its own Space, also without a task"
   assert.deepEqual([group.count, group.totalSeen], [2, 3]);
   assert.deepEqual(await groups("personal"), []);
 
+  // The bridge itself keeps the report's group, Space and task from the agent.
+  const raw = await fetch(descriptor.url.replace(/\/tasks$/, "/spaces/friction"), { method: "POST", body: JSON.stringify(report),
+    headers: { authorization: `Bearer ${descriptor.token}`, "x-seszat-thread-id": "thread-owner" } });
+  assert.deepEqual(await raw.json(), { saved: true });
+
   // The agent cannot choose the Space, thread or task.
   for (const extra of [{ space: secret.id }, { threadId: "thread-two" }, { task: "studio#a1b2" }]) {
     assert.equal((await first("report_friction", { ...report, ...extra })).isError, true);

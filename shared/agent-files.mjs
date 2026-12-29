@@ -156,8 +156,9 @@ const HOME_ROUTES = new Map([
   ["/spaces/report", ["agentSpaceReport", ["space", "since", "until"]]],
   ["/spaces/edit", ["agentEditSpace", ["space", "name", "description", "archived", "moveTo", "caretaker", "caretakerThreads", "reviewPullRequests"]]],
   ["/spaces/move", ["agentMoveToSpace", ["to", "thread", "item", "preview", "plan"]]],
-  // Only what the agent noticed. The home works out the thread, Space and task itself.
-  ["/spaces/friction", ["recordFrictionReport", ["symptom", "impact", "location", "requestId"]]],
+  // Only what the agent noticed goes in, and only whether it was saved comes back, never the linked task or group.
+  ["/spaces/friction", ["recordFrictionReport", ["symptom", "impact", "location", "requestId"],
+    report => ({ saved: !report.deleted && !report.unavailable })]],
   ["/pulls/hand-over", ["agentHandOverPull", ["pull", "head", "base", "task", "title", "after", "back"]]],
   // Its own method, so that an older home refuses it instead of taking it for a handover to be reviewed there.
   ["/pulls/claim", ["agentClaimPull", ["pull", "head", "base", "task", "merges"]]],
@@ -726,12 +727,12 @@ export async function handleAgentFilesHttp(request, response, backend, { signal 
     if (homeRoute) {
       if (request.method !== "POST") return sendJson(response, 405, { error: "Method not allowed." });
       if (!backend.callHome) fail(503, "Your Tet home is unavailable here.");
-      const [method, fields] = homeRoute;
+      const [method, fields, answer = value => value] = homeRoute;
       const body = (await readJsonBody(request, signal)) ?? {};
-      return sendJson(response, 200, await backend.callHome(method, {
+      return sendJson(response, 200, answer(await backend.callHome(method, {
         ...Object.fromEntries(fields.map(field => [field, body[field]])),
         threadId: ctx.threadId, parentThreadId: ctx.parentThreadId,
-      }, signal));
+      }, signal)));
     }
     // Seszat's own protocol for shared preferences.
     if (url.pathname === "/v1/preferences") {

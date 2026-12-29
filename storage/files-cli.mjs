@@ -461,7 +461,7 @@ async function runStdioMcp(env = process.env) {
       const requestId = createHash("sha256").update(JSON.stringify([session, args.symptom, args.impact, args.location])).digest("hex");
       const { value, error } = await callHome("/spaces/friction", { ...args, requestId });
       if (error) return failed(`Not confirmed: ${error} Go on with the request and don't try again.`);
-      return { content: [{ type: "text", text: JSON.stringify({ saved: !value.deleted && !value.unavailable }) }] };
+      return { content: [{ type: "text", text: JSON.stringify(value) }] };
     },
   );
   server.registerTool(
