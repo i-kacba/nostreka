@@ -39,7 +39,7 @@ async function setup(t) {
     return client;
   };
   const owner = await enroll("Mac");
-  await owner.start(null);
+  await owner.start({ tab: { value: 1 } });
   const hosts = [];
   for (const [name, services] of [["Draugr", ["host", "tet"]], ["Hephaistos", ["host", "tools"]]]) {
     const host = await enroll(name, { operator: true, services });
@@ -85,6 +85,11 @@ for (const session of ["web", "mobile", undefined]) {
       { session, installed: !session, save: next => { saved = next.id; } });
     assert.equal(saved, device.id);
     assert.equal((await browser.status()).replacement.restored, false);
+    const { revision, state } = await browser.read(0);
+    state.items.later = { value: 2 };
+    await browser.write(revision, state);
+    await browser.status();
+    assert.deepEqual((await browser.read(0)).state.items, { tab: { value: 1 }, later: { value: 2 } });
     assert.equal((await browser.status()).routes.filter(r => r.device === browser.id && !r.pending).length > 0, true);
 
     const code = await device.showMoveCode(newPhrase);
