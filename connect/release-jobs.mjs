@@ -3,12 +3,12 @@
 // userdata/secrets/release-jobs.json, together with the command that knows how. Only names, inputs and results leave here.
 //
 // `command run` gets { id, job, ...inputs } as JSON on standard input. `command show ID` prints what became of it as JSON
-// with a `state`, and fails for an ID it doesn't know. The same ID never does finished work again, goes on after an
+// with its `id`, `job`, `input` and `state`, and fails for an ID it doesn't know. The same ID never does finished work again, goes on after an
 // interruption and is refused while it is at work.
 import { execFile, spawn } from "node:child_process";
 import { lstatSync, readFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
-import { promisify } from "node:util";
+import { isDeepStrictEqual, promisify } from "node:util";
 import { fail } from "../shared/seszat.mjs";
 
 const uuid = /^[\da-f]{8}(-[\da-f]{4}){3}-[\da-f]{12}$/, jobName = /^[a-z][a-z\d-]{0,63}$/, inputName = /^[a-z][A-Za-z\d_]{0,63}$/;
@@ -37,7 +37,8 @@ export function createReleaseJobs(db, settings, patience = 10_000) {
   db.exec("CREATE TABLE IF NOT EXISTS release_jobs (id TEXT PRIMARY KEY, request TEXT NOT NULL, refused INTEGER NOT NULL DEFAULT 0)");
   const sql = db.createTagStore();
 
-  async function show(id, { command }) {
+  // The command keeps its own records, so an ID may belong to other work there. Its result is never taken for this one.
+  async function show({ id, job, inputs }, { command }) {
     if (!command) return;
     let found;
     try {
@@ -45,12 +46,13 @@ export function createReleaseJobs(db, settings, patience = 10_000) {
       found = JSON.parse(stdout);
     } catch { return; }
     if (!states.includes(found?.state)) return;
+    if (!isDeepStrictEqual([found.id, found.job, found.input], [id, job, inputs])) fail(409, "This request was already used for another job.");
     const { state, reason, result } = found;
     return { state, ...(typeof reason === "string" && { reason: reason.slice(0, 2500) }), ...(state === "done" && plain(result) && { result }) };
   }
   // "unconfirmed" means that nobody can say. Asking again with the same ID is safe then.
-  const outcome = async (id, config) => await show(id, config) ??
-    { state: sql.get`SELECT refused FROM release_jobs WHERE id=${id}`?.refused ? "refused" : "unconfirmed" };
+  const outcome = async (ask, config) => await show(ask, config) ??
+    { state: sql.get`SELECT refused FROM release_jobs WHERE id=${ask.id}`?.refused ? "refused" : "unconfirmed" };
 
   // It outlives this process, because the channel that asked may close long before a release is out.
   const start = ({ command }, request) => new Promise(resolve => {
@@ -67,21 +69,22 @@ export function createReleaseJobs(db, settings, patience = 10_000) {
   // more whether the person still agrees, right before the job starts.
   return async ({ commandId: id, lookup, job, inputs, confirm }, signal) => {
     if (!uuid.test(id ?? "") || !validJob(job) || !validInputs(inputs)) fail(400, "Invalid release job.");
-    const config = settings(), request = JSON.stringify({ ...inputs, id, job });
+    const ask = { id, job, inputs }, config = settings(), request = JSON.stringify({ ...inputs, id, job });
     const sent = sql.get`SELECT request FROM release_jobs WHERE id=${id}`;
     if (sent && sent.request !== request) fail(409, "This request was already used for another job.");
-    if (lookup) return sent ? outcome(id, config) : null;
+    if (lookup) return sent ? outcome(ask, config) : null;
     if (!config.jobs.includes(job)) fail(403, "This computer doesn’t offer this job.");
-    if (sent) {
-      const known = await show(id, config);
-      if (known?.state === "done") return known;
-    }
+    const before = await show(ask, config);
+    if (sent && before?.state === "done") return before;
     if (await confirm?.() !== true) fail(403, "The person's consent could not be confirmed.");
     signal?.throwIfAborted();
+    // The operator may have changed the list meanwhile. Nothing waits from here until the start.
+    const current = settings();
+    if (!current.jobs.includes(job) || !isDeepStrictEqual(current.command, config.command)) fail(403, "This computer doesn’t offer this job.");
     // Written before the job starts, so its answer can be read after a crash in between.
     sql.run`INSERT INTO release_jobs (id,request) VALUES (${id},${request}) ON CONFLICT (id) DO UPDATE SET refused=0`;
-    const failed = await start(config, request);
-    const known = await show(id, config);
+    const failed = await start(current, request);
+    const known = await show(ask, current);
     if (known) return known;
     if (!failed) return { state: "unconfirmed" };
     if (db.isOpen) sql.run`UPDATE release_jobs SET refused=1 WHERE id=${id}`;

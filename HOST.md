@@ -896,7 +896,7 @@ As the user of the host, write `$NOSTREKA_HOME/userdata/secrets/release-jobs.jso
 ```
 
 - `command run` gets `{"id":"<UUID>","job":"app",…inputs}` as JSON on standard input. It checks the inputs itself.
-- `command show <UUID>` prints JSON with `state` (`running`, `done`, `later` or `held`) and optionally `reason` and an object `result`. It fails for an ID it doesn't know. The home sees only these three fields.
+- `command show <UUID>` prints JSON with the `id`, `job` and `input` (the inputs as an object) of the request, its `state` (`running`, `done`, `later` or `held`) and optionally `reason` and an object `result`. It fails for an ID it doesn't know. An answer for another request counts as a conflict. The home sees only `state`, `reason` and `result`.
 - The same ID must never repeat finished work, must go on after an interruption, and must be refused while it is at work. Save the state before you start and exit nonzero when you refuse a request.
 - A job runs outside the channel that asked for it, so a lost connection doesn't stop it. A restart of the `nostreka-ai` service can. To let a long job outlive it, have the command start a unit with `systemd-run --user`.
 

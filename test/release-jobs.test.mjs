@@ -26,11 +26,12 @@ if (action === "show") {
   const ask = JSON.parse(fs.readFileSync(0, "utf8"));
   if (ask.commit === "wrong") process.exit(1);
   if (fs.existsSync(file(ask.id)) && JSON.parse(fs.readFileSync(file(ask.id))).state === "done") process.exit(0);
-  save(ask.id, { state: "running", steps: ["private"] });
+  const { id: number, job, ...input } = ask, own = { id: number, job, input };
+  save(ask.id, { ...own, state: "running", steps: ["private"] });
   if (ask.commit === "killed" && !fs.existsSync(dir + "/repaired")) process.exit(1);
   if (ask.commit === "slow") while (!fs.existsSync(dir + "/go")) await new Promise(next => setTimeout(next, 10));
   fs.appendFileSync(dir + "/log", ask.id + " " + ask.job + "\\n");
-  save(ask.id, { state: "done", result: { tag: "v1" }, steps: ["private"] });
+  save(ask.id, { ...own, state: "done", result: { tag: "v1" }, steps: ["private"] });
 }`;
 
 function computer(t) {
@@ -84,6 +85,10 @@ test("only the names on this computer's own list start", async t => {
   for (const bad of [{ job: "../app" }, { commandId: "1" }, { inputs: { job: "phone" } }, { inputs: { commit: { a: 1 } } }, { inputs: [] }])
     await assert.rejects(act(ask(bad)), refused(400));
   for (const confirm of [undefined, async () => false]) await assert.rejects(act(ask({ confirm })), refused(403));
+  // Taken off the list, or given another command, while the home confirms.
+  await assert.rejects(act(ask({ confirm: async () => { host.write(["phone"]); return true; } })), refused(403));
+  host.write(["app"]);
+  await assert.rejects(act(ask({ confirm: async () => { fs.writeFileSync(host.file, JSON.stringify({ command: [process.execPath], jobs: ["app"] })); return true; } })), refused(403));
   host.write(["phone"]);
   await assert.rejects(act(ask()), refused(403));
   host.write(["app"]);
@@ -91,6 +96,27 @@ test("only the names on this computer's own list start", async t => {
   assert.deepEqual(releaseJobs(host.home), { jobs: [] });
   fs.rmSync(host.file);
   assert.deepEqual(releaseJobs(host.home), { jobs: [] });
+  assert.deepEqual(host.done(), []);
+});
+
+// Catches the result of other work that the command already knows under the same ID.
+test("a result counts only for the job and inputs that were asked for", async t => {
+  const host = computer(t), db = host.db(), act = host.run(db), mine = ask();
+  const record = more => fs.writeFileSync(join(host.dir, mine.commandId + ".json"),
+    JSON.stringify({ id: mine.commandId, job: "app", input: { commit }, state: "done", result: { tag: "v0" }, ...more }));
+  let asked = 0;
+  const confirm = async () => { asked++; return true; };
+  for (const other of [{ input: { commit: "b".repeat(40) } }, { job: "phone" }, { id: randomUUID() }]) {
+    record(other);
+    await assert.rejects(act({ ...mine, confirm }), refused(409));
+  }
+  assert.equal(asked, 0);
+  assert.equal(await act({ ...mine, lookup: true }), null);
+  record();
+  assert.deepEqual(await act(mine), { state: "done", result: { tag: "v0" } });
+  record({ input: { commit: "b".repeat(40) } });
+  await assert.rejects(act({ ...mine, lookup: true }), refused(409));
+  await assert.rejects(act(mine), refused(409));
   assert.deepEqual(host.done(), []);
 });
 
