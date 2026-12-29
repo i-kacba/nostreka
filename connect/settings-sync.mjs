@@ -15,7 +15,17 @@ const usage = `Usage: nostreka-ai settings-sync on [--use shared|local]
        nostreka-ai settings-sync status`;
 
 // The Seszat this NOSTREKA_HOME runs: its own, or the existing one that setup kept.
-export function installation(home) {
+export function installation(home, config = new URL("../../hosting.json", import.meta.url)) {
+  // Setup can keep an existing engine even if an earlier run left an ID in the operator directory.
+  const managed = binding(config);
+  if (managed?.operator === home && managed.external) {
+    const saved = binding(bindingPath(home, true));
+    if (managed.initializing || !managed.home || !managed.environmentId ||
+        saved?.home !== managed.home || saved.environmentId !== managed.environmentId) {
+      throw new Error("The Connect binding does not match the managed Seszat installation.");
+    }
+    return { saved, engine: managed.home };
+  }
   const own = existsSync(join(home, "userdata/environment-id"));
   const saved = binding(bindingPath(home, !own));
   return { saved, engine: own ? home : saved?.home };
