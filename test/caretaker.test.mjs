@@ -1198,6 +1198,47 @@ test("what waits for another task is taken up once that is done", { timeout: 300
   assert.equal(sent.length, 1);
 });
 
+test("the last green merge starts and wakes dependents before the release check", { timeout: 30000 }, async t => {
+  const { refs, sent, say, patch, block, mode, pass, work, stage, clock } =
+    await openSpace(t, ["Build", "Start", "Resume", "Needs the deployment", "Also needs a decision", "Decision"]);
+  const [build, start, resume, live, both, decision] = refs;
+  for (const ref of [start, resume, live, both]) await block(ref, build);
+  await say(decision, { state: "decide" });
+  await block(both, decision);
+  await patch(live, { "nostreka.waitForLive": [(await stage(build)).uid] });
+  const at = new Date(clock.now).toISOString();
+  await say(build, { state: "waiting", by: "ship" });
+  await say(resume, { state: "waiting", wakeAt: "2099-01-01T00:00:00Z" });
+  const deliver = (state, ci) => patch(build, { "nostreka.delivery": { pulls: [
+    { url: pull(1), at, state: "done", ci: "passed", releasedAt: at },
+    { url: pull(2), at: new Date().toISOString(), state, ci },
+  ] } });
+  await deliver("queued", "passed");
+  await mode("act");
+  for (const [state, ci] of [["stopped", "passed"], ["merged", "failed"], ["merged", "pending"], ["merged", undefined]]) {
+    await deliver(state, ci);
+    await pass(minute);
+    assert.deepEqual(work(), []);
+  }
+  // The tool can update delivery without rewriting the task's earlier waiting note.
+  await deliver("merged", "passed");
+  await pass(minute);
+  assert.deepEqual(work().flat().sort(), [start, resume].sort());
+  for (const message of sent) assert.match(message.text, /may still be waiting for release/);
+  assert.equal((await stage(build)).stage, "waiting");
+  assert.equal((await stage(live)).stage, "blocked");
+  assert.equal((await stage(both)).stage, "blocked");
+  await deliver("done", "passed");
+  await say(build, { state: "check", by: "ship" });
+  // The check of "Resume" is still running, so the next batch gathers for an hour.
+  await pass(hour);
+  assert.ok(work().flat().includes(build));
+  assert.equal((await stage(start)).stage, "ready");
+  assert.equal((await stage(live)).stage, "blocked");
+  await say(build, { state: "live" });
+  assert.equal((await stage(live)).stage, "ready");
+});
+
 // Catches a chain of work that stands still behind a result the person has not tried yet, and one that overtakes the person's word.
 test("work builds on a result that only waits for the person", { timeout: 30000 }, async t => {
   const { refs, sent, say, set, block, mode, pass, work } = await openSpace(t, ["Released", "Next step", "Asked first", "Behind that", "Open question", "Behind the question"]);
@@ -1209,7 +1250,7 @@ test("work builds on a result that only waits for the person", { timeout: 30000 
   await mode("act");
   await pass(minute);
   assert.deepEqual(work(), [[refs[1]]]);
-  assert.match(sent[0].text, /still open, but what it built is out[^]*don't wait for that/);
+  assert.match(sent[0].text, /still open[^]*Build on/);
   // The person no longer needs to see it first.
   await set(refs[2], { involve: "report" });
   await pass(minute);

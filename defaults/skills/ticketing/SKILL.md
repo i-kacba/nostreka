@@ -19,9 +19,9 @@ workable.
 Keep a mechanical rename together if all callers can switch at once. For
 changes to stored formats or contracts across versions, use `migrating`.
 Distinguish work that can start after a merge from work that needs a live
-capability or the end of support for older clients. Make that condition
-explicit in the blocking task or as an external dependency so the next
-step cannot start early.
+capability or the end of support for older clients. In Spaces, mark blockers
+that must be live in `nostreka.waitForLive` on the dependent ticket as
+described in `nostreka-work`. Record other external conditions explicitly.
 
 For a proposed breakdown, return the tickets and dependencies in the reply.
 When publication is authorized, use the project's tracker (`nostreka-work`

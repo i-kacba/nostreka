@@ -114,7 +114,7 @@ const purposes = {
     "one visit for all of them. Close what works with evidence. Finish something small that is missing. If more is missing, release your claim " +
     "and remove the `state` from `nostreka.now`, with `text` saying what is left. If something is still pending, renew `waiting` and " +
     "replace the old `wakeAt` with the next UTC check time or omit it when an external service will report back. " +
-    "When it waits for another task, link that one as its blocker. The caretaker returns once that is done.",
+    "Link a task it waits for as its blocker. If it needs a running change, mark that dependency in `nostreka.waitForLive`.",
   review: "Nobody works on these. Only find out whether each one still makes sense, and leave the list easier to read. Build nothing and claim " +
     "nothing. Look at the current code, the released product and newer tasks. Age alone proves nothing. Close one that is done, a duplicate or " +
     "outdated, with evidence. When you are not sure, leave it open. Rewrite only a title that would not tell the person what it is about three " +
@@ -130,8 +130,8 @@ export function brief({ reason, tasks, earlier = [] }, { space }) {
   return `${reason === "check" ? "You check" : reason === "review" ? "You look through" : reason === "release" ? "You release" : "You take on"} ${tasks.length === 1 ? "a task" : tasks.length + " tasks"} for the caretaker of the Space "${space}". ` +
     "The person agreed that this runs without them, and nobody watches this thread.\n\n" + purposes[reason] + "\n\n" +
     tasks.map(task => `- ${task.name}#${task.ref}: ${task.title}`).join("\n") + "\n\n" +
-    (tasks.some(task => task.ahead) ? "A task that blocks this one is still open, but what it built is out and only waits for the person to accept it. " +
-      "Build on it as it is and don't wait for that.\n\n" : "") +
+    (tasks.some(task => task.ahead) ? "A prerequisite is still open and may still be waiting for release. " +
+      "Build on the available result without assuming it is deployed. Leave its verification and closure to its own task.\n\n" : "") +
     (earlier.length ? "Earlier threads: " + earlier.join(", ") + "\n" : "") + (reason === "review" ? `
 Work by the skill \`nostreka-work\`, except for claiming. Leave alone what another thread has taken up meanwhile. Set no \`state\` in \`nostreka.now\`, and ask the person nothing.` : `
 Work by the skill \`nostreka-work\`. Claim the task with \`ntsk\` before you start. If a thread that is still at work holds it, leave it alone and finish here.

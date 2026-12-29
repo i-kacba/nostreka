@@ -34,12 +34,18 @@ function boardRow(issue, project) {
 const byAttention = (a, b) => (b.priority === 0) - (a.priority === 0) || Date.parse(b.updatedAt) - Date.parse(a.updatedAt);
 
 const blockersOf = (issue, links) => links.filter(link => link.type === "blocks" && link.to?.uid === issue.uid && link.from?.status === "open").map(link => link.from.uid);
-// What the task was for is out, and only the person's look at it is left. Others can build on that, unless the person
-// has asked to accept it first. A task can also wait for the person while its pull request is still on its way.
-function isOut(issue) {
-  const { stage, involve } = taskState(issue);
-  return ["accept", "live"].includes(stage) && involve !== "accept" &&
-    !deliveryOf(issue.metadata)?.pulls.some(pull => ["queued", "stopped", "merged"].includes(pull.state));
+// A release check belongs to the predecessor. An agent's own wait can be for more work,
+// even when all the pull requests it handed over so far have merged.
+function canBuildOn(issue, waitForLive) {
+  const { stage, involve, by } = taskState(issue);
+  if (involve === "accept") return false;
+  const out = stage === "accept" || stage === "live";
+  const delivery = by && (stage === "waiting" || stage === "check");
+  if (!out && !delivery && stage !== "release") return false;
+  const pulls = deliveryOf(issue.metadata)?.pulls ?? [];
+  if (out && pulls.every(p => p.state === "done" || p.state === "cancelled")) return true;
+  return !waitForLive && pulls.length > 0 &&
+    pulls.every(p => (p.state === "merged" || p.state === "done") && p.ci === "passed");
 }
 
 function normalizeLink(issueUid, link) {
@@ -112,10 +118,13 @@ export function createKata(tasks) {
     signal?.throwIfAborted();
     return rows;
   }
-  // Whether something still blocks a task, and whether it goes ahead of a blocker that is out but not closed.
-  async function blocking(uids, signal, known) {
-    const out = (await readBlockers(uids, signal, known)).map(issue => !!issue && isOut(issue)), blocked = out.includes(false);
-    return { blocked, ahead: (!blocked && out.length > 0) || undefined };
+  // Only dependencies that need a running change wait for it to go live.
+  async function blocking(issue, signal, { known, links } = {}) {
+    const uids = links ? blockersOf(issue, links) : (issue.blocked_by ?? []).filter(row => row.status === "open").map(row => row.uid);
+    const live = issue.metadata?.["nostreka.waitForLive"];
+    const blockers = await readBlockers(uids, signal, known);
+    const blocked = blockers.some(row => !row || !canBuildOn(row, Array.isArray(live) && live.includes(row.uid)));
+    return { blocked, ahead: (!blocked && blockers.length > 0) || undefined };
   }
   // When the last blocker of a waiting task was done, unless that was before the wait began. An agent can write a time that
   // is still to come, and the ledger knows when it did.
@@ -123,7 +132,13 @@ export function createKata(tasks) {
     const uids = (issue.blocked_by ?? []).map(row => row.uid);
     if (!uids.length || taskState(issue).stage !== "waiting") return;
     const said = row => Math.min(...[taskState(row).at, row.updated_at].map(at => Date.parse(at)).filter(Number.isFinite));
-    const last = Math.max(...(await readBlockers(uids, signal, known)).map(row => row ? row.status === "closed" ? Date.parse(row.closed_at) : said(row) : NaN));
+    const last = Math.max(...(await readBlockers(uids, signal, known)).map(row => {
+      if (!row) return NaN;
+      if (row.status === "closed") return Date.parse(row.closed_at);
+      // The last green check can arrive without a new note on a multi-PR task.
+      const pulls = deliveryOf(row.metadata)?.pulls ?? [];
+      return Math.max(said(row), ...pulls.map(p => Math.min(Date.parse(p.at), Date.parse(row.updated_at))));
+    }));
     return last > said(issue) ? new Date(last).toISOString() : undefined;
   }
 
@@ -150,7 +165,7 @@ export function createKata(tasks) {
       labels,
       child_counts: { open: children.filter(child => child.status === "open").length, total: children.length },
       parent: links.find(link => link.type === "parent" && link.from?.uid === issue.uid)?.to,
-      ...await blocking(blockersOf(issue, links), signal),
+      ...await blocking(issue, signal, { links }),
       comments: comments.slice(-5),
       links: links.map(link => normalizeLink(issue.uid, link)).filter(Boolean),
     };
@@ -234,7 +249,7 @@ export function createKata(tasks) {
     if (!Array.isArray(open.data?.issues) || !Array.isArray(closed.data?.issues)) fail(502, "Invalid Tasks list.");
     const known = new Map([...open.data.issues, ...closed.data.issues].map(issue => [issue.uid, issue]));
     const issues = await Promise.all(open.data.issues.map(async issue => {
-      const state = await blocking((issue.blocked_by ?? []).filter(row => row.status === "open").map(row => row.uid), signal, known);
+      const state = await blocking(issue, signal, { known });
       return { ...issue, ...state, freedAt: state.blocked ? undefined : await freedAt(issue, signal, known) };
     }));
     return underPlans([...issues, ...closed.data.issues.filter(issue => Date.parse(issue.closed_at) > Date.now() - week)]
@@ -410,7 +425,7 @@ export function createKata(tasks) {
       if (!projectUid) fail(404, "Task unavailable.");
       const [labels, links] = ["labels", "links"].map(key => Array.isArray(res.data[key]) ? res.data[key] : []);
       return { spaceId: spaceId(projectUid), issue: ref, title: issue.title, uid: issue.uid ?? uid,
-        state: taskState({ ...issue, labels, ...await blocking(blockersOf(issue, links), signal) }) };
+        state: taskState({ ...issue, labels, ...await blocking(issue, signal, { links }) }) };
     },
 
     // Read-only issue lookup for linking and visibility checks, including inherited "together" from ancestor plans.
@@ -447,7 +462,7 @@ export function createKata(tasks) {
       const ref = issue.short_id ?? issue.ref;
       if (!validRef(ref) || typeof issue.title !== "string") fail(502, "Invalid Tasks issue.");
       const parentUid = links.find(link => link.type === "parent" && link.from?.uid === issue.uid)?.to?.uid;
-      const state = taskState({ ...issue, labels, ...await blocking(blockersOf(issue, links), signal) });
+      const state = taskState({ ...issue, labels, ...await blocking(issue, signal, { links }) });
       const row = { uid: issue.uid, parent: parentUid, together: state.together };
       await underPlans([row], { id: issue.project_id }, signal);
       const { threadIds } = task(issue);
@@ -587,12 +602,14 @@ export function createKata(tasks) {
       const [{ data }, active] = await Promise.all([
         tasks.request("GET", "/api/v1/issues?meta=" + encodeURIComponent("nostreka.source=" + key), { signal }), activeProjects(signal)]);
       if (!Array.isArray(data?.issues)) fail(502, "Invalid Tasks list.");
-      return data.issues.flatMap(issue => {
+      const known = new Map(data.issues.map(issue => [issue.uid, issue]));
+      return (await Promise.all(data.issues.map(async issue => {
         const owner = active.find(row => row.id === issue.project_id || row.name === issue.project_name);
+        if (!owner) return;
         const { ref, title } = task(issue);
-        const blocked = (issue.blocked_by ?? []).some(row => row.status === "open");
-        return owner ? [{ project: spaceId(owner.uid), ref, uid: issue.uid, title, stage: taskState({ ...issue, blocked }).stage }] : [];
-      });
+        const { stage } = taskState({ ...issue, ...await blocking(issue, signal, { known }) });
+        return { project: spaceId(owner.uid), ref, uid: issue.uid, title, stage };
+      }))).filter(Boolean);
     },
     // Every task with a pull request that was handed over and is not merged yet.
     async handed(signal) {
