@@ -19,6 +19,7 @@ use sha2::Sha256;
 use tokio::sync::{Notify, mpsc, oneshot};
 
 use super::direct::{DirectEvent, DirectPath};
+use super::direct_tcp::{AddressKind, TcpTransport, generate_ephemeral_keypair};
 use super::{decode, encode, now_ms, traffic};
 
 const CHUNK: usize = 12 * 1024;
@@ -128,8 +129,45 @@ pub struct ChannelRoute {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum PathKind {
+    Lan,
+    Tailnet,
     Direct,
     Relay,
+}
+
+impl PathKind {
+    fn from_address(kind: AddressKind) -> Self {
+        match kind {
+            AddressKind::Lan => Self::Lan,
+            AddressKind::Tailnet => Self::Tailnet,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Lan => "lan",
+            Self::Tailnet => "tailnet",
+            Self::Direct => "direct",
+            Self::Relay => "relay",
+        }
+    }
+
+    fn is_direct(self) -> bool {
+        matches!(self, Self::Lan | Self::Tailnet | Self::Direct)
+    }
+
+    fn is_tcp(self) -> bool {
+        matches!(self, Self::Lan | Self::Tailnet)
+    }
+
+    fn rank(self) -> u8 {
+        match self {
+            Self::Lan => 4,
+            Self::Tailnet => 3,
+            Self::Direct => 2,
+            Self::Relay => 1,
+        }
+    }
 }
 
 /// Set once; any number of waiters.
@@ -250,10 +288,18 @@ struct State {
     message_window: usize,
     /// Whether the peer accepts multi-chunk JSON messages on lane 1.
     bulk_messages: bool,
+    /// Whether the peer understands `{ type: "direct-addresses" }` frames.
+    accepts_addresses: bool,
     counter: u64,
     signal_number: u32,
     last_signal: u32,
     keys: Option<(Aes256Gcm, Aes256Gcm)>,
+    eph_secret: Option<p256::SecretKey>,
+    eph_pub: Option<Vec<u8>>,
+    peer_nonce: Option<String>,
+    attach_token: Option<String>,
+    tcp: Option<TcpTransport>,
+    tcp_only: bool,
     local_expiry: i64,
     lanes: [Lane; 2],
     barriers: HashMap<MessageId, Arc<Sent>>,
@@ -330,10 +376,17 @@ impl Channel {
                 resumes: false,
                 message_window: WINDOW,
                 bulk_messages: false,
+                accepts_addresses: false,
                 counter: 0,
                 signal_number: 0,
                 last_signal: 0,
                 keys: None,
+                eph_secret: None,
+                eph_pub: None,
+                peer_nonce: None,
+                attach_token: None,
+                tcp: None,
+                tcp_only: false,
                 local_expiry: i64::MAX,
                 lanes: Default::default(),
                 barriers: HashMap::new(),
@@ -391,12 +444,219 @@ impl Channel {
         self.0.direct_path.load(Ordering::SeqCst)
     }
 
-    pub fn path(&self) -> Option<&'static str> {
-        match self.0.state.lock().unwrap().path {
-            Some(PathKind::Direct) => Some("direct"),
-            Some(PathKind::Relay) => Some("relay"),
-            None => None,
+    /// Create a channel opened directly over TCP (`mode == "open"`) without Connect.
+    pub fn new_direct_tcp(
+        route: ChannelRoute,
+        kind: AddressKind,
+        encrypt: Aes256Gcm,
+        decrypt: Aes256Gcm,
+        attach_token: String,
+        peer_hello: &Value,
+        stream: tokio::net::TcpStream,
+        events: mpsc::UnboundedSender<ChannelEvent>,
+    ) -> Self {
+        struct DirectTcpLink {
+            closed: AtomicBool,
+            channel: Mutex<Option<Channel>>,
         }
+        impl Link for DirectTcpLink {
+            fn alive(&self) -> bool {
+                !self.closed.load(Ordering::SeqCst)
+            }
+            fn independent(&self) -> bool {
+                !self.closed.load(Ordering::SeqCst)
+            }
+            fn stop(&self, code: u16, reason: Option<&str>, retry_at: Option<i64>) {
+                if self.closed.swap(true, Ordering::SeqCst) {
+                    return;
+                }
+                let ch = self.channel.lock().unwrap().clone();
+                let reason = reason.map(str::to_owned);
+                if let Some(ch) = ch {
+                    tokio::spawn(async move { ch.finish(code, reason, retry_at) });
+                }
+            }
+            fn signal(&self, _data: String) {}
+            fn forward(&self, _packet: Arc<Vec<u8>>) {}
+            fn use_relay(&self, _want: bool) {}
+        }
+
+        let link = Arc::new(DirectTcpLink { closed: AtomicBool::new(false), channel: Mutex::new(None) });
+        let (w0, r0) = mpsc::unbounded_channel();
+        let (w1, r1) = mpsc::unbounded_channel();
+        let (incoming, incoming_rx) = mpsc::unbounded_channel();
+        let (control, control_rx) = mpsc::unbounded_channel();
+        let path_kind = PathKind::from_address(kind);
+        let message_window = if peer_hello.get("window") == Some(&json!(SMALL_WINDOW)) { SMALL_WINDOW } else { WINDOW };
+        let bulk_messages = peer_hello.get("bulk") == Some(&json!(true));
+        let inner = Arc::new(Inner {
+            route,
+            nonce: String::new(),
+            link: link.clone(),
+            state: Mutex::new(State {
+                closed: false,
+                ready: true,
+                relayed: false,
+                limited_until: 0,
+                path: Some(path_kind),
+                link_id: 1,
+                resumes: false,
+                message_window,
+                bulk_messages,
+                accepts_addresses: true,
+                counter: 0,
+                signal_number: 0,
+                last_signal: 0,
+                keys: Some((encrypt, decrypt)),
+                eph_secret: None,
+                eph_pub: None,
+                peer_nonce: None,
+                attach_token: Some(attach_token),
+                tcp: None,
+                tcp_only: true,
+                local_expiry: i64::MAX,
+                lanes: Default::default(),
+                barriers: HashMap::new(),
+                queued_bytes: 0,
+                pending_bytes: 0,
+                pending_frames: 0,
+                binary_active: 0,
+                ack_scheduled: false,
+                brief: false,
+                started: Instant::now(),
+                retry_at: None,
+            }),
+            events,
+            confirmed: Done { flag: AtomicBool::new(false), notify: Notify::new() },
+            stopped: Done { flag: AtomicBool::new(false), notify: Notify::new() },
+            direct: None,
+            direct_path: AtomicBool::new(true),
+            writers: [w0, w1],
+            incoming,
+            deliver: [Notify::new(), Notify::new()],
+            control,
+        });
+        let channel = Self(inner);
+        *link.channel.lock().unwrap() = Some(channel.clone());
+
+        let pkt_ch = channel.clone();
+        let close_ch = channel.clone();
+        let transport = TcpTransport::spawn(
+            stream,
+            kind,
+            move |bytes| {
+                traffic::count(&pkt_ch.0.route.service, true, bytes.len());
+                pkt_ch.received(bytes);
+            },
+            move || {
+                close_ch.on_tcp_closed(kind);
+            },
+        );
+        channel.0.state.lock().unwrap().tcp = Some(transport);
+
+        tokio::spawn(channel.clone().write_lane(r0));
+        tokio::spawn(channel.clone().write_lane(r1));
+        tokio::spawn(channel.clone().read_packets(incoming_rx));
+        tokio::spawn(channel.clone().deliver_lane(0));
+        tokio::spawn(channel.clone().deliver_lane(1));
+        tokio::spawn(channel.clone().handle_control(control_rx));
+        tokio::spawn(channel.clone().tick());
+
+        // Emit Open and wait for acceptance just like Connect channels.
+        let open_ch = channel.clone();
+        tokio::spawn(async move {
+            let _ = open_ch.0.events.send(ChannelEvent::Path(path_kind.as_str()));
+            let (opened, opening) = tokio::sync::oneshot::channel();
+            if open_ch.0.events.send(ChannelEvent::Open(opened)).is_err() {
+                open_ch.0.link.stop(4000, None, None);
+                return;
+            }
+            let accepted = tokio::select! {
+                accepted = opening => accepted.unwrap_or(false),
+                _ = open_ch.0.stopped.wait() => false,
+            };
+            if !accepted || open_ch.check().is_err() {
+                open_ch.0.link.stop(4000, None, None);
+                return;
+            }
+            open_ch.0.confirmed.set();
+        });
+        channel
+    }
+
+    /// Upgrade an existing live channel in-place onto an authenticated LAN/tailnet TCP stream.
+    /// Does not close the channel or repeat already-acknowledged messages.
+    pub fn attach_tcp(&self, kind: AddressKind, stream: tokio::net::TcpStream) -> bool {
+        let next = PathKind::from_address(kind);
+        let mut state = self.0.state.lock().unwrap();
+        if !state.ready || !self.live_locked(&state) {
+            return false;
+        }
+        if state.path.is_some_and(|p| p.rank() > next.rank()) {
+            return false;
+        }
+        if let Some(old) = state.tcp.take() {
+            old.cancel.stop();
+        }
+        let pkt_ch = self.clone();
+        let close_ch = self.clone();
+        let transport = TcpTransport::spawn(
+            stream,
+            kind,
+            move |bytes| {
+                traffic::count(&pkt_ch.0.route.service, true, bytes.len());
+                pkt_ch.received(bytes);
+            },
+            move || {
+                close_ch.on_tcp_closed(kind);
+            },
+        );
+        state.tcp = Some(transport);
+        state.retry_at = None;
+        self.switch_to(&mut state, Some(next));
+        drop(state);
+        self.0.link.use_relay(false);
+        true
+    }
+
+    fn on_tcp_closed(&self, kind: AddressKind) {
+        let mut state = self.0.state.lock().unwrap();
+        let matching = state.tcp.as_ref().is_some_and(|t| t.kind == kind);
+        if !matching {
+            return;
+        }
+        state.tcp = None;
+        if state.tcp_only {
+            drop(state);
+            self.0.link.stop(4000, None, None);
+            return;
+        }
+        if !self.live_locked(&state) {
+            return;
+        }
+        if state.path == Some(PathKind::from_address(kind)) {
+            let next = state.relayed.then_some(PathKind::Relay);
+            self.switch_to(&mut state, next);
+            let limited = state.limited_until > now_ms();
+            drop(state);
+            if limited {
+                self.wait_for_direct();
+            } else {
+                self.0.link.use_relay(true);
+            }
+        }
+    }
+
+    pub fn attach_token(&self) -> Option<String> {
+        self.0.state.lock().unwrap().attach_token.clone()
+    }
+
+    pub fn accepts_addresses(&self) -> bool {
+        self.0.state.lock().unwrap().accepts_addresses
+    }
+
+    pub fn path(&self) -> Option<&'static str> {
+        self.0.state.lock().unwrap().path.map(PathKind::as_str)
     }
 
     /// `channel.expires = value`: the served session's own deadline.
@@ -483,7 +743,7 @@ impl Channel {
     pub fn relayed(&self, value: bool) {
         let mut state = self.0.state.lock().unwrap();
         state.relayed = value;
-        if state.path != Some(PathKind::Direct) {
+        if !state.path.is_some_and(PathKind::is_direct) {
             self.switch_to(&mut state, value.then_some(PathKind::Relay));
         }
     }
@@ -493,7 +753,7 @@ impl Channel {
         let mut state = self.0.state.lock().unwrap();
         state.limited_until = retry_at;
         state.relayed = false;
-        if state.path == Some(PathKind::Direct) {
+        if state.path.is_some_and(PathKind::is_direct) {
             return;
         }
         self.switch_to(&mut state, None);
@@ -512,6 +772,9 @@ impl Channel {
             return;
         }
         state.closed = true;
+        if let Some(tcp) = state.tcp.take() {
+            tcp.cancel.stop();
+        }
         for lane in &mut state.lanes {
             for item in lane.window.values() {
                 item.done.set();
@@ -555,7 +818,7 @@ impl Channel {
         if self.live() { Ok(()) } else { Err(Disconnected) }
     }
 
-    fn derive(&self, link_id: u32, peer_nonce: &str) -> Result<(Aes256Gcm, Aes256Gcm), Disconnected> {
+    fn derive(&self, link_id: u32, peer_nonce: &str) -> Result<((Aes256Gcm, Aes256Gcm), String), Disconnected> {
         let route = &self.0.route;
         let own = &self.0.nonce;
         let peer_bytes = decode(peer_nonce).filter(|_| super::valid_id(peer_nonce)).ok_or(Disconnected)?;
@@ -568,7 +831,7 @@ impl Channel {
         let side = if route.host_side { "host" } else { "device" };
         let other = if route.host_side { "device" } else { "host" };
         let hk = Hkdf::<Sha256>::new(Some(&salt), &secret);
-        let key = |sender: &str| -> Result<Aes256Gcm, Disconnected> {
+        let expand = |sender: &str| -> Result<[u8; 32], Disconnected> {
             let info = serde_json::to_vec(&json!([
                 "nostreka/2", "binary", link_id, route.id, route.host, route.device, route.service,
                 first, second, sender
@@ -576,9 +839,56 @@ impl Channel {
             .map_err(|_| Disconnected)?;
             let mut okm = [0u8; 32];
             hk.expand(&info, &mut okm).map_err(|_| Disconnected)?;
-            Aes256Gcm::new_from_slice(&okm).map_err(|_| Disconnected)
+            Ok(okm)
         };
-        Ok((key(side)?, key(other)?))
+        let enc = Aes256Gcm::new_from_slice(&expand(side)?).map_err(|_| Disconnected)?;
+        let dec = Aes256Gcm::new_from_slice(&expand(other)?).map_err(|_| Disconnected)?;
+        let attach = encode(&expand("attach-token")?);
+        Ok(((enc, dec), attach))
+    }
+
+    fn derive_ephemeral(
+        &self,
+        link_id: u32,
+        peer_nonce: &str,
+        own_eph: &p256::SecretKey,
+        own_pub: &[u8],
+        peer_pub_b64: &str,
+    ) -> Result<((Aes256Gcm, Aes256Gcm), String), Disconnected> {
+        let peer_pub_bytes = decode(peer_pub_b64).filter(|b| b.len() == 65 && b[0] == 0x04).ok_or(Disconnected)?;
+        let peer_pub = p256::PublicKey::from_sec1_bytes(&peer_pub_bytes).map_err(|_| Disconnected)?;
+        let shared = p256::ecdh::diffie_hellman(own_eph.to_nonzero_scalar(), peer_pub.as_affine());
+        let route = &self.0.route;
+        let own = &self.0.nonce;
+        let secret = decode(&route.secret).ok_or(Disconnected)?;
+        let salt = decode(&route.id).ok_or(Disconnected)?;
+        let mut ikm = Vec::with_capacity(secret.len() + 32);
+        ikm.extend_from_slice(&secret);
+        ikm.extend_from_slice(shared.raw_secret_bytes());
+        let (first, second) = if route.host_side { (own.as_str(), peer_nonce) } else { (peer_nonce, own.as_str()) };
+        let own_pub_b64 = encode(own_pub);
+        let (host_eph, device_eph) = if route.host_side {
+            (own_pub_b64.as_str(), peer_pub_b64)
+        } else {
+            (peer_pub_b64, own_pub_b64.as_str())
+        };
+        let side = if route.host_side { "host" } else { "device" };
+        let other = if route.host_side { "device" } else { "host" };
+        let hk = Hkdf::<Sha256>::new(Some(&salt), &ikm);
+        let expand = |sender: &str| -> Result<[u8; 32], Disconnected> {
+            let info = serde_json::to_vec(&json!([
+                "nostreka/2", "binary", link_id, route.id, route.host, route.device, route.service,
+                first, second, "ephemeral", host_eph, device_eph, sender
+            ]))
+            .map_err(|_| Disconnected)?;
+            let mut okm = [0u8; 32];
+            hk.expand(&info, &mut okm).map_err(|_| Disconnected)?;
+            Ok(okm)
+        };
+        let enc = Aes256Gcm::new_from_slice(&expand(side)?).map_err(|_| Disconnected)?;
+        let dec = Aes256Gcm::new_from_slice(&expand(other)?).map_err(|_| Disconnected)?;
+        let attach = encode(&expand("attach-token")?);
+        Ok(((enc, dec), attach))
     }
 
     /// The five public bytes are the channel and class. Every encryption under
@@ -649,6 +959,12 @@ impl Channel {
         if !self.live_locked(state) {
             return self.0.link.stop(4000, None, None);
         }
+        if state.path.is_some_and(PathKind::is_tcp)
+            && let Some(tcp) = &state.tcp
+            && tcp.tx.send(packet.clone()).is_ok()
+        {
+            return traffic::count(&self.0.route.service, true, packet.len());
+        }
         if state.path == Some(PathKind::Direct)
             && let Some(direct) = &self.0.direct
             && direct.send(packet)
@@ -666,7 +982,7 @@ impl Channel {
             return;
         }
         state.path = next;
-        self.0.direct_path.store(state.ready && next == Some(PathKind::Direct), Ordering::SeqCst);
+        self.0.direct_path.store(state.ready && next.is_some_and(PathKind::is_direct), Ordering::SeqCst);
         let Some(next) = next else { return };
         // The same ciphertext can move between paths only within this generation.
         let now = Instant::now();
@@ -686,10 +1002,7 @@ impl Channel {
         for packet in &resend {
             self.send_frame(state, packet);
         }
-        let _ = self.0.events.send(ChannelEvent::Path(match next {
-            PathKind::Direct => "direct",
-            PathKind::Relay => "relay",
-        }));
+        let _ = self.0.events.send(ChannelEvent::Path(next.as_str()));
     }
 
     fn wait_for_direct(&self) {
@@ -1070,15 +1383,21 @@ impl Channel {
     }
 
     fn on_connected(&self, link_id: u32, peer_nonce: &str, resumes: bool) -> Result<(), Disconnected> {
-        let keys = self.derive(link_id, peer_nonce)?;
+        let (keys, attach_token) = self.derive(link_id, peer_nonce)?;
+        let (eph_secret, eph_pub) = generate_ephemeral_keypair();
+        let eph_b64 = encode(&eph_pub);
         {
             let mut state = self.0.state.lock().unwrap();
             state.link_id = link_id;
             state.resumes = resumes;
             state.keys = Some(keys);
+            state.eph_secret = Some(eph_secret);
+            state.eph_pub = Some(eph_pub);
+            state.peer_nonce = Some(peer_nonce.to_owned());
+            state.attach_token = Some(attach_token);
         }
         let side = if self.0.route.host_side { "host" } else { "device" };
-        let mut hello = json!({ "hello": side, "window": SMALL_WINDOW, "bulk": true });
+        let mut hello = json!({ "hello": side, "window": SMALL_WINDOW, "bulk": true, "directAddresses": true, "eph": eph_b64 });
         if self.0.route.host_side {
             hello["ownerBlock"] = json!(true);
         }
@@ -1115,11 +1434,31 @@ impl Channel {
         }
         let brief = {
             let mut state = self.0.state.lock().unwrap();
+            // Upgrade to forward-secret ephemeral keys if both peers advertised `eph`.
+            if let Some(peer_eph) = message.get("eph").and_then(Value::as_str)
+                && let (Some(own_eph), Some(own_pub), Some(peer_nonce)) = (
+                    state.eph_secret.take(),
+                    state.eph_pub.take(),
+                    state.peer_nonce.take(),
+                )
+            {
+                let (keys, attach_token) =
+                    self.derive_ephemeral(state.link_id, &peer_nonce, &own_eph, &own_pub, peer_eph)?;
+                state.keys = Some(keys);
+                state.attach_token = Some(attach_token);
+            } else {
+                state.eph_secret = None;
+                state.eph_pub = None;
+                state.peer_nonce = None;
+            }
             if message.get("window") == Some(&json!(SMALL_WINDOW)) {
                 state.message_window = SMALL_WINDOW;
             }
             if message.get("bulk") == Some(&json!(true)) {
                 state.bulk_messages = true;
+            }
+            if message.get("directAddresses") == Some(&json!(true)) {
+                state.accepts_addresses = true;
             }
             state.ready = true;
             state.brief
@@ -1166,13 +1505,15 @@ impl Channel {
                 DirectEvent::Up => {
                     let mut state = self.0.state.lock().unwrap();
                     state.retry_at = None;
-                    self.switch_to(&mut state, Some(PathKind::Direct));
+                    if !state.path.is_some_and(PathKind::is_tcp) {
+                        self.switch_to(&mut state, Some(PathKind::Direct));
+                    }
                     drop(state);
                     self.0.link.use_relay(false);
                 }
                 DirectEvent::Down => {
                     let mut state = self.0.state.lock().unwrap();
-                    if !self.live_locked(&state) {
+                    if !self.live_locked(&state) || state.path.is_some_and(PathKind::is_tcp) {
                         continue;
                     }
                     let next = state.relayed.then_some(PathKind::Relay);
@@ -1215,7 +1556,7 @@ impl Channel {
             && now >= at
         {
             state.retry_at = None;
-            if state.path != Some(PathKind::Direct) {
+            if !state.path.is_some_and(PathKind::is_direct) {
                 if now_ms() >= state.limited_until {
                     drop(state);
                     self.0.link.use_relay(true);

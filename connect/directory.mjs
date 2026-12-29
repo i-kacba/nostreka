@@ -4,6 +4,7 @@ import { existsSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { attachControl } from "../shared/control.mjs";
+import { startDirectTcpListener } from "../shared/direct-tcp.mjs";
 import { keepTraffic } from "../shared/traffic.mjs";
 import { linkRoute } from "../shared/link-keys.mjs";
 import { connectRoute } from "../shared/transport.mjs";
@@ -30,7 +31,9 @@ async function verifyOwnerBlock(block, saved) {
 function history(file, operator, contact) {
   const db = new DatabaseSync(file + ".fleet.sqlite", { timeout: 1000 });
   db.exec("CREATE TABLE IF NOT EXISTS routes (id TEXT PRIMARY KEY, operator TEXT, retired INTEGER);" +
-    "CREATE TABLE IF NOT EXISTS blocked (id TEXT PRIMARY KEY)");
+    "CREATE TABLE IF NOT EXISTS blocked (id TEXT PRIMARY KEY);" +
+    "CREATE TABLE IF NOT EXISTS grants (id TEXT PRIMARY KEY, operator TEXT, envelope TEXT NOT NULL);" +
+    "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
   // The offline merger needs a verified listing for this pairing, even when it
   // has no grants. Keep the existing three-column revocation ledger compatible.
   let scope;
@@ -45,12 +48,63 @@ function history(file, operator, contact) {
   const remember = db.prepare("INSERT OR IGNORE INTO routes VALUES (?,?,0)");
   const retire = db.prepare("INSERT OR REPLACE INTO routes VALUES (?,?,1)");
   const retired = db.prepare("SELECT 1 FROM routes WHERE id=? AND retired=1");
+  const saveMeta = db.prepare("INSERT OR REPLACE INTO meta VALUES (?,?)");
+  const readMeta = db.prepare("SELECT value FROM meta WHERE key=?");
+  const listGrants = db.prepare("SELECT id, envelope FROM grants WHERE operator=?");
+  const saveGrant = db.prepare("INSERT OR REPLACE INTO grants VALUES (?,?,?)");
+  const deleteGrant = db.prepare("DELETE FROM grants WHERE id=?");
   return {
     close: () => db.close(),
     confirmed: routes => scope?.run(operator, Number(routes.some(r => r.service === "manage"))),
     block: id => block.run(id),
+    blocked: id => !!blocked.get(id),
     revoke: id => retire.run(id, operator),
     retired: id => !!retired.get(id),
+    saveGrants(status, wanted, isVaulted) {
+      const own = (status.devices ?? []).find(d => d.id === operator);
+      const statusMeta = {
+        fleet: status.fleet,
+        wire: status.wire,
+        instance: status.instance,
+        salt: status.salt,
+        devices: own ? [own] : [],
+        browser: status.browser,
+      };
+      const rawById = new Map((status.routes ?? []).filter(r => r?.id).map(r => [r.id, r]));
+      const kept = new Set(wanted.filter(r => r.web !== true && r.expires === undefined).map(r => r.id));
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        saveMeta.run("status_meta", JSON.stringify(statusMeta));
+        saveMeta.run("vaulted", isVaulted ? "1" : "0");
+        for (const { id } of listGrants.all(operator)) {
+          if (!kept.has(id)) deleteGrant.run(id);
+        }
+        for (const route of wanted) {
+          if (route.web === true || route.expires !== undefined) continue;
+          const raw = rawById.get(route.id);
+          if (raw) saveGrant.run(route.id, operator, JSON.stringify(raw));
+        }
+        db.exec("COMMIT");
+      } catch (error) {
+        db.exec("ROLLBACK");
+        throw error;
+      }
+    },
+    loadCachedStatus() {
+      if (blocked.get(operator)) return null;
+      const metaRow = readMeta.get("status_meta");
+      if (!metaRow) return null;
+      let status;
+      try { status = JSON.parse(metaRow.value); } catch { return null; }
+      const isVaulted = readMeta.get("vaulted")?.value === "1";
+      const routes = [];
+      for (const { id, envelope } of listGrants.all(operator)) {
+        if (retired.get(id)) continue;
+        try { routes.push(JSON.parse(envelope)); } catch {}
+      }
+      status.routes = routes;
+      return { status, vaulted: isVaulted };
+    },
     observe({ devices, routes = [], people = [] }, managerId) {
       const live = new Set();
       db.exec("BEGIN IMMEDIATE");
@@ -113,7 +167,8 @@ export function operator(saved, client, update, { file, services, select, reconc
   let control, version, dirty = true, task, terminal, retryAt = 0, backoff = 500;
   let peer, stun, vaulted = false;
   const watchers = new Map();
-  let generation = 0, requested = [], allowed = [], checked = 0, mono = 0, lastSubscribed = "", marked = -Infinity;
+  let generation = 0, requested = [], allowed = [], cached = [], checked = 0, mono = 0, lastSubscribed = "", marked = -Infinity;
+  let directListener = null;
   let attemptController = new AbortController();
   // Bound directory freshness by the same 15s as a control lease. Check on
   // every frame, since JavaScript timers can run after queued I/O on wake.
@@ -380,6 +435,7 @@ export function operator(saved, client, update, { file, services, select, reconc
         try { writeFileSync(file + ".connected", "", { mode: 0o600 }); } catch {}
       }
       allowed = wanted;
+      cached = wanted.filter(r => r.web !== true && r.expires === undefined);
       retryAt = 0;
       const subscriptions = wanted.filter(r => r.side === "device" && ["storage", "browser"].includes(r.service)).map(r => r.id).sort();
       const subKey = subscriptions.join(",");
@@ -389,6 +445,7 @@ export function operator(saved, client, update, { file, services, select, reconc
       }
       // Keep the last confirmed key separation on channels that outlive Connect.
       vaulted = status.devices.find(d => d.id === saved.managerId).vaulted === true;
+      try { local.saveGrants(status, wanted, vaulted); } catch {}
       update(wanted, control, { authorized, revoked, onOwnerBlock });
       if (people) {
         const active = pairs.filter(p => local.allow({ id: "person/" + p.id, host: client.id, device: p.peer.id }));
@@ -400,10 +457,69 @@ export function operator(saved, client, update, { file, services, select, reconc
     }
   }
   function applyWithdrawals() {
-    const kept = allowed.filter(r => !local.withdrawn(r));
-    if (kept.length === allowed.length) return;
-    allowed = kept;
-    update.prune(allowed);
+    const keptAllowed = allowed.filter(r => !local.withdrawn(r));
+    const keptCached = cached.filter(r => !local.withdrawn(r));
+    if (keptAllowed.length === allowed.length && keptCached.length === cached.length) return;
+    allowed = keptAllowed;
+    cached = keptCached;
+    const union = [...keptAllowed];
+    const ids = new Set(union.map(r => r.id));
+    for (const r of keptCached) if (!ids.has(r.id)) union.push(r);
+    update.prune(union);
+  }
+  async function loadCachedGrants() {
+    try {
+      checkBinding();
+      if (local.blocked(client.id) || local.blocked(saved.managerId)) return;
+      const snapshot = local.loadCachedStatus();
+      if (!snapshot) return;
+      const list = await client.routes(snapshot.status, saved.managerId);
+      if (stopped.aborted) return;
+      cached = list.filter(route =>
+        route.web !== true && route.expires === undefined &&
+        !(contactOnly && route.service === "manage") &&
+        (route.service === "peer" ? peer : select(route, snapshot.status)) &&
+        !local.withdrawn(route));
+      if (snapshot.vaulted) {
+        vaulted = true;
+        update.setOwnerBlock?.(onOwnerBlock);
+      }
+    } catch { /* Missing or unreadable cache simply waits for Connect. */ }
+  }
+  async function startDirect(explicitTargets) {
+    await loadCachedGrants();
+    if (stopped.aborted) return [];
+    if (!explicitTargets && (process.env.NOSTREKA_DIRECT_LISTEN === "0" || saved.directDisabled)) return [];
+    const listener = await startDirectTcpListener({
+      explicitTargets,
+      grants: () => {
+        if (stopped.aborted) return [];
+        try { checkBinding(); } catch { return []; }
+        if (local.blocked(client.id) || local.blocked(saved.managerId)) return [];
+        const source = allowed.length ? allowed : cached;
+        return source.filter(r => r.side === "host" && r.web !== true && r.expires === undefined && !local.withdrawn(r));
+      },
+      attachCheck: (routeId, token) => update.hasAttachToken?.(routeId, token) ?? false,
+      onAddressesChanged: addrs => update.setDirectAddresses?.(addrs),
+      onIncoming: incoming => {
+        if (stopped.aborted) return incoming.transport.close();
+        try { checkLocal(); } catch { return incoming.transport.close(); }
+        if (local.retired(incoming.route.id)) return incoming.transport.close();
+        update.incomingDirect?.(incoming);
+      },
+    });
+    if (stopped.aborted) {
+      listener.close();
+      return [];
+    }
+    directListener?.close();
+    directListener = listener;
+    const addrs = listener.addresses();
+    update.setDirectAddresses?.(addrs);
+    return addrs;
+  }
+  if (process.env.NOSTREKA_DIRECT_LISTEN !== "0" && !saved.directDisabled) {
+    void startDirect().catch(() => {});
   }
   // Another process can unpair this computer, block a device or withdraw a grant while Connect is away.
   function checkLocal() {
@@ -450,7 +566,8 @@ export function operator(saved, client, update, { file, services, select, reconc
   }
   return {
     // After an error the directory has already dropped what needs Connect. Only 401 and 403 end it.
-    tick, reset,
+    tick, reset, startDirect,
+    directAddresses: () => directListener?.addresses() ?? [],
     notify(event) {
       return authorized() && !!control?.notify(event);
     },
@@ -475,6 +592,8 @@ export function operator(saved, client, update, { file, services, select, reconc
     close() {
       if (lifetime.signal.aborted) return;
       lifetime.abort();
+      directListener?.close();
+      directListener = null;
       unlink?.();
       links?.connected(null);
       reset();

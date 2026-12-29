@@ -4,6 +4,7 @@ import { createSeszatClient } from "@seszat/sdk";
 import { routes } from "../shared/routes.mjs";
 import { guidanceSession } from "../shared/channel.mjs";
 import { attachControl } from "../shared/control.mjs";
+import { parseCustomAddress } from "../shared/direct-tcp.mjs";
 import { connectRoute } from "../shared/transport.mjs";
 import { endpoint, fail, granted, requirePerson, requirePersonal } from "../shared/seszat.mjs";
 import { remoteProviders } from "./remote-providers.mjs";
@@ -81,13 +82,81 @@ export async function checkRoutes(config, list, directory) {
   } finally { timeout.removeEventListener("abort", close); close(); }
 }
 
-export function connectedServices(pool, app, assignedHome, notify, { idleMs = 60_000 } = {}) {
+export function connectedServices(pool, app, assignedHome, notify, { idleMs = 60_000, onDirectState } = {}) {
   const owners = new Map(), services = new Map(), views = new Map();
   const fleet = new Set();
   const management = new Map();
   const channels = new Map();
   const jobs = new Map();
+  const directHosts = new Map(); // hostId -> { enabled: boolean, custom: string, learned: [], lastWorked: null }
+  const routePaths = new Map(); // routeId -> "lan" | "tailnet" | "direct" | "relay" | null
   let home, verified, selected, control, identityKey, generation = 0;
+
+  function addressesFor(hostId) {
+    const entry = directHosts.get(hostId);
+    if (entry?.enabled === false) return [];
+    const custom = entry?.custom ? parseCustomAddress(entry.custom) : null;
+    const learned = Array.isArray(entry?.learned) ? entry.learned : [];
+    const combined = [];
+    const seen = new Set();
+    const push = addr => {
+      if (!addr?.host || !addr?.port) return;
+      const key = `${addr.host}:${addr.port}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      combined.push(addr);
+    };
+    // Try last working address first if it is still known or configured.
+    if (entry?.lastWorked) {
+      const lwKey = `${entry.lastWorked.host}:${entry.lastWorked.port}`;
+      const stillValid = (custom && `${custom.host}:${custom.port}` === lwKey) ||
+        learned.some(a => `${a.host}:${a.port}` === lwKey);
+      if (stillValid) push(entry.lastWorked);
+    }
+    if (custom?.kind === "lan") push(custom);
+    for (const a of learned) if (a.kind === "lan") push(a);
+    if (custom?.kind === "tailnet") push(custom);
+    for (const a of learned) if (a.kind === "tailnet") push(a);
+    return combined;
+  }
+
+  function sanitizeAddresses(list) {
+    if (!Array.isArray(list)) return [];
+    const out = [];
+    const seen = new Set();
+    for (const item of list) {
+      if (!item || typeof item.host !== "string" || !Number.isInteger(item.port) ||
+          item.port < 1 || item.port > 65535 || !["lan", "tailnet"].includes(item.kind)) continue;
+      const key = `${item.host}:${item.port}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({ host: item.host, port: item.port, kind: item.kind });
+    }
+    return out;
+  }
+
+  function computePaths() {
+    const rank = { local: 5, lan: 4, tailnet: 3, webrtc: 2, relay: 1 };
+    const byHost = {};
+    const record = (hostId, p) => {
+      if (!hostId || !p) return;
+      const mapped = p === "direct" ? "webrtc" : p;
+      if (!rank[mapped]) return;
+      if (!byHost[hostId] || rank[mapped] > rank[byHost[hostId]]) byHost[hostId] = mapped;
+    };
+    if (local?.preferred && local?.browserOperator && (local.browserOnly || local.host?.ready)) {
+      record(local.browserOperator, "local");
+    }
+    for (const route of targets) {
+      const p = routePaths.get(route.id) ?? update.path?.(route.id);
+      if (p) record(route.host, p);
+    }
+    return byHost;
+  }
+
+  function emitPaths() {
+    onDirectState?.({ type: "paths", paths: computePaths() });
+  }
 
   // An open direct channel works without Connect. Before that, only Connect can reach a computer.
   const reachable = id => !!control?.active || update.independent(id);
@@ -238,7 +307,32 @@ export function connectedServices(pool, app, assignedHome, notify, { idleMs = 60
             releaseHold();
             await reader.cancel(reason).catch(() => {});
           },
-        });
+        }, {
+    direct: {
+      addressesFor,
+      onLearnedAddresses(hostId, addresses) {
+        const clean = sanitizeAddresses(addresses);
+        const entry = directHosts.get(hostId) ?? { enabled: true, custom: "", learned: [], lastWorked: null };
+        const same = JSON.stringify(entry.learned) === JSON.stringify(clean);
+        entry.learned = clean;
+        directHosts.set(hostId, entry);
+        if (!same) onDirectState?.({ type: "learned", hostId, addresses: clean });
+      },
+      onWorked(hostId, addr) {
+        const entry = directHosts.get(hostId) ?? { enabled: true, custom: "", learned: [], lastWorked: null };
+        const lastWorked = { host: addr.host, port: addr.port, kind: addr.kind };
+        const same = JSON.stringify(entry.lastWorked) === JSON.stringify(lastWorked);
+        entry.lastWorked = lastWorked;
+        directHosts.set(hostId, entry);
+        if (!same) onDirectState?.({ type: "worked", hostId, address: lastWorked });
+      },
+      onPathChanged(routeId, path) {
+        if (path) routePaths.set(routeId, path);
+        else routePaths.delete(routeId);
+        emitPaths();
+      },
+    },
+  });
         return { ...opened, stream: guarded };
       } catch (err) {
         releaseHold();
@@ -394,10 +488,37 @@ export function connectedServices(pool, app, assignedHome, notify, { idleMs = 60
           clearTimeout(catalogTimeout);
           entry.users--;
           if (current()) idle(entry);
-        });
+        }, {
+    direct: {
+      addressesFor,
+      onLearnedAddresses(hostId, addresses) {
+        const clean = sanitizeAddresses(addresses);
+        const entry = directHosts.get(hostId) ?? { enabled: true, custom: "", learned: [], lastWorked: null };
+        const same = JSON.stringify(entry.learned) === JSON.stringify(clean);
+        entry.learned = clean;
+        directHosts.set(hostId, entry);
+        if (!same) onDirectState?.({ type: "learned", hostId, addresses: clean });
+      },
+      onWorked(hostId, addr) {
+        const entry = directHosts.get(hostId) ?? { enabled: true, custom: "", learned: [], lastWorked: null };
+        const lastWorked = { host: addr.host, port: addr.port, kind: addr.kind };
+        const same = JSON.stringify(entry.lastWorked) === JSON.stringify(lastWorked);
+        entry.lastWorked = lastWorked;
+        directHosts.set(hostId, entry);
+        if (!same) onDirectState?.({ type: "worked", hostId, address: lastWorked });
+      },
+      onPathChanged(routeId, path) {
+        if (path) routePaths.set(routeId, path);
+        else routePaths.delete(routeId);
+        emitPaths();
+      },
+    },
+  });
       }
     } else channel.close();
   }, (route, removed, error) => {
+    routePaths.delete(route.id);
+    emitPaths();
     if (route.service === "browser") return app.setBrowserHost(route.host, null, route.id, removed);
     if (route.service === "storage") {
       const entry = services.get(route.id);
@@ -435,6 +556,31 @@ export function connectedServices(pool, app, assignedHome, notify, { idleMs = 60
       }
       if (removed) home = null;
     }
+  }, {
+    direct: {
+      addressesFor,
+      onLearnedAddresses(hostId, addresses) {
+        const clean = sanitizeAddresses(addresses);
+        const entry = directHosts.get(hostId) ?? { enabled: true, custom: "", learned: [], lastWorked: null };
+        const same = JSON.stringify(entry.learned) === JSON.stringify(clean);
+        entry.learned = clean;
+        directHosts.set(hostId, entry);
+        if (!same) onDirectState?.({ type: "learned", hostId, addresses: clean });
+      },
+      onWorked(hostId, addr) {
+        const entry = directHosts.get(hostId) ?? { enabled: true, custom: "", learned: [], lastWorked: null };
+        const lastWorked = { host: addr.host, port: addr.port, kind: addr.kind };
+        const same = JSON.stringify(entry.lastWorked) === JSON.stringify(lastWorked);
+        entry.lastWorked = lastWorked;
+        directHosts.set(hostId, entry);
+        if (!same) onDirectState?.({ type: "worked", hostId, address: lastWorked });
+      },
+      onPathChanged(routeId, path) {
+        if (path) routePaths.set(routeId, path);
+        else routePaths.delete(routeId);
+        emitPaths();
+      },
+    },
   });
   let local, denied, retry, targets = [];
   function networkTargets() {
@@ -477,6 +623,7 @@ export function connectedServices(pool, app, assignedHome, notify, { idleMs = 60
           existing.person?.subject !== grant.person?.subject))) return;
       entry.preferred = true;
       updateNetwork();
+      emitPaths();
       // The transport can change while a draft is open. Keep the same person
       // and the same draft namespace as the encrypted remote channel.
       pool.register({ ...grant, browserOperator: entry.browserOperator, loopback: true, routeId: id, name: pin?.name ?? grant.name,
@@ -541,14 +688,36 @@ export function connectedServices(pool, app, assignedHome, notify, { idleMs = 60
     retry.unref();
   }
   let desktopLanguages;
-  async function apply(list, pins, tetRouteId, directory, profile, root, personalHome, languages) {
+  function mergeDirectConfig(config) {
+    if (!config || typeof config !== "object") return;
+    const hosts = config.hosts ?? config;
+    const changedHosts = [];
+    for (const [hostId, next] of Object.entries(hosts)) {
+      if (!next || typeof next !== "object") continue;
+      const prev = directHosts.get(hostId) ?? { enabled: true, custom: "", learned: [], lastWorked: null };
+      const enabled = next.enabled !== false;
+      const custom = typeof next.custom === "string" ? next.custom : prev.custom;
+      const learned = Array.isArray(next.learned) ? sanitizeAddresses(next.learned) : prev.learned;
+      const lastWorked = next.lastWorked !== undefined ? next.lastWorked : prev.lastWorked;
+      const disabledNow = prev.enabled !== false && !enabled;
+      const enabledOrChanged = enabled && (prev.enabled === false || prev.custom !== custom ||
+        JSON.stringify(prev.learned) !== JSON.stringify(learned));
+      directHosts.set(hostId, { enabled, custom, learned, lastWorked });
+      if (disabledNow) update.dropDirectTcp(hostId);
+      else if (enabledOrChanged) changedHosts.push(hostId);
+    }
+    for (const hostId of changedHosts) update.probeBetterPaths(hostId);
+  }
+  async function apply(list, pins, tetRouteId, directory, profile, root, personalHome, languages, directConfig) {
     if (Array.isArray(languages)) desktopLanguages = languages;
+    if (directConfig) mergeDirectConfig(directConfig);
     const current = ++generation;
     verified = pins ?? verified;
     selected = verified?.tet?.routeId ?? tetRouteId;
+    const activeDevice = directory?.device ?? profile?.device ?? list.find(r => r.side === "device")?.device;
     management.clear();
     for (const route of list) {
-      if (route.service === "manage" && route.side === "device" && route.device === directory?.device &&
+      if (route.service === "manage" && route.side === "device" && route.device === activeDevice &&
           route.fleetUnlocked === true && !route.web && route.expires === undefined && route.tetRouteId === undefined &&
           route.mode === "control") management.set(route.id, route);
     }
@@ -559,9 +728,9 @@ export function connectedServices(pool, app, assignedHome, notify, { idleMs = 60
     const homes = list.filter(r => r.service === "tet");
     const wanted = selected ?? (!assignedHome() && homes.length === 1 ? homes[0].id : null);
     const contact = homes.find(r => r.id === wanted && r.side === "device" && r.fleetUnlocked &&
-      r.device === directory?.device);
+      r.device === activeDevice);
     targets = list.filter(r => r.side === "device" && (r.service === "host" || r.service === "storage" ||
-      (r.service === "browser" && r.fleetUnlocked && r.device === directory?.device && r.browser?.scope === "owner") ||
+      (r.service === "browser" && r.fleetUnlocked && r.device === activeDevice && r.browser?.scope === "owner") ||
       (r.service === "tet" && r.id === wanted) ||
       (r.service === "guidance" && r.fleetUnlocked === true && contact &&
         r.host === contact.host && r.device === contact.device && r.guidance?.access === "edit")));
@@ -570,7 +739,8 @@ export function connectedServices(pool, app, assignedHome, notify, { idleMs = 60
     fleet.clear();
     for (const route of targets) {
       if (route.fleetUnlocked === true && ["host", "tet", "storage", "browser"].includes(route.service) &&
-          (route.mode === "control" || update.independent(route.id)) && route.device === directory?.device) fleet.add(route.id);
+          (route.mode === "control" || update.independent(route.id) || addressesFor(route.host).length > 0) &&
+          route.device === activeDevice) fleet.add(route.id);
     }
     // A restored computer or Tet stays only while its grant does. An offline unlock knows nothing about the others.
     if (directory || !profile) {
@@ -630,7 +800,15 @@ export function connectedServices(pool, app, assignedHome, notify, { idleMs = 60
   }
 
   // The computer woke up or its network changed. Nothing else reports a connection that died meanwhile.
-  apply.networkChanged = () => control?.probe(3000);
+  apply.networkChanged = () => {
+    control?.probe(3000);
+    update.probeBetterPaths();
+  };
+  apply.setDirectConfig = config => {
+    mergeDirectConfig(config);
+    emitPaths();
+  };
+  apply.paths = () => computePaths();
 
   // A parked work host misses preview events while a Tet view is open. Each view holds its own subscription.
   apply.watchJobs = (id, threads, signal) => {
@@ -678,7 +856,32 @@ export function connectedServices(pool, app, assignedHome, notify, { idleMs = 60
         ready.reject(new Error("Management disconnected."));
         stop.abort();
       },
-    });
+    }, {
+    direct: {
+      addressesFor,
+      onLearnedAddresses(hostId, addresses) {
+        const clean = sanitizeAddresses(addresses);
+        const entry = directHosts.get(hostId) ?? { enabled: true, custom: "", learned: [], lastWorked: null };
+        const same = JSON.stringify(entry.learned) === JSON.stringify(clean);
+        entry.learned = clean;
+        directHosts.set(hostId, entry);
+        if (!same) onDirectState?.({ type: "learned", hostId, addresses: clean });
+      },
+      onWorked(hostId, addr) {
+        const entry = directHosts.get(hostId) ?? { enabled: true, custom: "", learned: [], lastWorked: null };
+        const lastWorked = { host: addr.host, port: addr.port, kind: addr.kind };
+        const same = JSON.stringify(entry.lastWorked) === JSON.stringify(lastWorked);
+        entry.lastWorked = lastWorked;
+        directHosts.set(hostId, entry);
+        if (!same) onDirectState?.({ type: "worked", hostId, address: lastWorked });
+      },
+      onPathChanged(routeId, path) {
+        if (path) routePaths.set(routeId, path);
+        else routePaths.delete(routeId);
+        emitPaths();
+      },
+    },
+  });
     channels.set(id, { route, channel });
     stop.signal.addEventListener("abort", () => channel.close(), { once: true });
     return ready.promise.finally(() => clearTimeout(timer));
@@ -771,7 +974,32 @@ export function connectedServices(pool, app, assignedHome, notify, { idleMs = 60
         fail(409, "Access changed.");
       }
       return run(current);
-    });
+    }, {
+    direct: {
+      addressesFor,
+      onLearnedAddresses(hostId, addresses) {
+        const clean = sanitizeAddresses(addresses);
+        const entry = directHosts.get(hostId) ?? { enabled: true, custom: "", learned: [], lastWorked: null };
+        const same = JSON.stringify(entry.learned) === JSON.stringify(clean);
+        entry.learned = clean;
+        directHosts.set(hostId, entry);
+        if (!same) onDirectState?.({ type: "learned", hostId, addresses: clean });
+      },
+      onWorked(hostId, addr) {
+        const entry = directHosts.get(hostId) ?? { enabled: true, custom: "", learned: [], lastWorked: null };
+        const lastWorked = { host: addr.host, port: addr.port, kind: addr.kind };
+        const same = JSON.stringify(entry.lastWorked) === JSON.stringify(lastWorked);
+        entry.lastWorked = lastWorked;
+        directHosts.set(hostId, entry);
+        if (!same) onDirectState?.({ type: "worked", hostId, address: lastWorked });
+      },
+      onPathChanged(routeId, path) {
+        if (path) routePaths.set(routeId, path);
+        else routePaths.delete(routeId);
+        emitPaths();
+      },
+    },
+  });
   };
   return apply;
 }
