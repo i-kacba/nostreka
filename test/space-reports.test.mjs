@@ -1,0 +1,522 @@
+// SPDX-License-Identifier: MPL-2.0
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+import { runInNewContext } from "node:vm";
+import * as integration from "../client/view/integration.js";
+
+const source = path => readFileSync(new URL("../" + path, import.meta.url), "utf8");
+const tick = () => new Promise(resolve => setTimeout(resolve, 2));
+
+function fakePage() {
+  const document = Object.assign(new EventTarget(), { hidden: false });
+  class Node extends EventTarget {
+    constructor(tag) {
+      super();
+      Object.assign(this, { tag, children: [], parentNode: null, dataset: {}, className: "", hidden: false, value: "", scrollTop: 0, attributes: {} });
+      this.classList = { add: name => { this.className += " " + name; }, remove() {}, toggle: () => {} };
+      this.style = { setProperty() {} };
+    }
+    append(...nodes) { for (const node of nodes) this.insertBefore(node, null); }
+    insertBefore(node, before) {
+      if (!(node instanceof Node)) node = Object.assign(new Node("#text"), { data: String(node) });
+      node.remove();
+      this.children.splice(before ? this.children.indexOf(before) : this.children.length, 0, node);
+      node.parentNode = this;
+    }
+    remove() {
+      if (this.contains(document.activeElement)) document.activeElement = document.body;
+      if (this.parentNode) this.parentNode.children.splice(this.parentNode.children.indexOf(this), 1);
+      this.parentNode = null;
+    }
+    replaceChildren(...nodes) { while (this.children.length) this.children[0].remove(); this.append(...nodes); }
+    get firstChild() { return this.children[0] ?? null; }
+    get lastChild() { return this.children.at(-1) ?? null; }
+    get nextSibling() { return this.parentNode.children[this.parentNode.children.indexOf(this) + 1] ?? null; }
+    get nextElementSibling() { return this.nextSibling; }
+    get isConnected() { return document.body.contains(this); }
+    contains(node) { for (; node; node = node.parentNode) if (node === this) return true; return false; }
+    get textContent() { return this.data ?? this.children.map(node => node.textContent).join(""); }
+    set textContent(text) { this.replaceChildren(...(text ? [text] : [])); }
+    setAttribute(name, value) { this.attributes[name] = value; }
+    getAttribute(name) { return this.attributes[name] ?? null; }
+    matches(selector) {
+      if (selector === "[data-key]") return this.dataset.key !== undefined;
+      return selector.startsWith(".") ? this.className.split(/\s+/).includes(selector.slice(1)) : this.tag === selector;
+    }
+    closest(selector) { for (let node = this; node; node = node.parentNode) if (node.matches(selector)) return node; return null; }
+    querySelectorAll(selector) { return this.children.flatMap(node => [...node.matches(selector) ? [node] : [], ...node.querySelectorAll(selector)]); }
+    querySelector(selector) { return this.querySelectorAll(selector)[0] ?? null; }
+    focus() {
+      if (this.disabled || document.activeElement === this) return;
+      document.activeElement = this;
+      for (let node = this; node; node = node.parentNode) node.dispatchEvent(Object.assign(new Event("focusin"), { from: this }));
+    }
+    click() {
+      if (this.disabled) return;
+      this.focus();
+      const event = Object.assign(new Event("click"), {});
+      Object.defineProperty(event, "target", { value: this });
+      for (let node = this; node; node = node.parentNode) node.dispatchEvent(Object.assign(new Event("click"), { from: this }));
+      document.dispatchEvent(event);
+      return this.onclick?.(event);
+    }
+  }
+  document.body = new Node("body");
+  document.activeElement = document.body;
+  document.createElement = tag => new Node(tag);
+  const el = (tag, className = "", ...children) => {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    node.append(...children.filter(c => c != null && c !== false));
+    return node;
+  };
+  const failures = [], notices = [];
+  const run = async (b, action) => {
+    b.disabled = true;
+    try { return await action(); } catch (error) { failures.push(error.message); } finally { b.disabled = false; }
+  };
+  const button = (label, action, className = "") => {
+    const b = el("button", className, label);
+    b.type = "button";
+    b.addEventListener("click", () => void run(b, action));
+    return b;
+  };
+  const tool = (label, symbol, action) => Object.assign(button("", action, "tool"), { title: label, ariaLabel: label });
+  const notice = message => { if (message) notices.push(message); };
+  return { document, Node, el, button, tool, run, notice, notices, failures };
+}
+
+const spaces = [
+  { id: "home", name: "Home" },
+  { id: "plan", parentId: "home", name: "plan", kataProject: "plan" },
+  { id: "solo", name: "Solo" },
+  { id: "secret", name: "Secret", visibleToOthers: false },
+];
+
+function openHarness(answers = {}) {
+  const page = fakePage();
+  const { document, el } = page;
+  const asked = [], boxes = [];
+  const replies = {
+    spaceTasks: () => ({ projects: [], partial: false }),
+    spaceDocuments: () => ({ documents: [] }),
+    caretaker: () => ({ mode: "off", work: [] }),
+    peekThreads: () => [],
+    ...answers,
+  };
+  const sandbox = {
+    ...integration, ...page, document, window: new EventTarget(), Intl, JSON, Map, Set, setTimeout, clearTimeout,
+    setInterval: () => 0, clearInterval() {},
+    Option: class { constructor(label, value) { return Object.assign(el("option", "", label), { value }); } },
+    locale: "en", noConfirmation: () => "No confirmation", t: en => en, icon: () => el("svg"),
+    date: iso => iso ? "Dec 28, 14:32" : "",
+    flash: msg => page.notice(msg),
+    reset() {}, report: error => page.failures.push(error.message),
+    submitOnEnter: event => event.key === "Enter",
+    storageView: () => ({ bar: el("div", "storage-bar"), refresh() {}, update() {}, dispose() {} }),
+    spaceFiles: () => () => {},
+    stageMark: ({ stage }) => el("span", "", stage),
+    deliveryGrants: () => ({ node: el("div"), load() {}, reset() {} }),
+    clearReplyDrafts() {},
+    spaceQueue: () => ({ node: Object.assign(el("section"), { hidden: true }), reset() {}, flush() {}, update() {} }),
+    spaceLines: () => ({ node: el("section"), on: () => false, reset() {}, update() {}, load() {} }),
+    spaceDelivery: () => ({ summary: el("div"), prs: el("div"), releases: el("div"), reset() {}, update() {} }),
+    currentSpace: state => state.spaces.find(s => s.id === state.spaceId),
+    tellPlace() {},
+    async details({ ref, project }, current) {
+      await tick();
+      if (!current()) return;
+      const box = Object.assign(el("dialog", "", (project ? project + "#" : "#") + ref), {
+        ariaLabel: ref, close() { this.closed = true; this.dispatchEvent(new Event("close")); },
+      });
+      boxes.push(box);
+      return box;
+    },
+    async request(method, params) {
+      asked.push([method, params]);
+      if (!replies[method]) return undefined;
+      return replies[method](params);
+    },
+  };
+  sandbox.caretaker = runInNewContext(
+    source("client/view/caretaker.js").replace(/^import .*$/gm, "").replace(/^export /gm, "") + "\ncaretaker",
+    { ...sandbox },
+  );
+  sandbox.spaceReports = runInNewContext(
+    source("client/view/space-reports.js").replace(/^import .*$/gm, "").replace(/^export /gm, "") + "\nspaceReports",
+    { ...sandbox },
+  );
+  const view = runInNewContext(
+    source("client/view/space-page.js").replace(/^import .*$/gm, "").replace(/^export /gm, "") + "\n({ spacePage, forgetSpacePages })",
+    { ...sandbox },
+  );
+  const makeState = more => ({ mode: "space", spaceId: "home", accessRevision: 1, spaces, activeProjects: [], activity: { threads: [] }, ...more });
+  function open(first) {
+    const main = el("main");
+    document.body.append(main);
+    const shown = view.spacePage(main);
+    shown.update(makeState(first));
+    const find = (selector, text) => main.querySelectorAll(selector).find(node => node.textContent.includes(text));
+    const reportsSection = () => main.querySelector(".space-reports");
+    return { main, ...shown, find, reportsSection, set: more => shown.update(makeState(more)), close() { shown.dispose(); main.remove(); } };
+  }
+  return { ...page, open, asked, boxes, forget: () => view.forgetSpacePages() };
+}
+
+test("collapsed by default without badges, lazy-loads on expand, and explains Caretaker Off & no-caretaker Spaces", async () => {
+  const h = openHarness({
+    frictionReports: () => ({ spaceId: "home", totalReports: 0, groups: [] }),
+  });
+  const page = h.open();
+  await tick();
+  // Collapsed by default and never polls frictionReports until expanded.
+  assert.equal(h.asked.filter(([m]) => m === "frictionReports").length, 0);
+  const toggle = page.reportsSection().querySelector(".report-fold");
+  assert.equal(toggle.textContent, "Reports");
+  assert.equal(toggle.getAttribute("aria-expanded"), "false");
+
+  // Expand: fetches once, shows Caretaker Off explanation and empty state.
+  toggle.click();
+  await tick();
+  assert.equal(h.asked.filter(([m]) => m === "frictionReports").length, 1);
+  assert.equal(toggle.getAttribute("aria-expanded"), "true");
+  const text = page.reportsSection().textContent;
+  assert.match(text, /The caretaker is off\. Ongoing conversations can still record observations\./);
+  assert.match(text, /No reports yet\./);
+
+  // Switch to Space without projects ("solo"): shows no-caretaker explanation.
+  page.set({ spaceId: "solo" });
+  await tick();
+  page.reportsSection().querySelector(".report-fold").click();
+  await tick();
+  assert.match(page.reportsSection().textContent, /This Space has no caretaker to start work on them automatically\./);
+  page.close();
+});
+
+test("shows two distinct problems in one file, independent occurrences (not seenCount), task flags, source links, and single-entry deletion", async () => {
+  let groups = [
+    {
+      id: "grp-1",
+      spaceId: "home",
+      projectId: "plan",
+      symptom: "Stale backup link",
+      impact: "Agent had to search manually",
+      location: "runbooks/backup.md",
+      count: 2,
+      totalSeen: 4,
+      firstSeenAt: "2026-12-28T10:00:00Z",
+      lastSeenAt: "2026-12-28T14:32:00Z",
+      tasks: [{ uid: "01H00000000000000000000001", project: "plan", projectId: "plan", ref: "a1b2", title: "Fix backup docs", link: "nostreka://task/01H00000000000000000000001", stage: "paused", paused: true, onlyWithPerson: true }],
+      entries: [
+        {
+          id: "fr-2",
+          symptom: "Stale backup link",
+          impact: "Second thread hit same dead link",
+          location: "runbooks/backup.md",
+          source: { kind: "thread", environmentId: "pc", threadId: "t-2", link: "t3-thread://v1/t-2" },
+          task: { uid: "01H00000000000000000000001", project: "plan", projectId: "plan", ref: "a1b2", title: "Fix backup docs", link: "nostreka://task/01H00000000000000000000001", stage: "paused", paused: true, onlyWithPerson: true },
+          seenCount: 3,
+          createdAt: "2026-12-28T14:00:00Z",
+          updatedAt: "2026-12-28T14:32:00Z",
+        },
+        {
+          id: "fr-1",
+          symptom: "Stale backup link",
+          impact: "Agent had to search manually",
+          location: "runbooks/backup.md",
+          source: { kind: "tet", spaceId: "home", threadId: "tet-1" },
+          task: null,
+          seenCount: 1,
+          createdAt: "2026-12-28T10:00:00Z",
+          updatedAt: "2026-12-28T10:00:00Z",
+        },
+      ],
+    },
+    {
+      id: "grp-2",
+      spaceId: "home",
+      symptom: "Missing restore verification step",
+      impact: "Restore could leave service broken",
+      location: "runbooks/backup.md",
+      count: 1,
+      totalSeen: 1,
+      firstSeenAt: "2026-12-28T12:00:00Z",
+      lastSeenAt: "2026-12-28T12:00:00Z",
+      tasks: [],
+      entries: [
+        {
+          id: "fr-3",
+          symptom: "Missing restore verification step",
+          impact: "Restore could leave service broken",
+          location: "runbooks/backup.md",
+          source: { kind: "thread", environmentId: "pc", threadId: "t-3", link: "t3-thread://v1/t-3" },
+          task: null,
+          seenCount: 1,
+          createdAt: "2026-12-28T12:00:00Z",
+          updatedAt: "2026-12-28T12:00:00Z",
+        },
+      ],
+    },
+  ];
+
+  const h = openHarness({
+    frictionReports: params => {
+      if (params?.remove) {
+        groups = groups
+          .map(g => {
+            const entries = g.entries.filter(e => e.id !== params.remove);
+            return entries.length ? { ...g, count: entries.length, entries } : null;
+          })
+          .filter(Boolean);
+        return { removed: params.remove, spaceId: "home", totalReports: groups.reduce((s, g) => s + g.count, 0), groups };
+      }
+      return { spaceId: "home", totalReports: groups.reduce((s, g) => s + g.count, 0), groups };
+    },
+  });
+  const page = h.open();
+  await tick();
+  page.reportsSection().querySelector(".report-fold").click();
+  await tick();
+
+  const items = page.reportsSection().querySelectorAll(".report-item");
+  assert.equal(items.length, 2);
+  // First group shows count 2 (independent occurrences), NOT totalSeen 4.
+  assert.match(items[0].textContent, /Independent occurrences: 2/);
+  assert.doesNotMatch(items[0].textContent, /Independent occurrences: 4/);
+  assert.match(items[0].textContent, /plan#a1b2 Fix backup docs/);
+  assert.match(items[0].textContent, /Paused/);
+  assert.match(items[0].textContent, /Only with me/);
+  // Second group is single-entry in the same file, with No visible task.
+  assert.match(items[1].textContent, /Missing restore verification step/);
+  assert.match(items[1].textContent, /Location: runbooks\/backup\.md/);
+  assert.match(items[1].textContent, /No visible task/);
+
+  // Open task from group 1 -> opens dialog in place.
+  items[0].querySelector(".report-task-link").click();
+  await tick();
+  await tick();
+  assert.equal(h.boxes.length, 1);
+  assert.equal(h.boxes[0].textContent, "plan#a1b2");
+
+  // Expand multi-entry group 1: see both entries (thread + Tet), differing impact only.
+  items[0].querySelector(".report-group-toggle").click();
+  await tick();
+  const entries = page.reportsSection().querySelectorAll(".report-entry");
+  assert.equal(entries.length, 2);
+  assert.match(entries[0].textContent, /Second thread hit same dead link/);
+  assert.match(entries[0].textContent, /Open thread/);
+  assert.match(entries[1].textContent, /Open Tet conversation/);
+  assert.match(entries[1].textContent, /No visible task/);
+
+  // Open source links.
+  entries[0].querySelector(".report-source-btn").click();
+  entries[1].querySelector(".report-source-btn").click();
+  await tick();
+  assert.deepEqual(JSON.parse(JSON.stringify(h.asked.find(([m]) => m === "openTaskThread"))), ["openTaskThread", { environmentId: "pc", threadId: "t-2" }]);
+  assert.deepEqual(JSON.parse(JSON.stringify(h.asked.find(([m]) => m === "openTet"))), ["openTet", { spaceId: "home", threadId: "tet-1" }]);
+
+  // Delete entry fr-2 via menu -> group 1 transitions cleanly to 1-entry view, group 2 intact.
+  entries[0].querySelector(".report-menu-wrap").querySelector(".tool").click();
+  await tick();
+  const delBtn = page.reportsSection().querySelector(".report-delete-btn");
+  assert.match(page.reportsSection().querySelector(".report-menu").textContent, /The conversation, task and other observations will be kept\./);
+  delBtn.click();
+  await tick();
+  assert.ok(h.notices.includes("Observation deleted."));
+  const after = page.reportsSection().querySelectorAll(".report-item");
+  assert.equal(after.length, 2);
+  assert.match(after[0].textContent, /Independent occurrences: 1/);
+  assert.equal(after[0].querySelector(".report-group-toggle"), null);
+  page.close();
+});
+
+test("delete error keeps entry visible with retry; 404 re-reads; older Tet 403 hides section; access/Space change clears all data immediately", async () => {
+  let failDelete = true;
+  let pendingRead;
+  const h = openHarness({
+    frictionReports: params => {
+      if (params?.remove) {
+        if (failDelete) throw Object.assign(new Error("boom"), { status: 500 });
+        return { removed: params.remove, spaceId: "secret", totalReports: 0, groups: [] };
+      }
+      if (pendingRead) return pendingRead.promise;
+      return {
+        spaceId: "secret",
+        totalReports: 1,
+        groups: [{
+          id: "grp-sec",
+          spaceId: "secret",
+          symptom: "Classified incident",
+          impact: "Confidential impact",
+          location: "private/notes.md",
+          count: 1,
+          totalSeen: 1,
+          firstSeenAt: "2026-12-28T10:00:00Z",
+          lastSeenAt: "2026-12-28T10:00:00Z",
+          tasks: [],
+          entries: [{ id: "fr-sec", symptom: "Classified incident", impact: "Confidential impact", location: "private/notes.md", source: { kind: "tet", spaceId: "secret" }, task: null, seenCount: 1, createdAt: "2026-12-28T10:00:00Z", updatedAt: "2026-12-28T10:00:00Z" }],
+        }],
+      };
+    },
+  });
+  const page = h.open({ spaceId: "secret" });
+  await tick();
+  page.reportsSection().querySelector(".report-fold").click();
+  await tick();
+  assert.match(page.reportsSection().textContent, /Classified incident/);
+
+  // Failed delete keeps item visible and shows inline error + retry.
+  page.reportsSection().querySelector(".report-menu-wrap").querySelector(".tool").click();
+  await tick();
+  page.reportsSection().querySelector(".report-delete-btn").click();
+  await tick();
+  assert.match(page.reportsSection().textContent, /Classified incident/);
+  assert.match(page.reportsSection().textContent, /Couldn’t delete this observation\./);
+
+  // Switch Space while another read is in flight: secret data is synchronously wiped and late response ignored.
+  pendingRead = Promise.withResolvers();
+  page.reportsSection().querySelector(".report-head").querySelector(".tool").click();
+  page.set({ spaceId: "solo", accessRevision: 2 });
+  assert.doesNotMatch(page.reportsSection().textContent, /Classified incident/);
+  assert.equal(page.reportsSection().querySelector(".report-fold").getAttribute("aria-expanded"), "false");
+  pendingRead.resolve({
+    spaceId: "secret",
+    totalReports: 1,
+    groups: [{ id: "grp-late", spaceId: "secret", symptom: "Late leak", impact: "Should never show", location: null, count: 1, totalSeen: 1, firstSeenAt: "2026-12-28T10:00:00Z", lastSeenAt: "2026-12-28T10:00:00Z", tasks: [], entries: [{ id: "fr-late", symptom: "Late leak", impact: "Should never show", location: null, source: { kind: "tet", spaceId: "secret" }, task: null, seenCount: 1, createdAt: "2026-12-28T10:00:00Z", updatedAt: "2026-12-28T10:00:00Z" }] }],
+  });
+  await tick();
+  assert.doesNotMatch(page.reportsSection().textContent, /Late leak/);
+  page.close();
+
+  // Older Tet home (403 on read): hides section cleanly without global page error.
+  const older = openHarness({
+    frictionReports: () => { throw Object.assign(new Error("Forbidden"), { status: 403 }); },
+  });
+  const olderPage = older.open();
+  await tick();
+  olderPage.reportsSection().querySelector(".report-fold").click();
+  await tick();
+  assert.equal(olderPage.reportsSection().hidden, true);
+  assert.equal(older.failures.length, 0);
+  olderPage.close();
+});
+
+test("All Spaces view lists Spaces without counters and opens chosen Space with reports expanded", async () => {
+  const h = openHarness({
+    frictionReports: () => ({ spaceId: "solo", totalReports: 0, groups: [] }),
+  });
+  const page = h.open({ all: true, spaceId: "home" });
+  await tick();
+  page.reportsSection().querySelector(".report-fold").click();
+  await tick();
+  assert.equal(h.asked.filter(([m]) => m === "frictionReports").length, 0);
+  const rows = page.reportsSection().querySelectorAll(".report-space-row");
+  assert.deepEqual(rows.map(r => r.textContent), ["Home", "Solo", "Secret"]);
+  rows[1].click();
+  await tick();
+  assert.deepEqual(JSON.parse(JSON.stringify(h.asked.find(([m]) => m === "openSpace"))), ["openSpace", { spaceId: "solo", show: { tab: "", reports: true } }]);
+  page.close();
+});
+
+test("404 on delete re-reads from server (cross-client delete) and tasksUnavailable shows single list notice", async () => {
+  let reads = 0;
+  const h = openHarness({
+    frictionReports: params => {
+      if (params?.remove) throw Object.assign(new Error("Report not found."), { status: 404 });
+      reads++;
+      if (reads === 1) {
+        return {
+          spaceId: "home",
+          totalReports: 1,
+          tasksUnavailable: true,
+          groups: [{
+            id: "grp-x",
+            spaceId: "home",
+            symptom: "Already gone elsewhere",
+            impact: "Deleted on phone",
+            location: null,
+            count: 1,
+            totalSeen: 1,
+            firstSeenAt: "2026-12-28T10:00:00Z",
+            lastSeenAt: "2026-12-28T10:00:00Z",
+            tasks: [],
+            entries: [{ id: "fr-x", symptom: "Already gone elsewhere", impact: "Deleted on phone", location: null, source: { kind: "tet", spaceId: "home" }, task: null, seenCount: 1, createdAt: "2026-12-28T10:00:00Z", updatedAt: "2026-12-28T10:00:00Z" }],
+          }],
+        };
+      }
+      return { spaceId: "home", totalReports: 0, groups: [] };
+    },
+  });
+  const page = h.open();
+  await tick();
+  page.reportsSection().querySelector(".report-fold").click();
+  await tick();
+  assert.match(page.reportsSection().textContent, /Couldn’t load linked tasks\./);
+  assert.doesNotMatch(page.reportsSection().textContent, /No visible task/);
+
+  page.reportsSection().querySelector(".report-menu-wrap").querySelector(".tool").click();
+  await tick();
+  page.reportsSection().querySelector(".report-delete-btn").click();
+  await tick();
+  await tick();
+  assert.equal(page.reportsSection().hidden, false);
+  assert.match(page.reportsSection().textContent, /No reports yet\./);
+  assert.equal(reads, 2);
+  page.close();
+});
+
+test("project page shows reports, uses parent Space caretaker mode, and formats task ref without redundant project prefix", async () => {
+  const h = openHarness({
+    projectTasks: () => ({ open: 0, inProgress: [], ready: [], closed: [], truncated: false }),
+    spaceFilesList: () => ({ entries: [] }),
+    caretaker: params => {
+      assert.equal(params?.spaceId, "home");
+      return { mode: "off", work: [] };
+    },
+    frictionReports: () => ({
+      spaceId: "plan",
+      totalReports: 1,
+      groups: [{
+        id: "grp-p",
+        spaceId: "home",
+        projectId: "plan",
+        symptom: "Broken doc link",
+        impact: "Wrong runbook",
+        location: "docs/deploy.md",
+        count: 1,
+        totalSeen: 1,
+        firstSeenAt: "2026-12-28T10:00:00Z",
+        lastSeenAt: "2026-12-28T10:00:00Z",
+        tasks: [],
+        entries: [{
+          id: "fr-p",
+          symptom: "Broken doc link",
+          impact: "Wrong runbook",
+          location: "docs/deploy.md",
+          source: { kind: "thread", environmentId: "pc", threadId: "t-p", link: "t3-thread://v1/t-p" },
+          task: { uid: "01H00000000000000000000002", project: "plan", projectId: "plan", ref: "b2c3", title: "Update deploy doc", link: "nostreka://task/01H00000000000000000000002", stage: "ready" },
+          seenCount: 1,
+          createdAt: "2026-12-28T10:00:00Z",
+          updatedAt: "2026-12-28T10:00:00Z",
+        }],
+      }],
+    }),
+  });
+  const page = h.open({ spaceId: "plan" });
+  await tick();
+  page.reportsSection().querySelector(".report-fold").click();
+  await tick();
+  const text = page.reportsSection().textContent;
+  assert.match(text, /The caretaker is off\./);
+  assert.match(text, /#b2c3 Update deploy doc/);
+  assert.doesNotMatch(text, /plan#b2c3/);
+  page.close();
+});
+
+test("desktop, web host, and workspace bridge expose frictionReports and Space openTet", () => {
+  assert.match(source("client/workspace.mjs"), /if \(method === "frictionReports"\)/);
+  assert.match(source("web/host.mjs"), /"frictionReports"/);
+  assert.match(source("overlay/src/zen/urlbar/Nostreka.sys.mjs"), /"frictionReports"/);
+  assert.match(source("overlay/src/zen/urlbar/Nostreka.sys.mjs"), /if \(method === "openTet" && view\.mode === "space"\)/);
+});

@@ -108,6 +108,18 @@ function openPages(answers = {}) {
     spaceQueue: options => ({ node: Object.assign(el("section"), { hidden: true }), reset() {}, flush() { flushed.push(1); }, update: (...args) => { queued = { ...options, tasks: args[0], asked: args[2] }; } }),
     spaceLines: () => ({ node: el("section"), on: () => false, reset() {}, update() {}, load() {} }),
     spaceDelivery: () => ({ summary: el("div"), prs: el("div"), releases: el("div"), reset() {}, update() {} }),
+    spaceReports: options => runInNewContext(
+      source("client/view/space-reports.js").replace(/^import .*$/gm, "").replace(/^export /gm, "") + "\nspaceReports",
+      {
+        ...page, document, Intl, JSON, Map, Set,
+        t: en => en, icon: () => el("svg"), date: iso => iso ? "2026-12-28 14:32" : "",
+        flash: msg => page.notice(msg),
+        async request(method, params) {
+          asked.push([method, params]);
+          return replies[method]?.(params);
+        },
+      },
+    )(options),
     currentSpace: state => state.spaces.find(s => s.id === state.spaceId),
     tellPlace: (...place) => places.push(place),
     async details({ ref }, current) {
