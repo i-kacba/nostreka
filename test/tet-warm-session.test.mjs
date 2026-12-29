@@ -6,6 +6,7 @@ import test from "node:test";
 import { createAssistant } from "../build/seszat/tet/assistant.mjs";
 import { createCatalog } from "../build/seszat/tet/catalog.mjs";
 import { createConversations } from "../build/seszat/tet/conversations.mjs";
+import { createFrictionReports } from "../build/seszat/tet/friction-reports.mjs";
 import { createLibrary } from "../build/seszat/tet/library.mjs";
 import { createTetModel } from "../build/seszat/tet/model.mjs";
 import { authorizeCheck } from "../build/seszat/tet/skills.mjs";
@@ -149,6 +150,45 @@ test("a consultation returns to Tet after another question without posting the h
   assert.equal(card().replyPending, false);
   assert.equal(events.length, 1);
   assert.equal(threadMessages.at(-1).text, text);
+});
+
+// Tet's side note stays in the Space of the conversation, counts once when repeated, survives a newer message and is never open to a guest.
+test("Tet quietly saves a difficulty while answering the person", async t => {
+  using db = new DatabaseSync(":memory:");
+  const signal = AbortSignal.timeout(5000);
+  let reports;
+  const h = makeHarness(db, { call: (method, space, args, _signal, owner) => {
+    assert.deepEqual([method, owner], ["recordFrictionReport", true]);
+    return reports.record(h.lib.space(space), args, { kind: "tet" });
+  } });
+  reports = createFrictionReports(db, { lib: h.lib, sourceThread: ref => ref, findSpace() {}, contact: () => h.conversation.contact() });
+  const agent = h.makeAgent();
+  t.after(() => agent.close());
+  const work = h.lib.createSpace({ name: "Praca" });
+  const ask = async text => {
+    const { messageId, ref: { threadId } } = await h.conversation.submit(work.id, "tet", { commandId: randomUUID(), text }, signal, agent, true);
+    const use = (name, args) => h.invoke({ threadId, runId: messageId, userMessageId: messageId, name, arguments: args, signal });
+    await use("seszat_turn_context", { sessionState: "fresh" });
+    return use;
+  };
+  const note = { symptom: "Instrukcja wskazuje stary adres", impact: "Trzeba było szukać", location: "Dysk" };
+  const first = await ask("Gdzie jest umowa?");
+  assert.deepEqual(await first("report_friction", note), { saved: true });
+  const later = await ask("A faktura?");
+  assert.deepEqual(await first("report_friction", note), { saved: true });
+  assert.deepEqual(await later("report_friction", note), { saved: true });
+  const { groups: [group], totalReports } = await reports.list(work);
+  assert.deepEqual([totalReports, group.count, group.totalSeen, group.entries[0].source.kind], [1, 1, 2, "tet"]);
+  assert.equal((await reports.list(h.lib.space("personal"))).totalReports, 0);
+  await assert.rejects(later("report_friction", { ...note, space: "personal" }), /Invalid Tet tool arguments/);
+
+  const read = h.home.client.threads.readMessageContext;
+  h.home.client.threads.readMessageContext = async args => {
+    const context = await read(args);
+    return { ...context, target: { ...context.target, context: { guest: {} } } };
+  };
+  await assert.rejects(later("report_friction", { ...note, symptom: "Od gościa" }), /only while answering the owner/);
+  assert.equal((await reports.list(work)).totalReports, 1);
 });
 
 // Fresh turns must send full state and verified replay, while warm turns omit check-timestamp noise, stay under 2 KiB and survive home restarts.
@@ -980,6 +1020,7 @@ test("queued messages, events and choice answers rotate Spaces and only an unint
   for (const [name, args] of [["remind", { title: "Gaz" }], ["start_matter", { title: "Test", brief: "Test", environmentId: "home" }],
     ["edit_helper", { action: "propose_delete", name: "journal" }],
     ["edit_guidance", { action: "save" }], ["edit_space", { space: null, name: "Ogród" }], ["move_to_space", { to: "Ogród", thread: { environmentId: "home", threadId: "t" } }]]) await assert.rejects(use(name, args), /cannot authorize/);
+  await assert.rejects(use("report_friction", { symptom: "Stary link", impact: "Dłuższe szukanie" }), /only while answering/);
   // The owner approved this helper, so Tet may use it on its own. A repeated check must not append the same note twice.
   const note = { name: "journal", args: { note: "Tarcie" } };
   await assert.rejects(use("call_helper", { ...note, name: "draft" }), /not approved/);

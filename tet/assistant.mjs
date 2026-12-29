@@ -1532,6 +1532,7 @@ export function createAssistant(db, { home, hosts, readers = hosts, lib, helpers
     if (name === "entrust_matter" && !ownerTurn) fail(403, "Only the owner’s current request can entrust a matter.");
     if (name === "standing_rules" && !ownerTurn) fail(403, "Only the owner’s current request can use their rules.");
     if (["list_spaces", "space_status", "space_report", "edit_space", "move_to_space"].includes(name) && !ownerTurn) fail(403, "Only the owner’s current request can list or change Spaces.");
+    if (name === "report_friction" && !ownerTurn) fail(403, "Reports can be saved only while answering the owner.");
     if (name === "connect_integration" && (target.context?.guest || !thisTurn || !turn.ownerRequest)) {
       fail(403, "Only the owner can start connecting an integration.");
     }
@@ -1584,6 +1585,11 @@ export function createAssistant(db, { home, hosts, readers = hosts, lib, helpers
       }
       case "space_status": return call("agentSpaceStatus", s, args, signal, ownerTurn);
       case "space_report": return call("agentSpaceReport", s, args, signal, ownerTurn);
+      // Not a change: a side note must not be refused because the person has written again.
+      case "report_friction": {
+        const report = await call("recordFrictionReport", s, { ...args, requestId: digest([ref, name, args]) }, signal, ownerTurn);
+        return { saved: !report.deleted && !report.unavailable };
+      }
       case "list_spaces": return call("agentListSpaces", s, args, signal, ownerTurn);
       case "move_to_space": return call("agentMoveToSpace", s, args, signal, ownerTurn);
       case "threads": {

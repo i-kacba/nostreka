@@ -70,7 +70,7 @@ async function setup(t, tasks) {
   }, () => {}, tasks);
   t.after(() => home.close());
 
-  const homeMethods = [], unknown = new Set();
+  const homeMethods = [], unknown = new Set(), lost = new Set();
   const sync = { access: "sync", homeEnvironmentId: "athena-home", spaceId: "personal", environmentId: "paired-env" };
   const handleGuidance = guidanceGrant({
     homeEnvironmentId: "athena-home",
@@ -78,7 +78,9 @@ async function setup(t, tasks) {
       homeMethods.push(method);
       if (unknown.has(method)) return { status: 403, data: { error: "This access is unavailable." } };
       try {
-        return { status: 200, data: { value: await home.call(method, spaceId, params, signal, true) } };
+        const value = await home.call(method, spaceId, params, signal, true);
+        if (lost.delete(method)) return { status: 502, data: { error: "The answer was lost." } };
+        return { status: 200, data: { value } };
       } catch (error) {
         return { status: error.status ?? 502, data: { error: error.message } };
       }
@@ -98,14 +100,14 @@ async function setup(t, tasks) {
     t.after(() => client.close());
     const names = (await client.listTools()).tools.map(tool => tool.name).sort();
     assert.deepEqual(names, ["call_integration", "edit_model_policy", "edit_space", "find_integration_tools", "hand_over_pull_request", "list_documents",
-      "list_spaces", "move_to_space", "read_document", "read_model_policy", "record_review", "space_report", "space_status", "write_document"]);
+      "list_spaces", "move_to_space", "read_document", "read_model_policy", "record_review", "report_friction", "space_report", "space_status", "write_document"]);
     return async (name, args) => {
       const result = await client.callTool({ name, arguments: args });
       responses.push(JSON.stringify(result));
       return result;
     };
   }
-  return { home, fake, secret, descriptor, homeMethods, unknown, responses, connect };
+  return { home, fake, secret, descriptor, homeMethods, unknown, lost, responses, connect };
 }
 
 const parsed = result => JSON.parse(result.content[0].text);
@@ -251,18 +253,68 @@ test("a turn without the owner bridge environment is refused integrations and ke
   for (const [name, args] of [["find_integration_tools", {}], ["call_integration", { integration: "house", tool: "forecast", args: { city: "Jasionna" } }],
     ["list_spaces", {}], ["space_status", {}], ["space_report", {}], ["edit_space", { space: null, name: "Intruder" }], ["move_to_space", { to: "personal" }],
     ["hand_over_pull_request", { pull: "https://github.com/studio/app/pull/1", head: "a".repeat(40), title: "Faster start" }],
+    ["report_friction", { symptom: "Stale link", impact: "Extra search" }],
     ["read_model_policy", {}], ["edit_model_policy", { expectedRevision: null, policy: {} }]]) {
     const refused = await call(name, args);
     assert.equal(refused.isError, true);
     assert.match(refused.content[0].text, /only in the owner's own conversations/);
   }
   assert.equal((await call("list_documents", { space: "personal" })).isError, undefined);
-  assert.ok(!homeMethods.some(method => /^(integrations|agent)/.test(method)));
+  assert.ok(!homeMethods.some(method => /^(integrations|agent|recordFriction)/.test(method)));
 
   const started = await connect({ NOSTREKA_MCP_OWNER_TURN: "1" });
   const documents = await started("list_documents", { space: "personal" });
   assert.equal(documents.isError, true);
   assert.match(documents.content[0].text, /only in the owner's own conversations/);
+});
+
+// Catches a report that lands outside the calling thread's Space, counts twice after a lost answer, claims success on an
+// older home, tells the agent more than that it was saved, or stays visible after the thread moved to a hidden Space.
+test("an agent quietly saves a difficulty in its own Space, also without a task", { timeout: 20000 }, async t => {
+  const { home, descriptor, homeMethods, unknown, lost, connect } = await setup(t);
+  const own = (method, params, space = "personal") => home.call(method, space, params, t.signal, true);
+  const work = await own("createSpace", { name: "Work" }), secret = await own("createSpace", { name: "Case", visibleToOthers: false });
+  for (const threadId of ["thread-owner", "thread-two"]) home.db.prepare("INSERT INTO lib_threads(key,spaceId) VALUES (?,?)")
+    .run(JSON.stringify({ source: "seszat", environmentId: "paired-env", threadId }), work.id);
+  const env = { NTSK_SERVER: descriptor.url, NTSK_AUTH_TOKEN: descriptor.token };
+  const first = await connect(env), second = await connect({ ...env, SESZAT_THREAD_ID: "thread-two" });
+  const report = { symptom: "The restore guide links to a moved file", impact: "Ten minutes of searching", location: "runbooks/backup.md" };
+  const groups = async (space = work.id) => (await own("frictionReports", {}, space)).groups;
+
+  lost.add("recordFrictionReport");
+  const failed = await first("report_friction", report);
+  assert.equal(failed.isError, true);
+  assert.match(failed.content[0].text, /^Not confirmed: .*don't try again/);
+  assert.deepEqual(parsed(await first("report_friction", report)), { saved: true });
+  let [group] = await groups();
+  assert.deepEqual([group.count, group.totalSeen, group.entries[0].source.threadId], [1, 1, "thread-owner"]);
+
+  // The same thread resumed in a new session is still one observation. Another thread is a second one.
+  assert.deepEqual(parsed(await (await connect(env))("report_friction", report)), { saved: true });
+  assert.deepEqual(parsed(await second("report_friction", report)), { saved: true });
+  [group] = await groups();
+  assert.deepEqual([group.count, group.totalSeen], [2, 3]);
+  assert.deepEqual(await groups("personal"), []);
+
+  // The bridge itself keeps the report's group, Space and task from the agent.
+  const raw = await fetch(descriptor.url.replace(/\/tasks$/, "/spaces/friction"), { method: "POST", body: JSON.stringify(report),
+    headers: { authorization: `Bearer ${descriptor.token}`, "x-seszat-thread-id": "thread-owner" } });
+  assert.deepEqual(await raw.json(), { saved: true });
+
+  // The agent cannot choose the Space, thread or task.
+  for (const extra of [{ space: secret.id }, { threadId: "thread-two" }, { task: "studio#a1b2" }]) {
+    assert.equal((await first("report_friction", { ...report, ...extra })).isError, true);
+  }
+
+  home.db.prepare("UPDATE lib_threads SET spaceId=? WHERE key LIKE '%thread-two%'").run(secret.id);
+  [group] = await groups();
+  assert.deepEqual([group.count, group.entries.map(entry => entry.source.threadId)], [1, ["thread-owner"]]);
+
+  unknown.add("recordFrictionReport");
+  homeMethods.length = 0;
+  assert.equal((await first("report_friction", { ...report, symptom: "Another one" })).isError, true);
+  assert.deepEqual(homeMethods, ["recordFrictionReport"]);
+  assert.equal((await groups()).length, 1);
 });
 
 // Catches an agent that cannot carry out the person's move, repeats it, guesses between two targets, reaches a hidden Space,
