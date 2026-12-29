@@ -210,7 +210,7 @@ jobs:
           (cd "$smoke/nostreka-client" && ./node client/main.mjs </dev/null 2>&1 || true) | tee /dev/stderr | grep -F "requires a private browser pipe"
           mapfile -t tests < <(find . -path ./build -prune -o -path ./.git -prune -o -path '*/node_modules' -prune -o \
             \( -name '*.test.mjs' -o -name '*.test.js' \) -type f -print | sort)
-          if [ "${#tests[@]}" -gt 0 ]; then node --test "${tests[@]}"; fi
+          if [ "${#tests[@]}" -gt 0 ]; then NOSTREKA_AI_PACKAGE="$smoke/nostreka-ai" node --test "${tests[@]}"; fi
       - name: Upload the verified Linux browser client
         if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

@@ -29,6 +29,7 @@ export const OCI_ASSET_NAME = "nostreka-ai-linux-amd64.oci.tar.gz";
 export const MANIFEST_FILE_NAME = "nostreka-ai.json";
 export const METADATA_FILE_NAME = "verified-release.json";
 
+const APPLICATION = "opt/nostreka-ai/";
 const REQUIRED_SOURCES = ["seszat", "tasks"];
 const HEX40 = /^[0-9a-f]{40}$/;
 const HEX64 = /^[0-9a-f]{64}$/;
@@ -63,16 +64,11 @@ export function defaultPublicKeyPath() {
 }
 
 export async function sha256File(filePath, signal) {
+  if (signal?.aborted) throw new ReleaseVerificationError("aborted", "Verification aborted.");
   const hash = createHash("sha256");
   const stream = createReadStream(filePath);
   const onAbort = () => stream.destroy(new ReleaseVerificationError("aborted", "Verification aborted."));
-  if (signal) {
-    if (signal.aborted) {
-      stream.destroy();
-      throw new ReleaseVerificationError("aborted", "Verification aborted.");
-    }
-    signal.addEventListener("abort", onAbort, { once: true });
-  }
+  signal?.addEventListener("abort", onAbort, { once: true });
   try {
     for await (const chunk of stream) hash.update(chunk);
     return hash.digest("hex");
@@ -618,6 +614,52 @@ export async function prepareRelease({
   }
 }
 
+/**
+ * Unpacks the application of a prepared release from its verified OCI image into
+ * <releaseDir>/nostreka-ai, replacing an application from another release.
+ */
+export async function unpackRelease({ releaseDir, keyPath = defaultPublicKeyPath(), signal }) {
+  const dir = resolve(releaseDir);
+  const archive = join(dir, OCI_ASSET_NAME);
+  const stagingDir = mkdtempSync(join(dir, ".kottos-staging-"));
+  try {
+    const release = await verifyLocalRelease({ manifestPath: join(dir, MANIFEST_FILE_NAME), ociPath: archive, keyPath, signal });
+    const image = join(stagingDir, "image");
+    const root = join(stagingDir, "root");
+    mkdirSync(image);
+    mkdirSync(root);
+    const tar = args => execFileAsync("tar", args, { signal, maxBuffer: 64 * 1024 * 1024 });
+    await tar(["-xzf", archive, "-C", image]);
+    for (const digest of release.oci.layers) {
+      const hex = digest.slice("sha256:".length);
+      const layer = join(image, "blobs", "sha256", hex);
+      if (await sha256File(layer, signal) !== hex) {
+        throw new ReleaseVerificationError("oci_blob_digest_mismatch", `OCI layer does not match its digest ${digest}.`);
+      }
+      const members = (await tar(["-tf", layer])).stdout.split("\n").filter(name => name.startsWith(APPLICATION));
+      if (!members.length) continue;
+      // Deletions in a later layer would need the whole image to be applied.
+      if (members.some(name => name.split("/").some(part => part.startsWith(".wh.")))) {
+        throw new ReleaseVerificationError("oci_unsupported_layer", "A later image layer removes application files.");
+      }
+      await tar(["-xf", layer, "--no-same-owner", "-C", root, APPLICATION]);
+    }
+    const unpacked = join(root, APPLICATION);
+    if (!existsSync(join(unpacked, "nostreka-ai"))) {
+      throw new ReleaseVerificationError("oci_missing_application", `The image does not contain ${APPLICATION}.`);
+    }
+    const application = join(dir, "nostreka-ai");
+    if (existsSync(application)) renameSync(application, join(stagingDir, "previous"));
+    renameSync(unpacked, application);
+    return { ok: true, tag: release.tag, commit: release.commit, manifest_digest: release.oci.manifest_digest, application };
+  } catch (err) {
+    if (signal?.aborted) throw new ReleaseVerificationError("aborted", "Unpacking aborted.");
+    throw err;
+  } finally {
+    rmSync(stagingDir, { recursive: true, force: true });
+  }
+}
+
 const COMMAND_OPTIONS = {
   prepare: {
     flags: new Set(["latest"]),
@@ -626,6 +668,10 @@ const COMMAND_OPTIONS = {
   verify: {
     flags: new Set(),
     values: new Set(["manifest", "oci", "tag", "expected-commit", "key"]),
+  },
+  unpack: {
+    flags: new Set(),
+    values: new Set(["release", "key"]),
   },
 };
 
@@ -669,6 +715,7 @@ function usage() {
     "Usage:",
     "  node kottos/release.mjs prepare --out <dir> [--latest | --tag <ai-v...>] [--expected-commit <sha40>] [--key <pem>] [--latest-url <url>]",
     "  node kottos/release.mjs verify --manifest <path> --oci <path> [--tag <ai-v...>] [--expected-commit <sha40>] [--key <pem>]",
+    "  node kottos/release.mjs unpack --release <dir> [--key <pem>]",
   ].join("\n");
 }
 
@@ -714,6 +761,19 @@ export async function runCli(argv = process.argv.slice(2)) {
         ociPath: opts.oci,
         expectedTag: opts.tag ?? null,
         expectedCommit: opts["expected-commit"] ?? null,
+        keyPath: opts.key ?? defaultPublicKeyPath(),
+        signal: controller.signal,
+      });
+      console.log(JSON.stringify(result, null, 2));
+      return 0;
+    }
+
+    if (command === "unpack") {
+      if (!opts.release) {
+        throw new ReleaseVerificationError("invalid_arguments", "unpack requires --release <dir>.");
+      }
+      const result = await unpackRelease({
+        releaseDir: opts.release,
         keyPath: opts.key ?? defaultPublicKeyPath(),
         signal: controller.signal,
       });
