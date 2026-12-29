@@ -32,6 +32,7 @@ Usage: nostreka-ai install
        nostreka-ai connect manage --origin ORIGIN [--person]
        nostreka-ai connect pair --origin ORIGIN [--name NAME] [--host-only | --seszat | --tet CONFIG | --storage | --browser]
        nostreka-ai connect unpair [--seszat | --tet CONFIG | --browser]
+       nostreka-ai connect move
        nostreka-ai connect listen --seszat
        nostreka-ai connect DIR reconcile
 
@@ -283,6 +284,12 @@ fn main() -> ExitCode {
             ) {
                 return finish(
                     exec_node(&root, "connect/pair.mjs", rest),
+                    "Nostreka Connect unavailable",
+                );
+            }
+            if rest.len() == 1 && rest[0] == "move" {
+                return finish(
+                    exec_node(&root, "connect/move.mjs", &[]),
                     "Nostreka Connect unavailable",
                 );
             }

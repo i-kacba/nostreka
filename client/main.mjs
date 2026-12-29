@@ -317,6 +317,19 @@ async function command(method, args, transfer) {
       const pair = await import(pathToFileURL(join(root, "connect/pair.mjs")));
       return method === "startLocalPair" ? pair.startLocalPair(home, args) : pair.cancelLocalPair(home, args.id);
     }
+    // The browser proves the code. Its own local operators then accept the new owner here.
+    case "localMove":
+    case "agreeLocalMove":
+    case "completeLocalMove": {
+      if (managed || !localService) throw new Error();
+      const { home, root } = localService;
+      const move = await import(pathToFileURL(join(root, "connect/move.mjs")));
+      const { binding } = await import(pathToFileURL(join(root, "connect/pair.mjs")));
+      const { waiting } = await move.movable([home, binding(join(dirname(root), "hosting.json"))?.operator].filter(Boolean));
+      if (method === "localMove") return waiting.map(move.describe);
+      if (method === "agreeLocalMove") return move.agree(waiting, args);
+      return undefined;
+    }
     case "register": {
       if (managed || verified?.hosts.some(h => h.environmentId === args.host.environmentId)) throw new Error();
       const local = args.home && args.root && args.host.browserProof && args.host.personal === true &&

@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: MPL-2.0
 // CONNECT_SRC=/path/to/connect node --test test/new-fleet.test.mjs
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { createECDH } from "node:crypto";
+import { once } from "node:events";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { agree, describe, movable } from "../connect/move.mjs";
 import { Connect, moveKeys, moveShare } from "../overlay/src/zen/urlbar/NostrekaConnect.sys.mjs";
 
 const real = { skip: !process.env.CONNECT_SRC, timeout: 60_000 };
@@ -159,4 +164,54 @@ test("the old passphrase restores the old Fleet for a device outside and inside 
   assert.notEqual(inside.id, newer.id);
   assert.ok((await inside.routes(await inside.status(undefined, { sessionManage: 1 }))).some(r => r.host === draugr.pin.id));
   assert.ok(srv);
+});
+
+// One computer can have a personal binding and another person's. Only this account's owner may change.
+test("connect move changes only this person's binding and finishes after an interruption", real, async t => {
+  const { enroll, hosts: [draugr], browser } = await setup(t);
+  const home = mkdtempSync(join(tmpdir(), "connect-move-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const secrets = join(home, "userdata/secrets");
+  mkdirSync(secrets, { recursive: true, mode: 0o700 });
+  const file = join(secrets, "connect.json");
+  const before = await draugr.client.status();
+  const saved = { environmentId: "e", managerId: before.devices.find(d => d.id === draugr.pin.id).approvedBy,
+    accountId: before.accountId, hostOnly: false, credentials: draugr.client.credentials() };
+  writeFileSync(file, JSON.stringify(saved), { mode: 0o600 });
+  const run = async (...lines) => {
+    const child = spawn(process.execPath, [fileURLToPath(new URL("../connect/move.mjs", import.meta.url))],
+      { env: { ...process.env, NOSTREKA_HOME: home, LANG: "pl_PL.UTF-8", LC_ALL: "" }, stdio: ["pipe", "pipe", "inherit"] });
+    let out = "";
+    child.stdout.on("data", data => {
+      out += data;
+      if (/Kod: $/.test(out)) child.stdin.write((lines.shift() ?? "") + "\n");
+    });
+    const [code] = await once(child, "exit");
+    return { code, out };
+  };
+  assert.match((await run()).out, /należy już do Twojej obecnej Floty/);
+  const device = await (await enroll("Phone")).startNewFleet(newPhrase, "words", { session: "mobile" });
+  const code = await device.showMoveCode(newPhrase);
+  const { result } = await serve(device, () => run("12", code === "111111" ? "222222" : "111111", code));
+  assert.match(result.out, /założono nową Flotę, dzisiaj o/);
+  assert.match(result.out, /Kod ma sześć cyfr/);
+  assert.match(result.out, /Kod nie pasuje. Pozostałe próby: 2/);
+  assert.match(result.out, /Draugr przeniesiony/);
+  assert.equal(result.code, 0);
+  const after = JSON.parse(readFileSync(file, "utf8"));
+  const { managerId } = after;
+  assert.notEqual(managerId, saved.managerId);
+  assert.deepEqual(after, { ...saved, managerId });
+
+  // Connect moved the computer back, but the process ended before it saved that.
+  const [{ id }] = (await browser.status()).oldFleets;
+  await browser.restoreFleet(oldPhrase, id);
+  await browser.unlockFleet(oldPhrase, undefined, { installed: true });
+  const back = await browser.showMoveCode(oldPhrase);
+  const { waiting, restored } = await movable([home]);
+  assert.equal(restored, true);
+  await serve(browser, () => waiting[0].client.moveComputer(back, { hosts: waiting.map(describe), agree: move => agree(waiting, move) }));
+  assert.equal(JSON.parse(readFileSync(file, "utf8")).managerId, managerId);
+  assert.match((await run()).out, /przeniesiony/);
+  assert.equal(JSON.parse(readFileSync(file, "utf8")).managerId, saved.managerId);
 });

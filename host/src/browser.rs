@@ -240,6 +240,13 @@ pub fn run(root: &Path, cmd: &str, args: &[String]) -> AppResult<()> {
                 .collect();
             return pair(release, &home, op, &options);
         }
+        ("connect", ["move"]) => {
+            let result = Command::new(release.join("node"))
+                .arg(release.join("connect/move.mjs"))
+                .env("NOSTREKA_HOME", &home)
+                .status()?;
+            return require(result.success(), "Browser move failed.");
+        }
         ("service-run", []) if !image => return supervisor::run(release, &home, config),
         ("serve", _) if explicit => return supervisor::run(release, &home, config),
         ("maintenance", _) => worker::maintenance(&home, &argv)?,
