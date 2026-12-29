@@ -476,6 +476,7 @@ impl DirectTcpListener {
     /// Start listening on all currently available private (LAN + tailnet + private IPv6)
     /// interfaces, refreshing periodically as network interfaces change.
     pub async fn start_private(
+        preferred_port: u16,
         grants: GrantLookup,
         attach_check: AttachCheck,
         incoming: mpsc::UnboundedSender<IncomingDirect>,
@@ -490,8 +491,8 @@ impl DirectTcpListener {
             closed: AtomicBool::new(false),
             on_addresses_changed: Mutex::new(None),
         }));
-        let bound = listener.bind_current_private(0).await;
-        let preferred_port = bound.first().map(|(a, _, _)| a.port).unwrap_or(0);
+        let bound = listener.bind_current_private(preferred_port).await;
+        let preferred_port = bound.first().map(|(a, _, _)| a.port).unwrap_or(preferred_port);
         let active_handles = Arc::new(Mutex::new(HashMap::<IpAddr, (DirectAddress, Arc<Stop>)>::new()));
         {
             let mut handles = active_handles.lock().unwrap();

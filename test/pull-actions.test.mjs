@@ -218,7 +218,7 @@ test("the home reaches the computer it chose", async t => {
   const hosts = workHosts(undefined, { environmentId: "home", tetOnly: true, name: "Home" }, () => {}, null, null, null, null, use => { open = use; return {}; });
   t.after(() => hosts.close());
   await channel(t, world, device => open({ id: "route", side: "device", service: "tools", host: "desk" }, device, () => true));
-  assert.deepEqual(hosts.deliveryHosts(), [{ environmentId: "host", name: "Desk", ready: true, actions: ["merge", "update", "retry"] }]);
+  assert.deepEqual(hosts.deliveryHosts(), [{ environmentId: "host", name: "Desk", ready: true, actions: ["merge", "update", "retry"], jobs: [] }]);
   await assert.rejects(hosts.pullAction("host", ask({ confirm: async () => false }), t.signal), refused(403));
   assert.deepEqual(await hosts.pullAction("host", ask(), t.signal), { state: "done" });
   await assert.rejects(hosts.pullAction("other", ask(), t.signal), refused(503));

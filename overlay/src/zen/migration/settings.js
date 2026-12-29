@@ -324,8 +324,9 @@ export function start(mark) {
 
   function renderEnrollment() {
     const joining = sync.signIn;
+    const flowAlone = !get("fleetFlow").hidden || (newFleet.flow !== "setup" && !!newFleet.page && newFleet.page !== "unsure");
     get("setup").hidden = !!joining || sync.connected;
-    get("joining").hidden = !joining;
+    get("joining").hidden = !joining || flowAlone;
     get("pending").hidden = step !== "pending" || !!sync.fleet;
     get("linked").hidden = !sync.fleet && !sync.connected;
     get("lock").hidden = !sync.fleet && !sync.localUnlocked;
@@ -439,9 +440,9 @@ export function start(mark) {
 
   // The passphrase of a Fleet that does not exist yet, or the next one of the open Fleet. The suggested words
   // stay the same until it is set, because the person may have written them down already.
-  const newFleet = { page: "", words: "", own: "", hosts: [], change: false };
+  const newFleet = { page: "", words: "", own: "", hosts: [], flow: "setup", leak: false };
   function forgetNewFleet() {
-    Object.assign(newFleet, { page: "", words: "", own: "", hosts: [], change: false });
+    Object.assign(newFleet, { page: "", words: "", own: "", hosts: [], flow: "setup", leak: false });
     const root = get("fleetPhrase");
     root.className = "";
     root.hidden = true;
@@ -451,10 +452,11 @@ export function start(mark) {
     newFleet.page = page;
     const root = get("fleetPhrase");
     root.hidden = !page;
-    const { change } = newFleet;
-    if (!change) get("fleetSetup").hidden = get("fleetLocked").hidden = !!page;
-    // Changing the passphrase takes the whole page. An unknown result leaves the rest of Fleet in reach.
-    root.className = change && page !== "unsure" ? "alone" : "";
+    const { flow: kindFlow } = newFleet;
+    const change = kindFlow === "change", fresh = kindFlow === "fresh";
+    if (kindFlow === "setup") get("fleetSetup").hidden = get("fleetLocked").hidden = !!page;
+    // Changing the passphrase or starting a new Fleet takes the whole page. An unknown result leaves the rest of Fleet in reach.
+    root.className = kindFlow !== "setup" && page !== "unsure" ? "alone" : "";
     if (!page) return root.replaceChildren();
     const wrong = element("p");
     wrong.className = "error";
@@ -468,8 +470,11 @@ export function start(mark) {
       return row;
     };
     const cancel = () => plain(t("Cancel", "Anuluj"), () => {
+      const wasFresh = newFleet.flow === "fresh";
       forgetNewFleet();
-      get("changePhrase").focus();
+      if (wasFresh && sync.freshSignIn) run(() => sync.cancelFreshFleet());
+      else update();
+      if (!wasFresh) get("changePhrase").focus();
     });
     const box = element("div");
     if (page === "unsure") {
@@ -490,11 +495,16 @@ export function start(mark) {
       hint.id = "currentHint";
       const missingBtn = plain(t("I don’t have it", "Nie mam jej"), () => {
         forgetNewFleet();
-        showLostPhrase();
+        openFlow("lostphrase", { from: "" });
       });
       box.append(element("h2", t("Change passphrase", "Zmień frazę")), hint, current.node, wrong, actions(next, missingBtn, cancel()));
-      root.replaceChildren(box, element("p", t("If someone knows your passphrase, changing it isn’t enough. You need to start a new Fleet.",
-        "Jeśli ktoś zna Twoją frazę, zmiana nie wystarczy. Trzeba założyć nową Flotę.")));
+      const leakNote = element("p", t("If someone knows your passphrase, changing it isn’t enough.",
+        "Jeśli ktoś zna Twoją frazę, zmiana nie wystarczy.") + " ");
+      leakNote.append(plain(t("Start a new Fleet", "Załóż nową Flotę"), () => {
+        forgetNewFleet();
+        openFlow("fresh", { from: "", leak: true });
+      }));
+      root.replaceChildren(box, leakNote);
       renderPhraseHints();
       showPhraseFields(current);
       return current.focus();
@@ -507,7 +517,7 @@ export function start(mark) {
     const { words, own } = newFleet;
     const steps = element("p");
     steps.className = "steps";
-    if (!change) steps.append(element("span", "✓ " + t("Computers", "Komputery")), element("strong", t("Passphrase", "Fraza")),
+    if (kindFlow === "setup") steps.append(element("span", "✓ " + t("Computers", "Komputery")), element("strong", t("Passphrase", "Fraza")),
       element("span", t("Done", "Gotowe")));
     root.replaceChildren(steps, box);
     if (page === "save") {
@@ -524,8 +534,8 @@ export function start(mark) {
       });
       const next = button(t("I’ve saved it", "Mam ją zapisaną"), () => showNewFleet("check"));
       next.className = "primary";
-      const title = element("h2", change ? t("Save your new passphrase", "Zapisz nową frazę")
-        : t("Save your Fleet passphrase", "Zapisz frazę Floty"));
+      const title = element("h2", kindFlow === "setup" ? t("Save your Fleet passphrase", "Zapisz frazę Floty")
+        : t("Save your new passphrase", "Zapisz nową frazę"));
       title.tabIndex = -1;
       box.append(title,
         element("p", t("You’ll need it to open Fleet on a new device. We can’t recover it.",
@@ -533,7 +543,7 @@ export function start(mark) {
         list, actions(copy, button(t("Print", "Drukuj"), () => window.print()),
           plain(t("Use your own", "Użyj własnej"), () => showNewFleet("own"))),
         element("p", t("Don’t keep it only on this computer.", "Nie trzymaj jej tylko na tym komputerze.")),
-        actions(next, ...change ? [cancel()] : []));
+        actions(next, ...kindFlow === "setup" ? [] : [cancel()]));
       return title.focus();
     }
     const accept = button("", submit);
@@ -548,7 +558,8 @@ export function start(mark) {
       // A mistake in the copy of a changed passphrase would lock people out of a Fleet they already use.
       const asked = own ? undefined : change ? words.split(" ").map((_, i) => i) : askedWords();
       if (asked) field.show("words", asked);
-      accept.textContent = change ? t("Change passphrase", "Zmień frazę") : t("Create Fleet", "Załóż Flotę");
+      accept.textContent = change ? t("Change passphrase", "Zmień frazę")
+        : fresh ? t("Start a new Fleet", "Załóż nową Flotę") : t("Create Fleet", "Załóż Flotę");
       const remember = element("label");
       remember.className = "choice";
       const check = element("input");
@@ -562,7 +573,7 @@ export function start(mark) {
         element("p", own ? t("Enter it from your saved copy.", "Wpisz ją ze swojego zapisu.")
           : change ? t("Enter all six words from your saved copy.", "Wpisz wszystkie sześć słów ze swojego zapisu.")
           : t("Enter two words from your saved copy.", "Wpisz dwa słowa ze swojego zapisu.")),
-        field.node, wrong, ...change ? [] : [remember], actions(accept, plain(own ? t("Back", "Wróć") : t("Show passphrase", "Pokaż frazę"),
+        field.node, wrong, ...kindFlow === "setup" ? [remember] : [], actions(accept, plain(own ? t("Back", "Wróć") : t("Show passphrase", "Pokaż frazę"),
           () => showNewFleet(own ? "own" : "save"))));
       field.expected = own || asked.map(i => words.split(" ")[i]).join(" ");
     }
@@ -586,6 +597,7 @@ export function start(mark) {
       }
       const kind = own ? "own" : "words";
       if (change) changePhrase(own || words, value, kind);
+      else if (fresh) startFreshFleet(own || words, kind);
       else createFleet(own || words, kind);
     }
   }
@@ -602,7 +614,7 @@ export function start(mark) {
       // The person can try again with the passphrase they have just saved.
       if (newFleet.page === "unsure") newFleet.words ? showNewFleet("check") : forgetNewFleet();
     } else {
-      newFleet.change = true;
+      newFleet.flow = "change";
       showNewFleet("unsure");
     }
   }
@@ -631,7 +643,7 @@ export function start(mark) {
   }
   get("changePhrase").addEventListener("click", () => {
     error = done = "";
-    newFleet.change = true;
+    newFleet.flow = "change";
     showNewFleet("current");
     update();
   });
@@ -676,33 +688,1093 @@ export function start(mark) {
       "Connect zwrócił starsze ustawienia Floty niż ostatnio używane w tej przeglądarce. Dostęp się nie zmienił. Spróbuj ponownie później.");
   }
 
-  let lostPhraseOpen = false;
-  function showLostPhrase(open = true) {
-    lostPhraseOpen = open;
-    const root = get("lostPhrase");
-    root.hidden = !open;
-    if (!open) return root.replaceChildren();
-    const phones = sync.phoneKeys;
-    const sub = phones.length
-      ? t(`Use ${phones[0].name}.`, `Użyj telefonu ${phones[0].name}.`)
-      : t("You need a phone with Face ID or fingerprint turned on for Fleet.",
-        "Potrzebujesz telefonu z włączonym Face ID lub odciskiem palca dla Floty.");
+  const upgradeComputerText = t("Update Nostreka on this computer first.", "Najpierw zaktualizuj Nostrekę na tym komputerze.");
+  const moveTimeoutText = t("The other device doesn’t answer. Keep the code open on it and try again.",
+    "Tamto urządzenie nie odpowiada. Zostaw na nim otwarty kod i spróbuj ponownie.");
+
+  function formatUntil(ms) {
+    return new Date(ms).toLocaleDateString(locale?.startsWith("pl") ? "pl" : "en-GB", { day: "numeric", month: "long" });
+  }
+  function formatDayTime(ms, capitalize = false) {
+    const date = new Date(ms);
+    if (!Number.isFinite(ms) || !Number.isFinite(date.getTime())) return "";
+    const time = date.toLocaleTimeString(locale, { hour: "numeric", minute: "2-digit" });
+    const diff = Math.round((new Date().setHours(0, 0, 0, 0) - new Date(ms).setHours(0, 0, 0, 0)) / 86_400_000);
+    if (diff === 0) return capitalize ? t(`Today at ${time}`, `Dzisiaj o ${time}`) : t(`today at ${time}`, `dzisiaj o ${time}`);
+    if (diff === 1) return capitalize ? t(`Yesterday at ${time}`, `Wczoraj o ${time}`) : t(`yesterday at ${time}`, `wczoraj o ${time}`);
+    const day = formatUntil(ms);
+    return t(`${day} at ${time}`, `${day} o ${time}`);
+  }
+  function formatLastSeen(ms) {
+    const dt = formatDayTime(ms, false);
+    return dt ? t("Last seen ", "Ostatnio ") + dt : "";
+  }
+  function formatCode(code) {
+    return code ? `${code.slice(0, 3)} ${code.slice(3)}` : "";
+  }
+  function lockedKindLabel(kind) {
+    return {
+      host: t("Computer with agents", "Komputer z agentami"),
+      "browser-host": serviceNames.browser,
+      storage: t("Storage", "Magazyn plików"),
+      mobile: t("Phone", "Telefon"),
+      browser: t("Browser", "Przeglądarka"),
+      session: t("Session", "Sesja"),
+    }[kind] || t("Device", "Urządzenie");
+  }
+  function deviceDisplayName(d) {
+    return d.displayName || (d.locked ? `${lockedKindLabel(d.kind)} (${d.shortId})` : d.name);
+  }
+  function blockQuestion(displayName) {
+    const pl = `Zablokować ${displayName}?`
+      .replace("Zablokować Komputer", "Zablokować komputer")
+      .replace("Zablokować Telefon", "Zablokować telefon")
+      .replace("Zablokować Przeglądarka", "Zablokować przeglądarkę")
+      .replace("Zablokować Sesja", "Zablokować sesję")
+      .replace("Zablokować Zdalna przeglądarka", "Zablokować zdalną przeglądarkę")
+      .replace("Zablokować Magazyn plików", "Zablokować magazyn plików")
+      .replace("Zablokować Urządzenie", "Zablokować urządzenie");
+    return t(`Block ${displayName}?`, pl);
+  }
+  function thisComputerLabel(fleet) {
+    if (fleet) {
+      const own = fleet.devices[fleet.recipient]?.name;
+      if (own) return own;
+      const localHost = fleet.hosts.find(h => fleet.devices[h.id]?.computer === fleet.recipient);
+      if (localHost) return localHost.name;
+    }
+    return sync.name || t("This computer", "Ten komputer");
+  }
+
+  const flow = {
+    screen: "",
+    from: "",
+    leak: false,
+    devices: null,
+    devicesError: "",
+    selected: null,
+    intruderName: "",
+    tries: 3,
+    code: null,
+    exhaustedCode: false,
+    localHosts: null,
+    localError: "",
+    movingLocal: false,
+    resumePhrase: null,
+    pollTimer: null,
+    pollAbort: null,
+    freshPollTimer: null,
+    freshPollAbort: null,
+    blockWaiting: false,
+    blockPollTimer: null,
+    blockPollAbort: null,
+    resumedBlocked: false,
+  };
+  function stopMovePoll() {
+    clearTimeout(flow.pollTimer);
+    flow.pollTimer = null;
+    flow.pollAbort?.abort();
+    flow.pollAbort = null;
+  }
+  function stopFreshPoll() {
+    clearTimeout(flow.freshPollTimer);
+    flow.freshPollTimer = null;
+    flow.freshPollAbort?.abort();
+    flow.freshPollAbort = null;
+  }
+  function stopBlockPoll() {
+    clearTimeout(flow.blockPollTimer);
+    flow.blockPollTimer = null;
+    flow.blockPollAbort?.abort();
+    flow.blockPollAbort = null;
+  }
+  function closeFlow({ hideCode = true } = {}) {
+    stopMovePoll();
+    stopFreshPoll();
+    stopBlockPoll();
+    if (hideCode) sync.hideMoveCode();
+    Object.assign(flow, {
+      screen: "", from: "", leak: false, devices: null, devicesError: "",
+      selected: null, intruderName: "", tries: 3, code: null, exhaustedCode: false, localHosts: null,
+      localError: "", movingLocal: false, resumePhrase: null, blockWaiting: false,
+    });
+    const root = get("fleetFlow");
+    root.className = "";
+    root.hidden = true;
+    root.replaceChildren();
+    update();
+  }
+  function openFlow(screen, opts = {}) {
+    if (flow.screen === "hosts" && screen !== "hosts") {
+      stopMovePoll();
+      sync.hideMoveCode();
+    }
+    if (flow.screen === "freshSignIn" && screen !== "freshSignIn") stopFreshPoll();
+    if (flow.screen === "devask" && screen !== "devask") {
+      stopBlockPoll();
+      flow.blockWaiting = false;
+    }
+    if (newFleet.page && screen !== "hosts") forgetNewFleet();
+    flow.screen = screen;
+    if ("from" in opts) flow.from = opts.from;
+    if ("leak" in opts) flow.leak = !!opts.leak;
+    if ("selected" in opts) flow.selected = opts.selected;
+    if ("intruderName" in opts) flow.intruderName = opts.intruderName;
+    if ("code" in opts) flow.code = opts.code;
+    if ("resumePhrase" in opts) flow.resumePhrase = opts.resumePhrase;
+    if ("blockWaiting" in opts) flow.blockWaiting = !!opts.blockWaiting;
+    else if (screen === "devask") flow.blockWaiting = false;
+    if (screen === "hostcode") flow.tries = 3;
+    if (screen === "device") {
+      flow.devices = null;
+      flow.devicesError = "";
+      loadBlockableDevices();
+    }
+    if (screen === "devask" && flow.blockWaiting && flow.selected?.ids?.length) {
+      startBlockPoll({
+        displayName: deviceDisplayName(flow.selected),
+        isHost: !!flow.selected.isHost,
+        ids: flow.selected.ids,
+      }, true);
+    }
+    if (screen === "hosts") {
+      flow.code = opts.code !== undefined ? opts.code : sync.moveCode;
+      flow.exhaustedCode = false;
+      flow.localError = "";
+      flow.localHosts = null;
+      if (flow.code) startMovePoll();
+      if (!sync.freshMove?.knownHosts) loadLocalHosts();
+    }
+    if (screen === "freshSignIn") startFreshPoll();
+    renderFlow();
+    update();
+  }
+
+  function startBlockPoll(info, immediate = false) {
+    stopBlockPoll();
+    if (flow.screen !== "devask" || document.hidden || controller.signal.aborted || !info?.ids?.length) return;
+    flow.blockPollAbort = new AbortController();
+    const { signal } = flow.blockPollAbort;
+    const tick = async () => {
+      if (signal.aborted || controller.signal.aborted || flow.screen !== "devask" || document.hidden) return;
+      try {
+        const blocked = await sync.areDevicesBlocked(info.ids, signal);
+        if (signal.aborted || flow.screen !== "devask") return;
+        if (blocked) {
+          stopBlockPoll();
+          flow.blockWaiting = false;
+          await sync.setBlockedPending({ ...info, confirmed: true }).catch(() => {});
+          if (controller.signal.aborted || flow.screen !== "devask") return;
+          openFlow("blocked", { selected: info });
+          return;
+        }
+      } catch {
+        // A failed poll never counts as blocked.
+      }
+      if (!signal.aborted && flow.screen === "devask" && !document.hidden) {
+        flow.blockPollTimer = setTimeout(tick, 2000);
+      }
+    };
+    flow.blockPollTimer = setTimeout(tick, immediate ? 0 : 2000);
+  }
+
+  async function loadBlockableDevices() {
+    try {
+      const list = await sync.blockableDevices(controller.signal);
+      if (controller.signal.aborted || flow.screen !== "device") return;
+      flow.devices = list;
+      flow.devicesError = "";
+    } catch {
+      if (controller.signal.aborted || flow.screen !== "device") return;
+      flow.devices = [];
+      flow.devicesError = t("Couldn’t load devices. Check your connection and try again.",
+        "Nie udało się wczytać urządzeń. Sprawdź połączenie i spróbuj ponownie.");
+    }
+    renderFlow();
+  }
+
+  async function loadLocalHosts() {
+    try {
+      const list = await sync.localMovableHosts();
+      if (controller.signal.aborted || flow.screen !== "hosts") return;
+      flow.localHosts = list;
+      flow.localError = "";
+    } catch (e) {
+      if (controller.signal.aborted || flow.screen !== "hosts") return;
+      flow.localHosts = [];
+      flow.localError = e?.status === 426 ? upgradeComputerText : "";
+    }
+    renderFlow();
+  }
+
+  function startMovePoll() {
+    stopMovePoll();
+    if (flow.screen !== "hosts" || document.hidden || controller.signal.aborted) return;
+    flow.pollAbort = new AbortController();
+    const { signal } = flow.pollAbort;
+    const tick = async () => {
+      if (signal.aborted || controller.signal.aborted || flow.screen !== "hosts" || document.hidden) return;
+      if (!flow.movingLocal) {
+        try {
+          const result = await sync.checkMoves(signal);
+          if (signal.aborted || flow.screen !== "hosts") return;
+          const changed = result.code !== flow.code || result.moved.length > 0;
+          flow.code = result.code;
+          flow.exhaustedCode = result.code === null;
+          if (changed) {
+            renderFlow();
+            update();
+          }
+        } catch (e) {
+          if (signal.aborted || flow.screen !== "hosts") return;
+          if (e?.code === "passphrase") {
+            stopMovePoll();
+            sync.hideMoveCode();
+            flow.code = null;
+            renderFlow();
+            return;
+          }
+        }
+      }
+      if (!signal.aborted && flow.screen === "hosts" && !document.hidden) {
+        flow.pollTimer = setTimeout(tick, 1500);
+      }
+    };
+    flow.pollTimer = setTimeout(tick, 1500);
+  }
+
+  function startFreshPoll() {
+    stopFreshPoll();
+    if (flow.screen !== "freshSignIn" || document.hidden || controller.signal.aborted) return;
+    flow.freshPollAbort = new AbortController();
+    const { signal } = flow.freshPollAbort;
+    const tick = async () => {
+      if (signal.aborted || controller.signal.aborted || flow.screen !== "freshSignIn" || document.hidden) return;
+      try {
+        const res = await sync.checkFreshSignIn(signal);
+        if (signal.aborted || flow.screen !== "freshSignIn") return;
+        if (res.status === "pending") {
+          stopFreshPoll();
+          const resume = flow.resumePhrase;
+          const leak = flow.leak;
+          if (resume) {
+            flow.resumePhrase = null;
+            await startFreshFleet(resume.passphrase, resume.kind, leak);
+          } else {
+            closeFlow({ hideCode: false });
+            newFleet.flow = "fresh";
+            newFleet.leak = leak;
+            showNewFleet("save");
+            update();
+          }
+          return;
+        }
+        if (res.status === "none") {
+          closeFlow({ hideCode: false });
+          return;
+        }
+      } catch (e) {
+        if (signal.aborted || flow.screen !== "freshSignIn") return;
+        if (e?.status === 410 || e?.status === 401) {
+          stopFreshPoll();
+          error = t("This request expired. Cancel and start again.", "Prośba wygasła. Anuluj ją i zacznij ponownie.");
+          closeFlow({ hideCode: false });
+          return;
+        }
+      }
+      if (!signal.aborted && flow.screen === "freshSignIn" && !document.hidden) {
+        flow.freshPollTimer = setTimeout(tick, 1500);
+      }
+    };
+    flow.freshPollTimer = setTimeout(tick, 1000);
+  }
+
+  async function beginNewFleetFlow(leak) {
+    if (!sync.connected && step === "pending") {
+      closeFlow({ hideCode: false });
+      newFleet.flow = "fresh";
+      newFleet.leak = !!leak;
+      showNewFleet("save");
+      update();
+      return;
+    }
+    await run(async () => {
+      const res = await sync.beginFreshFleet(!!leak, controller.signal);
+      if (controller.signal.aborted) return;
+      if (res.status === "pending") {
+        closeFlow({ hideCode: false });
+        newFleet.flow = "fresh";
+        newFleet.leak = !!leak;
+        showNewFleet("save");
+        update();
+      } else {
+        openTab("freshSignIn");
+        openFlow("freshSignIn", { leak: !!leak, from: "fresh" });
+      }
+    }, t("Starting sign-in…", "Rozpoczynam logowanie…"));
+  }
+
+  async function startFreshFleet(passphrase, kind, leak = newFleet.leak) {
+    let result, expired = false;
+    await run(async () => {
+      try {
+        result = await sync.startNewFleet(passphrase, kind, { remember: sync.autoUnlock, leak }, controller.signal);
+      } catch (e) {
+        if (sync.connected && (e.status === 401 || e.status === 410)) {
+          expired = true;
+          await sync.cancelFreshFleet();
+          await sync.beginFreshFleet(leak, controller.signal);
+          return;
+        }
+        throw e;
+      }
+    }, t("Starting a new Fleet…", "Zakładam nową Flotę…"), e => e.status === 426 ? upgradeComputerText : "");
+    if (controller.signal.aborted) return;
+    if (expired) {
+      openTab("freshSignIn");
+      openFlow("freshSignIn", { leak, from: "fresh", resumePhrase: { passphrase, kind } });
+      return;
+    }
+    if (result) {
+      forgetNewFleet();
+      openFlow("hosts", { code: result.code });
+    }
+  }
+
+  function pickRow(title, caption, action) {
+    const row = element("button");
+    row.type = "button";
+    row.className = "pick";
+    const text = element("span");
+    text.append(element("strong", title));
+    if (caption) text.append(element("small", caption));
+    const chevron = element("span", "›");
+    chevron.className = "chevron";
+    chevron.setAttribute("aria-hidden", "true");
+    row.append(text, chevron);
+    row.addEventListener("click", action);
+    return row;
+  }
+
+  function todoList(...items) {
     const list = element("ol");
-    list.append(
-      element("li", t("On the phone, open Settings → Fleet.", "Otwórz w nim Ustawienia → Flota.")),
-      element("li", t("Choose Set a new passphrase.", "Wybierz Ustaw nową frazę.")),
-    );
-    const back = button(t("Back", "Wróć"), () => showLostPhrase(false));
-    back.className = "plain";
+    list.className = "todo";
+    for (const item of items) {
+      const li = element("li");
+      const body = element("span");
+      if (typeof item === "string") body.textContent = item;
+      else body.append(...item);
+      li.append(body);
+      list.append(li);
+    }
+    return list;
+  }
+
+  function flowActions(...items) {
     const row = element("div");
     row.className = "actions";
-    row.append(back);
-    root.replaceChildren(
-      element("h2", t("Set a new passphrase on your phone", "Ustaw nową frazę telefonem")),
-      element("p", sub),
-      list,
-      row,
-    );
+    row.append(...items.filter(Boolean));
+    return row;
+  }
+
+  function plainBtn(label, action) {
+    const b = button(label, action);
+    b.className = "plain";
+    return b;
+  }
+
+  function primaryBtn(label, action) {
+    const b = button(label, action);
+    b.className = "primary";
+    return b;
+  }
+
+  function renderFlow() {
+    const root = get("fleetFlow");
+    if (!flow.screen) {
+      root.className = "";
+      root.hidden = true;
+      root.replaceChildren();
+      return;
+    }
+    root.hidden = false;
+    root.className = "alone";
+    const box = element("div");
+    box.className = "box";
+    const title = text => {
+      const h = element("h2", text);
+      h.tabIndex = -1;
+      return h;
+    };
+
+    if (flow.screen === "lost") {
+      const rows = element("div");
+      rows.className = "rows";
+      rows.append(
+        pickRow(t("A device", "Urządzenie"), t("Block it without the passphrase", "Zablokujesz je bez frazy"),
+          () => openFlow("device", { from: "lost" })),
+        pickRow(t("My passphrase", "Fraza"), t("Set a new one", "Ustawisz nową"),
+          () => openFlow("lostphrase", { from: "lost" })),
+      );
+      const h = title(t("What did you lose?", "Co zginęło?"));
+      box.append(h, rows, flowActions(plainBtn(t("Back", "Wróć"), () => closeFlow())));
+      root.replaceChildren(box);
+      return h.focus();
+    }
+
+    if (flow.screen === "device") {
+      const h = title(t("Which device?", "Które urządzenie?"));
+      box.append(h);
+      if (flow.devices === null) {
+        box.append(element("p", t("Loading…", "Wczytywanie…")));
+      } else if (flow.devicesError) {
+        const err = element("p", flow.devicesError);
+        err.className = "error";
+        err.role = "alert";
+        box.append(err, flowActions(button(t("Devices on the Connect account", "Urządzenia na koncie Connect"), () => openTab("devices"))));
+      } else if (!flow.devices.length) {
+        box.append(element("p", t("No other devices found.", "Nie znaleziono innych urządzeń.")),
+          flowActions(button(t("Devices on the Connect account", "Urządzenia na koncie Connect"), () => openTab("devices"))));
+      } else {
+        const rows = element("div");
+        rows.className = "rows";
+        for (const d of flow.devices) {
+          const label = d.locked ? lockedKindLabel(d.kind) : d.name;
+          const time = d.online ? "Online" : d.lastUsed ? formatLastSeen(d.lastUsed) : "";
+          const caption = [time, d.shortId && `ID ${d.shortId}`].filter(Boolean).join(", ");
+          rows.append(pickRow(label, caption, () => openFlow("devask", { selected: d, from: "device" })));
+        }
+        box.append(rows);
+        if (!sync.fleet) {
+          box.append(element("small", t("Unlock Fleet to see the names.", "Nazwy zobaczysz po odblokowaniu Floty.")));
+        }
+      }
+      box.append(flowActions(plainBtn(t("Back", "Wróć"), () => openFlow("lost"))));
+      root.replaceChildren(box);
+      return h.focus();
+    }
+
+    if (flow.screen === "devask") {
+      const d = flow.selected;
+      if (!d) return openFlow("device");
+      const displayName = deviceDisplayName(d);
+      const h = title(blockQuestion(displayName));
+      const info = { displayName, isHost: !!d.isHost, ids: d.ids };
+      const doBlock = primaryBtn(t("Block", "Zablokuj"), () => {
+        openTab("devices", d.ids);
+        flow.blockWaiting = true;
+        sync.setBlockedPending({ ...info, confirmed: false }).catch(() => {});
+        startBlockPoll(info, false);
+        renderFlow();
+      });
+      const waitNote = flow.blockWaiting ? Object.assign(
+        element("p", t("Confirm the block on the page that opened.", "Potwierdź blokadę na otwartej stronie.")),
+        { className: "muted", role: "status" },
+      ) : null;
+      box.append(
+        h,
+        element("p", t("This device will lose access to Fleet, Tet and your computers. Data on its disk will stay.",
+          "To urządzenie straci dostęp do Floty, Teta i Twoich komputerów. Dane na jego dysku zostaną.")),
+        ...(waitNote ? [waitNote] : []),
+        flowActions(doBlock, plainBtn(t("Back", "Wróć"), () => {
+          stopBlockPoll();
+          flow.blockWaiting = false;
+          sync.clearBlockedPending().catch(() => {});
+          openFlow("device");
+        })),
+      );
+      root.replaceChildren(box);
+      return h.focus();
+    }
+
+    if (flow.screen === "blocked") {
+      const info = flow.selected || sync.blockedPending;
+      if (!info) return closeFlow();
+      const h = title(t(`Blocked: ${info.displayName}`, `Zablokowano: ${info.displayName}`));
+      box.append(h);
+      const anyOffline = !sync.fleet || sync.devices.some(d => d.operator && !d.blocked && !info.ids?.includes(d.id) && d.online === false);
+      if (anyOffline) {
+        const p = element("p", t("One of your computers is offline. It will block this device when it reconnects.",
+          "Jeden z Twoich komputerów jest offline. Zablokuje to urządzenie, gdy się połączy."));
+        p.className = "muted";
+        box.append(p);
+      }
+      if (info.isHost) {
+        const note = element("div");
+        note.className = "box warn-note";
+        note.append(
+          element("strong", t("Sign it out of other services", "Wyloguj go z innych usług")),
+          element("p", t("Agents may have left sign-ins to GitHub, model providers and other services on it. This block doesn’t cover them.",
+            "Agenci mogli zostawić na nim loginy do GitHuba, dostawców modeli i innych usług. Ta blokada ich nie obejmuje.")),
+        );
+        box.append(note);
+      }
+      const ask = element("div");
+      ask.className = "box";
+      ask.append(
+        element("strong", t("Was your Fleet passphrase on it?", "Czy była na nim fraza Floty?")),
+        element("small", t("In a note or a photo, for example.", "Na przykład w notatce lub na zdjęciu.")),
+        flowActions(
+          button(t("No", "Nie"), async () => {
+            await sync.clearBlockedPending().catch(() => {});
+            closeFlow();
+          }),
+          button(t("Yes, or not sure", "Tak lub nie wiem"), async () => {
+            await sync.clearBlockedPending().catch(() => {});
+            openFlow("fresh", { leak: true, from: "blocked", selected: info });
+          }),
+        ),
+      );
+      box.append(
+        ask,
+        element("small", t("If you find the device, unblock it with your passphrase.",
+          "Jeśli urządzenie się znajdzie, odblokujesz je frazą.")),
+      );
+      root.replaceChildren(box);
+      return h.focus();
+    }
+
+    if (flow.screen === "intruder") {
+      box.className = "box warn-note";
+      const h = title(t(`Blocked: ${flow.intruderName}`, `Zablokowano: ${flow.intruderName}`));
+      box.append(
+        h,
+        element("p", t("Whoever added this device may have the key to your Fleet. Changing the passphrase won’t revoke it.",
+          "Kto dodał to urządzenie, może mieć klucz do Floty. Zmiana frazy go nie unieważni.")),
+        flowActions(
+          primaryBtn(t("Start a new Fleet", "Załóż nową Flotę"), () => openFlow("fresh", { leak: true, from: "" })),
+          plainBtn(t("It’s my device", "To moje urządzenie"), () => closeFlow()),
+        ),
+      );
+      root.replaceChildren(box);
+      return h.focus();
+    }
+
+    if (flow.screen === "lostphrase") {
+      const phones = sync.fleet ? sync.phoneKeys : [];
+      const h = title(t("Set a new passphrase on your phone", "Ustaw nową frazę telefonem"));
+      const sub = element("p", phones.length
+        ? t(`Use ${phones[0].name}.`, `Użyj telefonu ${phones[0].name}.`)
+        : t("You need a phone with Face ID or fingerprint turned on for Fleet.",
+          "Potrzebujesz telefonu z włączonym Face ID lub odciskiem palca dla Floty."));
+      sub.className = "muted";
+      const step2 = [t("Choose ", "Wybierz "), element("strong", t("Set a new passphrase", "Ustaw nową frazę")), "."];
+      box.append(
+        h, sub,
+        todoList(t("On the phone, open Settings → Fleet.", "Otwórz w nim Ustawienia → Flota."), step2),
+        flowActions(
+          button(t("I don’t have such a phone", "Nie mam takiego telefonu"), () => openFlow("fresh", { leak: false, from: "lostphrase" })),
+          plainBtn(t("Back", "Wróć"), () => flow.from === "lost" ? openFlow("lost") : closeFlow()),
+        ),
+      );
+      root.replaceChildren(box);
+      return h.focus();
+    }
+
+    if (flow.screen === "fresh") {
+      const h = title(t("Start a new Fleet", "Załóż nową Flotę"));
+      const lead = element("p", flow.leak
+        ? t("Whoever knows your passphrase may already have the key to your Fleet. Changing the passphrase won’t revoke it.",
+          "Kto zna Twoją frazę, może mieć już klucz do Floty. Zmiana frazy go nie unieważni.")
+        : t("You can’t open the old Fleet without its passphrase. Conversations and files stay on your computers.",
+          "Bez frazy nie otworzysz starej Floty. Rozmowy i pliki zostaną na Twoich komputerach."));
+      const until = formatUntil(Date.now() + 30 * 86_400_000);
+      const tail = element("p", flow.leak
+        ? t("Move your computers right away. Until then, the old passphrase works on them.",
+          "Przenieś komputery od razu. Do tego czasu działa na nich stara fraza.")
+        : t(`Computers work as before until you move them. If you find the old passphrase, you can restore the old Fleet until ${until}.`,
+          `Do czasu przeniesienia komputery działają jak dotąd. Jeśli znajdziesz starą frazę, do ${until} przywrócisz nią starą Flotę.`));
+      tail.className = "muted";
+      const canHaveContacts = !sync.fleet || sync.fleet.hosts.some(h => h.services.includes("tet"));
+      const contactsNote = canHaveContacts && Object.assign(
+        element("p", t("Contacts with other people’s Tets have to be confirmed again on both sides.",
+          "Kontakty z Tetami innych osób trzeba będzie potwierdzić ponownie po obu stronach.")),
+        { className: "muted" },
+      );
+      const backAction = () => {
+        if (flow.from === "blocked" && flow.selected) return openFlow("blocked", { selected: flow.selected });
+        if (flow.from === "lostphrase") return openFlow("lostphrase", { from: "" });
+        if (flow.from === "lost") return openFlow("lost");
+        closeFlow();
+      };
+      box.append(
+        h, lead,
+        todoList(
+          t("Save a new passphrase.", "Zapisz nową frazę."),
+          t("Enter a code at each computer with agents.", "Wpisz kod przy każdym komputerze z agentami."),
+        ),
+        tail,
+        ...(contactsNote ? [contactsNote] : []),
+        flowActions(
+          primaryBtn(t("Start a new Fleet", "Załóż nową Flotę"), () => beginNewFleetFlow(flow.leak)),
+          plainBtn(t("Back", "Wróć"), backAction),
+        ),
+      );
+      root.replaceChildren(box);
+      return h.focus();
+    }
+
+    if (flow.screen === "freshSignIn") {
+      const h = title(t("Start a new Fleet", "Załóż nową Flotę"));
+      box.append(
+        h,
+        element("p", t("Check the server and account in the sign-in tab, then return to Fleet.",
+          "Sprawdź serwer i konto w karcie logowania, potem wróć do Floty.")),
+        flowActions(
+          primaryBtn(t("Sign in to Nostreka", "Zaloguj się do Nostreki"), () => openTab("freshSignIn")),
+          plainBtn(t("Cancel", "Anuluj"), () => run(async () => {
+            await sync.cancelFreshFleet();
+            closeFlow({ hideCode: false });
+          })),
+        ),
+      );
+      root.replaceChildren(box);
+      return h.focus();
+    }
+
+    if (flow.screen === "hosts") {
+      const fm = sync.freshMove;
+      const movedMap = fm?.moved ?? {};
+      const fleetHostIds = new Set((sync.fleet?.hosts ?? []).map(h => h.id));
+      const known = fm?.knownHosts;
+      const entries = [];
+      if (Array.isArray(known)) {
+        const covered = new Set();
+        for (const c of known) {
+          for (const id of c.hostIds) covered.add(id);
+          const moved = c.hostIds.length > 0 && c.hostIds.every(id => !!movedMap[id] || fleetHostIds.has(id));
+          entries.push({ name: c.name, moved, here: !!c.here });
+        }
+        for (const m of Object.values(movedMap)) {
+          if (!covered.has(m.id)) entries.push({ name: m.name, moved: true, here: false });
+        }
+      } else {
+        const localWaiting = (flow.localHosts ?? []).filter(h => !movedMap[h.id] && !fleetHostIds.has(h.id));
+        if (localWaiting.length) {
+          entries.push({ name: localWaiting[0].name || t("This computer", "Ten komputer"), moved: false, here: true });
+        }
+        for (const m of Object.values(movedMap)) {
+          entries.push({ name: m.name, moved: true, here: false });
+        }
+      }
+      const allMoved = Array.isArray(known) && known.length > 0 && entries.every(e => e.moved);
+      if (allMoved) stopMovePoll();
+
+      // Reopening later (after closing browser or 30-min window) needs the passphrase to open the code.
+      if (!allMoved && !sync.moveCode && flow.code === null && !flow.exhaustedCode) {
+        const h = title(t("Move your computers", "Przenieś komputery"));
+        const wrong = element("p");
+        wrong.className = "error";
+        wrong.role = "alert";
+        const field = passphraseField({ submit: openCode, title: t("Fleet passphrase", "Fraza Floty") });
+        const accept = primaryBtn(t("Continue", "Dalej"), openCode);
+        box.append(h, field.node, wrong, flowActions(accept, plainBtn(t("Back", "Wróć"), () => closeFlow())));
+        root.replaceChildren(box);
+        showPhraseFields(field);
+        field.focus();
+        async function openCode() {
+          wrong.textContent = field.problem;
+          if (field.problem) return field.focus();
+          accept.disabled = field.disabled = true;
+          try {
+            const code = await sync.showMoveCode(field.value, controller.signal);
+            if (controller.signal.aborted || flow.screen !== "hosts") return;
+            flow.code = code;
+            flow.exhaustedCode = false;
+            startMovePoll();
+            renderFlow();
+          } catch (e) {
+            if (controller.signal.aborted) return;
+            wrong.textContent = e?.status === 403 ? field.wrong : phraseUnchecked;
+            field.focus();
+          } finally {
+            accept.disabled = field.disabled = false;
+          }
+        }
+        return;
+      }
+
+      const h = title(allMoved ? t("Computers moved", "Komputery przeniesione") : t("Move your computers", "Przenieś komputery"));
+      box.append(h);
+      if (!allMoved) {
+        const sub = element("p", t("On each computer with agents, open Nostreka and enter this code:",
+          "Na każdym komputerze z agentami otwórz Nostrekę i wpisz kod:"));
+        sub.className = "muted";
+        box.append(sub);
+        if (flow.code) {
+          const codeNode = element("div", formatCode(flow.code));
+          codeNode.className = "move-code";
+          codeNode.dir = "ltr";
+          box.append(codeNode);
+        } else {
+          box.append(flowActions(primaryBtn(t("Show a new code", "Pokaż nowy kod"), () => {
+            try {
+              flow.code = sync.nextMoveCode();
+              flow.exhaustedCode = false;
+              renderFlow();
+            } catch {
+              flow.exhaustedCode = false;
+              flow.code = null;
+              renderFlow();
+            }
+          })));
+        }
+        const sshSub = element("p", t("On a server, run this over SSH:", "Na serwerze uruchom przez SSH:"));
+        sshSub.className = "muted";
+        const cmd = element("code", "nostreka-ai connect move");
+        cmd.className = "fleet-code-cmd";
+        cmd.dir = "ltr";
+        box.append(sshSub, cmd);
+      } else {
+        const ok = element("p", t("The old passphrase and old devices can’t reach them any more.",
+          "Stara fraza i stare urządzenia nie mają już do nich dostępu."));
+        ok.className = "working";
+        ok.role = "status";
+        box.append(ok);
+      }
+
+      if (flow.localError) {
+        const err = element("p", flow.localError);
+        err.className = "error";
+        err.role = "alert";
+        box.append(err);
+      }
+
+      if (entries.length) {
+        const rows = element("div");
+        rows.className = "rows";
+        for (const entry of entries) {
+          const caption = entry.moved ? t("Moved", "Przeniesiony")
+            : entry.here ? t("This computer", "Ten komputer")
+            : t("Waiting for the code", "Czeka na kod");
+          const detail = info(entry.name, caption);
+          if (entry.moved) detail.lastChild.className = "working";
+          const action = !entry.moved && entry.here ? primaryBtn(t("Move", "Przenieś"), async () => {
+            if (flow.movingLocal) return;
+            flow.movingLocal = true;
+            flow.localError = "";
+            renderFlow();
+            try {
+              await sync.moveThisComputer(controller.signal);
+              if (controller.signal.aborted) return;
+              flow.localHosts = [];
+            } catch (e) {
+              if (controller.signal.aborted) return;
+              if (e?.code === "passphrase") {
+                stopMovePoll();
+                sync.hideMoveCode();
+                flow.code = null;
+                flow.exhaustedCode = false;
+              } else {
+                flow.localError = e?.status === 426 ? upgradeComputerText
+                  : e?.code === "move-timeout" ? moveTimeoutText
+                  : t("Couldn’t move this computer. Check your connection and try again.",
+                    "Nie udało się przenieść komputera. Sprawdź połączenie i spróbuj ponownie.");
+              }
+            } finally {
+              flow.movingLocal = false;
+              if (!controller.signal.aborted && flow.screen === "hosts") {
+                renderFlow();
+                update();
+              }
+            }
+          }) : null;
+          if (action) action.disabled = flow.movingLocal || !flow.code;
+          rows.append(line(detail, ...(action ? [action] : [])));
+        }
+        box.append(rows);
+      }
+      if (!Array.isArray(known) && !allMoved) {
+        box.append(element("small", t("Computers you move will appear here.", "Przeniesione komputery pojawią się tutaj.")));
+      }
+      const hasAnyMoved = entries.some(e => e.moved);
+      const finishDone = primaryBtn(t("Done", "Gotowe"), () => run(async () => {
+        await sync.finishFreshMove();
+        done = t("Your new Fleet is ready.", "Nowa Flota gotowa.");
+        closeFlow();
+      }));
+      const finishLater = plainBtn(t("Finish later", "Dokończ później"), () => closeFlow());
+      box.append(flowActions(
+        ...(allMoved ? [finishDone]
+          : (!Array.isArray(known) && hasAnyMoved) || (Array.isArray(known) && !known.length) ? [finishDone, finishLater]
+          : [finishLater]),
+      ));
+      root.replaceChildren(box);
+      return h.focus();
+    }
+
+    if (flow.screen === "hostcode") {
+      const name = thisComputerLabel(sync.fleet);
+      const h = title(t("Enter the code", "Wpisz kod"));
+      const label = element("label", t("Code", "Kod"));
+      const input = element("input");
+      input.type = "text";
+      input.className = "digits";
+      input.inputMode = "numeric";
+      input.maxLength = 7;
+      input.autocomplete = "off";
+      input.dir = "ltr";
+      label.append(input);
+      const wrong = element("p");
+      wrong.className = "error";
+      wrong.role = "alert";
+      const submitBtn = primaryBtn(
+        name === t("This computer", "Ten komputer") ? t("Move this computer", "Przenieś ten komputer") : t(`Move ${name}`, `Przenieś ${name}`),
+        submitCode,
+      );
+      input.addEventListener("keydown", event => {
+        if (event.key === "Enter" && !event.isComposing && !event.repeat) {
+          event.preventDefault();
+          submitCode();
+        }
+      });
+      box.append(
+        h,
+        element("p", t("It’s on the device where you started the new Fleet. Don’t enter a code someone else gave you.",
+          "Jest na urządzeniu, na którym zakładasz nową Flotę. Nie wpisuj kodu od innej osoby.")),
+        label, wrong,
+        flowActions(submitBtn, plainBtn(t("Cancel", "Anuluj"), () => closeFlow())),
+      );
+      root.replaceChildren(box);
+      input.focus();
+      async function submitCode() {
+        if (submitBtn.disabled) return;
+        const digits = input.value.replace(/\s/g, "");
+        if (!/^\d{6}$/.test(digits)) {
+          wrong.textContent = t("The code has six digits.", "Kod ma sześć cyfr.");
+          return input.focus();
+        }
+        wrong.textContent = "";
+        submitBtn.disabled = input.disabled = true;
+        try {
+          await sync.moveToNewFleet(digits, name, controller.signal);
+          if (controller.signal.aborted) return;
+          closeFlow();
+        } catch (e) {
+          if (controller.signal.aborted) return;
+          if (e?.code === "wrong-code") {
+            flow.tries--;
+            if (flow.tries > 0) {
+              wrong.textContent = t(`Code doesn’t match. Attempts left: ${flow.tries}.`,
+                `Kod nie pasuje. Pozostałe próby: ${flow.tries}.`);
+            } else {
+              flow.tries = 3;
+              wrong.textContent = t("Too many attempts. Enter the new code from the other device.",
+                "Za dużo prób. Wpisz nowy kod z tamtego urządzenia.");
+            }
+          } else if (e?.code === "move-timeout") {
+            wrong.textContent = moveTimeoutText;
+          } else if (e?.status === 426) {
+            wrong.textContent = upgradeComputerText;
+          } else {
+            wrong.textContent = t("Couldn’t move this computer. Check your connection and try again.",
+              "Nie udało się przenieść komputera. Sprawdź połączenie i spróbuj ponownie.");
+          }
+          input.focus();
+          input.select();
+        } finally {
+          submitBtn.disabled = input.disabled = false;
+        }
+      }
+      return;
+    }
+
+    if (flow.screen === "notme") {
+      const h = title(t("Someone has access to your account", "Ktoś ma dostęp do Twojego konta"));
+      const rows = element("div");
+      rows.className = "rows";
+      rows.append(line(
+        info(t("Change your account password", "Zmień hasło do konta"), t("This signs them out", "Wyloguje tę osobę")),
+        primaryBtn(t("Change", "Zmień"), () => openTab("password")),
+      ));
+      const old = sync.oldFleets[0];
+      if (old) {
+        const until = formatUntil(old.until);
+        rows.append(line(
+          info(t("Restore your Fleet", "Przywróć swoją Flotę"),
+            t(`With your passphrase, until ${until}`, `Swoją frazą, do ${until}`)),
+          button(t("Restore", "Przywróć"), () => openFlow("restore", { from: "notme" })),
+        ));
+      }
+      box.append(
+        h,
+        element("p", t("They can’t move your computers without a code entered at each one.",
+          "Nie przeniesie Twoich komputerów bez kodu wpisanego przy każdym z nich.")),
+        rows,
+        flowActions(plainBtn(t("Back", "Wróć"), () => closeFlow())),
+      );
+      root.replaceChildren(box);
+      return h.focus();
+    }
+
+    if (flow.screen === "restore") {
+      const old = sync.oldFleets[0];
+      if (!old) return closeFlow();
+      const h = title(t("Restore the old Fleet", "Przywróć starą Flotę"));
+      const sub = element("p", t("Its devices come back too. Computers you moved to the new one have to be moved back.",
+        "Wrócą też jej urządzenia. Komputery przeniesione do nowej trzeba przenieść z powrotem."));
+      sub.className = "muted";
+      const wrong = element("p");
+      wrong.className = "error";
+      wrong.role = "alert";
+      const field = passphraseField({ submit: doRestore, title: t("Old Fleet passphrase", "Fraza starej Floty") });
+      const accept = primaryBtn(t("Restore", "Przywróć"), doRestore);
+      box.append(
+        h, sub, field.node, wrong,
+        flowActions(accept, plainBtn(t("Cancel", "Anuluj"), () => flow.from === "notme" ? openFlow("notme") : closeFlow())),
+      );
+      root.replaceChildren(box);
+      field.show();
+      sync.oldFleetPhraseKind(old.id, controller.signal).then(kind => {
+        if (controller.signal.aborted || flow.screen !== "restore" || kind === field.kind || !field.empty) return;
+        const focused = field.node.contains(document.activeElement);
+        field.show(kind);
+        if (focused) field.focus();
+      });
+      field.focus();
+      async function doRestore() {
+        if (accept.disabled) return;
+        wrong.textContent = field.problem;
+        if (field.problem) return field.focus();
+        wrong.textContent = "";
+        accept.disabled = field.disabled = true;
+        try {
+          const { movedCount } = await sync.restoreFleet(field.value, old.id, controller.signal);
+          if (controller.signal.aborted) return;
+          done = t("Old Fleet restored.", "Przywrócono starą Flotę.") + (movedCount
+            ? t(` Computers still in the new one: ${movedCount}. Move them back.`,
+              ` Komputery w nowej: ${movedCount}. Przenieś je z powrotem.`)
+            : "");
+          closeFlow();
+        } catch (e) {
+          if (controller.signal.aborted) return;
+          wrong.textContent = e?.status === 403 ? field.wrong : phraseUnchecked;
+          field.focus();
+        } finally {
+          accept.disabled = field.disabled = false;
+        }
+      }
+      return;
+    }
+  }
+
+  let replacementKey = "", movedDoneKey = "", bannerKey = "";
+  function renderReplacementAndBanners(fleet, pending) {
+    const rep = signedIn() ? sync.replacement : null;
+    const repVisible = !!rep && !sync.replacementDismissed;
+    const rKey = JSON.stringify([repVisible, rep, thisComputerLabel(fleet)]);
+    if (rKey !== replacementKey) {
+      replacementKey = rKey;
+      const root = get("replacementNotice");
+      root.hidden = !repVisible;
+      if (!repVisible) root.replaceChildren();
+      else {
+        const name = thisComputerLabel(fleet);
+        const when = formatDayTime(rep.at, true);
+        const head = element("div");
+        head.className = "notice-head";
+        const heading = element("h2", rep.restored
+          ? t("The previous Fleet was restored on your account", "Na Twoim koncie przywrócono poprzednią Flotę")
+          : t("A new Fleet was started on your account", "Na Twoim koncie założono nową Flotę"));
+        const dismiss = plainBtn("×", () => run(() => sync.dismissReplacement()));
+        dismiss.className = "plain notice-dismiss";
+        dismiss.ariaLabel = t("Dismiss", "Zamknij");
+        head.append(heading, dismiss);
+        const body = element("p", rep.restored
+          ? t(`${when}. ${name} stays in the new one until you move it.`,
+            `${when}. ${name} zostanie w nowej, dopóki go nie przeniesiesz.`)
+          : t(`${when}. ${name} stays in the old one until you move it.`,
+            `${when}. ${name} zostanie w starej, dopóki go nie przeniesiesz.`));
+        const notMe = button(t("It wasn’t me", "To nie ja"), () => openFlow("notme"));
+        notMe.className = "danger";
+        root.replaceChildren(
+          head, body,
+          flowActions(primaryBtn(t("Move this computer", "Przenieś ten komputer"), () => openFlow("hostcode")), notMe),
+        );
+      }
+    }
+
+    const doneInfo = signedIn() ? sync.movedDone : null;
+    const dKey = JSON.stringify(doneInfo);
+    if (dKey !== movedDoneKey) {
+      movedDoneKey = dKey;
+      const root = get("movedDoneNotice");
+      root.hidden = !doneInfo;
+      if (!doneInfo) root.replaceChildren();
+      else {
+        const head = element("div");
+        head.className = "notice-head";
+        const dismiss = plainBtn("×", () => run(() => sync.dismissMovedDone()));
+        dismiss.className = "plain notice-dismiss";
+        dismiss.ariaLabel = t("Dismiss", "Zamknij");
+        head.append(element("h2", t(`${doneInfo.name} moved`, `${doneInfo.name} przeniesiony`)), dismiss);
+        root.replaceChildren(
+          head,
+          element("p", t("Conversations and agents work as before. Old devices can’t reach it any more.",
+            "Rozmowy i agenci działają bez zmian. Stare urządzenia nie mają już do niego dostępu.")),
+        );
+      }
+    }
+
+    const fm = fleet ? sync.freshMove : null;
+    const old = (signedIn() || pending) && !rep ? sync.oldFleets[0] : null;
+    const pendingFreshSignIn = signedIn() && !!sync.freshSignIn;
+    const repDismissed = !!rep && sync.replacementDismissed;
+    const fleetHostIds = new Set((fleet?.hosts ?? []).map(h => h.id));
+    let fmPending = false, fmCount = 0, fmTotal = null;
+    if (fm) {
+      const movedMap = fm.moved ?? {};
+      if (Array.isArray(fm.knownHosts)) {
+        fmTotal = fm.knownHosts.length;
+        fmCount = fm.knownHosts.filter(c => c.hostIds.length > 0 && c.hostIds.every(id => !!movedMap[id] || fleetHostIds.has(id))).length;
+        fmPending = fmTotal === 0 || fmCount < fmTotal;
+      } else {
+        fmCount = Object.keys(movedMap).length;
+        fmPending = true;
+      }
+    }
+    const bKey = JSON.stringify([pendingFreshSignIn, fmPending, fmCount, fmTotal, old, repDismissed]);
+    if (bKey !== bannerKey) {
+      bannerKey = bKey;
+      const root = get("fleetBanner");
+      const rows = [];
+      if (pendingFreshSignIn) {
+        rows.push(line(
+          info(t("New Fleet", "Nowa Flota"), t("Check the server and account in the sign-in tab, then return to Fleet.",
+            "Sprawdź serwer i konto w karcie logowania, potem wróć do Floty.")),
+          flowActions(
+            primaryBtn(t("Finish", "Dokończ"), () => openFlow("freshSignIn", { leak: sync.freshSignInLeak })),
+            plainBtn(t("Cancel", "Anuluj"), () => run(() => sync.cancelFreshFleet())),
+          ),
+        ));
+      } else if (fmPending) {
+        const sub = fmTotal != null
+          ? t(`Computers moved: ${fmCount} of ${fmTotal}`, `Przeniesione komputery: ${fmCount} z ${fmTotal}`)
+          : fmCount > 0 ? t(`Computers moved: ${fmCount}`, `Przeniesione komputery: ${fmCount}`)
+          : t("Move your computers", "Przenieś komputery");
+        rows.push(line(
+          info(t("New Fleet", "Nowa Flota"), sub),
+          primaryBtn(t("Finish", "Dokończ"), () => openFlow("hosts")),
+        ));
+      }
+      if (repDismissed) {
+        const notMe = button(t("It wasn’t me", "To nie ja"), () => openFlow("notme"));
+        notMe.className = "danger";
+        rows.push(line(
+          info(t("New Fleet", "Nowa Flota"), t("A new Fleet was started on your account", "Na Twoim koncie założono nową Flotę")),
+          flowActions(primaryBtn(t("Move this computer", "Przenieś ten komputer"), () => openFlow("hostcode")), notMe),
+        ));
+      }
+      if (old) {
+        const until = formatUntil(old.until);
+        rows.push(line(
+          info(t("Old Fleet", "Stara Flota"), t(`Can be restored until ${until}`, `Do przywrócenia do ${until}`)),
+          button(t("Restore", "Przywróć"), () => openFlow("restore")),
+        ));
+      }
+      root.hidden = !rows.length;
+      root.replaceChildren(...rows);
+    }
   }
 
   let noticeKey = "";
@@ -734,6 +1806,7 @@ export function start(mark) {
             // `run` asks for the passphrase. Without it the device keeps its access and the notice stays.
             await sync.remove(ev.deviceId);
             await sync.dismissFleetEvent(ev.id);
+            if (typeof openFlow === "function") openFlow("intruder", { intruderName: name });
           }));
           blockBtn.className = "danger";
           actions.append(blockBtn);
@@ -773,7 +1846,10 @@ export function start(mark) {
       : t("Sets a new passphrase if you lose this one. Turn it on in Settings → Fleet on your phone.",
         "Ustawi nową frazę, gdy zgubisz obecną. Włącz w Ustawienia → Flota na telefonie."));
     get("recoveryPhoneState").hidden = !phones.length;
-    if (lostPhraseOpen && !fleet) showLostPhrase(false);
+    const agentComputers = fleet ? new Set(fleet.hosts
+      .filter(h => h.services.includes("host") && !sync.devices.some(d => d.id === h.id && d.blocked))
+      .map(h => fleet.devices[h.id]?.computer ?? h.id)) : null;
+    get("soloHostNote").hidden = !fleet || agentComputers.size !== 1;
     const changed = !!sync.passphraseChanged, ask = !!fleet && (due || changed);
     if (fleet && !busy) {
       if (sync.passphraseUnsure && !newFleet.page) changeResult("unsure");
@@ -800,8 +1876,11 @@ export function start(mark) {
     }
     if (!get("phraseReminder").hidden) reminder.focus();
   });
-  get("noPhrase").addEventListener("click", () => showLostPhrase(true));
+  get("noPhrase").addEventListener("click", () => openFlow("lostphrase", { from: "" }));
   get("dismissPhrase").addEventListener("click", () => run(() => sync.dismissPhraseCheck()));
+  get("lostSomething").addEventListener("click", () => openFlow("lost"));
+  get("noUnlockPhrase").addEventListener("click", () => openFlow("lostphrase", { from: "" }));
+  get("lostLocked").addEventListener("click", () => openFlow("lost"));
 
   // The new computer advertises sync only after pairing and connecting its tools to Tet.
   // Never infer support from the advertised services at the start of pairing.
@@ -994,8 +2073,17 @@ export function start(mark) {
     const id = pending ? sync.signIn.id : signedIn() ? sync.identity.id : null;
     const fleet = id && sync.fleet?.recipient === id ? sync.fleet : null;
     renderDirectBlock(!pending && id, fleet);
+    renderReplacementAndBanners(fleet, pending);
     renderPairing(fleet);
     renderPhraseCheck(fleet);
+    if (!flow.screen && !newFleet.page && !flow.resumedBlocked && sync.blockedPending) {
+      flow.resumedBlocked = true;
+      if (sync.blockedPending.confirmed === false) {
+        openFlow("devask", { selected: sync.blockedPending, blockWaiting: true });
+      } else {
+        openFlow("blocked", { selected: sync.blockedPending });
+      }
+    }
     renderGuidance(!pending && shown === "guidance" ? fleet : null);
     const setup = !!id && !pending && !fleet && sync.needsFleetSetup;
     const operators = setup ? sync.devices.filter(d => d.operator && !d.blocked && d.approvedBy === id && d.services?.length)
@@ -1012,11 +2100,14 @@ export function start(mark) {
       if (id && !fleet && !setup) showPhraseFields(unlockPhrase);
       else unlockPhrase.clear();
       // News about the computers must not take away words the person has just saved.
-      if (newFleet.change && !fleet) forgetNewFleet();
+      if (newFleet.flow === "change" && !fleet) forgetNewFleet();
       if (setup) showNewFleet("");
-      else if (!newFleet.change) forgetNewFleet();
+      else if (newFleet.flow === "setup") forgetNewFleet();
       renderServers();
-      get("lockTitle").hidden = get("blockHint").hidden = setup;
+      get("lockTitle").hidden = setup;
+      get("blockHint").hidden = true;
+      get("lockedLostActions").hidden = setup || !id || !!fleet;
+      get("noUnlockPhrase").hidden = setup;
       get("setupHost").hidden = !!operators.length || Hosts.managed;
       get("fleetSetup").hidden = !setup;
       for (const part of ["unlockField", "rememberChoice", "rememberHint"]) get(part).hidden = setup;
@@ -4109,6 +5200,11 @@ export function start(mark) {
     fleet() {
       if (sync.status === "denied") return t("Sign in again", "Zaloguj się ponownie");
       if (sync.signIn) return t("Finish signing in", "Dokończ logowanie");
+      if (signedIn() && sync.replacement && !sync.replacementDismissed) {
+        return sync.replacement.restored
+          ? t("The previous Fleet was restored on your account", "Na Twoim koncie przywrócono poprzednią Flotę")
+          : t("A new Fleet was started on your account", "Na Twoim koncie założono nową Flotę");
+      }
       if (!get("add").hidden) return t("A computer asks for access", "Komputer prosi o dostęp");
       if (signedIn() && !pairFleet && sync.needsFleetSetup) return t("Finish setting up Fleet", "Dokończ konfigurację Floty");
       if (pairFleet && !get("hostRoles").hidden) return get("hostRoles").querySelector("h2, p")?.textContent;
@@ -4171,6 +5267,7 @@ export function start(mark) {
     }
     for (const field of [confirmPhrase, unlockPhrase, reminder]) field.clear();
     forgetNewFleet();
+    if (!sync.connected && !sync.signIn && flow.screen) closeFlow();
   }
   function open(panel) {
     shown = panel;
@@ -4245,7 +5342,19 @@ export function start(mark) {
     if (document.hidden) {
       clearDirect();
       checkController?.abort();
+      stopMovePoll();
+      stopFreshPoll();
+      stopBlockPoll();
       return;
+    }
+    if (flow.screen === "hosts" && sync.moveCode) startMovePoll();
+    if (flow.screen === "freshSignIn") startFreshPoll();
+    if (flow.screen === "devask" && flow.blockWaiting && flow.selected?.ids?.length) {
+      startBlockPoll({
+        displayName: deviceDisplayName(flow.selected),
+        isHost: !!flow.selected.isHost,
+        ids: flow.selected.ids,
+      }, true);
     }
     if (shown === "models" && !modelEditor.disabled) modelKey = null;
     update();
@@ -4274,6 +5383,10 @@ export function start(mark) {
     if (event.persisted) location.reload();
   });
   window.addEventListener("pagehide", () => {
+    stopMovePoll();
+    stopFreshPoll();
+    stopBlockPoll();
+    sync.hideMoveCode();
     clearSecrets();
     clearTimeout(timer);
     checkController?.abort();

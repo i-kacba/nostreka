@@ -59,9 +59,39 @@
 .fleet-code { padding: 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--hover); overflow-x: auto; user-select: all; }
 .fleet-target { font-weight: 600; font-size: 13px; }
 .fleet-modal { max-width: 440px; width: calc(100% - 24px); }
+.fleet-rows { border: 1px solid var(--line); border-radius: 12px; background: var(--raised); overflow: hidden; display: flex; flex-direction: column; }
+.fleet-row-item, .fleet-pick {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 12px 14px; border: 0; border-top: 1px solid var(--line); border-radius: 0;
+  background: transparent; color: inherit; text-align: left; width: 100%; text-decoration: none;
+}
+.fleet-rows > :first-child { border-top: 0; }
+.fleet-pick:hover { background: var(--tint); }
+.fleet-pick-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.fleet-pick-text strong, .fleet-row-item strong { font-weight: 600; display: block; }
+.fleet-words { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; list-style: none; margin: 0; padding: 0; }
+.fleet-words li { background: var(--tint); border-radius: 9px; padding: 10px 12px; font: 600 16px/1.3 var(--heading); }
+.fleet-words span { color: var(--muted); font: 12px system-ui, sans-serif; margin-right: 8px; }
+.fleet-move-code { font: 650 30px/1.2 var(--heading); letter-spacing: 0.06em; font-variant-numeric: tabular-nums; user-select: all; }
+.fleet-todo { margin: 0; padding: 0; list-style: none; counter-reset: fleet-todo; display: grid; gap: 10px; }
+.fleet-todo li { counter-increment: fleet-todo; display: block; padding-left: 34px; position: relative; line-height: 1.5; }
+.fleet-todo li::before {
+  content: counter(fleet-todo); position: absolute; left: 0; top: 0;
+  width: 24px; height: 24px; border-radius: 50%; background: var(--tint); color: var(--blue);
+  font: 650 13px/24px var(--heading); text-align: center;
+}
+.fleet-note {
+  background: color-mix(in srgb, var(--warning) 9%, var(--raised));
+  border: 1px solid color-mix(in srgb, var(--warning) 40%, var(--line));
+  border-radius: 12px; padding: 14px;
+}
+.fleet-note p { margin: 4px 0 0; }
+.fleet-box { border: 1px solid var(--line); border-radius: 12px; padding: 14px; background: var(--raised); }
+.fleet-ok { color: var(--green, #1b7a4b); font-weight: 600; }
 @media (max-width: 560px) {
   .fleet-summary { flex-direction: column; gap: 6px; }
   .fleet-summary-meta, .fleet-reading { align-items: flex-start; text-align: left; }
+  .fleet-words { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 /* The Fleet passphrase, on the web and in the desktop Settings */
 .passphrase { display: grid; gap: 8px; width: 100%; min-width: 0; position: relative; }

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 import { setTimeout, clearTimeout } from "resource://gre/modules/Timer.sys.mjs";
 import {
-  allHosts, broker, canSwitch, chooseAfterRestart, connectRoutes, ensureClient, draftOperators, host, localOperator, localOperators,
-  managed, protectLocal, readLocal, usingConnect, withdrawHost,
+  agreeLocalMove, allHosts, broker, canSwitch, chooseAfterRestart, completeLocalMove, connectRoutes, ensureClient, draftOperators, host, localMove, localOperator, localOperators,
+  managed, moveLocalHosts, protectLocal, readLocal, usingConnect, withdrawHost,
 } from "./NostrekaHost.sys.mjs";
 import { Connect, fleetHosts, phraseKind } from "./NostrekaConnect.sys.mjs";
 import {
@@ -30,8 +30,8 @@ const restAfter = 5 * 60;
 
 const system = Services.appinfo.OS === "Darwin" ? "macOS" : "Linux";
 
-function statusKey({ version, instance, status, devices, routes, sidebar, manager, stun }) {
-  return JSON.stringify([version, instance, status, devices, routes, sidebar, manager, stun]);
+function statusKey({ version, instance, status, devices, routes, sidebar, manager, stun, replacement, oldFleets, newFleet }) {
+  return JSON.stringify([version, instance, status, devices, routes, sidebar, manager, stun, replacement, oldFleets, newFleet]);
 }
 
 function homeOperator(route) {
@@ -59,6 +59,12 @@ class SidebarSync {
   #stopping = false;
   #roster = [];
   #fleetEvents = [];
+  #replacement = null;
+  #oldFleets = [];
+  #newFleetSupported = false;
+  #freshClient = null;
+  #checkingMoves = null;
+  #moveCode = null;
   #sought = new Set();
   #routes = [];
   #editors = [];
@@ -277,6 +283,113 @@ class SidebarSync {
     const seen = this.#local?.seenFleetEvents ?? [];
     return this.#fleetEvents.filter(e => !seen.includes(e.id));
   }
+  get replacement() { return this.#replacement; }
+  get oldFleets() { return this.#oldFleets; }
+  get newFleetSupported() { return this.#newFleetSupported; }
+  get replacementDismissed() {
+    return !!this.#replacement && this.#local?.dismissedReplacement === this.#replacement.at;
+  }
+  get freshSignIn() { return this.#freshClient?.signIn ?? null; }
+  get freshSignInLeak() { return !!this.#local?.freshSignIn?.leak; }
+  get freshMove() { return this.#local?.freshMove ? structuredClone(this.#local.freshMove) : null; }
+  get movedDone() { return this.#local?.movedDone ? structuredClone(this.#local.movedDone) : null; }
+  get moveCode() { return this.#moveCode; }
+  get blockedPending() {
+    const item = this.#local?.blockedPending;
+    return item && Date.now() - item.at < 24 * 60 * 60_000 ? structuredClone(item) : null;
+  }
+  async dismissReplacement() {
+    if (!this.#local || !this.#replacement) return;
+    this.#local.dismissedReplacement = this.#replacement.at;
+    await this.#save();
+    this.#status(this.status);
+  }
+  async dismissMovedDone() {
+    if (!this.#local?.movedDone) return;
+    delete this.#local.movedDone;
+    await this.#save();
+    this.#status(this.status);
+  }
+  async setBlockedPending(info) {
+    if (!this.#local) return;
+    this.#local.blockedPending = { ...info, at: Date.now() };
+    await this.#save();
+    this.#status(this.status);
+  }
+  async clearBlockedPending() {
+    if (!this.#local?.blockedPending) return;
+    delete this.#local.blockedPending;
+    await this.#save();
+    this.#status(this.status);
+  }
+  async blockableDevices(signal) {
+    if (!this.#client) return [];
+    const owner = this.#client.credentials().owner;
+    if (this.fleet) {
+      const fleet = this.fleet;
+      const devices = this.devices.filter(d => !d.blocked && !d.here);
+      const sessions = devices.filter(d => d.session);
+      const groups = Map.groupBy(devices.filter(d => !d.session), d => d.computer);
+      const list = [];
+      for (const [id, group] of groups) {
+        if (group.some(d => d.here)) continue;
+        const name = fleet.devices[id]?.name ||
+          group.map(d => fleet.devices[d.id]?.name || fleet.hosts.find(h => h.id === d.id)?.name).find(Boolean) ||
+          id.slice(0, 6);
+        const isHost = group.some(d => d.operator && !d.services?.every(s => s === "browser" || s === "storage"));
+        const online = group.some(d => d.online);
+        const lastUsed = Math.max(0, ...group.map(d => d.lastUsed || 0)) || null;
+        list.push({ id, ids: group.map(d => d.id), name, shortId: null, isHost, online, lastUsed, locked: false });
+      }
+      for (const s of sessions) {
+        const name = fleet.devices[s.id]?.name || s.id.slice(0, 6);
+        list.push({ id: s.id, ids: [s.id], name, shortId: null, isHost: false, online: !!s.online,
+          lastUsed: s.lastUsed ?? null, locked: false, kind: fleet.devices[s.id]?.kind ?? s.kind ?? "session" });
+      }
+      return list;
+    }
+    if (this.connected) {
+      const st = await this.#client.status(signal, { overview: true });
+      return (st.devices ?? [])
+        .filter(d => !d.pending && !d.blocked && d.id !== this.#client.id && !(d.vaulted && d.id === owner))
+        .map(d => {
+          const kind = d.operator
+            ? (d.services?.includes("browser") && d.services.length === 1 ? "browser-host"
+              : d.services?.includes("storage") && d.services.length === 1 ? "storage" : "host")
+            : d.phoneKey ? "mobile" : d.session ? "session" : "browser";
+          return {
+            id: d.id, ids: [d.id], name: null, kind, shortId: d.id.slice(0, 6),
+            isHost: kind === "host", online: !!d.online, lastUsed: d.lastUsed ?? null, locked: true,
+          };
+        });
+    }
+    const st = await this.#client.status(signal, { summary: 1 });
+    return (st.blockDevices ?? [])
+      .filter(d => !d.blocked && d.id !== this.#client.id)
+      .map(d => ({
+        id: d.id, ids: [d.id], name: null, kind: d.kind || "browser", shortId: d.id.slice(0, 6),
+        isHost: d.kind === "host", online: !!d.online, lastUsed: d.lastUsed ?? null, locked: true,
+      }));
+  }
+  async areDevicesBlocked(ids, signal) {
+    if (!this.#client || !Array.isArray(ids) || !ids.length) return false;
+    const check = list => ids.every(id => {
+      const row = list.find(d => d.id === id);
+      return !row || row.blocked === true;
+    });
+    if (this.connected) {
+      const st = await this.#client.status(signal, { overview: true });
+      if (st?.status === "connected" && Array.isArray(st.devices)) {
+        const blocked = check(st.devices);
+        if (blocked) this.#schedule(0);
+        return blocked;
+      }
+      if (Array.isArray(st?.blockDevices)) return check(st.blockDevices);
+      return false;
+    }
+    const st = await this.#client.status(signal, { summary: 1 });
+    return Array.isArray(st?.blockDevices) && check(st.blockDevices);
+  }
   async dismissFleetEvent(id) {
     if (!this.#local) return;
     // Keep only what Connect still lists.
@@ -478,6 +591,9 @@ class SidebarSync {
     this.#offlineVault = credentials.pendingVault ?? credentials.offlineVault;
     this.#separateOwner = credentials.separateOwner;
     this.#local = local;
+    if (local.freshSignIn?.credentials) {
+      this.#freshClient = await Connect.restore(local.freshSignIn.credentials, { checkSidebar }).catch(() => null);
+    }
     this.#changes = new Set(collections);
     if (this.connected) {
       if (!local.denied && credentials.sealed) {
@@ -586,6 +702,13 @@ class SidebarSync {
         throw error;
       }
       if (result.status === "connected") await this.#activate(result);
+      else {
+        const changed = JSON.stringify(this.#oldFleets) !== JSON.stringify(result.oldFleets ?? []) ||
+          this.#newFleetSupported !== (result.newFleet === 1);
+        this.#oldFleets = result.oldFleets ?? [];
+        this.#newFleetSupported = result.newFleet === 1;
+        if (changed) Services.obs.notifyObservers(null, statusTopic);
+      }
       return { status: result.status };
     });
   }
@@ -671,6 +794,12 @@ class SidebarSync {
     this.#legacyManager = this.#verified = this.#statusKey = this.#ticket = null;
     this.#roster = [];
     this.#fleetEvents = [];
+    this.#replacement = null;
+    this.#oldFleets = [];
+    this.#newFleetSupported = false;
+    this.#freshClient = null;
+    this.#moveCode = null;
+    this.#checkingMoves = null;
     this.#routes = [];
     this.#editors = [];
     this.#deferredThreads = [];
@@ -809,6 +938,9 @@ class SidebarSync {
     }
     this.#setRoster(result.devices);
     this.#fleetEvents = result.fleetEvents ?? [];
+    this.#replacement = result.replacement ?? null;
+    this.#oldFleets = result.oldFleets ?? [];
+    this.#newFleetSupported = result.newFleet === 1;
     this.browserSessions = result.browserSessions === 1;
     // Direct invitations from the previous release are no longer authority.
     const issued = Object.values(this.#local.issued);
@@ -834,6 +966,19 @@ class SidebarSync {
     const local = this.#local;
     let modified = retiring || local.sidebar !== result.sidebar || local.manager !== result.manager ||
       this.#instance !== result.instance || this.#vaultChanged;
+    if (local.dismissedReplacement && (!this.#replacement || this.#replacement.at !== local.dismissedReplacement)) {
+      delete local.dismissedReplacement;
+      modified = true;
+    }
+    if (local.freshMove && this.fleet) {
+      local.freshMove.moved ??= {};
+      for (const h of this.fleet.hosts) {
+        if (!local.freshMove.moved[h.id]) {
+          local.freshMove.moved[h.id] = { id: h.id, name: h.name };
+          modified = true;
+        }
+      }
+    }
     // Only the full Fleet listing can confirm that a target has gone away.
     // A 404 alone could just mean that the server predates signed blocks.
     if (local.blocks?.length && this.fleet && result.updates) {
@@ -1257,6 +1402,370 @@ class SidebarSync {
 
   dismissPhraseCheck() {
     return this.#run(() => this.#recordPhrase({ dismissed: true }));
+  }
+
+  async #replaceProfile(next, nextLocal, saved, status, fleetOverride) {
+    clearTimeout(this.#timer);
+    this.#watch?.abort();
+    this.#unlock.abort();
+    this.#unlock = new AbortController();
+    this.#closeManagement();
+    this.#client?.lock();
+    this.#desktopHosts.clear();
+    this.#latest = this.#localGrant = this.#directGrants = this.#verified = this.#statusKey = this.#ticket = null;
+    this.#directPaths = {};
+    this.#legacyManager = null;
+    this.#roster = [];
+    this.#fleetEvents = [];
+    this.#replacement = null;
+    this.#oldFleets = [];
+    this.#freshClient = null;
+    this.#moveCode = null;
+    this.#checkingMoves = null;
+    this.#routes = [];
+    this.#editors = [];
+    this.#deferredThreads = [];
+    this.#sought.clear();
+    this.#attached = this.#dirty = this.#working = this.#changesPending = this.routeError = this.pairingError = false;
+    this.#failures = 0;
+    this.#client = next;
+    this.#local = nextLocal;
+    const credentials = next.credentials();
+    this.#instance = credentials.instance;
+    this.#vaultRevision = credentials.vaultRevision;
+    this.#offlineVault = credentials.pendingVault ?? credentials.offlineVault;
+    this.#separateOwner = credentials.separateOwner;
+    this.#fleet = fleetOverride ?? (next.canManageFleet ? {
+      owner: credentials.owner, recipient: next.id,
+      ...next.fleetView(status), syncAvailable: status.syncAvailable === true,
+    } : null);
+    await this.#forgetUnlock();
+    this.#remembered = saved && protectLocal(saved);
+    Services.obs.notifyObservers(null, guidanceRevokedTopic);
+    this.#status("connecting");
+    await this.#members(status);
+    this.#status("ready");
+    this.#schedule(0);
+  }
+
+  beginFreshFleet(leak = false, signal) {
+    return this.#run(async () => {
+      if (!this.connected || !this.#client) throw new Error("Connect first.");
+      if (this.#freshClient) {
+        const current = await this.#freshClient.status(signal).catch(() => null);
+        if (current && ["sign-in", "pending"].includes(current.status)) {
+          this.#local.freshSignIn.leak = !!leak;
+          await this.#save();
+          return { signIn: this.freshSignIn, status: current.status };
+        }
+        this.#freshClient = null;
+      }
+      const next = await Connect.begin(this.origin, this.name, signal, { checkSidebar });
+      this.#freshClient = next;
+      this.#local.freshSignIn = { credentials: next.credentials(), leak: !!leak };
+      await this.#save();
+      this.#status(this.status);
+      return { signIn: this.freshSignIn, status: "sign-in" };
+    });
+  }
+
+  checkFreshSignIn(signal) {
+    return this.#run(async () => {
+      if (!this.#freshClient) return { status: "none" };
+      try {
+        const result = await this.#freshClient.status(signal);
+        this.#newFleetSupported = result.newFleet === 1;
+        return { status: result.status, newFleet: result.newFleet === 1 };
+      } catch (error) {
+        if (error.code === "revoked" || error.status === 401) {
+          this.#freshClient = null;
+          delete this.#local.freshSignIn;
+          await this.#save();
+          error.status = 410;
+        }
+        throw error;
+      }
+    });
+  }
+
+  cancelFreshFleet() {
+    return this.#run(async () => {
+      const client = this.#freshClient;
+      this.#freshClient = null;
+      if (this.#local?.freshSignIn) {
+        delete this.#local.freshSignIn;
+        await this.#save();
+      }
+      if (client) await client.cancel().catch(() => {});
+      this.#status(this.status);
+    });
+  }
+
+  startNewFleet(passphrase, kind, { remember = this.autoUnlock, leak = false } = {}, signal) {
+    return this.#run(async () => {
+      const pending = this.connected ? this.#freshClient : this.#client;
+      if (!pending) throw Object.assign(new Error("Sign in first."), { status: 401 });
+      const oldCredentials = this.connected ? this.#client.credentials() : null;
+      let oldHosts = null;
+      if (this.fleet) {
+        const localOps = (typeof localOperators === "function" ? await localOperators().catch(() => null) : null) ?? [];
+        const activeHosts = this.fleet.hosts.filter(h => !this.#roster.some(d => d.id === h.id && d.blocked));
+        const grouped = Map.groupBy(activeHosts, h => this.fleet.devices[h.id]?.computer ?? h.id);
+        oldHosts = [];
+        for (const [computer, group] of grouped) {
+          const name = this.fleet.devices[computer]?.name || group[0].name;
+          const hostIds = group.map(h => h.id);
+          const here = computer === this.#client.id || hostIds.some(id => localOps.includes(id));
+          oldHosts.push({ id: computer, name, hostIds, here });
+        }
+      }
+      let saved, writtenLocal;
+      const next = await pending.startNewFleet(passphrase, kind, {
+        installed: true,
+        remember: remember ? key => { saved = key; } : undefined,
+        system,
+        save: async client => {
+          const nextLocal = {
+            active: true, joinPending: true, items: {}, revision: 0, issued: {},
+            autoUnlock: !!remember,
+            phrase: { since: Date.now(), checked: Date.now(), typed: false, dismissed: false, salt: client.fleetSalt },
+            freshMove: { startedAt: Date.now(), leak: !!leak, knownHosts: oldHosts, moved: {}, oldCredentials },
+          };
+          await this.#write(file, { value: protectLocal({ credentials: client.credentials(), local: nextLocal }) });
+          writtenLocal = nextLocal;
+        },
+      }, signal);
+      const status = await next.status(signal);
+      await this.#replaceProfile(next, writtenLocal, saved, status);
+      this.#moveCode = await next.showMoveCode(passphrase, signal).catch(() => null);
+      this.#status(this.status);
+      return { code: this.#moveCode };
+    });
+  }
+
+  showMoveCode(passphrase, signal) {
+    return this.#run(async () => {
+      if (!this.fleet) throw Object.assign(new Error("Unlock Fleet."), { status: 403 });
+      this.#moveCode = await this.#client.showMoveCode(passphrase, signal);
+      this.#status(this.status);
+      return this.#moveCode;
+    });
+  }
+
+  nextMoveCode() {
+    if (!this.#client) throw Object.assign(new Error("Unlock Fleet."), { status: 403 });
+    this.#moveCode = this.#client.nextMoveCode();
+    return this.#moveCode;
+  }
+
+  hideMoveCode() {
+    this.#moveCode = null;
+    this.#client?.hideMoveCode();
+  }
+
+  async checkMoves(signal) {
+    const client = this.#client;
+    if (!client) throw Object.assign(new Error("Unlock Fleet."), { status: 403 });
+    if (this.#checkingMoves) return this.#checkingMoves;
+    const run = (async () => {
+      const result = await client.checkMoves(signal);
+      if (client !== this.#client) return { code: null, moved: [] };
+      this.#moveCode = result.code;
+      if (result.moved.length) await this.#recordMoved(result.moved);
+      return result;
+    })();
+    this.#checkingMoves = run;
+    try { return await run; } finally {
+      if (this.#checkingMoves === run) this.#checkingMoves = null;
+    }
+  }
+
+  #recordMoved(moved, { dropOldCredentials = false } = {}) {
+    return this.#run(async () => {
+      if (!this.#local) return;
+      if (this.#local.freshMove) {
+        this.#local.freshMove.moved ??= {};
+        for (const host of moved) this.#local.freshMove.moved[host.id] = { id: host.id, name: host.name };
+        if (dropOldCredentials) delete this.#local.freshMove.oldCredentials;
+        await this.#save();
+      }
+      await this.#refreshFleet().catch(() => {});
+      await this.#members(await this.#client.status()).catch(() => {});
+      this.#status(this.status);
+    });
+  }
+
+  finishFreshMove() {
+    return this.#run(async () => {
+      this.hideMoveCode();
+      if (this.#local?.freshMove) {
+        delete this.#local.freshMove;
+        await this.#save();
+      }
+      this.#status(this.status);
+    });
+  }
+
+  async localMovableHosts() {
+    if (typeof localMove !== "function") return [];
+    try {
+      return (await localMove()) ?? [];
+    } catch (error) {
+      if (error?.status === 426) throw error;
+      if (error?.status === 502 || /unknown|unsupported|not found/i.test(error?.message || "")) {
+        throw Object.assign(new Error("Update Nostreka on this computer first."), { status: 426, code: "upgrade" });
+      }
+      throw error;
+    }
+  }
+
+  async moveThisComputer(signal) {
+    const client = this.#client;
+    if (!client || !this.fleet) throw Object.assign(new Error("Unlock Fleet."), { status: 403 });
+    if (!this.#moveCode) throw Object.assign(new Error("Passphrase required."), { status: 403, code: "passphrase" });
+    const hosts = await this.localMovableHosts();
+    if (!hosts.length) {
+      await this.#recordMoved([], { dropOldCredentials: true });
+      return { moved: [] };
+    }
+    const oldCredentials = this.#local?.freshMove?.oldCredentials;
+    let done = false;
+    const moved = [];
+    const loop = (async () => {
+      while (!done && !signal?.aborted) {
+        try {
+          const result = await this.checkMoves(signal);
+          moved.push(...result.moved);
+        } catch (error) {
+          if (signal?.aborted || error?.code === "passphrase") break;
+        }
+        await new Promise(resolve => setTimeout(resolve, 200));
+      }
+    })();
+    try {
+      if (oldCredentials) {
+        const oldClient = await Connect.restore(oldCredentials, { checkSidebar });
+        await oldClient.moveComputer(this.#moveCode, {
+          hosts,
+          agree: move => agreeLocalMove(move),
+        }, signal);
+        if (typeof completeLocalMove === "function") await completeLocalMove();
+      } else {
+        await moveLocalHosts(this.#moveCode);
+      }
+    } finally {
+      done = true;
+      await loop;
+    }
+    const recorded = moved.length ? moved : hosts.map(h => ({ id: h.id, name: h.name }));
+    await this.#recordMoved(recorded, { dropOldCredentials: true });
+    return { moved: recorded };
+  }
+
+  async moveToNewFleet(code, computerName, signal) {
+    if (!this.connected || !this.#client) throw Object.assign(new Error("Connect first."), { status: 401 });
+    const hosts = await this.localMovableHosts();
+    if (!hosts.length) throw Object.assign(new Error("No local computer waiting to move."), { status: 404, code: "no-local-host" });
+    const name = computerName || hosts[0]?.name || this.name;
+    const joining = await Connect.begin(this.origin, this.name, signal, { checkSidebar });
+    const access = await this.#client.moveComputer(code, {
+      hosts,
+      browser: { id: joining.id, name: this.name, system },
+      agree: move => agreeLocalMove(move),
+    }, signal);
+    await this.#run(async () => {
+      this.#local.pendingMove = { joining: joining.credentials(), access, computerName: name };
+      await this.#save();
+      await this.#finishPendingMove(signal);
+    });
+    return { name };
+  }
+
+  async #finishPendingMove(signal) {
+    const pending = this.#local?.pendingMove;
+    if (!pending) return;
+    if (typeof completeLocalMove === "function") await completeLocalMove();
+    const joining = await Connect.restore(pending.joining, { checkSidebar });
+    await joining.status(signal);
+    let saved;
+    const remember = this.autoUnlock;
+    const fleet = await joining.joinMovedFleet(pending.access, {
+      localOperators,
+      remember: remember ? key => { saved = key; } : undefined,
+      system,
+    }, signal);
+    const nextLocal = {
+      active: true, joinPending: true, items: {}, revision: 0, issued: {},
+      autoUnlock: remember,
+      movedDone: { name: pending.computerName, at: Date.now() },
+    };
+    await this.#write(file, { value: protectLocal({ credentials: joining.credentials(), local: nextLocal }) });
+    const after = await joining.status(signal);
+    await this.#replaceProfile(joining, nextLocal, saved, after, fleet);
+  }
+
+  async oldFleetPhraseKind(id, signal) {
+    const target = id || this.#oldFleets[0]?.id;
+    if (!this.#client || !target) return "own";
+    return this.#client.phraseKind(signal, undefined, target).catch(() => "own");
+  }
+
+  restoreFleet(passphrase, id, signal) {
+    return this.#run(async () => {
+      if (!this.#client) throw Object.assign(new Error("Connect first."), { status: 401 });
+      const candidates = [id, ...this.#oldFleets.map(f => f.id)].filter((v, i, a) => v && a.indexOf(v) === i);
+      if (!candidates.length) throw Object.assign(new Error("No old Fleet to restore."), { status: 404 });
+      const movedInNew = this.fleet && !this.#replacement
+        ? this.fleet.hosts.filter(h => !this.#roster.some(d => d.id === h.id && d.blocked))
+          .map(h => ({ id: h.id, name: h.name, hostIds: [h.id], here: false }))
+        : [];
+      const remember = this.autoUnlock;
+      let saved, writtenLocal, restored, lastError;
+      for (const candidate of candidates) {
+        saved = writtenLocal = undefined;
+        try {
+          restored = await this.#client.restoreFleet(passphrase, candidate, {
+            installed: true,
+            remember: remember ? key => { saved = key; } : undefined,
+            system,
+            save: async client => {
+              const nextLocal = {
+                active: true, joinPending: true, items: {}, revision: 0, issued: {},
+                autoUnlock: remember,
+                phrase: { since: Date.now(), checked: Date.now(), typed: true, dismissed: false, salt: client.fleetSalt },
+                ...(movedInNew.length ? { freshMove: { startedAt: Date.now(), leak: false, knownHosts: movedInNew, moved: {}, restoredBack: true } } : {}),
+              };
+              await this.#write(file, { value: protectLocal({ credentials: client.credentials(), local: nextLocal }) });
+              writtenLocal = nextLocal;
+            },
+          }, signal);
+          break;
+        } catch (error) {
+          lastError = error;
+          if (error.status !== 403) throw error;
+        }
+      }
+      if (!restored) throw lastError;
+      if (restored === this.#client) {
+        this.#replacement = null;
+        delete this.#local.dismissedReplacement;
+        delete this.#local.freshMove;
+        delete this.#local.freshSignIn;
+        if (!this.fleet) {
+          const unlockSignal = signal ? AbortSignal.any([this.#unlock.signal, signal]) : this.#unlock.signal;
+          await this.#unlockFleet(passphrase, remember, unlockSignal);
+        } else {
+          await this.#save();
+          await this.#members(await this.#client.status(signal));
+        }
+        await this.#recordPhrase({ checked: Date.now(), typed: true });
+        this.#status(this.status);
+        return { movedCount: 0 };
+      }
+      const status = await restored.status(signal);
+      await this.#replaceProfile(restored, writtenLocal, saved, status);
+      return { movedCount: movedInNew.length };
+    });
   }
 
   setupFleet(passphrase, hosts, remember = false, kind = "own") {
@@ -2049,6 +2558,10 @@ class SidebarSync {
       this.#changesPending = false;
       await this.#forwardBlocks();
       if (this.#local.next) await this.#resumeHandOver();
+      if (this.#local.pendingMove) {
+        await this.#finishPendingMove(this.#attempt()).catch(error => { console.error(error); });
+        if (!this.#local?.pendingMove) return;
+      }
       // An unfinished move must not hold back tabs, so try again a little later.
       if (this.#local.handingOver && this.#client.authorized && this.fleet) {
         await this.#finishHandOver(this.fleet).catch(error => { console.error(error); });

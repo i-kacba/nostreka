@@ -193,7 +193,7 @@ test("web keeps the remembered session until its own Connect instance confirms r
   await tab.allowFleet({ recipient: tab.id, web: true });
   let saved = tab.webProfile();
   const source = readFileSync(new URL("../web/page/device.js", import.meta.url), "utf8");
-  const device = runInNewContext(source.replace(/^import .*$/gm, "").replaceAll("export async", "async") + "\ndevice", {
+  const device = runInNewContext(source.replace(/^import .*$/gm, "").replace(/^export /gm, "") + "\ndevice", {
     Connect, location: { origin }, browserSlot: "browser", el: () => ({}), t: en => en,
     document: { querySelector() {}, getElementById: () => ({ append() {} }) },
     localStorage: { getItem: key => key === "browser" ? tab.id : null },

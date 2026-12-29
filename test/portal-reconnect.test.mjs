@@ -9,7 +9,7 @@ import { joinParts, readHosts } from "../build/seszat/shared/transport.mjs";
 import { serveDevice } from "../build/seszat/web/channel.mjs";
 
 // A portal page over fake channels. `reply(host, action, data)` is what each computer answers.
-function portalPage(t, { routes, names = new Map(), status = {}, reply, browserTabs, opened: asked }) {
+function portalPage(t, { routes, names = new Map(), status = {}, reply, browserTabs, opened: asked, fleet }) {
   const window = new EventTarget();
   t.after(() => window.dispatchEvent(new Event("pagehide")));
   const document = Object.assign(new EventTarget(), { hidden: false });
@@ -17,7 +17,7 @@ function portalPage(t, { routes, names = new Map(), status = {}, reply, browserT
     show(visible) { document.hidden = !visible; document.dispatchEvent(new Event("visibilitychange")); } };
   const { channels } = page;
   const client = { id: "browser", unlocked: true, attach() {}, routes: async () => routes.map(route => ({ ...route })),
-    async status() { page.checks++; return status; } };
+    async status() { page.checks++; return status; }, ...fleet };
   function connectRoute({ host }, options) {
     const channel = { binary: true, active: true, relayOnly() {}, recordUse() {},
       stop(code) {
@@ -50,7 +50,7 @@ function portalPage(t, { routes, names = new Map(), status = {}, reply, browserT
   const connectPortal = runInNewContext(source.replace(/^import .*$/gm, "").replace("export function", "function")
     .replace('import("./browser.js")', "Promise.resolve({ browserTabs })") + "\nconnectPortal", { ...exchanges, browserTabs, connectRoute, joinParts, readHosts, attachControl, document, window, crypto, AbortController, AbortSignal,
     BroadcastChannel: class { close() {} }, isSecureContext: true, location: {}, setTimeout, clearTimeout, setInterval, clearInterval,
-    localStorage: { getItem() {} }, forgetDevice() {}, t: en => en, button() {},
+    localStorage: { getItem() {} }, forgetDevice() {}, async saveDevice() {}, t: en => en, button() {},
     device: async () => ({ client, names }) });
   const opened = Promise.withResolvers();
   const portal = page.portal = connectPortal({ gate: title => page.gates.push(title),
@@ -107,6 +107,37 @@ test("an open conversation survives hiding the tab and losing control, but not a
   controls.at(-1).lose(4003);
   assert.equal(page.view, null);
   assert.equal(gates.at(-1), "Access ended");
+});
+
+// The first moved computer used to open Tet over the code, and the second one got no answer.
+test("a new Fleet keeps its move code open until the person is done", { timeout: 10_000 }, async t => {
+  const routes = [], hosts = [], opened = [], waiting = ["mac", "server"];
+  const page = portalPage(t, { routes, opened, status: { newFleet: 1 },
+    fleet: { webProfile: () => ({ hosts }), hideMoveCode() {},
+      async checkMoves() {
+        const id = waiting.shift();
+        hosts.push({ id, name: id, services: ["host"] });
+        routes.push(hostRoute(id));
+        return { code: "482913", moved: [{ id, name: id }] };
+      } },
+    reply: (_, action) => action === "navigation" ? { environments: [{ environmentId: "env", ready: true }], threads: [] } :
+      { id: "host-view", version: 1, state: { environmentId: "env", threadId: "thread" } } });
+  const { portal } = page;
+  await portal.start();
+  await delay(20);
+  assert.equal(page.gates.at(-1), "Move your computers");
+
+  const release = portal.fleet.hold(), { signal } = new AbortController();
+  for (const id of ["mac", "server"]) {
+    const { code, moved } = await portal.fleet.checkMoves(signal);
+    assert.deepEqual([code, moved[0].id], ["482913", id]);
+    while (!page.channels.some(c => c.active) || page.channels.length < hosts.length) await delay(10);
+    await delay(100);
+    assert.equal(page.view, null);
+    assert.equal(opened.length, 0);
+  }
+  release();
+  while (!opened.length) await delay(10);
 });
 
 // Catches kept sign-ins offered to a session without Browser access, or hidden without a word how to get it.

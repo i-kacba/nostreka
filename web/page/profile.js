@@ -206,6 +206,32 @@ export async function saveDevice(client, trusted, signal, renew = false) {
   }
 }
 
+export async function replaceDevice(client, trusted, previousId, signal) {
+  const slot = trusted ? browserSlot : signInSlot;
+  const storage = trusted ? localStorage : sessionStorage;
+  const name = slot + client.id;
+  const profile = client.webProfile();
+  const tab = !trusted;
+  const key = tab ? await tabKey() : await newKey();
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const box = await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: utf8.encode(name) },
+    key, utf8.encode(JSON.stringify(profile)));
+  signal.throwIfAborted();
+  if (!tab) await access(store => store.put({ key, iv, box }, name));
+  try {
+    signal.throwIfAborted();
+    if (previousId && storage.getItem(slot) !== previousId) {
+      throw new DOMException("Sign-in changed.", "AbortError");
+    }
+    if (tab) sessionStorage.setItem(name, JSON.stringify({ iv: iv.toBase64(), box: new Uint8Array(box).toBase64() }));
+    storage.setItem(slot, client.id);
+  } catch (error) {
+    await forgetDevice(client.id, trusted);
+    throw error;
+  }
+  if (previousId && previousId !== client.id) await forgetDevice(previousId, trusted);
+}
+
 export async function loadDevice(id, trusted) {
   const name = (trusted ? browserSlot : signInSlot) + id;
   const tab = !trusted && sessionStorage.getItem(name);

@@ -18,6 +18,7 @@ import { lookupContext } from "./context-lookup.mjs";
 import { createSpaceDecisions } from "./decisions.mjs";
 import { createCaretaker, threadActivity } from "./caretaker.mjs";
 import { createDeliveryGrants } from "./delivery-grants.mjs";
+import { createReleaseJobGrants } from "./release-jobs.mjs";
 import { createBackup } from "./backup.mjs";
 import { createAssistant } from "./assistant.mjs";
 import { createDynamicHelpers } from "./dynamic-helpers.mjs";
@@ -619,6 +620,10 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
     releases: (...args) => work.releaseState(...args),
     perform: (...args) => work.pullAction(...args), targets: (...args) => work.deliveryTargets(...args),
     task: (link, signal) => assistant.kata.pullTask(lib.space(link.project), link.ref, signal),
+    active: id => granted(home) && lib.spaces().some(row => row.id === id && !row.archived),
+  });
+  const jobs = createReleaseJobGrants(db, {
+    now: config.now, hosts: () => work.deliveryHosts(), perform: (...args) => work.releaseJob(...args),
     active: id => granted(home) && lib.spaces().some(row => row.id === id && !row.archived),
   });
   const delivery = grants && createPullDelivery(db, {
@@ -1599,6 +1604,15 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
         if (contactOnly && (p.look?.environmentId === homeEnvironmentId || p.add?.environmentId === homeEnvironmentId))
           fail(403, "Choose a remote work host.");
         if (p.look) return work.deliveryTargets(p.look.environmentId, { repository: p.look.repository }, signal);
+        if (p.job) {
+          const { allow, revoke, run, outcome } = p.job;
+          if (excludedHost && [allow, run].some(row => row?.environmentId === excludedHost)) fail(403, "Choose a remote work host.");
+          if (run) return jobs.run(space, run, signal);
+          if (outcome) return jobs.outcome(space, outcome, signal);
+          if (allow) jobs.allow(space, allow);
+          else if (revoke) jobs.revoke(space, revoke);
+          return jobs.read(space, excludedHost);
+        }
         if (p.examples) return grants.examples(space, p.examples, excludedHost, signal);
         if (p.publication) await grants.configure(space, p.publication, excludedHost, signal);
         else if (p.add) await grants.add(space, p.add, signal);

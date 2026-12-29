@@ -246,6 +246,7 @@ pub(crate) const REQUIRED_FILES: &[&str] = &[
     "ai-release.mjs",
     "connect/listener.mjs",
     "connect/worker.mjs",
+    "connect/move.mjs",
     "connect/pair.mjs",
     "node_modules/@seszat/server/dist/bin.mjs",
     "node_modules/@seszat/sdk/dist/index.js",

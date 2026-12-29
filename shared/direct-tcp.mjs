@@ -344,12 +344,12 @@ function withTimeout(promise, ms, socket) {
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
-export async function startDirectTcpListener({ grants, attachCheck, onIncoming, onAddressesChanged, explicitTargets }) {
+export async function startDirectTcpListener({ grants, attachCheck, onIncoming, onAddressesChanged, explicitTargets, preferredPort: initialPort = 0 }) {
   let closed = false;
   let unauthGlobal = 0;
   const perIp = new Map();
   const servers = new Map();
-  let preferredPort = 0;
+  let preferredPort = Number.isInteger(initialPort) && initialPort > 0 && initialPort <= 65535 ? initialPort : 0;
   let currentAddresses = [];
 
   function enterPreAuth(ip) {

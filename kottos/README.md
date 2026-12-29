@@ -1,0 +1,110 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+# Nostreka Kottos — Clean Nostreka for Tests
+
+Local helpers that verify an official Nostreka AI release and run clean copies of it for tests, with or without [Kottos](https://github.com/nostreka/kottos). Everything here needs only Linux x64, Node.js, `tar` and the system library `libatomic.so.1`, without private Nostreka infrastructure.
+
+## Running a clean Nostreka (`kottos/nostreka.mjs`)
+
+Download, verify and unpack a release once. `kottos/.release` is ignored by Git and is where the commands below look for it.
+
+```sh
+node kottos/release.mjs prepare --out kottos/.release --latest
+node kottos/release.mjs unpack --release kottos/.release
+```
+
+Start a copy with a new data directory. Start another one with its own directory to compare two copies.
+
+```sh
+node kottos/nostreka.mjs run --data /path/to/new-dir [--port PORT]
+```
+
+Or let Kottos provide the directory, the port and the isolation. Keep its state directory outside the repository, as it is by default.
+
+```sh
+kottos open kottos/kottos.profile.json --json
+```
+
+Both run `serve` and `web` from the official image with the layout of its `/data`, and pass on none of your environment, sign-ins or pairings. The copy contains two Spaces, `Projekt Alfa` and `Projekt Alfa-bis`, each with its own Tasks project, a task and a document `notatki.md`. No AI provider is set up. The web port opens only when all of this is ready, usually within ten seconds, so `/healthz` also tells that the data is there. `run` prints the address and the IDs as one line of JSON and saves them as `instance.json` in the data directory.
+
+### Approving a browser
+
+Open the address, choose **Request access** and approve the ID that the page shows, just like on any other host. The data directory of a Kottos session is its `volume_dir`.
+
+```sh
+node kottos/nostreka.mjs web --data /path/to/new-dir list
+node kottos/nostreka.mjs web --data /path/to/new-dir approve ID
+```
+
+A copy knows only the requests made to it. An ID from another copy is refused.
+
+### Stopping and cleaning up
+
+Press Ctrl+C, or run `kottos close <session>`. Every process of the copy ends, also when you interrupt it while it starts. Kottos removes the data. Without Kottos the directory stays for you to inspect and delete, and `run` refuses a directory that is not empty. After `kill -9` without Kottos, end the remaining processes yourself.
+
+### Tests
+
+```sh
+NOSTREKA_AI_PACKAGE="$PWD/kottos/.release/nostreka-ai" node --test test/kottos-nostreka.test.mjs
+```
+
+CI runs them against the package it has just built.
+
+## Fetching and verifying a Nostreka AI release (`kottos/release.mjs`)
+
+`kottos/release.mjs` reuses the Ed25519 manifest verification from [`ai-release.mjs`](../ai-release.mjs) and verifies the Linux `amd64` OCI image archive before staging it for local test runs.
+
+### Commands
+
+Prepare (fetch, verify, and atomically stage) the latest published release:
+
+```sh
+node kottos/release.mjs prepare --out /path/to/release-dir --latest
+```
+
+Prepare a specific release tag and assert an exact source commit:
+
+```sh
+node kottos/release.mjs prepare \
+  --out /path/to/release-dir \
+  --tag ai-v0.1.0-alpha.151 \
+  --expected-commit <40-char-sha>
+```
+
+Verify an already-downloaded manifest and OCI archive offline:
+
+```sh
+node kottos/release.mjs verify \
+  --manifest /path/to/nostreka-ai.json \
+  --oci /path/to/nostreka-ai-linux-amd64.oci.tar.gz \
+  [--tag ai-v0.1.0-alpha.151] \
+  [--expected-commit <40-char-sha>]
+```
+
+By default, verification uses [`updates/nostreka-ai.pub.pem`](../updates/nostreka-ai.pub.pem). Pass `--key <pem>` to override it in isolated tests.
+
+Unpack the application from the OCI image of a prepared release into `<release-dir>/nostreka-ai`. This verifies the release again and replaces an application from another one. Stop the copies that use it first.
+
+```sh
+node kottos/release.mjs unpack --release /path/to/release-dir [--key <pem>]
+```
+
+### What is verified
+
+A release is accepted only when every check passes:
+
+1. **Signed manifest (`ai-release.mjs`)** — valid Ed25519 signature, origin, tag, build number, and asset/source schema.
+2. **Source identifiers** — non-null 40-character `commit` for `nostreka/nostreka`, matching `nostreka-ai-<commit>-source.tar` entry in `assets`, and pinned `seszat` and `tasks` entries in `sources` with 40-character commits and checksums.
+3. **OCI archive digest** — SHA-256 of `nostreka-ai-linux-amd64.oci.tar.gz` matches `assets["nostreka-ai-linux-amd64.oci.tar.gz"]` from the signed manifest.
+4. **OCI Linux `amd64` layout and commit binding** — `oci-layout` (`1.0.0`), `index.json`, manifest and config blob digests/sizes, presence of all declared layer blobs, `os=linux` + `architecture=amd64`, and `org.opencontainers.image.revision` (plus any index ref/image name annotations) matching the manifest commit.
+
+### Output and cleanup
+
+On success, `prepare` atomically commits `nostreka-ai.json`, `nostreka-ai-linux-amd64.oci.tar.gz`, and `verified-release.json` into `--out` and prints the verified JSON summary to stdout, including exact digests:
+
+- `oci.archive_sha256` / `oci.archive_digest`
+- `oci.manifest_digest`
+- `oci.config_digest`
+- `oci.image_revision`
+- `sources.seszat` and `sources.tasks`
+
+On any verification failure or signal (`SIGINT`, `SIGTERM`, `SIGHUP`), staging files under `.kottos-staging-*` are removed and `--out` is left unchanged. Re-running `prepare` against an `--out` directory that already contains the matching verified OCI archive skips re-downloading it while still running full verification.

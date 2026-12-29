@@ -413,6 +413,16 @@ If the Connect server offers STUN, it tells each device its public address, so c
 
 To use an existing Seszat installation, [pair the running host](connect/OWNER.md#add-a-shared-seszat-host). Select the original roster subject on a shared installation. Keep the owner’s pairing key private. [Check an assigned profile](connect/README.md#switch-an-assigned-profile) against its original hosts and Tet before switching.
 
+### Move a computer to a new Fleet
+
+If you lost the Fleet passphrase and started a new Fleet on the same account, each computer stays in the old one until you move it. Open Nostreka on the computer and enter the code from the device where you started the new Fleet. On a server, run this over SSH while that code is on the screen:
+
+```sh
+nostreka-ai connect move
+```
+
+For a computer that runs only Browser, use `nostreka-ai-browser connect move`. Conversations, keys and other people’s access on the computer stay. Your old devices lose access to it. Never enter a code that someone else gave you. If the command is interrupted, run it again. It finishes without another code once the move went through.
+
 ### Manage a computer
 
 On the desktop, open **Settings → Providers**. The personal local host works without Fleet. For a remote computer, unlock Fleet. On the Connect web app, sign in, enter the Fleet passphrase and open **Account → Computer settings**. Choose a computer under **Providers**, **Limits & usage**, **MCP & Tools** or **Threads & storage**. On a shared installation only the environment owner's pairing can manage the host.
@@ -874,6 +884,25 @@ A plan can name the idea it comes from, and a task its plan or idea. Open the do
 Agents name the source as `<space>/<path>` or `<space>/<itemId>`: with `source` in `write_document`, or with `ntsk create --meta nostreka.source=… --meta nostreka.sourceRevision=…`. The home checks that the calling thread may see the document and that the revision belongs to it. A wrong source is refused before anything is saved. When a thread has read or saved documents in the last 14 days, other than `decisions.md`, creating a task or a text document without a source is refused too, and the answer names those documents. `none` creates it without a source. Recognizing the thread of a task needs an `ntsk` that sends `X-Seszat-Thread-Id`. Without a revision the link keeps the version the thread read last, or the current one if it read none. When the storage of a document the thread worked from doesn't answer, a source or `none` is still needed. With an `Idempotency-Key`, name the revision as well.
 
 The ledger keeps the source of a task in its metadata. The source of a document is in `tet.sqlite`. Both use the document's `itemId`, so they follow renames and moves made through Nostreka. A home restored from a backup gives the files it stores itself new IDs, which ends the links to them.
+
+### Let the home start release jobs on this computer
+
+A Tet home can ask a computer for a release job by its name. The computer decides which names exist and what they do. The home sends only the name, an ID and inputs, and gets back a state and a result. Commands, signing keys and credentials stay on the computer.
+
+As the user of the host, write `$NOSTREKA_HOME/userdata/secrets/release-jobs.json` with mode 0600:
+
+```json
+{ "command": ["/usr/bin/python3", "/home/me/release/jobs.py"], "jobs": ["app", "website"] }
+```
+
+- `command run` gets `{"id":"<UUID>","job":"app",…inputs}` as JSON on standard input. It checks the inputs itself.
+- `command show <UUID>` prints JSON with the `id`, `job` and `input` (the inputs as an object) of the request, its `state` (`running`, `done`, `later` or `held`) and optionally `reason` and an object `result`. It fails for an ID it doesn't know. An answer for another request counts as a conflict. The home sees only `state`, `reason` and `result`.
+- The same ID must never repeat finished work, must go on after an interruption, and must be refused while it is at work. Save the state before you start and exit nonzero when you refuse a request.
+- A job runs outside the channel that asked for it, so a lost connection doesn't stop it. A restart of the `nostreka-ai` service can. To let a long job outlive it, have the command start a unit with `systemd-run --user`.
+
+The file is read for each request, so a name you remove is refused at once. A new name reaches the home with the next connection. A file that is writable by others or belongs to another user allows nothing. Only a Tet home of the computer's owner can ask.
+
+Listing a name allows nothing yet. The owner also agrees to each job for one Space and one computer, and the computer asks the home about this consent right before it starts. There is no setting for it in the apps yet. The home's `delivery` request takes `job` with `allow`, `revoke`, `run` or `outcome`.
 
 ### Links to files for other people
 
