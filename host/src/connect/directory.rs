@@ -1040,7 +1040,7 @@ impl Directory {
                 return Err(internal("Connect disconnected."));
             }
             // Serialize publication with owner_block, including its dirty check.
-            let _local = self.0.local.lock().unwrap();
+            let local = self.0.local.lock().unwrap();
             if self.0.state.lock().unwrap().dirty {
                 continue;
             }
@@ -1098,7 +1098,7 @@ impl Directory {
                 })
             };
             let owner_block = self.owner_block_policy(&status);
-            let _ = self.0.local.lock().unwrap().save_grants(&status, &wanted, owner_block.is_some());
+            let _ = local.save_grants(&status, &wanted, owner_block.is_some());
             let subscriptions: Vec<_> = wanted.iter().filter(|r| r.side == "device" && r.service == "browser")
                 .map(|r| r.id.as_str()).collect();
             control.subscribe(&subscriptions);
@@ -1417,6 +1417,211 @@ mod tests {
         assert!(dial_direct_open(sock, &device_route, json!({ "hello": "device" })).await.is_err());
 
         directory.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Catches re-locking `self.0.local` inside `Directory::refresh()` while
+    /// `_local` is already held to serialize publication, which deadlocked the
+    /// single-threaded listener on its first successful Connect refresh.
+    #[tokio::test]
+    async fn refresh_publishes_and_caches_grants_without_relocking_history() {
+        use aes_gcm::{Aes256Gcm, Nonce, aead::{Aead, KeyInit, Payload}};
+        use futures_util::{SinkExt, StreamExt};
+        use hkdf::Hkdf;
+        use p256::elliptic_curve::sec1::ToEncodedPoint;
+        use p256::pkcs8::EncodePrivateKey;
+        use sha2::{Digest, Sha256};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let dir = std::env::temp_dir().join(format!("nostreka-refresh-{}", id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("seszat.json");
+
+        let owner_sk = p256::SecretKey::from_slice(&[31u8; 32]).unwrap();
+        let owner_pub = super::super::encode(owner_sk.public_key().to_encoded_point(false).as_bytes());
+        let owner_id = super::super::encode(&Sha256::digest(owner_pub.as_bytes()));
+        let host_sk = p256::SecretKey::from_slice(&[32u8; 32]).unwrap();
+        let host_pub = super::super::encode(host_sk.public_key().to_encoded_point(false).as_bytes());
+        let host_id = super::super::encode(&Sha256::digest(host_pub.as_bytes()));
+        let account_id = id();
+        let device_id = id();
+        let route_id = id();
+        let route_secret = id();
+        let route_token = id();
+        let ticket = id();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let origin = format!("http://{addr}");
+        let ws_origin = format!("ws://{addr}");
+
+        let shared = p256::ecdh::diffie_hellman(owner_sk.to_nonzero_scalar(), host_sk.public_key().as_affine());
+        let mut wrap_key = [0u8; 32];
+        Hkdf::<Sha256>::new(Some(origin.as_bytes()), shared.raw_secret_bytes())
+            .expand(format!("nostreka/connect/1/{owner_id}/{host_id}").as_bytes(), &mut wrap_key)
+            .unwrap();
+        let cipher = Aes256Gcm::new_from_slice(&wrap_key).unwrap();
+        let iv = [7u8; 12];
+        let purpose = format!("fleet/1/route/{route_id}/{host_id}/{device_id}/host/host");
+        let plain = serde_json::to_vec(&json!({ "secret": route_secret, "token": route_token, "desktop": true })).unwrap();
+        let sealed = cipher.encrypt(Nonce::from_slice(&iv), Payload { msg: &plain, aad: purpose.as_bytes() }).unwrap();
+        let mut raw_box = iv.to_vec();
+        raw_box.extend_from_slice(&sealed);
+
+        let status_body = json!({
+            "status": "connected",
+            "version": "v1",
+            "fleet": 1,
+            "wire": 2,
+            "instance": "inst-refresh",
+            "salt": origin,
+            "accountId": account_id,
+            "devices": [
+                { "id": owner_id, "publicKey": owner_pub, "manager": true, "vaulted": true },
+                {
+                    "id": host_id,
+                    "publicKey": host_pub,
+                    "operator": true,
+                    "sidebar": false,
+                    "approvedBy": owner_id,
+                    "services": ["host", "tools"],
+                }
+            ],
+            "routes": [{
+                "id": route_id,
+                "host": host_id,
+                "device": device_id,
+                "service": "host",
+                "mode": "control",
+                "issuer": owner_id,
+                "sender": owner_pub,
+                "box": super::super::encode(&raw_box),
+            }],
+        })
+        .to_string();
+        let attach_body = json!({
+            "wire": 2,
+            "instance": "inst-refresh",
+            "ticket": ticket,
+            "relay": format!("{ws_origin}/v2/relay"),
+        })
+        .to_string();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else { break };
+                let status_body = status_body.clone();
+                let attach_body = attach_body.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let Ok(n) = stream.peek(&mut buf).await else { return };
+                    let first = String::from_utf8_lossy(&buf[..n]).lines().next().unwrap_or("").to_owned();
+                    if first.starts_with("GET /v2/control ") {
+                        let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else { return };
+                        let _ = ws.next().await;
+                        let ready = json!({
+                            "type": "ready",
+                            "wire": 2,
+                            "leaseMs": 15000,
+                            "maxFrame": 65536,
+                            "version": "v1",
+                        })
+                        .to_string();
+                        let _ = ws.send(Message::Text(ready.into())).await;
+                        while let Some(Ok(_)) = ws.next().await {}
+                        return;
+                    }
+                    let Ok(_) = stream.read(&mut buf).await else { return };
+                    let body = if first.starts_with("POST /v1/status ") {
+                        status_body
+                    } else if first.starts_with("POST /v2/attach ") {
+                        attach_body
+                    } else {
+                        return;
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body,
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let saved = json!({
+            "managerId": owner_id,
+            "accountId": account_id,
+            "hostOnly": true,
+            "credentials": {
+                "origin": origin,
+                "pinnedOrigin": origin,
+                "instance": "inst-refresh",
+                "salt": origin,
+                "publicKey": host_pub,
+                "privateKey": super::super::encode(host_sk.to_pkcs8_der().unwrap().as_bytes()),
+                "access": id(),
+                "name": "Refresh Host",
+            }
+        });
+        std::fs::write(&file, saved.to_string()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        struct NoopService;
+        impl super::super::routes::Service for NoopService {
+            fn open(
+                &self,
+                _route: Route,
+                _channel: super::super::channel::Channel,
+                _events: mpsc::UnboundedReceiver<super::super::channel::ChannelEvent>,
+                _current: super::super::routes::Current,
+            ) -> BoxFuture<'static, bool> {
+                Box::pin(async { true })
+            }
+            fn down(&self, _route: &Route, _removed: bool) {}
+        }
+
+        let client = ConnectClient::restore(&saved["credentials"]).unwrap();
+        let routes = Routes::new(Arc::new(NoopService));
+        let directory = Directory::new(
+            saved,
+            &file,
+            client,
+            routes,
+            Options {
+                services: vec!["host".into(), "tools".into()],
+                peer: Arc::new(AtomicBool::new(false)),
+                select: Arc::new(|r| r.side == "host" && r.service == "host"),
+                reconcile: None,
+                observer: None,
+            },
+        )
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), directory.tick())
+            .await
+            .expect("refresh must not deadlock on local history lock")
+            .expect("refresh succeeds");
+        assert!(directory.authorized());
+
+        let mut mark = file.clone().into_os_string();
+        mark.push(".connected");
+        assert!(PathBuf::from(mark).is_file());
+
+        directory.close();
+        drop(directory);
+        let history = History::open(&file, &host_id).unwrap();
+        let (cached_status, vaulted) = history.load_cached_status().unwrap().expect("cached grants persisted");
+        assert!(vaulted);
+        assert_eq!(cached_status["routes"].as_array().map(Vec::len), Some(1));
+        assert_eq!(cached_status["routes"][0]["id"], route_id);
+
+        server.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
