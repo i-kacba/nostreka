@@ -618,23 +618,45 @@ export async function prepareRelease({
   }
 }
 
+const COMMAND_OPTIONS = {
+  prepare: {
+    flags: new Set(["latest"]),
+    values: new Set(["out", "tag", "expected-commit", "key", "latest-url", "release-origin"]),
+  },
+  verify: {
+    flags: new Set(),
+    values: new Set(["manifest", "oci", "tag", "expected-commit", "key"]),
+  },
+};
+
 function parseArgs(argv) {
   const [command, ...rest] = argv;
+  if (!command || command === "--help" || command === "-h") {
+    return { command, opts: { help: true } };
+  }
+  const spec = COMMAND_OPTIONS[command];
+  if (!spec) {
+    throw new ReleaseVerificationError("invalid_arguments", `Unknown command: ${command}`);
+  }
   const opts = {};
   for (let i = 0; i < rest.length; i += 1) {
     const arg = rest[i];
-    if (arg === "--latest") {
-      opts.latest = true;
-    } else if (arg === "--help" || arg === "-h") {
+    if (arg === "--help" || arg === "-h") {
       opts.help = true;
     } else if (arg.startsWith("--")) {
       const key = arg.slice(2);
-      const value = rest[i + 1];
-      if (value === undefined || value.startsWith("--")) {
-        throw new ReleaseVerificationError("invalid_arguments", `Missing value for ${arg}.`);
+      if (spec.flags.has(key)) {
+        opts[key] = true;
+      } else if (spec.values.has(key)) {
+        const value = rest[i + 1];
+        if (value === undefined || value.startsWith("--")) {
+          throw new ReleaseVerificationError("invalid_arguments", `Missing value for ${arg}.`);
+        }
+        opts[key] = value;
+        i += 1;
+      } else {
+        throw new ReleaseVerificationError("invalid_arguments", `Unknown option for ${command}: ${arg}`);
       }
-      opts[key] = value;
-      i += 1;
     } else {
       throw new ReleaseVerificationError("invalid_arguments", `Unexpected argument: ${arg}`);
     }

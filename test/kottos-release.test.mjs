@@ -3,7 +3,7 @@
 // for Kottos (N02): valid packages, swapped/tampered images, commit mismatches, missing
 // source identifiers, and abort/error cleanup.
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -488,4 +488,63 @@ test("aborting during download cancels cleanly and leaves no staging artifacts",
     (err) => err instanceof ReleaseVerificationError && err.code === "aborted",
   );
   assert.deepEqual(readdirSync(outDir), []);
+});
+
+test("CLI rejects unknown options before downloading or verifying", async (t) => {
+  const tmp = mkdtempSync(join(tmpdir(), "kottos-n02-cli-opts-"));
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const keyPath = join(tmp, "ai.pub.pem");
+  writeFileSync(keyPath, publicKey.export({ type: "spki", format: "pem" }));
+
+  const commit = "6".repeat(40);
+  const wrongCommit = "7".repeat(40);
+  const tag = "ai-v0.1.0-alpha.207";
+  const oci = makeOciArchive(tmp, "valid.oci.tar.gz", { commit });
+  const envelope = makeSignedRelease(privateKey, { tag, build: 2507, commit, ociSha256: oci.archiveSha256 });
+  const manifestPath = join(tmp, MANIFEST_FILE_NAME);
+  writeFileSync(manifestPath, JSON.stringify(envelope));
+
+  // verify with an unknown constraint (--commit instead of --expected-commit) must fail.
+  const verifyRun = spawnSync(
+    process.execPath,
+    [
+      SCRIPT_PATH,
+      "verify",
+      "--manifest",
+      manifestPath,
+      "--oci",
+      oci.archivePath,
+      "--key",
+      keyPath,
+      "--commit",
+      wrongCommit,
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(verifyRun.status, 1);
+  const verifyErr = JSON.parse(verifyRun.stderr);
+  assert.equal(verifyErr.ok, false);
+  assert.equal(verifyErr.error.code, "invalid_arguments");
+
+  // prepare with a mistyped option (--expected-comit) must fail before touching --out or network.
+  const outDir = join(tmp, "should-not-exist");
+  const prepareRun = spawnSync(
+    process.execPath,
+    [
+      SCRIPT_PATH,
+      "prepare",
+      "--out",
+      outDir,
+      "--expected-comit",
+      wrongCommit,
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(prepareRun.status, 1);
+  const prepareErr = JSON.parse(prepareRun.stderr);
+  assert.equal(prepareErr.ok, false);
+  assert.equal(prepareErr.error.code, "invalid_arguments");
+  assert.throws(() => readdirSync(outDir), { code: "ENOENT" });
 });
