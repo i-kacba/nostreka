@@ -1508,7 +1508,7 @@ class SidebarSync {
       const oldCredentials = this.connected ? this.#client.credentials() : null;
       let oldHosts = null;
       if (this.fleet) {
-        const localOps = typeof localOperators === "function" ? await localOperators().catch(() => []) : [];
+        const localOps = (typeof localOperators === "function" ? await localOperators().catch(() => null) : null) ?? [];
         const activeHosts = this.fleet.hosts.filter(h => !this.#roster.some(d => d.id === h.id && d.blocked));
         const grouped = Map.groupBy(activeHosts, h => this.fleet.devices[h.id]?.computer ?? h.id);
         oldHosts = [];
@@ -1609,7 +1609,7 @@ class SidebarSync {
   async localMovableHosts() {
     if (typeof localMove !== "function") return [];
     try {
-      return await localMove();
+      return (await localMove()) ?? [];
     } catch (error) {
       if (error?.status === 426) throw error;
       if (error?.status === 502 || /unknown|unsupported|not found/i.test(error?.message || "")) {

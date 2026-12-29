@@ -203,7 +203,8 @@ test("desktop starts a new Fleet, keeps old profile on write failure, persists a
     }
     return Map.prototype.set.call(flakyStore, k, v);
   };
-  const flakySync = await desktopSync(flakyStore, { ...bridge, localOperators: async () => [hosts[0].pin.id] });
+  // Regression: NostrekaHost.localOperators() returns undefined when local AI is not installed.
+  const flakySync = await desktopSync(flakyStore, { ...bridge, localOperators: async () => undefined });
   await flakySync.unlockFleet(oldPhrase, true);
   failNextWrite = true;
   await assert.rejects(flakySync.startNewFleet(newPhrase, "words", { remember: true, leak: true }), /Disk full/);

@@ -391,6 +391,7 @@ input.digits {
   padding: 8px 10px;
   user-select: all;
 }
+#fleetBanner { margin-bottom: 16px; }
 #fleetBanner > .row { padding: 12px 14px; }
 #fleetBanner > .row > button { flex: none; }
 .steps { display: flex; gap: 14px; font-size: 13px; }
