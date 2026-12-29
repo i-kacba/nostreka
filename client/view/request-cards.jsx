@@ -11,6 +11,7 @@ const errors = new Map([
   ["Update Nostreka AI on this computer and Tet’s computer.", "Zaktualizuj Nostreka AI na tym komputerze i komputerze Teta."],
   ["Tet must be online to keep this thread in its Space.", "Tet musi być online, żeby wątek pozostał w swoim Space."],
   ["This thread cannot move now.", "Teraz nie można przenieść tego wątku."],
+  ["Attached working folders would stay on this computer. Detach them to move just the conversation and its own files.", "Podpięte katalogi robocze zostałyby na tym komputerze. Odepnij je, żeby przenieść samą rozmowę i jej pliki."],
   ["That environment is not linked.", "Te komputery nie są połączone."],
   ["The link expired.", "Połączenie wygasło."],
   ["Not answering right now.", "Komputer nie odpowiada."],

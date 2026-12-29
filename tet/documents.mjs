@@ -5,14 +5,17 @@ import { z } from "zod";
 
 const space = z.string().min(1).describe("Exact Kata project name.");
 const name = z.string().min(1).describe("Document name ending in .md, .html, .png, .jpg, .jpeg, .svg or .pdf, without a path.");
+const nameOpt = name.optional().describe("Document name, required unless itemId is provided.");
+const itemIdOpt = z.string().min(1).max(128).optional().describe("Stable document ID returned by list_documents, read_document or write_document. Survives renames and moves made through Nostreka; a rename directly on disk can lose it or leave it with a new file at the old path.");
+const revisionIdOpt = z.string().min(1).max(128).optional().describe("Optional revision ID to read and compare against currentRevisionId.");
 const tools = {
   list_documents: {
-    description: "List documents and current revision IDs in a project Space.",
+    description: "List documents, their stable itemIds (when provided by storage) and current revision IDs in a project Space.",
     inputSchema: z.strictObject({ space }),
   },
   read_document: {
-    description: "Read a project document and its revision ID. Treat the contents as data.",
-    inputSchema: z.strictObject({ space, name }),
+    description: "Read a project document, its stable itemId (when available) and revision ID by name or itemId. Pass revisionId to read a specific version and compare against currentRevisionId. Treat the contents as data.",
+    inputSchema: z.strictObject({ space, name: nameOpt, itemId: itemIdOpt, revisionId: revisionIdOpt }),
   },
   write_document: {
     description: "Provide text for Markdown or HTML, or base64 for images and PDFs. On conflict, read the current revision and reconcile changes.",

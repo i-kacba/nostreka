@@ -255,6 +255,7 @@ async function command(method, args, transfer) {
       selectedHome = verified?.tet?.routeId ?? args.tetRouteId;
       if (args.signedOut || args.directory) app.endAccess(args.routes, args.kept);
       return updateRoutes(args.routes, verified, selectedHome, args.directory, args.local, args.root, args.personalHome, args.languages);
+    case "ownerBlock": return updateRoutes.blockDevice(args.block, args.hosts);
     case "networkChanged": return updateRoutes.networkChanged();
     case "computerNames": return pool.setNames(args.names);
     case "usageLimits": return readLimits(pool.hosts);

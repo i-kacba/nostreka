@@ -9,7 +9,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { runInNewContext } from "node:vm";
-import { Connect } from "../overlay/src/zen/urlbar/NostrekaConnect.sys.mjs";
+import { Connect, fleetHosts } from "../overlay/src/zen/urlbar/NostrekaConnect.sys.mjs";
 import { openBrowserChannel } from "../client/browser-channel.mjs";
 import { routes } from "../shared/routes.mjs";
 
@@ -81,6 +81,45 @@ test("a protected profile can remove a syncing computer but still sends nothing 
   const after = await here.read(0);
   assert.deepEqual([Object.hasOwn(after.state.devices, lost.id), after.state.items], [false, {}]);
   await assert.rejects(lost.status(), { status: 401 });
+});
+
+test("Connect accepts a signed block after an outage without another sign-in", {
+  skip: !process.env.CONNECT_SRC,
+}, async t => {
+  const { start } = await import(pathToFileURL(join(process.env.CONNECT_SRC, "test/server.mjs")));
+  const srv = await start(t);
+  const enroll = async (name, options) => {
+    const client = await Connect.begin(srv.origin, name, undefined, options);
+    const response = await fetch(srv.origin + "/v1/identify", { method: "POST", body: JSON.stringify({ id: client.id }),
+      headers: { Origin: srv.origin, Authorization: "Bearer " + srv.token(), "Content-Type": "application/json" } });
+    assert.ok(response.ok);
+    return client;
+  };
+  const first = await enroll("First");
+  await first.start(null);
+  const owner = await Connect.restore(first.credentials(), { originalOwner: true });
+  const host = await enroll("Host", { operator: true, services: ["host"] });
+  await owner.status();
+  await owner.trustOperator(host.id);
+  const phrase = randomBytes(32).toString("base64url");
+  await owner.createFleetVault(phrase, [{ id: host.id, name: "Host", services: ["host"] }]);
+  await owner.unlockFleet(phrase, undefined, { installed: true });
+  const here = await owner.successor();
+  await owner.adopt(here);
+  owner.moveFleet(here);
+  await here.finishHandOver();
+  const lost = await enroll("Lost");
+  await lost.unlockFleet(phrase, undefined, { installed: true });
+  await lost.allowFleet({ recipient: lost.id });
+  await here.refreshFleet();
+  await here.setFleetDevice(lost.id, { name: "Lost", kind: "browser" });
+  await here.cacheFleet(await here.status());
+  const restored = await Connect.restore(here.credentials());
+  const block = await (await restored.openOfflineFleet(phrase)).sign(lost.id);
+  await restored.forwardBlock(block);
+  await restored.forwardBlock(block);
+  await assert.rejects(lost.status(), { status: 401 });
+  assert.equal((await here.status()).devices.find(d => d.id === lost.id).blocked, true);
 });
 
 // Connect repeats the list of devices and grants only after a change. The poll must still see the whole list, and a
@@ -456,13 +495,13 @@ test("an older client cannot destroy the vault after a passphrase change", { ski
     // Before the first change the older client works as always.
     await older.confirmFleet(phrase);
     await rename(older, "Before");
-    const access = owner.credentials().access;
-    const { box } = await (await post("vault", access, {})).json();
-    const { generation } = (await owner.status()).browser;
-    assert.equal(generation > 0, browser);
-    const changed = await post("vault", access, { box: await changePassphrase(owner, box, phrase, next),
-      previous: createHash("sha256").update(box).digest("base64url"), generation, rekey: true });
-    assert.equal(changed.status, 204);
+    await owner.unlockFleet(phrase, undefined, { installed: true });
+    assert.equal((await owner.status()).browser.generation > 0, browser);
+    assert.equal(await owner.changeFleetPassphrase(next, next, "own"), "changed");
+    const web = await enroll(Older, "Older web");
+    await web.unlockFleet(next);
+    await web.allowFleet({ recipient: web.id, web: true });
+    assert.ok(web.webProfile().hosts.some(h => h.id === host.id));
     await older.confirmFleet(next);
     await assert.rejects(rename(older, "Broken"), { status: 409 });
     assert.equal(await opened(next), "Before");
@@ -607,6 +646,160 @@ async function fleet(t, services = ["host"], peers = []) {
   return { origin, owner, host, phrase, devices, grant, pins, routes, info, get route() { return route; },
     get box() { return box; }, setBox(next) { box = next; } };
 }
+
+test("only a separated installed client signs a lost device block offline with a fresh phrase", async t => {
+  const f = await fleet(t);
+  const { origin, owner, host, phrase, devices } = f;
+  const desktop = await Connect.begin(origin, "Desktop");
+  await desktop.unlockFleet(phrase, undefined, { installed: true });
+  await desktop.allowFleet({ recipient: desktop.id });
+  assert.equal(desktop.offlinePhraseKind, undefined);
+  await assert.rejects(desktop.openOfflineFleet(phrase), { status: 403 });
+  devices[0].vaulted = true;
+  await desktop.unlockFleet(phrase, undefined, { installed: true });
+  const before = f.box;
+  await desktop.setFleetDevice(host.id, { name: "Den", kind: "host" });
+  assert.notEqual(f.box, before);
+  assert.equal(desktop.credentials().offlineVault === f.box, true);
+  assert.equal(host.credentials().offlineVault, undefined);
+  const web = await Connect.begin(origin, "Web");
+  await web.unlockFleet(phrase);
+  assert.equal(web.credentials().offlineVault, undefined);
+  const restored = await Connect.restore(desktop.credentials());
+  f.setBox(before);
+  await restored.cacheFleet({ vaultHash: createHash("sha256").update(before).digest("base64url") });
+  assert.equal((await restored.openOfflineFleet(phrase)).devices[host.id].name, "Den");
+  assert.equal(restored.credentials().pendingVault, undefined);
+  let calls = 0;
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    calls++;
+    assert.equal(url, origin + "/v1/owner-block");
+    assert.equal(options.headers.Authorization, undefined);
+    assert.equal(JSON.parse(options.body).target, host.id);
+    return new Response(null, { status: 204 });
+  });
+  await assert.rejects(restored.openOfflineFleet("wrong"), { status: 403 });
+  const opened = await restored.openOfflineFleet(phrase);
+  assert.equal(opened.devices[host.id].name, "Den");
+  await assert.rejects(opened.sign(owner.id), { status: 403 });
+  await assert.rejects(opened.sign(desktop.id), { status: 403 });
+  const block = await opened.sign(host.id);
+  const key = await crypto.subtle.importKey("raw", Buffer.from(block.publicKey, "base64url"),
+    { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"]);
+  assert.equal(await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, key,
+    Buffer.from(block.signature, "base64url"),
+    Buffer.from(JSON.stringify(["nostreka/owner-block/1", f.info.instance, owner.id, host.id]))), true);
+  assert.equal(calls, 0);
+  await restored.forwardBlock(block);
+  assert.equal(calls, 1);
+});
+
+async function desktopSync(options) {
+  const source = readFileSync(new URL("../overlay/src/zen/urlbar/NostrekaSync.sys.mjs", import.meta.url), "utf8");
+  const sync = runInNewContext(source.slice(source.indexOf("export const statusTopic")).replaceAll("export const", "const") + "\nsync", {
+    Connect, fleetHosts, AbortController, hasProtectedSidebar: () => false, checkSidebar() {}, collections: [], managed: false,
+    PathUtils: { join: (_, name) => name }, Ci: {}, Cc: { "@mozilla.org/widget/useridleservice;1": { getService() {} } },
+    Services: { appinfo: {}, io: {}, obs: { addObserver() {}, removeObserver() {}, notifyObservers() {} } },
+    canonicalJSON: JSON.stringify, localOperators: async () => [],
+    readLocal: structuredClone, protectLocal: structuredClone, clearTimeout() {},
+    ...options,
+  });
+  await sync.init({ addEventListener() {} });
+  return sync;
+}
+
+test("the locked desktop persists the block before sending, then retries after restart", async t => {
+  const { origin, phrase, devices, host } = await fleet(t);
+  devices[0].vaulted = true;
+  const desktop = await Connect.begin(origin, "Desktop");
+  await desktop.unlockFleet(phrase, undefined, { installed: true });
+  await desktop.allowFleet({ recipient: desktop.id });
+  let profile = { credentials: desktop.credentials(), local: { active: true, paused: true, issued: {} } };
+  let online = false, attempts = 0, tick;
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    if (!url.endsWith("/owner-block")) throw new TypeError("no directory");
+    attempts++;
+    assert.equal(JSON.parse(options.body).target, host.id);
+    return new Response(null, { status: online ? 204 : 503 });
+  });
+  async function restart() {
+    return desktopSync({
+      setTimeout(fn, delay) { if (!delay) tick = fn; },
+      IOUtils: { async getChildren() { return []; }, async exists() { return true; }, async setPermissions() {},
+        async readJSON(file) { return file.includes("device") ? { value: profile } : {}; },
+        async writeJSON(file, { value }) { profile = value; } },
+      async broker(method, { block }) {
+        assert.equal(method, "ownerBlock");
+        assert.equal(profile.local.blocks[0].block.signature === block.signature, true);
+        return [host.id];
+      },
+    });
+  }
+  const first = await restart();
+  assert.ok((await first.offlineDevices(phrase)).some(d => d.id === host.id));
+  await first.blockDirectly(phrase, host.id);
+  assert.equal(first.directBlocks[0].confirmed[0], host.id);
+  await tick();
+  assert.equal(attempts, 1);
+  assert.equal(first.directBlocks[0].forwarded, false);
+  online = true;
+  const second = await restart();
+  await tick();
+  assert.equal(attempts, 2);
+  assert.equal(second.directBlocks[0].forwarded, true);
+  await restart();
+  await tick();
+  assert.equal(attempts, 2);
+});
+
+test("the emergency panel keeps same-name devices separate and hides names on lock", async () => {
+  const settings = readFileSync(new URL("../overlay/src/zen/migration/settings.js", import.meta.url), "utf8");
+  const source = settings.slice(settings.indexOf("  const directPhrase ="), settings.indexOf("  const pins = [];"));
+  const nodes = new Map();
+  function get(id) {
+    if (!nodes.has(id)) nodes.set(id, {
+      children: [], append(...items) { this.children.push(...items); },
+      replaceChildren(...items) { this.children = items; },
+      addEventListener(event, handler) { this[event] = handler; },
+    });
+    return nodes.get(id);
+  }
+  const input = { clear() { this.value = ""; }, show() {}, focus() {} };
+  const lost = randomBytes(32).toString("base64url"), other = randomBytes(32).toString("base64url");
+  let consent = false, target;
+  const sync = { directBlocks: [],
+    async offlineDevices() { return [other, lost].map(id => ({ id, name: "Laptop" })); },
+    async blockDirectly(value, id) { target = id; },
+  };
+  const render = runInNewContext(source + "renderDirectBlock", {
+    sync, get, deviceKinds: {}, passphraseField: () => input, t: en => en, line: (...parts) => parts,
+    button: (_, click) => ({ click }), element: (_, value) => value, message() {}, update() {},
+    window: { confirm: () => consent }, clearTimeout, setTimeout,
+  });
+  render("here");
+  assert.equal(get("directBlock").hidden, true);
+  sync.offlinePhraseKind = "own";
+  render("here");
+  const panel = get("directBlock");
+  assert.equal(panel.hidden, false);
+  panel.open = true;
+  panel.toggle();
+  input.value = "typed";
+  await get("directList").click();
+  const [a, b] = get("directTargets").children;
+  assert.notEqual(a[0], b[0]);
+  await a[1].click();
+  assert.equal(target, undefined);
+  consent = true;
+  await b[1].click();
+  assert.equal(target, lost);
+  assert.equal(input.value, "");
+  sync.directBlocks.push({ target, confirmed: [other], forwarded: false });
+  render("here", { devices: { [lost]: { name: "Laptop" }, [other]: { name: "Den" } } });
+  assert.match(get("directProgress").children[0], /Laptop.*Waiting for Connect.*Den/);
+  render("here");
+  assert.doesNotMatch(get("directProgress").children[0], /Laptop|Den/);
+});
 
 test("Fleet reads the manager’s rollout and STUN choice on the owner and another unlocked desktop", async t => {
   const { origin, owner, host, phrase, devices } = await fleet(t);
@@ -1702,6 +1895,170 @@ async function changePassphrase(client, box, from, to) {
   vault.sealed = (await seal(nextOwnerKey, own, context + "/owner")).toString("base64url");
   return Buffer.concat([salt, await seal(nextKey, vault, context)]).toString("base64url");
 }
+
+test("a passphrase change checks the whole saved copy, updates both keys and preserves offline access", async t => {
+  const setup = await fleet(t);
+  const { owner, host, phrase, origin } = setup;
+  const other = await Connect.begin(origin, "Other");
+  await other.unlockFleet(phrase, undefined, { installed: true });
+  let before, after;
+  await owner.unlockFleet(phrase, undefined, { installed: true, remember: value => { before = value; } });
+  const revision = owner.credentials().vaultRevision, original = setup.box;
+  const next = "acid acorn acre acts afar affix";
+  await assert.rejects(owner.changeFleetPassphrase(next, next.replace("acts", "apple"), "words"), { status: 403 });
+  assert.equal(setup.box, original);
+  assert.equal(await owner.changeFleetPassphrase(next, next, "words", undefined, {
+    remember: value => { after = value; },
+  }), "changed");
+  assert.equal(owner.credentials().vaultRevision, revision + 1);
+  assert.notEqual(before.salt, after.salt);
+  assert.equal(await other.phraseKind(), "words");
+  await assert.rejects(other.refreshFleet(), { code: "passphrase-changed" });
+  const restored = await Connect.restore(owner.credentials());
+  await assert.rejects(restored.unlockFleet(undefined, undefined, { remembered: before }), { code: "passphrase-changed" });
+  await restored.unlockFleet(undefined, undefined, { remembered: after });
+  await assert.rejects(restored.changeFleetPassphrase(phrase, phrase, "own"), { code: "passphrase" });
+  await owner.setFleetDevice(host.id, { name: "After", kind: "host" });
+  await other.confirmFleet(next);
+  const access = { id: host.id };
+  const grant = await other.sealLocalGrant(access);
+  assert.deepEqual(await other.openLocalGrant(grant, { passphrase: next }), access);
+  await assert.rejects(other.openLocalGrant(grant, { passphrase: phrase }));
+  assert.equal(await other.changeFleetPassphrase(phrase, phrase, "own"), "changed");
+  assert.equal(await owner.phraseKind(), "own");
+  assert.equal((await owner.unlockFleet(phrase)).devices[host.id].name, "After");
+});
+
+test("the computer changing the passphrase can use its verified copy immediately offline", async t => {
+  const setup = await fleet(t);
+  const { origin, phrase, devices, host } = setup;
+  devices[0].vaulted = true;
+  const desktop = await Connect.begin(origin, "Desktop");
+  await desktop.unlockFleet(phrase, undefined, { installed: true });
+  await desktop.allowFleet({ recipient: desktop.id });
+  const next = "acid acorn acre acts afar affix";
+  assert.equal(await desktop.changeFleetPassphrase(next, next, "words"), "changed");
+  const restored = await Connect.restore(desktop.credentials());
+  assert.equal(restored.offlinePhraseKind, "words");
+  assert.equal(restored.credentials().offlineVault === setup.box, true);
+  await assert.rejects(restored.openOfflineFleet(phrase), { status: 403 });
+  assert.equal((await restored.openOfflineFleet(next)).hosts[0].id, host.id);
+});
+
+// Profiles that predate the autoUnlock setting have only the separate unlock file.
+async function olderDesktop(origin, phrase, name, remember = true) {
+  const client = await Connect.begin(origin, name);
+  let unlock;
+  await client.unlockFleet(phrase, undefined, { installed: true, remember: remember ? key => { unlock = key; } : undefined });
+  await client.allowFleet({ recipient: client.id });
+  let profile = { credentials: client.credentials(), local: { active: true, paused: true, issued: {} } };
+  return async () => {
+    let tick;
+    const sync = await desktopSync({
+      managed: true,
+      setTimeout(fn, delay) { if (!delay) tick = fn; },
+      IOUtils: {
+        async getChildren() { return []; }, async setPermissions() {},
+        async exists(file) { return file.includes("device") || !!unlock; },
+        async readJSON(file) { return { value: file.includes("device") ? profile : unlock }; },
+        async writeJSON(file, { value }) {
+          if (file.includes("device")) profile = value;
+          else unlock = value;
+        },
+        async remove() { unlock = undefined; },
+      },
+    });
+    await tick();
+    assert.equal(sync.status, "ready");
+    return sync;
+  };
+}
+
+test("older profiles renew automatic unlock on both sides of a passphrase change", async t => {
+  const { origin, phrase } = await fleet(t);
+  const restart = await olderDesktop(origin, phrase, "First");
+  const restartOther = await olderDesktop(origin, phrase, "Second");
+  const first = await restart(), second = await restartOther();
+  assert.ok(first.fleet && second.fleet);
+  await first.confirmFleet(phrase);
+  const next = randomBytes(32).toString("base64url");
+  assert.equal(await first.changeFleetPassphrase(next, next, "own"), "changed");
+  await second.confirmFleet(next);
+  assert.ok((await restart()).fleet);
+  assert.ok((await restartOther()).fleet);
+});
+
+test("an older profile without a saved key stays locked after a passphrase change and restart", async t => {
+  const { origin, phrase } = await fleet(t);
+  const restart = await olderDesktop(origin, phrase, "Manual", false);
+  const sync = await restart();
+  assert.equal(sync.fleet, null);
+  await sync.unlockFleet(phrase, false);
+  const next = randomBytes(32).toString("base64url");
+  assert.equal(await sync.changeFleetPassphrase(next, next, "own"), "changed");
+  assert.equal((await restart()).fleet, null);
+});
+
+test("retry a passphrase change after another computer renames a host", async t => {
+  const { origin, owner, host, phrase } = await fleet(t);
+  const restart = await olderDesktop(origin, phrase, "First");
+  const sync = await restart();
+  await sync.confirmFleet(phrase);
+  await owner.unlockFleet(phrase);
+  await owner.setFleetDevice(host.id, { name: "Renamed", kind: "host" });
+  const next = randomBytes(32).toString("base64url");
+  const change = () => sync.changeFleetPassphrase(next, next, "own");
+  assert.equal(await change(), "unchanged");
+  assert.equal(await change(), "changed");
+  assert.equal((await owner.unlockFleet(next)).devices[host.id].name, "Renamed");
+});
+
+test("only one of two computers can replace the same vault", async t => {
+  const { owner, origin, phrase } = await fleet(t);
+  const other = await Connect.begin(origin, "Other");
+  await other.unlockFleet(phrase, undefined, { installed: true });
+  await owner.unlockFleet(phrase, undefined, { installed: true });
+  const first = randomBytes(32).toString("base64url"), second = randomBytes(32).toString("base64url");
+  assert.equal(await owner.changeFleetPassphrase(first, first, "own"), "changed");
+  await assert.rejects(other.changeFleetPassphrase(second, second, "own"), { status: 409, code: "passphrase-changed" });
+  await assert.rejects(other.unlockFleet(second), { status: 403 });
+  assert.equal((await other.unlockFleet(first)).owner, owner.id);
+});
+
+test("a lost passphrase change reply is resolved from the vault, including after a restart", async t => {
+  const setup = await fleet(t);
+  const { owner, phrase } = setup, next = randomBytes(32).toString("base64url");
+  await owner.unlockFleet(phrase, undefined, { installed: true });
+  const request = globalThis.fetch;
+  let offline = false, commit = false, pending;
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    const body = JSON.parse(options.body);
+    if (body.rekey) {
+      if (commit) {
+        await request(url, options);
+        offline = true;
+      }
+      throw new TypeError("Reply lost");
+    }
+    if (offline) throw new TypeError("Offline");
+    return request(url, options);
+  });
+  const change = () => owner.changeFleetPassphrase(next, next, "own", undefined, {
+    pending: value => { pending = value; },
+  });
+  assert.equal(await change(), "unsure");
+  assert.equal(await owner.checkFleetPassphraseChange(pending), "unchanged");
+  await owner.confirmFleet(phrase);
+  commit = true;
+  assert.equal(await change(), "unsure");
+  assert.equal(await owner.checkFleetPassphraseChange(pending), "unsure");
+  offline = false;
+  const restored = await Connect.restore(owner.credentials());
+  assert.equal(await restored.checkFleetPassphraseChange(pending), "changed");
+  assert.equal(await owner.checkFleetPassphraseChange(pending), "changed");
+  await assert.rejects(restored.unlockFleet(phrase), { status: 403 });
+  assert.equal((await restored.unlockFleet(next)).owner, owner.id);
+});
 
 // Catches an open Fleet that accepts a new passphrase and then seals the vault under the old key.
 test("a computer that was open during a passphrase change writes under the new one", async t => {

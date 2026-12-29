@@ -80,6 +80,8 @@ class SidebarSync {
   #fleet;
   #remembered;
   #vaultRevision;
+  #offlineVault;
+  #separateOwner;
   #localGrant;
   #desktopHosts = new Map();
   desktopHost(id) {
@@ -347,6 +349,8 @@ class SidebarSync {
     }
     this.#instance = credentials.instance;
     this.#vaultRevision = credentials.vaultRevision;
+    this.#offlineVault = credentials.pendingVault ?? credentials.offlineVault;
+    this.#separateOwner = credentials.separateOwner;
     this.#local = local;
     this.#changes = new Set(collections);
     if (this.connected) {
@@ -376,10 +380,15 @@ class SidebarSync {
     await this.#write(file, { value });
     this.#instance = credentials.instance;
     this.#vaultRevision = credentials.vaultRevision;
+    this.#offlineVault = credentials.pendingVault ?? credentials.offlineVault;
+    this.#separateOwner = credentials.separateOwner;
   }
 
   get #vaultChanged() {
-    return !!this.#client && !!this.#local && this.#client.credentials().vaultRevision !== this.#vaultRevision;
+    if (!this.#client || !this.#local) return false;
+    const c = this.#client.credentials();
+    return c.vaultRevision !== this.#vaultRevision || (c.pendingVault ?? c.offlineVault) !== this.#offlineVault ||
+      c.separateOwner !== this.#separateOwner;
   }
 
   // A device approval, key rotation and the sidebar merge all update one
@@ -415,7 +424,10 @@ class SidebarSync {
 
   async #refreshFleet() {
     const fleet = this.fleet;
-    const pins = await this.#client.refreshFleet();
+    const pins = await this.#client.refreshFleet().catch(error => {
+      if (error.code === "passphrase-changed") this.#noticeChange();
+      throw error;
+    });
     if (fleet === this.fleet) Object.assign(fleet, pins);
   }
 
@@ -641,6 +653,8 @@ class SidebarSync {
   async #members(result) {
     if (result.status !== "connected") throw new Error("Expected an approved device");
     if (this.#stopping) return;
+    const salt = await this.#client.cacheFleet(result, this.#attempt()).catch(() => {});
+    if (salt && this.#client.fleetSalt && salt !== this.#client.fleetSalt) this.#noticeChange();
     if (this.#local.localGrant && !result.routes?.some(r => r.id === this.#local.localGrant.id &&
         r.service === "host" && !r.pending && r.device === this.#client.id)) {
       this.#localGrant = null;
@@ -685,6 +699,22 @@ class SidebarSync {
     const local = this.#local;
     let modified = retiring || local.sidebar !== result.sidebar || local.manager !== result.manager ||
       this.#instance !== result.instance || this.#vaultChanged;
+    // Only the full Fleet listing can confirm that a target has gone away.
+    // A 404 alone could just mean that the server predates signed blocks.
+    if (local.blocks?.length && this.fleet && result.updates) {
+      const current = new Map(result.devices.map(d => [d.id, d]));
+      const remaining = local.blocks.filter(({ block }) => current.has(block.target));
+      if (remaining.length !== local.blocks.length) {
+        local.blocks = remaining;
+        modified = true;
+      }
+      for (const item of remaining) {
+        if (!item.forwarded && current.get(item.block.target).blocked) {
+          item.forwarded = true;
+          modified = true;
+        }
+      }
+    }
     if (local.pair && !local.pair.fleet && this.#roster.some(d => d.id === local.pair.id && !d.pending)) {
       delete local.pair;
       modified = true;
@@ -721,7 +751,8 @@ class SidebarSync {
     if (!managed) {
       try {
         const fleet = this.fleet;
-        const routes = await this.#client.routes(result);
+        const routes = (await this.#client.routes(result)).filter(route =>
+          !local.blocks?.some(item => item.block.target === route.host));
         if (this.#stopping || this.fleet !== fleet) return;
         // Only the opened envelope attests a desktop. The directory cannot add this permission.
         this.#desktopHosts.clear();
@@ -736,7 +767,7 @@ class SidebarSync {
           r.fleetUnlocked && !r.web && r.expires === undefined);
         const localGrant = route ? { id: route.id, host: operator, device: this.#client.id, owner: fleet.owner,
           origin: this.origin, instance: result.instance } : null;
-        if (localGrant && !same(this.#localGrant ?? null, localGrant)) {
+        if (localGrant && (local.localGrant?.salt !== this.#client.fleetSalt || !same(this.#localGrant ?? null, localGrant))) {
           const sealed = await this.#client.sealLocalGrant(localGrant);
           if (this.#stopping || this.fleet !== fleet) return;
           this.#localGrant = localGrant;
@@ -1027,10 +1058,23 @@ class SidebarSync {
     return credentials.owner ? this.#client : Connect.restore(credentials, { originalOwner: true, checkSidebar });
   }
 
+  get passphraseUnsure() { return !!this.#local?.phraseChange; }
+  get passphraseChanged() { return !this.passphraseUnsure && !!this.#local?.phraseChanged; }
+
+  #noticeChange() {
+    if (!this.#local || this.passphraseUnsure || this.passphraseChanged) return;
+    this.#local.phraseChanged = true;
+    this.#status(this.status);
+  }
+
   // Which fields to show for the passphrase. The single field opens a Fleet with suggested words too.
   async phraseKind() {
     const client = this.#client, saved = this.#local?.localGrant?.salt;
-    return client?.phraseKind(this.#unlock.signal).catch(() =>
+    const known = client?.fleetSalt ?? this.#local?.phrase?.salt ?? saved;
+    return client?.phraseKind(this.#unlock.signal, salt => {
+      if (client === this.#client && known && known !== salt &&
+          known === (client.fleetSalt ?? this.#local?.phrase?.salt ?? saved)) this.#noticeChange();
+    }).catch(() =>
       saved ? phraseKind(Uint8Array.fromBase64(saved, { alphabet: "base64url" })) : "own");
   }
 
@@ -1043,6 +1087,11 @@ class SidebarSync {
 
   async #recordPhrase(change) {
     if (!this.#local) return;
+    if (change?.checked && this.#client.fleetSalt) {
+      delete this.#local.phraseChange;
+      delete this.#local.phraseChanged;
+      change.salt = this.#client.fleetSalt;
+    }
     this.#local.phrase = { since: Date.now(), ...this.#local.phrase, ...change };
     await this.#save();
   }
@@ -1075,6 +1124,8 @@ class SidebarSync {
       const { signal } = this.#unlock;
       const fleet = await this.#client.unlockFleet(undefined, signal, { remembered, localOperators, installed: true, system });
       const status = await this.#enroll(fleet, signal, true);
+      // Older profiles recorded this choice only by saving the unlock key.
+      this.#local.autoUnlock ??= true;
       this.#remembered = null;
       if (!this.#local.phrase) await this.#recordPhrase().catch(error => { console.error(error); });
       return status;
@@ -1085,6 +1136,10 @@ class SidebarSync {
       // its sidebar connected. Transient errors use the regular sync retry.
       if (error.code === "unauthorized" || error.code === "revoked" && remembered?.owner === this.#client.id) throw error;
       if (![400, 401, 403, 404, 409, 410].includes(error.status)) throw error;
+      if (error.code === "passphrase-changed") {
+        this.#noticeChange();
+        await this.#save();
+      }
       await this.#forgetUnlock();
     }
   }
@@ -1205,12 +1260,17 @@ class SidebarSync {
         return this.#recordPhrase({ checked: Date.now(), typed: true });
       }
       let saved;
+      const previousSalt = this.#client.fleetSalt;
       const { changed, ...pins } = await this.#client.confirmFleet(passphrase, signal, {
-        remember: remember ? key => { saved = key; } : undefined,
+        remember: remember || this.#local.autoUnlock ? key => { saved = key; } : undefined,
+      }).catch(error => {
+        if (error.code === "passphrase-changed") this.#noticeChange();
+        throw error;
       });
       Object.assign(fleet, pins);
+      await this.#resealLocalGrant();
       await this.#recordPhrase({ checked: Date.now(), typed: true });
-      if (remember && saved) {
+      if (saved && (remember || previousSalt !== this.#client.fleetSalt)) {
         this.#local.autoUnlock = true;
         this.#remembered = protectLocal(saved);
         await this.#save();
@@ -1218,6 +1278,68 @@ class SidebarSync {
       }
       if (this.#local.handingOver) await this.#finishHandOver(fleet).catch(error => { console.error(error); });
       if (changed) throw Object.assign(new Error("Fleet changed."), { status: 409, code: "fleet-changed" });
+    });
+  }
+
+  async #resealLocalGrant() {
+    if (this.#localGrant && this.#local.localGrant?.salt !== this.#client.fleetSalt) {
+      this.#local.localGrant = await this.#client.sealLocalGrant(this.#localGrant);
+    }
+  }
+
+  changeFleetPassphrase(next, repeated, kind) {
+    return this.#changePassphrase({ next, repeated, kind });
+  }
+
+  checkFleetPassphraseChange() {
+    return this.#changePassphrase();
+  }
+
+  #changePassphrase(input) {
+    const { signal } = this.#unlock;
+    return this.#run(async () => {
+      signal.throwIfAborted();
+      const local = this.#local;
+      let saved, result;
+      const remember = local.autoUnlock ? key => { saved = key; } : undefined;
+      try {
+        if (input) {
+          const pending = async change => {
+            local.phraseChange = change;
+            await this.#save();
+          };
+          result = await this.#client.changeFleetPassphrase(input.next, input.repeated, input.kind,
+            signal, { pending, remember });
+        } else {
+          result = await this.#client.checkFleetPassphraseChange(local.phraseChange, signal, remember);
+        }
+      } catch (error) {
+        delete local.phraseChange;
+        if (error.code === "passphrase-changed") this.#noticeChange();
+        await this.#save();
+        throw error;
+      }
+      if (result === "unsure" || signal.aborted) return result;
+      // A concurrent edit can leave the passphrase intact but change the
+      // revision we must replace when retrying with the same saved words.
+      if (result === "unchanged") await this.#refreshFleet().catch(() => {});
+      const { after } = local.phraseChange;
+      delete local.phraseChange;
+      // Saving the profile cannot undo a confirmed server write.
+      try {
+        if (result === "changed" && this.#client.fleetSalt === after) {
+          await this.#resealLocalGrant();
+          await this.#recordPhrase({ checked: Date.now(), typed: true });
+          if (saved && !signal.aborted) {
+            this.#remembered = protectLocal(saved);
+            if (!this.moving) await this.#saveUnlock();
+          }
+        } else {
+          if (result === "changed") this.#noticeChange();
+          await this.#save();
+        }
+      } catch (error) { console.error(error); }
+      return result;
     });
   }
 
@@ -1363,6 +1485,67 @@ class SidebarSync {
       this.#status(this.status);
     });
     return Promise.all([forget, lock]);
+  }
+
+  get offlinePhraseKind() {
+    return this.connected && !this.#local.denied && this.#client.offlinePhraseKind;
+  }
+
+  get directBlocks() {
+    return (this.#local?.blocks ?? []).map(({ block, confirmed, forwarded }) =>
+      ({ target: block.target, confirmed, forwarded }));
+  }
+
+  offlineDevices(passphrase) {
+    return this.#run(() => this.#offlineDevices(passphrase));
+  }
+
+  async #offlineDevices(passphrase) {
+    const client = this.#client;
+    const { hosts, devices } = await client.openOfflineFleet(passphrase);
+    if (client !== this.#client || !this.offlinePhraseKind) throw new Error("Fleet changed.");
+    const names = new Map(hosts.map(h => [h.id, h.name]));
+    for (const [id, device] of Object.entries(devices)) names.set(id, device.name || names.get(id));
+    return [...names].filter(([id]) => id !== client.id && id !== client.credentials().owner)
+      .map(([id, name]) => ({ id, name, kind: devices[id]?.kind ?? "host" }));
+  }
+
+  blockDirectly(passphrase, target) {
+    const client = this.#client;
+    return this.#run(async () => {
+      if (!this.offlinePhraseKind || client !== this.#client) throw new Error("Fleet changed.");
+      const { hosts, sign } = await client.openOfflineFleet(passphrase);
+      const block = await sign(target);
+      const blocks = this.#local.blocks ??= [];
+      let item = blocks.find(b => b.block.target === target);
+      if (!item) {
+        item = { block, confirmed: [], forwarded: false };
+        blocks.push(item);
+      }
+      // A restart after a host has acted must not lose the request for Connect.
+      await this.#save();
+      this.#schedule(0);
+      const confirmed = await broker("ownerBlock", { block, hosts: hosts.map(h => h.id) }).catch(() => []);
+      item.confirmed = [...new Set([...item.confirmed, ...confirmed])];
+      await this.#save();
+      this.#status(this.status);
+    });
+  }
+
+  async #forwardBlocks() {
+    let changed = false;
+    for (const item of this.#local.blocks ?? []) {
+      if (item.forwarded) continue;
+      try {
+        await this.#client.forwardBlock(item.block, this.#attempt());
+        item.forwarded = true;
+        changed = true;
+      } catch (error) {
+        // Do not wait for another timeout for every target in an outage.
+        if (!error.status || error.status >= 500) break;
+      }
+    }
+    if (changed) await this.#save();
   }
 
   async fleetStatus() {
@@ -1693,6 +1876,7 @@ class SidebarSync {
       }
       if (Services.io.offline) return this.#schedule(0);
       this.#changesPending = false;
+      await this.#forwardBlocks();
       if (this.#local.next) await this.#resumeHandOver();
       // An unfinished move must not hold back tabs, so try again a little later.
       if (this.#local.handingOver && this.#client.authorized && this.fleet) {
@@ -1713,7 +1897,8 @@ class SidebarSync {
         delay = 15000;
       }
       this.#failures = 0;
-      if (this.#attached && !this.#dirty && !this.#changesPending && !this.pendingRevocations && !moving) return;
+      if (this.#local.blocks?.some(b => !b.forwarded)) delay = 30000;
+      else if (this.#attached && !this.#dirty && !this.#changesPending && !this.pendingRevocations && !moving) return;
       if (this.#changesPending) delay = 60;
       else if (this.pendingRevocations || moving) delay = 5000;
       else if (this.routeError) delay = 3000;
@@ -1832,7 +2017,8 @@ class SidebarSync {
     // of one for every page opened there. Access was checked before this, and changes made here never wait.
     this.#behind = this.#resting && this.#attached && !!this.#latest && !this.#dirty;
     if (this.#behind) return;
-    const wait = !this.#attached && !this.routeError && this.#latest && !this.#dirty && !this.#queued;
+    const wait = !this.#attached && !this.routeError && this.#latest && !this.#dirty && !this.#queued &&
+      !this.#local.blocks?.some(b => !b.forwarded);
     this.#dirty = false;
     if (wait) this.#watch = new AbortController();
     const update = await this.#client.read(this.#latest?.revision ?? 0, this.#watch?.signal);

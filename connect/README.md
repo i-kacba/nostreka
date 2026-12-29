@@ -113,7 +113,11 @@ The old access stays encrypted in this profile. **Return to …** or signing in 
 
 ## Remove access
 
-Use **Remove computer**, **Log out** for sessions, or **Remove device** under **Technical details** in Fleet (and role switches for host roles). You can also remove computers, log out sessions and block lost devices while reviewing roles. If a device is missing, choose **Block lost computer** in Fleet or sign in at `/login` and request a block by its full ID. Blocking does not need the passphrase. The directory can deny access immediately. Treat the block as pending on each host until it has received and enforced it. A disconnected operator checks grants again before resuming remote service. Direct local access checks the last grant and withdrawals recorded on this computer, so a change made elsewhere takes effect once it arrives here.
+Use **Remove computer**, **Log out** for sessions, or **Remove device** under **Technical details** in Fleet (and role switches for host roles). You can also remove computers, log out sessions and block lost devices while reviewing roles. If a device is missing, choose **Block lost computer** in Fleet or sign in at `/login` and request a block by its full ID. The account page does not need the Fleet passphrase. The directory can deny access immediately. Treat the block as pending on each host until it has received and enforced it. A disconnected operator checks grants again before resuming remote service. Direct local access checks the last grant and withdrawals recorded on this computer, so a change made elsewhere takes effect once it arrives here.
+
+During an outage, choose **Block a device without Connect** in Fleet on an installed computer or phone. Enter the Fleet passphrase and check the device ID before confirming. This requires a local encrypted copy of the vault and a Fleet whose first computer has already moved to its own key. Web sessions and standalone hosts do not keep that copy.
+
+Only hosts reachable over an existing direct channel can confirm the block during the outage. Keep the sending profile until Connect confirms the block. It forwards the signed request automatically when the server returns. A host that has not heard about the block may still allow access.
 
 Remove blocked sidebar readers in Fleet to rotate keys before sharing new data. A block cannot erase downloads, old keys, computer names the device already knew or independent pairings. Check the [one-time upgrade steps](OWNER.md#upgrade-from-01a5) for older direct invitations.
 

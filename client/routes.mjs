@@ -655,6 +655,14 @@ export function connectedServices(pool, app, assignedHome, notify, { idleMs = 60
   apply.routingAllowed = environmentId => reachable(home) && fleet.has(home) &&
     services.get(home)?.environmentId === environmentId;
 
+  apply.blockDevice = async (block, hosts) => {
+    const confirmed = await update.blockDevice(block, hosts);
+    // Stop using a lost host even when it could not acknowledge its own block.
+    targets = targets.filter(route => route.host !== block.target);
+    update.prune(networkTargets());
+    for (const [id, route] of management) if (route.host === block.target) apply.closeProviders(id);
+    return confirmed;
+  };
   apply.managementRoute = operator => [...management.values()].find(route => route.host === operator)?.id;
 
   apply.openProviders = (id, onState, stop) => {

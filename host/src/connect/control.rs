@@ -429,7 +429,7 @@ impl Control {
             nonce: nonce(),
             route: route.id.clone(),
             operator: offer.is_some(),
-            installed: route.web != Some(true) && route.expires.is_none(),
+            installed: route.installed(),
             released: AtomicBool::new(false),
             lease: Mutex::new(Stamp::now()),
             closed: AtomicBool::new(false),

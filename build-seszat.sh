@@ -9,8 +9,8 @@ set -euo pipefail
 unset CDPATH
 cd "$(dirname "$0")"
 root=$PWD
-release=1.2.96
-release_commit=e8c55f14c3ac8ce6ce0e64bd5d78910ce45159f2
+release=1.2.97
+release_commit=d078f02e6b9f1abfcf04e0b11066a4ef3543a400
 tasks_release=0.2.2
 tasks_commit=0fd9921078618396dd743c8e2a1982468f669f94
 lab=$root/build/packlab

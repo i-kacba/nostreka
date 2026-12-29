@@ -11,6 +11,7 @@ use std::time::Duration;
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use hkdf::Hkdf;
+use p256::ecdsa::{Signature, VerifyingKey, signature::Verifier};
 use p256::pkcs8::DecodePrivateKey;
 use p256::{PublicKey, SecretKey};
 use reqwest::Url;
@@ -132,6 +133,29 @@ fn server_origin(value: &str) -> Result<String, ApiError> {
 fn fingerprint(key: Option<&Value>) -> Result<String, ApiError> {
     let key = key.and_then(Value::as_str).ok_or(ApiError::invalid(400))?;
     Ok(encode(&Sha256::digest(key.as_bytes())))
+}
+
+/// Only the owner pinned at pairing can withdraw access on this installation.
+pub(super) fn owner_block_target<'a>(block: &'a Value, saved: &Value) -> Option<&'a str> {
+    let instance = block["instance"].as_str()?;
+    let owner = block["owner"].as_str()?;
+    let target = block["target"].as_str()?;
+    if instance != saved["credentials"]["instance"].as_str()?
+        || owner != saved["managerId"].as_str()?
+        || !valid_id(target)
+        || target == owner
+        || block["publicKey"].as_str()?.len() != 87
+        || block["signature"].as_str()?.len() != 86
+        || fingerprint(block.get("publicKey")).ok()? != owner
+    {
+        return None;
+    }
+    let public = decode(block["publicKey"].as_str()?)?;
+    let key = VerifyingKey::from_sec1_bytes(&public).ok()?;
+    let signature = Signature::from_slice(&decode(block["signature"].as_str()?)?).ok()?;
+    let message = serde_json::to_vec(&["nostreka/owner-block/1", instance, owner, target]).ok()?;
+    key.verify(&message, &signature).ok()?;
+    Some(target)
 }
 
 /// `JSON.parse` of fatal UTF-8, as `TextDecoder` (which drops a BOM).
