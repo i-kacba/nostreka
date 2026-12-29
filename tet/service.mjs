@@ -1096,10 +1096,10 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
           if (!fromTet) {
             const ref = liveRef(p.environmentId, p.threadId);
             const root = sourceThread(readers, ref);
-            // A known delegation follows its verified root. An unlisted thread needs its own saved
-            // assignment. Neither a parent supplied in arguments nor implicit Personal grants access.
+            // Only the owner's verified main thread is in Personal by default. A delegation needs the saved
+            // assignment of its verified root, and an unlisted thread its own. A parent in arguments grants nothing.
             if (root === null) return null;
-            id = lib.spaceOf(ref, { requireAssignment: true });
+            id = lib.spaceOf(ref, { requireAssignment: root !== ref });
             const source = root ?? ref;
             helper = assistant.background.holds(source) || conversation.isContact(source);
             const matter = assistant.background.spaceOfThread(source);
@@ -1112,11 +1112,12 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
           return { caller, rows: rows.filter(row => sees(personal, row)) };
         };
         if (method === "agentContextAccess") {
-          // Only the engine compares this opaque stamp. Do not fetch any documents at turn start.
-          const state = access();
-          if (fromTet || !state?.caller) return {};
-          const visible = state.rows.filter(row => sees(state.caller, row)).map(row => [row.id, row.parentId]).sort();
-          return { revision: createHash("sha256").update(JSON.stringify([owner, contactId, state.caller.id, visible])).digest("hex") };
+          // The engine compares these at turn start, so do not fetch any documents here.
+          const state = fromTet ? null : access();
+          return {
+            owner: createHash("sha256").update(JSON.stringify([owner, contactId])).digest("hex"),
+            spaces: state?.caller ? state.rows.filter(row => sees(state.caller, row)).map(row => row.id).sort() : [],
+          };
         }
         const { scope, query, ids, cursor } = p;
         const { args } = parseCall("lookup_context", { scope, query, ids, cursor });

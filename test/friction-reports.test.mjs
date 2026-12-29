@@ -139,6 +139,44 @@ test("context follows the verified parent across hosts, never an unknown or fore
   for (const id of ["foreign", "unknown"]) assert.deepEqual(await read(id), { status: "unavailable", partial: true });
 });
 
+test("only the owner's verified main thread gets Personal without an assignment", { timeout: 30000 }, async t => {
+  const home = await startHome(t);
+  const garden = await home.call("createSpace", { name: "Garden", visibleToOthers: true });
+  const hidden = await home.call("createSpace", { name: "Case", visibleToOthers: false });
+  const assigned = await home.call("reserve", { environmentId: "laptop" }, garden.id);
+  const plain = { environmentId: "laptop", threadId: "plain" };
+  home.threads.laptop.push({ id: "plain" }, { id: assigned.threadId },
+    { id: "delegate", delegatedFrom: plain },
+    { id: "assigned-delegate", delegatedFrom: { environmentId: "laptop", threadId: assigned.threadId } },
+    { id: "foreign", ownerSubject: "someone-else" });
+  home.list();
+  await home.call("spaceFilesWrite", { path: "decisions.md", text: "**Garden rule.** Open at noon.", baseRevisionId: null }, garden.id);
+  await home.call("spaceFilesWrite", { path: "decisions.md", text: "**Case rule.** Keep quiet.", baseRevisionId: null }, hidden.id);
+  const params = threadId => ({ environmentId: "laptop", threadId, parentThreadId: assigned.threadId });
+  const access = threadId => home.call("agentContextAccess", params(threadId));
+  const lookup = (threadId, scope) => home.call("agentLookupContext", { ...params(threadId), scope });
+  const unavailable = { status: "unavailable", partial: true };
+
+  const first = await access("plain");
+  assert.deepEqual(Object.keys(first).sort(), ["owner", "spaces"]);
+  assert.match(first.owner, /^[0-9a-f]{64}$/);
+  assert.deepEqual(first.spaces, ["personal", garden.id].sort());
+  assert.deepEqual(await access("plain"), first);
+  assert.equal((await lookup("plain", { space: garden.id })).index.sources[0].entries[0].title, "Garden rule");
+  assert.deepEqual(await lookup("plain", { space: hidden.id }), unavailable);
+
+  for (const id of [assigned.threadId, "assigned-delegate"]) {
+    const { owner, spaces } = await access(id);
+    assert.equal(owner, first.owner);
+    assert.ok(spaces.includes(garden.id) && !spaces.includes(hidden.id));
+    assert.equal((await lookup(id)).index.sources[0].space, garden.id);
+  }
+  for (const id of ["delegate", "foreign", "unknown"]) {
+    assert.deepEqual(await access(id), { owner: first.owner, spaces: [] });
+    assert.deepEqual(await lookup(id), unavailable);
+  }
+});
+
 test("persists friction reports without Tasks/caretaker, survives restart, distinguishes retry/resumption/independent, and deletes cleanly", { timeout: 60_000 }, async t => {
   let home = await startHome(t);
   const ops = await home.call("createSpace", { name: "Ops" });
