@@ -26,7 +26,8 @@ pref("browser.aboutwelcome.enabled", false);
 pref("identity.fxaccounts.enabled", false, locked);
 pref("services.sync.username", "", locked);
 
-// The address bar also accepts private drafts. Suggestions stay local until Enter.
+// The address bar also accepts private drafts. No search engine sees them before Enter. A new tab asks
+// only the person's own computers and Tet, for threads that match.
 pref("browser.search.suggest.enabled", false);
 pref("browser.urlbar.suggest.searches", false);
 pref("browser.urlbar.suggest.trending", false);
