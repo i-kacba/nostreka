@@ -5,6 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { createAutonomy } from "../build/seszat/tet/autonomy.mjs";
 import { brief, createCaretaker, planWork, threadActivity } from "../build/seszat/tet/caretaker.mjs";
 import { createFrictionReports } from "../build/seszat/tet/friction-reports.mjs";
 import { createKata } from "../build/seszat/tet/kata.mjs";
@@ -1124,6 +1125,20 @@ test("only what the person marked goes to them for acceptance", () => {
   assert.match(text, /clean test installation, which counts as much/);
   assert.match(text, /never ask the person to test what you can test/);
   assert.match(text, /or `accept` where `nostreka\.involve` is `accept`/);
+});
+
+// Catches a caretaker that asks about what the person left to agents, or closes what they want to accept.
+test("the opening message follows the level of autonomy in the Space", () => {
+  const db = new DatabaseSync(":memory:");
+  const autonomy = createAutonomy(db, () => [{ id: "work", name: "Work" }, { id: "home", name: "Home" }]);
+  const open = id => brief({ reason: "first", tasks: [{ name: "studio", ref: "ab12", title: "Start faster" }] }, { space: "Work", autonomy: autonomy.inSpace(id) });
+  assert.match(open("work"), /Accounts and access[^\n]*ask first/);
+  autonomy.settings({ level: "high", spaces: { home: "cautious" } });
+  assert.match(open("work"), /Accounts and access[^\n]*change what the work needs/);
+  assert.match(open("home"), /Configuration[^\n]*ask first/);
+  assert.doesNotMatch(open("home"), /or `accept` where `nostreka\.involve`/);
+  for (const id of ["work", "home"]) assert.match(open(id), /spend money, delete the only copy of data/);
+  db.close();
 });
 
 // Catches a task marked as waiting, or a turn that ends, while work that needs no result is still left.

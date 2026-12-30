@@ -50,7 +50,9 @@ that comes from none of them. `ntsk list --all --status all --meta
 nostreka.source=<space>/<itemId>` lists what came from a document. To link an
 existing task use `ntsk meta set <ref> nostreka.source <space>/<path>`.
 
-Close with the delivered outcome and evidence for the agreed acceptance
+When the rule `agent-autonomy` leaves every finished task to the person, set
+`accept` in `nostreka.now` instead of closing yours. When you close, do it
+with the delivered outcome and evidence for the agreed acceptance
 criteria. Use typed evidence where useful, such as a test command and its
 result. Confirm prerequisites before closing a blocker. For example, an
 API that needs to be live requires a deployment check. For implementation
@@ -223,8 +225,9 @@ person. Change them only when they ask for it.
   `nostreka.now` and leave the ticket open. Closing it is refused until the
   person accepts the result, and what it blocks waits for that too.
 - `nostreka.involve` is `decide`: bring the important choices to the person
-  as `decide` before you build on them. Without this key make them yourself
-  and report the result.
+  as `decide` before you build on them. Without this key follow the rule
+  `agent-autonomy` where it is present. Otherwise make them yourself and
+  report the result.
 - `nostreka.involve` is `together`, on the ticket or on any ticket above it:
   work on it only in a conversation the person leads, and only on the step
   they asked for there. Don't take it up, continue it or close it on your

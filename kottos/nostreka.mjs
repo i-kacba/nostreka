@@ -212,6 +212,14 @@ export async function serve({ root, data, port, overlay, artifacts, provider = "
     await stop(preparing);
     port ??= await freePort();
     const final = await web(port);
+    const currentTestPackage = readTestPackage(root);
+    if ((testPackage?.revision ?? null) !== (currentTestPackage?.revision ?? null)
+      || (testPackage?.inputs_sha256 ?? null) !== (currentTestPackage?.inputs_sha256 ?? null)) {
+      throw new Error(
+        `Test package at ${root} changed during startup `
+        + `(${testPackage?.revision ?? "none"} -> ${currentTestPackage?.revision ?? "none"}).`,
+      );
+    }
     // A package that was built outside a release has no build number or commit.
     const { build, commit } = JSON.parse(readFileSync(join(root, "release.json"), "utf8")) ?? {};
     const providerInfo = provider === "controlled"

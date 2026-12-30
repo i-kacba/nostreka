@@ -94,7 +94,8 @@ human-only step, report exactly what is proved, what remains and the next
 action. A session handoff must transfer the remaining obligation explicitly.
 
 Make the relevant checks you can perform yourself. Close a ticket with
-evidence once the requested work is delivered and checked. If only the
+evidence once the requested work is delivered and checked, unless the rule
+`agent-autonomy` leaves finished tasks to the owner. If only the
 owner can make a further check, give concrete steps in the closing message
 and report so they can reopen the ticket if needed. Keep it open when
 that check is an explicit acceptance condition or a prerequisite for
