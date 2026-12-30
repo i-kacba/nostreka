@@ -257,14 +257,24 @@ test("CLI writes report.json, report.md, summary and annotations on failure", t 
 
 test("GitHub Actions ci.yml ui-tests job is public-runner, secret-free, non-blocking and requires S1-S5", () => {
   const yml = readFileSync(ciWorkflowPath, "utf8");
+
+  const uploadStart = yml.indexOf("      - name: Upload Linux AI package for UI tests\n");
+  assert.ok(uploadStart > 0, "Expected Upload Linux AI package for UI tests step in linux-x64");
+  const nextStep = yml.indexOf("\n      - name:", uploadStart + 1);
+  const uploadStep = nextStep > 0 ? yml.slice(uploadStart, nextStep) : yml.slice(uploadStart);
+  assert.match(uploadStep, /^\s+continue-on-error:\s*true$/m, "UI package upload in linux-x64 must be non-blocking");
+
   const start = yml.indexOf("\n  ui-tests:\n");
   assert.ok(start > 0, "Expected ui-tests job in .github/workflows/ci.yml");
   const section = yml.slice(start);
+  const stepsStart = section.indexOf("\n    steps:\n");
+  assert.ok(stepsStart > 0, "Expected steps block in ui-tests job");
+  const jobHeader = section.slice(0, stepsStart);
 
-  assert.match(section, /runs-on:\s*ubuntu-latest/);
+  assert.match(jobHeader, /^\s+runs-on:\s*ubuntu-latest$/m);
+  assert.match(jobHeader, /^\s+continue-on-error:\s*true$/m, "ui-tests job must be non-blocking at job level");
   assert.doesNotMatch(section, /self-hosted|secrets\.|pull_request_target/);
   assert.match(section, /persist-credentials:\s*false/);
-  assert.match(section, /continue-on-error:\s*true/);
   assert.match(section, /node kottos\/ci-ui\.mjs/);
   assert.match(section, /--require-all/);
   assert.match(section, /--summary "\$GITHUB_STEP_SUMMARY"/);
