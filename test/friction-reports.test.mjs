@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
@@ -1107,4 +1107,84 @@ test("an agent assesses reports in batches and each keeps one result while what 
   assert.equal((await home.tasksApi("GET", `${issues}/${repair.short_id}`)).data.issue.revision, repair.revision);
   assert.equal((await home.tasksApi("GET", "/api/v1/issues")).data.issues.length, 5);
   assert.equal(existsSync(home.rpcLog) ? readFileSync(home.rpcLog, "utf8") : "", "");
+});
+
+test("the person hands a confirmed problem over once, only to a project that sees all it rests on", { timeout: 60_000 }, async t => {
+  const home = await startHome(t);
+  const open = await home.call("createSpace", { name: "Open" });
+  const secret = await home.call("createSpace", { name: "Secret", visibleToOthers: false });
+  const projects = {};
+  for (const name of ["studio", "tools"]) {
+    const { data: { project } } = await home.tasksApi("POST", "/api/v1/projects", { name, actor: "agent" });
+    const id = "kata-" + project.uid.toLowerCase();
+    while (!(await home.call("agentListSpaces")).spaces.some(row => row.id === id)) await delay(50);
+    await home.call("editSpace", { id, parentId: open.id });
+    projects[name] = { id, issues: `/api/v1/projects/${project.id}/issues` };
+  }
+  const { studio, tools } = projects;
+  const count = async () => (await home.tasksApi("GET", "/api/v1/issues")).data.issues.length;
+  const thread = async () => {
+    const { threadId } = await home.call("reserve", { environmentId: "home" }, open.id);
+    home.threads.home.push({ id: threadId, title: "Wątek" });
+    home.list();
+    return threadId;
+  };
+  const report = async (symptom, extra = {}) => {
+    await delay(3);
+    const threadId = await thread();
+    return { threadId, id: (await home.call("recordFrictionReport", { environmentId: "home", threadId, symptom, impact: "Dłuższa praca", ...extra })).id };
+  };
+  const reviewer = await thread();
+  const assess = (row, params) => home.call("agentAssessReport", { environmentId: "home", threadId: reviewer, report: row.id, conclusion: "Wniosek", ...params });
+  const confirmed = { verdict: "confirmed", evidence: "Powtórzone", proposal: "Popraw i powtórz próbę" };
+  const result = async (row, space = open.id) => (await home.call("frictionReports", {}, space)).groups.flatMap(group => group.entries).find(entry => entry.id === row.id)?.assessment;
+  const make = (row, project = studio, more = {}, space = open.id) => home.call("createTask", { report: row.id, project: project.id, title: "Napraw", body: "Opis", once: randomUUID(), ...more }, space);
+  const refused = status => error => error.status === status;
+
+  const first = await report("Kopiowanie wymaga katalogu"), doubtful = await report("Strona czasem miga"), local = await report("Test zależy od kolejności", { space: "studio" });
+  await assert.rejects(make(first), refused(409));
+  await assess(first, confirmed);
+  await assess(doubtful, { verdict: "unproven", missing: "Nagranie" });
+  await assess(local, confirmed);
+  assert.deepEqual((await result(first)).repairIn.toSorted(), [studio.id, tools.id].sort());
+  assert.equal((await result(doubtful)).repairIn, undefined);
+  assert.deepEqual((await result(local, studio.id)).repairIn, [studio.id]);
+  await assert.rejects(make(doubtful), refused(409));
+  await assert.rejects(make(first, { id: secret.id }), refused(404));
+  assert.equal(await count(), 0);
+
+  // Two clients at once, and later another try with other words and another project, get the same task.
+  const [made, twin] = await Promise.all([make(first), make(first)]);
+  assert.deepEqual(twin, made);
+  assert.deepEqual(await make(first, tools, { title: "Inny tytuł" }), made);
+  assert.equal(await count(), 1);
+  const { issue } = (await home.tasksApi("GET", `${studio.issues}/${made.ref}`)).data;
+  assert.deepEqual([issue.title, issue.body, issue.priority ?? null, issue.metadata?.["nostreka.go"]], ["Napraw", "Opis", null, undefined]);
+  let seen = await result(first);
+  assert.deepEqual([seen.verdict, seen.task.ref, seen.repairIn], ["confirmed", made.ref, undefined]);
+
+  // A newer report of the same problem finds that task. Once it is closed, new evidence can become another one.
+  const again = await report("Skrypt kopii nie tworzy folderu");
+  await assess(again, { ...confirmed, same: [first.id] });
+  assert.deepEqual([(await result(again)).task.ref, await make(again), await count()], [made.ref, made, 1]);
+  await home.tasksApi("POST", `${studio.issues}/${made.ref}/actions/close`, { actor: "agent", reason: "done", message: "Katalog powstaje przed kopiowaniem, sprawdzone na czystym koncie.",
+    evidence: [{ type: "test", command: "node --test" }] });
+  assert.equal((await result(again)).task.stage, "done");
+  await delay(3);
+  const back = await report("Kopia znowu nie znajduje folderu");
+  await assess(back, { ...confirmed, same: [again.id] });
+  assert.equal((await result(back)).task, undefined);
+  assert.notEqual((await make(back)).ref, made.ref);
+  assert.equal(await count(), 2);
+
+  // Out of sight, the repair is neither shown nor made again. A report whose thread has left cannot be handed over.
+  await home.call("editSpace", { id: studio.id, parentId: secret.id });
+  seen = await result(back);
+  assert.deepEqual([seen?.task, seen?.repairIn], [undefined, undefined]);
+  const moving = await report("Pusty ekran po otwarciu pliku");
+  await assess(moving, confirmed);
+  const target = { ref: { source: "seszat", environmentId: "home", threadId: moving.threadId }, to: secret.id };
+  await home.call("move", { ...target, preview: (await home.call("previewMove", target, open.id)).preview }, open.id);
+  await assert.rejects(make(moving, tools), refused(404));
+  assert.equal(await count(), 2);
 });

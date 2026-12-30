@@ -3,6 +3,7 @@
 // resumption collapsing, obvious-repeat grouping within an access scope, read-only
 // linking to existing tasks, and live visibility checks on every operation.
 // An agent takes the oldest unassessed reports in one batch and saves one result for each. No model runs here.
+// The person can hand a confirmed problem to a project as one task, which then answers every report of that problem.
 import { createHash, randomUUID } from "node:crypto";
 import { fail, liveRef } from "../shared/seszat.mjs";
 import { heldProjects, sees } from "../shared/spaces.mjs";
@@ -158,6 +159,14 @@ export function createFrictionReports(db, { lib, sourceThread, kata = null, find
       sourceTaskUid TEXT,
       same TEXT NOT NULL,
       payloadHash TEXT NOT NULL,
+      at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS tet_friction_repairs (
+      reportId TEXT PRIMARY KEY,
+      attempt TEXT NOT NULL,
+      projectId TEXT NOT NULL,
+      draft TEXT,
+      taskUid TEXT,
       at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS tet_friction_reports_space ON tet_friction_reports (spaceId);
@@ -605,7 +614,7 @@ export function createFrictionReports(db, { lib, sourceThread, kata = null, find
   async function load(readerSpace, signal) {
     const before = visibleNow(readerSpace).rows;
     const known = new Set(before.map(({ row }) => row.id));
-    const uids = new Set(before.flatMap(({ row }) => [row.taskUid, savedAssessment(row.id)?.taskUid]).filter(Boolean));
+    const uids = new Set(before.flatMap(({ row }) => [row.taskUid, savedAssessment(row.id)?.taskUid, savedRepair(row.id)?.taskUid]).filter(Boolean));
     const tasks = new Map();
     await Promise.all([...uids].map(async uid => {
       try {
@@ -626,6 +635,8 @@ export function createFrictionReports(db, { lib, sourceThread, kata = null, find
   }
 
   const savedAssessment = id => sql.get`SELECT * FROM tet_friction_assessments WHERE reportId=${id}`;
+  // The task the person made from a report. It has a `draft` and no `taskUid` until Tasks confirms it.
+  const savedRepair = id => sql.get`SELECT * FROM tet_friction_repairs WHERE reportId=${id}`;
 
   // The assessments that still hold for this reader, by report. One that rests on a report or task that is gone or hidden
   // could repeat what it said, so it counts as never made. While Tasks is away it is kept back as `unknown`.
@@ -647,7 +658,8 @@ export function createFrictionReports(db, { lib, sourceThread, kata = null, find
   }
 
   // A later report of the same problem brings new evidence, so its result also answers the earlier ones it names.
-  function currentAssessment(id, found) {
+  // `latest` is the report whose result holds, and `ids` are all that are known to share the cause.
+  function matterOf(id, found) {
     if (!found.has(id)) return null;
     let latest = id;
     const seen = new Set([id]);
@@ -655,8 +667,26 @@ export function createFrictionReports(db, { lib, sourceThread, kata = null, find
       for (const [other, { same }] of found) if (same.includes(known)) seen.add(other);
       if (found.get(known).saved.at > found.get(latest).saved.at) latest = known;
     }
-    const { saved, same, task, unknown } = found.get(latest);
-    if (unknown) return null;
+    for (const known of seen) {
+      for (const other of found.get(known)?.same ?? []) seen.add(other);
+      for (const [other, { same }] of found) if (same.includes(known)) seen.add(other);
+    }
+    return found.get(latest).unknown ? null : { ids: [...seen], latest, ...found.get(latest) };
+  }
+
+  // The task the person made for this problem, unless it was deleted. `task` is null while it cannot be shown.
+  function repairOf({ ids }, state) {
+    const [made] = ids.map(savedRepair)
+      .filter(row => row?.taskUid && !(state.tasks.has(row.taskUid) && !state.tasks.get(row.taskUid)))
+      .sort((a, b) => b.at.localeCompare(a.at));
+    return made && { task: visibleTask(made.taskUid, state), unread: !state.tasks.has(made.taskUid) };
+  }
+
+  function currentAssessment(id, found, state) {
+    const matter = matterOf(id, found);
+    if (!matter) return null;
+    const { latest, saved, same } = matter;
+    const task = matter.task ?? (saved.verdict === "confirmed" ? repairOf(matter, state)?.task : null);
     return {
       verdict: saved.verdict,
       conclusion: saved.conclusion,
@@ -669,6 +699,18 @@ export function createFrictionReports(db, { lib, sourceThread, kata = null, find
       ...(latest !== id && { from: latest }),
       at: saved.at,
     };
+  }
+
+  // The projects that may get a task about this report: only those that see everything the report and its result rest on.
+  // Empty unless the problem is confirmed and nobody repairs it.
+  function repairProjects({ row, srcSpace }, found, state) {
+    const matter = matterOf(row.id, found), { reader, spaces } = state;
+    if (!kata || !matter || matter.saved.verdict !== "confirmed" || repairOf(matter, state)) return [];
+    const sources = state.rows.filter(({ row: { id } }) => id === matter.latest || matter.same.includes(id));
+    const needed = [srcSpace, ...sources.map(item => item.srcSpace), ...[row, ...sources.map(item => item.row)].map(({ projectId }) => projectId && spaces.get(projectId)),
+      matter.saved.sourceTaskUid && spaces.get(state.tasks.get(matter.saved.sourceTaskUid).spaceId)].filter(Boolean);
+    const projects = reader.archived ? [] : reader.kataProject ? [reader] : heldProjects([...spaces.values()], reader.id);
+    return projects.filter(project => sees(reader, project) && needed.every(space => sees(project, space))).map(({ id }) => id);
   }
 
   // The person paused the work a report comes from, or keeps it to themselves. Unread counts as held.
@@ -698,7 +740,7 @@ export function createFrictionReports(db, { lib, sourceThread, kata = null, find
     const batch = open.filter(item => scopeOf(item) === scope).slice(0, BATCH);
     const earlier = state.rows
       .flatMap(item => {
-        const assessment = scopeOf(item) === scope && currentAssessment(item.row.id, found);
+        const assessment = scopeOf(item) === scope && currentAssessment(item.row.id, found, state);
         return assessment ? [{ item, assessment, like: Math.max(...batch.map(({ row }) => likeness(row, item.row))) }] : [];
       })
       .sort((a, b) => b.like - a.like || b.item.row.createdAt.localeCompare(a.item.row.createdAt))
@@ -755,7 +797,47 @@ export function createFrictionReports(db, { lib, sourceThread, kata = null, find
       (reportId, verdict, conclusion, evidence, missing, proposal, serious, taskUid, sourceTaskUid, same, payloadHash, at)
       VALUES (${id}, ${verdict}, ${text.conclusion}, ${text.evidence}, ${text.missing}, ${text.proposal}, ${Number(serious)},
         ${repair?.uid ?? null}, ${visibleTask(item.row.taskUid, state)?.uid ?? null}, ${JSON.stringify(same)}, ${payloadHash}, ${new Date(now()).toISOString()})`;
+    // Confirmed again after its repair was closed, the problem needs another one.
+    if (verdict === "confirmed") for (const other of matterOf(id, assessed(state))?.ids ?? []) {
+      const uid = savedRepair(other)?.taskUid;
+      if (uid && state.tasks.get(uid)?.stage === "done") sql.run`DELETE FROM tet_friction_repairs WHERE reportId=${other}`;
+    }
     return { saved: true, report: id };
+  }
+
+  // Makes one task from a confirmed problem, in the person's name and with their words. A second try, on any client and from
+  // any report of the same problem, gets the task that is there. An unconfirmed try is sent again as it was, because
+  // Tasks may have it already.
+  async function repair(readerSpace, { report: id, project: projectId, ...draft }, signal) {
+    const state = await load(readerSpace, signal);
+    const item = state.rows.find(({ row }) => row.id === id);
+    if (!item) fail(404, "Report not found.");
+    const found = assessed(state), matter = matterOf(id, found);
+    const made = matter?.task ? { task: matter.task } : matter?.saved.verdict === "confirmed" && repairOf(matter, state);
+    if (made?.task) return { project: made.task.projectId, ref: made.task.ref };
+    if (made?.unread || found.get(id)?.unknown) fail(503, "Tasks are unavailable.");
+    const allowed = repairProjects(item, found, state);
+    if (!allowed.length) fail(409, "This problem can no longer be handed over from here. Refresh the reports.");
+    if (!allowed.includes(projectId)) fail(404, "Project unavailable.");
+    const attempt = atomic(() => {
+      const next = matter.ids.map(savedRepair).find(row => row?.draft && allowed.includes(row.projectId)) ??
+        { attempt: randomUUID(), projectId, draft: JSON.stringify(draft) };
+      for (const reportId of matter.ids) sql.run`INSERT OR REPLACE INTO tet_friction_repairs (reportId, attempt, projectId, draft, taskUid, at)
+        VALUES (${reportId}, ${next.attempt}, ${next.projectId}, ${next.draft}, NULL, ${new Date(now()).toISOString()})`;
+      return next;
+    });
+    const project = state.spaces.get(attempt.projectId);
+    let ref;
+    try {
+      ref = await kata.create(project, { ...JSON.parse(attempt.draft), actor: "owner", once: "report:" + attempt.attempt }, signal);
+    } catch (error) {
+      if (error.status >= 400 && error.status < 500) sql.run`DELETE FROM tet_friction_repairs WHERE attempt=${attempt.attempt} AND taskUid IS NULL`;
+      throw error;
+    }
+    const issue = await kata.inspectIssue({ space: project, ref }, signal);
+    if (!issue) fail(502, "Could not confirm the task. Try again.");
+    sql.run`UPDATE tet_friction_repairs SET taskUid=${issue.uid}, draft=NULL WHERE attempt=${attempt.attempt}`;
+    return { project: project.id, ref };
   }
 
   // List visible grouped friction reports for `readerSpace`, checking source and task visibility live.
@@ -769,7 +851,8 @@ export function createFrictionReports(db, { lib, sourceThread, kata = null, find
 
     for (const { row, srcSpace } of state.rows) {
       const task = visibleTask(row.taskUid, state);
-      const assessment = currentAssessment(row.id, found);
+      const assessment = currentAssessment(row.id, found, state);
+      const repairIn = repairProjects({ row, srcSpace }, found, state);
 
       const effectiveSpaceId = row.projectId
         ? (latestSpaces.get(row.projectId)?.parentId ?? row.spaceId)
@@ -819,7 +902,7 @@ export function createFrictionReports(db, { lib, sourceThread, kata = null, find
         location: row.location ?? null,
         source: formatSource(row),
         task,
-        ...(assessment && { assessment }),
+        ...(assessment && { assessment: { ...assessment, ...(repairIn.length && { repairIn }) } }),
         seenCount: row.seenCount,
         createdAt: row.createdAt,
         updatedAt: row.updatedAt,
@@ -871,6 +954,7 @@ export function createFrictionReports(db, { lib, sourceThread, kata = null, find
       sql.run`UPDATE tet_friction_requests SET deleted=1 WHERE reportId=${id}`;
       sql.run`DELETE FROM tet_friction_work_keys WHERE reportId=${id}`;
       sql.run`DELETE FROM tet_friction_assessments WHERE reportId=${id}`;
+      sql.run`DELETE FROM tet_friction_repairs WHERE reportId=${id}`;
       sql.run`DELETE FROM tet_friction_reports WHERE id=${id}`;
     });
     return { removed: id };
@@ -885,9 +969,10 @@ export function createFrictionReports(db, { lib, sourceThread, kata = null, find
       db.prepare(`DELETE FROM tet_friction_requests WHERE reportId IN (${placeholders})`).run(...ids);
       db.prepare(`DELETE FROM tet_friction_work_keys WHERE reportId IN (${placeholders})`).run(...ids);
       db.prepare(`DELETE FROM tet_friction_assessments WHERE reportId IN (${placeholders})`).run(...ids);
+      db.prepare(`DELETE FROM tet_friction_repairs WHERE reportId IN (${placeholders})`).run(...ids);
       db.prepare(`DELETE FROM tet_friction_reports WHERE id IN (${placeholders})`).run(...ids);
     });
   }
 
-  return { record, list, nextBatch, assess, remove, purgeSpace };
+  return { record, list, nextBatch, assess, repair, remove, purgeSpace };
 }

@@ -1,7 +1,38 @@
 // SPDX-License-Identifier: MPL-2.0
-// On-demand list of Space friction reports (Stage A): inspect observations and remove single entries
-// without badges, notifications, or automatic caretaker work.
+// On-demand list of the friction reports of a Space: what agents noticed, what an assessment found out about it and where
+// it is repaired. The person can hand a confirmed problem to a project and remove single entries. No badges or notifications.
+import { createTask } from "./task-create.js";
 import { button, date, el, flash, icon, request, t, tool } from "./ui.js";
+
+const verdicts = {
+  confirmed: t("Still happens", "Nadal występuje"),
+  handled: t("Being repaired", "Ma już naprawę"),
+  gone: t("No longer happens", "Już nie występuje"),
+  expected: t("Works as intended", "Działa zgodnie z założeniem"),
+  unproven: t("Needs evidence", "Wymaga dowodu"),
+};
+// Undefined for a verdict that a newer home may send.
+const verdictOf = ({ verdict, task }) => !verdicts[verdict] ? undefined :
+  !task ? verdicts[verdict] : task.stage === "done" ? t("Repair task closed", "Zadanie naprawcze zamknięte") : verdicts.handled;
+const sameResult = (a, b) => a?.at === b?.at && a?.conclusion === b?.conclusion && a?.verdict === b?.verdict && a?.task?.uid === b?.task?.uid;
+
+// What the new task says. The person reads and changes it before it is created.
+export function taskDraft({ id, symptom, impact, location, source, assessment: { conclusion, evidence, proposal, serious } }) {
+  return { report: id, title: symptom.slice(0, 240), body: [
+    symptom,
+    t("Effect: ", "Skutek: ") + impact,
+    location && t("Location: ", "Gdzie: ") + location,
+    serious && t("Marked as a serious risk.", "Oznaczone jako poważne ryzyko."),
+    "## " + t("What was found out", "Co ustalono"),
+    conclusion,
+    evidence,
+    "## " + t("What to repair and how to check it", "Co naprawić i jak to sprawdzić"),
+    proposal,
+    "---",
+    t("From a report that an agent left and another agent checked.", "Ze zgłoszenia, które zostawił agent, a drugi sprawdził.") +
+      (source?.kind === "thread" ? ` [${t("The conversation where it was noticed", "Rozmowa, w której to zauważono")}](t3-thread://v1/${source.threadId})` : ""),
+  ].filter(Boolean).join("\n\n") };
+}
 
 const isReadUnavailable = error => error && (error.status === 400 || error.status === 403 || error.status === 404);
 
@@ -15,10 +46,13 @@ export function spaceReports({ openTask, openSource, openSpace, spaceName, isPro
   let allMode = false;
   let availableSpaces = [];
   let caretakerMode; // "off" | "care" | "act" | "none" | undefined
+  let reviews = [];
+  let taskBox;
   let visibilityKey;
   let data = null;
   let loadError = false;
   const openGroups = new Set();
+  const openResults = new Set();
   const deleting = new Set();
   const deleteErrors = new Set();
   const removedIds = new Set();
@@ -68,7 +102,7 @@ export function spaceReports({ openTask, openSource, openSpace, spaceName, isPro
     return "";
   }
 
-  function renderTaskRow(task) {
+  function renderTaskRow(task, label = t("Noticed in", "Zauważone przy")) {
     const refLabel = isProject() ? `#${task.ref}` : `${task.project}#${task.ref}`;
     const link = button(
       el("span", "report-task-title", el("span", "report-task-ref", refLabel), " ", task.title),
@@ -78,7 +112,7 @@ export function spaceReports({ openTask, openSource, openSpace, spaceName, isPro
     const flags = [];
     if (task.paused) flags.push(el("span", "report-flag", t("Paused", "Wstrzymane")));
     if (task.onlyWithPerson) flags.push(el("span", "report-flag", t("Only with me", "Tylko ze mną")));
-    return el("div", "report-task", link, flags.length ? el("span", "report-flags", ...flags) : null);
+    return el("div", "report-task", el("span", "muted report-task-label", label), link, flags.length ? el("span", "report-flags", ...flags) : null);
   }
 
   function renderSourceControl(source) {
@@ -89,6 +123,46 @@ export function spaceReports({ openTask, openSource, openSpace, spaceName, isPro
       return button(t("Open Tet conversation", "Otwórz rozmowę z Tetem"), () => openSource(source), "accent report-source-btn");
     }
     return el("span", "muted report-source-missing", t("Source unavailable", "Źródło niedostępne"));
+  }
+
+  // What an assessment found out, which task repairs it and the way to make one.
+  function renderResult(group, entry) {
+    const result = entry.assessment, verdict = result && verdictOf(result);
+    if (!verdict) return null;
+    const line = (label, text) => text && el("p", "report-result-text", el("strong", "", label + ": "), text);
+    const more = [line(t("Evidence", "Dowód"), result.evidence), line(t("Proposed repair", "Proponowana naprawa"), result.proposal),
+      result.from && el("p", "muted report-result-text", t("From a newer report of the same problem.", "Z nowszego zgłoszenia tego samego problemu."))].filter(Boolean);
+    const details = more.length && el("details", "", el("summary", "", t("Details", "Szczegóły")), ...more);
+    if (details) {
+      details.open = openResults.has(entry.id);
+      details.ontoggle = () => details.open ? openResults.add(entry.id) : openResults.delete(entry.id);
+    }
+    const hand = !readOnly() && result.repairIn?.length > 0 &&
+      button(t("Create a repair task", "Utwórz zadanie naprawcze"), () => handOver(group, entry), "secondary report-hand-over");
+    return el("div", "report-result",
+      el("div", "report-verdict", el("strong", "", verdict),
+        result.serious && el("span", "report-flag serious", t("Serious risk", "Poważne ryzyko")),
+        el("small", "muted", t("Checked ", "Sprawdzono ") + date(result.at))),
+      el("p", "report-result-text", result.conclusion),
+      line(t("Missing", "Czego brakuje"), result.missing),
+      details,
+      result.task && renderTaskRow(result.task, t("Repair", "Naprawa")),
+      hand);
+  }
+
+  function handOver(group, entry) {
+    const { repairIn } = entry.assessment;
+    const own = repairIn.includes(group.projectId) ? group.projectId : repairIn.length === 1 ? repairIn[0] : undefined;
+    taskBox = createTask(own, repairIn.map(id => ({ id, name: spaceName(id) })), task => {
+      void load(true);
+      return openTask({ projectId: task.project, ref: task.ref });
+    }, taskDraft(entry));
+  }
+
+  // The caretaker's thread that assesses reports now. It is stopped like any other thread.
+  function renderReview({ environmentId, threadId }) {
+    return el("p", "report-note", t("The caretaker is checking reports now.", "Opiekun sprawdza teraz zgłoszenia."), " ",
+      button(t("Open thread to follow or stop it", "Otwórz wątek, żeby śledzić lub zatrzymać"), () => openSource({ kind: "thread", environmentId, threadId }), "accent report-source-btn"));
   }
 
   function renderEntryMenu(entryId) {
@@ -150,7 +224,7 @@ export function spaceReports({ openTask, openSource, openSpace, spaceName, isPro
     const actions = el("div", "row report-actions", renderSourceControl(entry.source), renderEntryMenu(entry.id));
     const taskBlock = entry.task
       ? renderTaskRow(entry.task)
-      : !data?.tasksUnavailable
+      : !data?.tasksUnavailable && !entry.assessment?.task
         ? el("p", "muted report-no-task", t("No visible task", "Bez widocznego zadania"))
         : null;
 
@@ -160,8 +234,9 @@ export function spaceReports({ openTask, openSource, openSpace, spaceName, isPro
       group.location ? el("p", "muted report-location", `${t("Location", "Gdzie")}: ${group.location}`) : null,
       projectLabel ? el("p", "muted report-project", projectLabel) : null,
       el("p", "muted report-meta", metaParts.join(" · ")),
-      actions,
+      renderResult(group, entry),
       taskBlock,
+      actions,
       renderDeleteFeedback(entry.id),
     );
   }
@@ -182,11 +257,16 @@ export function spaceReports({ openTask, openSource, openSpace, spaceName, isPro
     }, "report-group-toggle");
     groupToggle.setAttribute("aria-expanded", String(isOpen));
 
+    // One result for all entries stands above them. Different ones stand with their entries.
+    const [newest] = group.entries, results = group.entries.map(entry => entry.assessment);
+    const shared = newest.assessment && results.every(result => sameResult(result, newest.assessment));
+    const found = shared ? [] : [...new Set(results.map(result => result && verdictOf(result)).filter(Boolean))];
+
     let details;
     if (!isOpen) {
       if (group.tasks?.length) {
-        details = el("div", "report-group-tasks", ...group.tasks.map(renderTaskRow));
-      } else if (!data?.tasksUnavailable) {
+        details = el("div", "report-group-tasks", ...group.tasks.map(task => renderTaskRow(task)));
+      } else if (!data?.tasksUnavailable && !results.some(result => result?.task)) {
         details = el("p", "muted report-no-task", t("No visible task", "Bez widocznego zadania"));
       }
     } else {
@@ -202,10 +282,11 @@ export function spaceReports({ openTask, openSource, openSpace, spaceName, isPro
           diffSymptom ? el("p", "report-symptom", entry.symptom) : null,
           diffImpact ? el("p", "report-impact", entry.impact) : null,
           diffLocation ? el("p", "muted report-location", `${t("Location", "Gdzie")}: ${entry.location}`) : null,
+          !shared && renderResult(group, entry),
           el("div", "row report-actions", renderSourceControl(entry.source)),
           entry.task
             ? renderTaskRow(entry.task)
-            : !data?.tasksUnavailable
+            : !data?.tasksUnavailable && !entry.assessment?.task
               ? el("p", "muted report-no-task", t("No visible task", "Bez widocznego zadania"))
               : null,
           renderDeleteFeedback(entry.id),
@@ -218,6 +299,8 @@ export function spaceReports({ openTask, openSource, openSpace, spaceName, isPro
       el("p", "report-impact", group.impact),
       group.location ? el("p", "muted report-location", `${t("Location", "Gdzie")}: ${group.location}`) : null,
       projectLabel ? el("p", "muted report-project", projectLabel) : null,
+      shared && renderResult(group, newest),
+      found.length > 0 && el("p", "report-result-text", el("strong", "", found.join(" · "))),
       groupToggle,
       details,
     );
@@ -242,6 +325,7 @@ export function spaceReports({ openTask, openSource, openSpace, spaceName, isPro
     const parts = [];
     const note = caretakerNoteText();
     if (note) parts.push(el("p", "muted report-note", note));
+    parts.push(...reviews.map(renderReview));
 
     if (data?.tasksUnavailable) {
       parts.push(el("p", "muted report-note", t("Couldn’t load linked tasks.", "Nie udało się pobrać powiązanych zadań.")));
@@ -363,7 +447,10 @@ export function spaceReports({ openTask, openSource, openSpace, spaceName, isPro
     data = null;
     loadError = false;
     openMenuId = null;
+    taskBox?.close();
+    taskBox = undefined;
     openGroups.clear();
+    openResults.clear();
     deleting.clear();
     deleteErrors.clear();
     removedIds.clear();
@@ -390,12 +477,13 @@ export function spaceReports({ openTask, openSource, openSpace, spaceName, isPro
     refresh() {
       if (expanded && !allMode && !unsupported) void load();
     },
-    setContext({ all, spaces, mode, visibility }) {
+    setContext({ all, spaces, mode, work = [], visibility }) {
       const visibilityChanged = visibilityKey !== undefined && visibility !== undefined && visibility !== visibilityKey;
       visibilityKey = visibility;
       allMode = !!all;
       availableSpaces = spaces ?? [];
       caretakerMode = mode;
+      reviews = work.filter(job => job.reason === "reports" && job.threadId);
       if (visibilityChanged) {
         clearData();
         draw();
@@ -407,6 +495,7 @@ export function spaceReports({ openTask, openSource, openSpace, spaceName, isPro
     dispose() {
       lifetime++;
       readVersion++;
+      taskBox?.close();
       document.removeEventListener("click", closeMenuOnOutside);
     },
   };
