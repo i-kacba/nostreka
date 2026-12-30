@@ -506,7 +506,10 @@ export function operator(saved, client, update, { file, services, select, reconc
   let directStarting = null;
   async function startDirect(explicitTargets) {
     if (!explicitTargets && directStarting) return directStarting;
+    const starting = directStarting;
     const run = (async () => {
+      // Two starts at once would each keep a listener, and only the last one would ever be closed.
+      await starting?.catch(() => {});
       await loadCachedGrants();
       if (stopped.aborted) return [];
       if (!explicitTargets && (process.env.NOSTREKA_DIRECT_LISTEN === "0" || saved.directDisabled)) return [];

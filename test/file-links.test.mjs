@@ -4,6 +4,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import fs from "node:fs";
 import { createServer } from "node:http";
+import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -179,7 +180,7 @@ test("a link ends at its deadline and when it is withdrawn", async t => {
 
 // Agents share files with the person's own reach, and an archived Space takes no new links but lets old ones go.
 test("agents create, list and withdraw links from the command line", async t => {
-  const { links, space, store } = setup(t);
+  const { links, space, store, dir } = setup(t);
   let archived = false;
   const backend = createAgentFilesBackend({ localSpaceFiles: store.spaceFiles,
     resolveSpace: async ({ space: name }) => name === "Space" ? { space: { ...space, isLocalHome: true, archived } } : {} });
@@ -201,6 +202,10 @@ test("agents create, list and withdraw links from the command line", async t => 
   await assert.rejects(run("link", "Other", "photo.jpg"), /Space not found/);
   archived = true;
   await assert.rejects(run("link", "Space", "photo.jpg"), /Restore this Space/);
-  await run("unlink", "Space", file.id);
+  // One ID in 64 begins with a hyphen, like a flag.
+  const hyphen = "-" + file.id.slice(1), db = new DatabaseSync(join(dir, "../../home/userdata/secrets/storage/storage.sqlite"));
+  db.prepare("UPDATE lib_file_links SET id=? WHERE id=?").run(hyphen, file.id);
+  db.close();
+  await run("unlink", "Space", hyphen);
   assert.deepEqual(links.list(space).links.map(l => l.id), [inbox.id]);
 });
