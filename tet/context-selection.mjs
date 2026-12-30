@@ -34,7 +34,8 @@ const unlink = value => String(value ?? "").replace(MD_LINK, "$1");
 const digest = value => createHash("sha256").update(JSON.stringify(value)).digest("base64url");
 const contentDigest = (title, section, text) => createHash("sha256").update(JSON.stringify([1, title, section ?? [], text])).digest("hex");
 const scopeOf = source => JSON.stringify([source.space, source.project ?? null]);
-const semanticKeyOf = (sourceId, docKey, entryDigest) => JSON.stringify([sourceId ?? "", docKey ?? "", entryDigest ?? ""]);
+const DECISIONS_DOC_KEY = "decisions.md";
+const semanticKeyOf = (sourceId, docKey, entryDigest) => JSON.stringify([sourceId ?? "", docKey ?? DECISIONS_DOC_KEY, entryDigest ?? ""]);
 
 // Extracts the bare short follow-up question when a query pairs a topic hint with a follow-up.
 // Returns null for ordinary single-part queries.
@@ -44,16 +45,16 @@ export function extractBareFollowUp(query) {
   const wordCount = value => words(value).length;
   const meaningful = value => words(value).some(w => w.length > 1 && !STOPWORDS.has(w)) || value.includes("?");
 
-  // Pattern A: short question first, followed by parenthetical or dash-separated topic context.
-  const leadingQuestion = /^([^?\n]{2,140}\?)\s+(?:\([^)]{2,}\)|[—–-]\s*\S.+|\S.{2,})$/u.exec(trimmed);
+  // Pattern A: short question first, followed by explicit parenthetical or dash-separated non-question context.
+  const leadingQuestion = /^([^?\n]{2,140}\?)\s+(?:\([^)?\n]{2,}\)|[—–-]\s*[^?\n]{2,})$/u.exec(trimmed);
   if (leadingQuestion) {
     const candidate = leadingQuestion[1].trim();
     const n = wordCount(candidate);
     if (n >= 1 && n <= 12 && candidate.length < trimmed.length - 2 && meaningful(candidate)) return candidate;
   }
 
-  // Pattern B: topic prefix followed by a separator and a short follow-up question/clause.
-  const separators = [/\n+/g, /:\s+/g, /\s+[—–-]\s+/g, /\s+\|\s+/g, /;\s+/g, /\.\s+/g];
+  // Pattern B: topic prefix (or earlier question) followed by a separator and a short follow-up question/clause.
+  const separators = [/\n+/g, /\?\s+/g, /:\s+/g, /\s+[—–-]\s+/g, /\s+\|\s+/g, /;\s+/g, /\.\s+/g];
   for (const pattern of separators) {
     let last = null;
     for (const match of trimmed.matchAll(pattern)) {
@@ -298,12 +299,13 @@ function rank(items, query, semantic) {
     const wordDescriptions = entries
       .filter(entry => entry.item.kind !== "decision" && entry.score > 0)
       .sort((a, b) => b.score - a.score);
-    wordDescriptions.forEach((entry, i) => descRrf.set(entry.item, 1 / (RRF_K + i + 1)));
+    wordDescriptions.forEach((entry, i) =>
+      descRrf.set(entry.item, (entry.referenced ? REFERENCE_SCORE : 0) + 1 / (RRF_K + i + 1)));
 
     for (const entry of entries) {
       if (entry.item.kind !== "decision") continue;
       const { source } = entry.item.doc;
-      const key = semanticKeyOf(source.sourceId ?? source.space, source.itemId ?? source.name, entry.item.digest);
+      const key = semanticKeyOf(source.sourceId ?? source.space, DECISIONS_DOC_KEY, entry.item.digest);
       const hasWords = wordRank.has(entry);
       let fused = hasWords ? 1 / (RRF_K + wordRank.get(entry) + 1) : 0;
       let hasSemantic = false;
@@ -513,7 +515,7 @@ export function selectContext({ sources = [], membership, query, ids, cursor, re
     const bareKey = semanticKeyOf(bareTop.sourceId, bareTop.docKey, bareTop.digest);
     const bareEntry = decisions.find(({ item }) => semanticKeyOf(
       item.doc.source.sourceId ?? item.doc.source.space,
-      item.doc.source.itemId ?? item.doc.source.name,
+      DECISIONS_DOC_KEY,
       item.digest,
     ) === bareKey);
     if (bareEntry && !pickedDecisions.includes(bareEntry)) {

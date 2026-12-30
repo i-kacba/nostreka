@@ -360,6 +360,10 @@ test("extractBareFollowUp splits topic-prefixed and context-suffixed short follo
   assert.equal(extractBareFollowUp("Link expiry — what about mobile?"), "what about mobile?");
   assert.equal(extractBareFollowUp("Public preview\nA na telefonie?"), "A na telefonie?");
   assert.equal(extractBareFollowUp("A na telefonie? (kontekst: ogrodzenie)"), "A na telefonie?");
+  assert.equal(extractBareFollowUp("A na telefonie? — temat ogrodzenie"), "A na telefonie?");
+  assert.equal(extractBareFollowUp("Kiedy wygasa link? A na telefonie?"), "A na telefonie?");
+  assert.equal(extractBareFollowUp("Where do guests pick up a pass? And on mobile?"), "And on mobile?");
+  assert.equal(extractBareFollowUp("Kiedy wygasa link?\nA na telefonie?"), "A na telefonie?");
   assert.equal(extractBareFollowUp("Kiedy wygasa podgląd aplikacji?"), null);
   assert.equal(extractBareFollowUp("See https://example.com/guide for rules"), null);
 });
@@ -379,7 +383,7 @@ test("semantic decision lists fuse with words, keep explicit references first, p
   const descSource = description("fence.md", "# Fence\n\nGreen paint for the garden fence.\n", { sourceId: "sp-1" });
   const entries = decisionEntries(decSource);
   const byTitle = title => entries.find(e => e.title === title);
-  const hit = (title, score) => ({ sourceId: "sp-1", docKey: "item-d", digest: byTitle(title).digest, score });
+  const hit = (title, score) => ({ sourceId: "sp-1", docKey: "decisions.md", digest: byTitle(title).digest, score });
 
   // Colloquial Polish query with zero word overlap matches English decision via semantics, keeping semantic: true.
   const crossLang = selectContext({
@@ -426,4 +430,23 @@ test("semantic decision lists fuse with words, keep explicit references first, p
     semantic: { used: true, lists: [[hit("Mute phone alerts overnight", 0.95)]] },
   });
   assert.equal(opened.semantic, false);
+
+  // Explicitly referencing a description carries REFERENCE_SCORE to its linked decision even when absent from semantic hits.
+  const guide = description("guide.md", "# Guide\n\nSee [decisions.md#water-the-garden-in-the-evening](decisions.md#water-the-garden-in-the-evening).\n", { sourceId: "sp-1" });
+  const fromGuide = selectContext({
+    sources: [decSource, guide],
+    query: "co ustalono w guide.md",
+    semantic: {
+      used: true,
+      lists: [[
+        hit("Mute phone alerts overnight", 0.95),
+        hit("Paint the fence green", 0.90),
+        hit("Keep tools in the shed", 0.85),
+      ]],
+    },
+  });
+  assert.equal(fromGuide.semantic, true);
+  assert.equal(fromGuide.descriptions[0].document, "guide.md");
+  assert.equal(fromGuide.descriptions[0].reason, "reference");
+  assert.deepEqual([fromGuide.decisions[0].title, fromGuide.decisions[0].reason], ["Water the garden in the evening", "link"]);
 });

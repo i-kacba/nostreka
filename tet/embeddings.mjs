@@ -10,6 +10,7 @@ const openai = "text-embedding-3-large";
 const dimensions = { local: 384, openai: 1024 };
 const MAX_DECISION_HITS = 20;
 const MAX_QUERY_DELTA = 8;
+const DECISIONS_DOC_KEY = "decisions.md";
 // Raise it when an unchanged conversation has to be read and indexed again.
 const format = 1;
 const models = { local: "multilingual-e5-small@761b726d", openai: `${openai}@${dimensions.openai}` };
@@ -581,22 +582,27 @@ export function createEmbeddings(db, { lib, hosts, home, contact, directory, con
     const migrated = spaceFilesActive
       ? new Set(sql.all`SELECT itemId FROM lib_file_migrations WHERE status='done'`.map(r => r.itemId))
       : null;
+    const spaceFileSpaces = new Set();
     if (spaceFilesActive) {
       const liveRows = sql.all`SELECT spaceId,itemId,revisionId,relPath,searchable,diskMtimeNs,diskSize,words FROM lib_space_files
         WHERE lower(relPath)='decisions.md' AND deleted=0 AND dataless=0`;
-      const deletedRows = sql.all`SELECT spaceId,itemId FROM lib_space_files WHERE lower(relPath)='decisions.md' AND deleted=1`;
+      for (const row of liveRows) spaceFileSpaces.add(row.spaceId);
+      const deletedRows = sql.all`SELECT DISTINCT spaceId FROM lib_space_files WHERE lower(relPath)='decisions.md' AND deleted=1`;
       for (const row of deletedRows) {
-        sql.run`DELETE FROM tet_decision_vectors WHERE owner=${homeOwner} AND sourceId=${row.spaceId} AND docKey=${row.itemId}`;
+        if (!spaceFileSpaces.has(row.spaceId)) {
+          sql.run`DELETE FROM tet_decision_vectors WHERE owner=${homeOwner} AND sourceId=${row.spaceId} AND docKey=${DECISIONS_DOC_KEY}`;
+        }
       }
       for (const row of liveRows) {
         engine.signal.throwIfAborted();
         if (row.searchable !== "text") continue;
         const sp = lib.space(row.spaceId);
         if (!sp) continue;
-        const content = lib.spaceFiles.readTextForEmbedding(sp, row);
+        // Remote files whose raw Markdown is not cached in memory must be skipped so folded `row.words` never overwrites good vectors.
+        const content = lib.spaceFiles.readTextForEmbedding(sp, row, { rawOnly: true });
         if (typeof content !== "string") continue;
         await syncDecisionSource(engine, {
-          owner: homeOwner, sourceId: row.spaceId, docKey: row.itemId, revisionId: row.revisionId ?? "", text: content,
+          owner: homeOwner, sourceId: row.spaceId, docKey: DECISIONS_DOC_KEY, revisionId: row.revisionId ?? "", text: content,
         }, () => Boolean(sql.get`SELECT 1 FROM lib_space_files WHERE itemId=${row.itemId} AND revisionId=${row.revisionId} AND deleted=0 AND dataless=0`), pass);
       }
     }
@@ -607,7 +613,7 @@ export function createEmbeddings(db, { lib, hosts, home, contact, directory, con
         AND NOT EXISTS (SELECT 1 FROM lib_revisions newer WHERE newer.id IS lib_revisions.id AND newer.seq>lib_revisions.seq)`;
     for (const row of revRows) {
       engine.signal.throwIfAborted();
-      if (migrated?.has(row.id)) continue;
+      if (migrated?.has(row.id) || spaceFileSpaces.has(row.spaceId)) continue;
       if (lib?.space && !lib.space(row.spaceId)) continue;
       const item = JSON.parse(row.data);
       const content = row.hasText
@@ -615,7 +621,7 @@ export function createEmbeddings(db, { lib, hosts, home, contact, directory, con
         : typeof item.text === "string" ? item.text : null;
       if (typeof content !== "string") continue;
       await syncDecisionSource(engine, {
-        owner: homeOwner, sourceId: row.spaceId, docKey: row.id, revisionId: row.revisionId ?? "", text: content,
+        owner: homeOwner, sourceId: row.spaceId, docKey: DECISIONS_DOC_KEY, revisionId: row.revisionId ?? "", text: content,
       }, () => Boolean(sql.get`SELECT 1 FROM lib_revisions WHERE seq=${row.seq} AND revisionId=${row.revisionId}`), pass);
     }
   }
@@ -841,7 +847,7 @@ export function createEmbeddings(db, { lib, hosts, home, contact, directory, con
       engine.signal.throwIfAborted();
       if (allowed && !allowed()) break;
       const sourceId = source.sourceId ?? source.space;
-      const docKey = source.itemId ?? source.name ?? "decisions.md";
+      const docKey = DECISIONS_DOC_KEY;
       const revisionId = source.revisionId ?? "";
       indexed += await syncDecisionSource(engine, { owner: callOwner, sourceId, docKey, revisionId, text: source.text }, allowed, null, signal);
     }
@@ -867,7 +873,7 @@ export function createEmbeddings(db, { lib, hosts, home, contact, directory, con
     for (const source of decisionSources) {
       if (allowed && !allowed()) return { used: false };
       const sourceId = source.sourceId ?? source.space;
-      const docKey = source.itemId ?? source.name ?? "decisions.md";
+      const docKey = DECISIONS_DOC_KEY;
       const revisionId = source.revisionId ?? "";
       const entries = decisionEntries(source);
       const unique = new Map();

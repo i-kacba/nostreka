@@ -318,3 +318,101 @@ test("background embeddings.sync indexes decisions.md per entry from library and
   assert.equal(res.semantic, false);
   assert.equal(db.prepare("SELECT count(*) n FROM tet_decision_vectors WHERE sourceId=?").get(garden.id).n, 0);
 });
+
+test("remote Space decisions keep vectors across mismatched home/host itemIds and empty remote text cache", async t => {
+  using db = new DatabaseSync(":memory:");
+  const lib = createLibrary(db);
+  const remote = lib.createSpace({ name: "Remote", seesOthers: true, visibleToOthers: true });
+  db.exec(`
+    CREATE TABLE lib_space_files (
+      spaceId TEXT NOT NULL,
+      itemId TEXT NOT NULL,
+      revisionId TEXT NOT NULL,
+      relPath TEXT NOT NULL,
+      searchable TEXT NOT NULL,
+      diskMtimeNs INTEGER,
+      diskSize INTEGER,
+      sha256 TEXT,
+      words TEXT,
+      deleted INTEGER NOT NULL DEFAULT 0,
+      dataless INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE lib_file_migrations (itemId TEXT PRIMARY KEY, status TEXT NOT NULL);
+  `);
+
+  const entries = [
+    "**Temporary visitor pass expires after 24 hours.** Visitors receive a one-day pass at reception.",
+    ...Array.from({ length: 11 }, (_, i) => `**Remote rule ${i + 2}.** Standard operating clause number ${i + 2}.`),
+  ];
+  const rawMarkdown = `# Remote decisions\n\n${entries.join("\n\n")}\n`;
+  const foldedWords = "decisions.md remote decisions temporary visitor pass expires after 24 hours";
+
+  db.prepare(`INSERT INTO lib_space_files (spaceId, itemId, revisionId, relPath, searchable, sha256, words, deleted, dataless)
+    VALUES (?, 'home-item-1', 'rev-1', 'decisions.md', 'text', 'sha-1', ?, 0, 0)`).run(remote.id, foldedWords);
+
+  let rawCacheWarm = true;
+  const libWithSpaceFiles = {
+    ...lib,
+    spaceFiles: {
+      enabled: true,
+      readTextForEmbedding(_sp, row, { rawOnly = false } = {}) {
+        if (rawCacheWarm) return rawMarkdown;
+        return rawOnly ? null : row.words;
+      },
+    },
+  };
+
+  const requests = mockOpenAiEmbeddings(t);
+  const embeddings = createEmbeddings(db, { lib: libWithSpaceFiles, hosts: new Map(), home: {}, config: {}, owner: "owner" });
+  t.after(() => embeddings.close());
+  await embeddings.settings({ provider: "openai", apiKey: "sk-test-key" });
+  await embeddings.sync();
+
+  // First sync embedded all 12 entries using the stable docKey.
+  assert.equal(db.prepare("SELECT count(*) n FROM tet_decision_vectors WHERE sourceId=?").get(remote.id).n, 12);
+
+  // Lookup reads from the storage host, which returns a different itemId ('host-item-99').
+  const caller = { id: "personal", seesOthers: true };
+  const rows = [caller, { id: remote.id, name: "Remote", visibleToOthers: true }];
+  const lookup = query => lookupContext(
+    {
+      owner: "owner",
+      embeddings,
+      access: () => ({ caller, rows }),
+      topics: { read: () => ({ topics: [] }) },
+      read: async () => ({ name: "decisions.md", itemId: "host-item-99", revisionId: "rev-1", text: rawMarkdown }),
+    },
+    { scope: { space: remote.id }, query },
+    AbortSignal.timeout(2000),
+  );
+
+  const beforeLookup = requests.length;
+  const first = await lookup("czy przepustka dla gości wygasa jutro rano?");
+  assert.equal(first.status, "ok");
+  assert.equal(first.semantic, true);
+  assert.equal(first.decisions[0].title, "Temporary visitor pass expires after 24 hours");
+  // Only the query itself was sent (1 request); no vectors were wiped or re-embedded.
+  assert.equal(requests.length - beforeLookup, 1);
+  assert.equal(db.prepare("SELECT count(*) n FROM tet_decision_vectors WHERE sourceId=?").get(remote.id).n, 12);
+
+  // Second sync sends zero decision entries.
+  const beforeSecondSync = requests.length;
+  await embeddings.sync();
+  assert.equal(requests.length, beforeSecondSync);
+  assert.equal(db.prepare("SELECT count(*) n FROM tet_decision_vectors WHERE sourceId=?").get(remote.id).n, 12);
+
+  // Simulate home restart: remote raw text cache is now empty (only folded `row.words` remains).
+  rawCacheWarm = false;
+  const beforeThirdSync = requests.length;
+  await embeddings.sync();
+  assert.equal(requests.length, beforeThirdSync);
+  assert.equal(db.prepare("SELECT count(*) n FROM tet_decision_vectors WHERE sourceId=?").get(remote.id).n, 12);
+
+  // Lookup still succeeds semantically with zero entry re-embeddings.
+  const beforeAfterRestart = requests.length;
+  const afterRestart = await lookup("czy przepustka dla gości wygasa jutro rano?");
+  assert.equal(afterRestart.status, "ok");
+  assert.equal(afterRestart.semantic, true);
+  assert.equal(afterRestart.decisions[0].title, "Temporary visitor pass expires after 24 hours");
+  assert.equal(requests.length - beforeAfterRestart, 1);
+});
