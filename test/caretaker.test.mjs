@@ -7,6 +7,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { createAutonomy } from "../build/seszat/tet/autonomy.mjs";
 import { brief, createCaretaker, planWork, threadActivity } from "../build/seszat/tet/caretaker.mjs";
+import { createFrictionReports } from "../build/seszat/tet/friction-reports.mjs";
 import { createKata } from "../build/seszat/tet/kata.mjs";
 import { createPullHandovers } from "../build/seszat/tet/pull-handovers.mjs";
 import { handing, judging } from "../build/seszat/tet/pull-reviews.mjs";
@@ -41,6 +42,7 @@ async function openSpace(t, titles) {
   const open = () => createCaretaker(db, {
     handovers, problems: async () => world.problems?.() ?? [],
     callbacks: async () => world.callbacks?.() ?? [], acknowledge: async id => world.acknowledged(id),
+    reports: async (s, signal) => world.reports ? world.reports(s, signal) : { reports: [] },
     kata: { ...kata, async board(...args) {
       const board = await kata.board(...args);
       return { ...board, tasks: board.tasks.filter(task => !world.elsewhere?.includes(task.ref)) };
@@ -148,6 +150,10 @@ async function openSpace(t, titles) {
     host: () => caretaker.read(space).host,
     past: () => caretaker.past(space.id, 0, clock.now + 1),
     work: () => caretaker.read(space).work.map(row => row.tasks.map(task => task.ref)),
+    read: () => caretaker.read(space),
+    check: () => caretaker.check(),
+    space, studio, kata, tasks,
+    get db() { return db; },
   };
 }
 
@@ -1633,4 +1639,209 @@ test("a message with a lost receipt stays the caretaker's", { timeout: 30000 }, 
   await pass(minute);
   await pass(minute);
   assert.equal(closed(sent[0].id), true);
+});
+
+test("caretaker assesses friction reports without projects or tasks, and respects mode and empty queue", { timeout: 30000 }, async t => {
+  const { sent, world, stop, mode, pass, read, hidden, closed, past, board } = await openSpace(t, []);
+  world.folded = true; // no projects in Space
+  const queue = [{ id: "r1", symptom: "Stary link", impact: "Agent błądzi" }];
+  world.reports = async () => ({ reports: [...queue] });
+  // Off mode starts nothing even with reports waiting.
+  await pass(minute);
+  assert.equal(sent.length, 0);
+  // Switching to care evaluates the backlog with no tasks or projects.
+  await mode("care");
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].title, /^Przegląd zgłoszeń: Work/);
+  assert.match(sent[0].text, /nostreka-ai reports next/);
+  assert.equal(hidden(sent[0].id), "caretaker");
+  assert.deepEqual(read().work.map(w => ({ reason: w.reason, tasks: w.tasks, threadId: w.threadId })),
+    [{ reason: "reports", tasks: [], threadId: sent[0].id }]);
+  assert.equal((await board()).length, 0); // no synthetic task created
+  // Finish assessment -> queue empties -> job ends and thread closes.
+  queue.length = 0;
+  stop(sent[0].id, "completed");
+  await pass(minute);
+  assert.equal(read().work.length, 0);
+  assert.equal(past().visits.has(sent[0].id), true);
+  await pass(minute);
+  assert.equal(closed(sent[0].id), true);
+  // Empty queue starts nothing in care or act.
+  await pass(hour);
+  await mode("act");
+  assert.equal(sent.length, 1);
+  // New report after queue emptied triggers a new review.
+  queue.push({ id: "r2", symptom: "Nowy problem", impact: "Spowalnia" });
+  await pass(minute);
+  assert.equal(sent.length, 2);
+});
+
+test("caretaker limits report reviews to one per Space, prioritizes human tasks, and handles concurrent checks", { timeout: 30000 }, async t => {
+  const { refs, sent, world, set, stop, most, mode, pass, check, read, end } = await openSpace(t, ["Urgent"]);
+  const queue = Array.from({ length: 7 }, (_, i) => ({ id: "r" + i, symptom: "S" + i, impact: "I" + i }));
+  world.reports = async () => ({ reports: queue.slice(0, 5) });
+  await set(refs[0], { priority: 0 });
+  await most(1);
+  await mode("care");
+  // Single slot goes to human's priority-0 task, not reports.
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].text, new RegExp("#" + refs[0]));
+  assert.equal(read().work.every(w => w.reason !== "reports"), true);
+  // Free the slot and increase limit to 3; concurrent checks still start at most one report review.
+  await end(refs[0]);
+  stop(sent[0].id, "completed");
+  await most(3);
+  await Promise.all([check(), check(), check()]);
+  const reportThreads = read().work.filter(w => w.reason === "reports");
+  assert.equal(reportThreads.length, 1);
+  assert.equal(sent.length, 2);
+  await pass(minute);
+  assert.equal(sent.length, 2);
+});
+
+test("report review resumes after 2 of 5 assessments, handles mid-run deletion, mode off, manual stop, and bounded error retries", { timeout: 30000 }, async t => {
+  const { sent, world, stop, mode, pass, read } = await openSpace(t, []);
+  let queue = ["r1", "r2", "r3", "r4", "r5"].map(id => ({ id, symptom: "Problem " + id, impact: "Effect" }));
+  world.reports = async () => ({ reports: queue.slice(0, 5) });
+  await mode("care");
+  assert.equal(sent.length, 1);
+  const firstId = sent[0].id;
+  // Agent assesses 2 of 5 then ends early -> nudged once after 5 min.
+  queue = queue.slice(2);
+  stop(firstId, "completed");
+  await pass(minute);
+  assert.equal(sent.length, 1);
+  await pass(5 * minute);
+  assert.equal(sent.length, 2);
+  assert.equal(sent[1].id, firstId);
+  assert.equal(sent[1].nudge, true);
+  // Remaining 3 reports deleted mid-run -> finishes cleanly without another nudge.
+  queue = [];
+  stop(firstId, "completed");
+  await pass(minute);
+  assert.equal(read().work.length, 0);
+  assert.equal(sent.length, 2);
+
+  // Manual stop (cancelled) does not restart immediately.
+  queue = [{ id: "r6", symptom: "Manual stop test", impact: "Impact" }];
+  await pass(minute);
+  assert.equal(sent.length, 3);
+  const cancelledId = sent[2].id;
+  stop(cancelledId, "cancelled");
+  await pass(minute);
+  await pass(5 * minute);
+  assert.equal(read().work.length, 0);
+  await pass(hour);
+  assert.equal(sent.length, 3); // still paused, no immediate restart
+  // Changing mode clears the manual-stop pause.
+  await mode("act");
+  assert.equal(sent.length, 4);
+  const modeId = sent[3].id;
+  // Switching to off while running lets it finish and starts no further work.
+  await mode("off");
+  assert.equal(read().work.length, 1);
+  stop(modeId, "completed");
+  await pass(minute);
+  await pass(5 * minute);
+  assert.equal(read().work.length, 0);
+  await pass(hour);
+  assert.equal(sent.length, 4);
+
+  // Bounded retries after repeated failures (no infinite loop).
+  await mode("care");
+  const startCount = sent.length;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const id = sent.at(-1).id;
+    // Fail initial turn + 4 nudges (FAILURES = 4).
+    for (let f = 0; f <= 4; f++) {
+      stop(id, "failed");
+      await pass(minute);
+      await pass(30 * minute * 2 ** f);
+    }
+    assert.equal(read().work.length, 0);
+    if (attempt < 2) {
+      // Backoff between attempts on the same head.
+      await pass(30 * minute * 2 ** attempt);
+      assert.equal(read().work.length, 1);
+    }
+  }
+  const afterExhausted = sent.length;
+  assert.ok(afterExhausted > startCount);
+  // Even after a full day, the same stuck head does not loop.
+  await pass(25 * hour);
+  assert.equal(sent.length, afterExhausted);
+  // Once the stuck report is removed and a new one exists, planning resumes.
+  queue = [{ id: "r7", symptom: "Fresh report", impact: "Impact" }];
+  await pass(minute);
+  assert.equal(sent.length, afterExhausted + 1);
+});
+
+test("caretaker with real friction-reports store preserves scopes, skips paused/together, does not starve old reports or reopen assessed ones", { timeout: 30000 }, async t => {
+  const { refs, sent, world, clock, set, stop, mode, pass, read, db, space, studio, kata } = await openSpace(t, ["Paused", "Together"]);
+  await set(refs[0], { paused: true });
+  await set(refs[1], { involve: "together" });
+  const pausedUid = (await kata.board([studio], t.signal)).tasks.find(row => row.ref === refs[0]).uid;
+  const togetherUid = (await kata.board([studio], t.signal)).tasks.find(row => row.ref === refs[1]).uid;
+  const allSpaces = [space, studio];
+  const reports = createFrictionReports(db, {
+    lib: { spaces: () => allSpaces, spaceOf: () => space.id },
+    kata,
+    findSpace: (caller, query) => allSpaces.find(row => row.id === query || row.kataProject === query),
+    now: () => clock.now,
+    projectsReady: () => undefined,
+  });
+  world.reports = (s, signal) => reports.nextBatch(s, signal);
+
+  // Silent record on paused and together tasks must not start work.
+  await reports.record(space, { symptom: "Paused issue", impact: "Impact", task: "studio#" + refs[0] }, { threadId: "t1" }, t.signal);
+  await reports.record(space, { symptom: "Together issue", impact: "Impact", task: "studio#" + refs[1] }, { threadId: "t2" }, t.signal);
+  assert.equal(sent.length, 0);
+  await mode("care");
+  assert.equal(sent.length, 0);
+
+  // Add older Space-level reports and newer project-level reports; oldest scope goes first and is not starved by newer entries.
+  const spaceIds = [];
+  for (let i = 0; i < 6; i++) {
+    clock.now += 1000;
+    const { id } = await reports.record(space, { symptom: "Space old " + i, impact: "Impact " + i }, { threadId: "ts" + i }, t.signal);
+    spaceIds.push(id);
+  }
+  clock.now += 1000;
+  const { id: projReportId } = await reports.record(studio, { symptom: "Project new", impact: "Impact", space: "studio" }, { threadId: "tp1" }, t.signal);
+
+  await pass(minute);
+  assert.equal(sent.length, 1);
+  // First batch is strictly the 5 oldest Space-level reports (separate from project scope).
+  const b1 = await reports.nextBatch(space, t.signal);
+  assert.deepEqual(b1.reports.map(r => r.id), spaceIds.slice(0, 5));
+  assert.equal(b1.project, undefined);
+  // Assess them while a brand-new report arrives -> 6th old Space report still goes before the newer ones.
+  for (const id of spaceIds.slice(0, 5)) {
+    await reports.assess(space, { report: id, verdict: "gone", conclusion: "Fixed", evidence: "Verified" }, t.signal);
+  }
+  clock.now += 1000;
+  const { id: newestId } = await reports.record(space, { symptom: "Brand new", impact: "Impact" }, { threadId: "ts-new" }, t.signal);
+  stop(sent[0].id, "completed");
+  await pass(minute);
+  assert.equal(sent.length, 2);
+  const b2 = await reports.nextBatch(space, t.signal);
+  assert.deepEqual(b2.reports.map(r => r.id), [spaceIds[5], newestId]);
+  for (const id of [spaceIds[5], newestId]) {
+    await reports.assess(space, { report: id, verdict: "gone", conclusion: "Fixed", evidence: "Verified" }, t.signal);
+  }
+  stop(sent[1].id, "completed");
+  await pass(minute);
+  // Next batch is the project-scoped report.
+  assert.equal(sent.length, 3);
+  const b3 = await reports.nextBatch(space, t.signal);
+  assert.equal(b3.project, "studio");
+  assert.deepEqual(b3.reports.map(r => r.id), [projReportId]);
+  await reports.assess(space, { report: projReportId, verdict: "gone", conclusion: "Fixed", evidence: "Verified" }, t.signal);
+  stop(sent[2].id, "completed");
+  await pass(minute);
+  assert.equal(read().work.length, 0);
+  // Already-assessed reports are not reopened without new evidence (nor are paused/together ones).
+  assert.ok(pausedUid && togetherUid);
+  await pass(hour);
+  assert.equal(sent.length, 3);
 });

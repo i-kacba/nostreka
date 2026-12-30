@@ -286,8 +286,7 @@ export function spacePage(main) {
       const parent = space.parentId && state.spaces.find(s => s.id === space.parentId);
       mode = space.archived || parent?.archived ? "none" : parentCareMode;
     } else {
-      const hasProjects = held().size > 1;
-      mode = space.archived || !hasProjects ? "none" : care.mode;
+      mode = space.archived ? "none" : care.mode;
     }
     const visibility = JSON.stringify(state.spaces
       .map(s => [s.id, s.parentId ?? "", !!s.archived, s.visibleToOthers !== false, s.seesOthers !== false, s.kataProject ?? ""])
@@ -582,7 +581,7 @@ export function spacePage(main) {
     const listed = !tasks?.tasks && rows.some(row => tabs.some(([key]) => row[key].length));
     const any = isProject || shown.size > 1;
     // The caretaker rests while the Space is archived.
-    care.show(any && !isProject && !space.archived && !all);
+    care.show(!isProject && !space.archived && !all);
     updateReportsContext();
     tellable = any && !isProject;
     drawField();
