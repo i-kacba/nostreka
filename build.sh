@@ -126,8 +126,8 @@ sed -n '/<svg id="nostreka-horizon"/,/<\/svg>/ {
 grep -q '</svg>' "$horizon"
 # Package the same editor as the web client, with a chrome-only broker bridge.
 cp client/view/integration.js "$zen/src/zen/urlbar/NostrekaIntegration.sys.mjs"
-cp client/view/{integrations,usage,computer-settings,mcp-servers,scheduled-tasks,threads-storage,dictation}.css "$zen/src/zen/migration/"
-cp client/view/{ui,integrations,sign-ins,usage,usage-data,computer-settings,mcp-servers,scheduled-tasks,threads-storage,settings-sync,permission-modes,dictation-setup,tet-model,tet-settings,memory,guidance,guidance-data,guidance-session,guidance-git}.js shared/fleet-words.mjs "$zen/src/zen/migration/"
+cp client/view/{integrations,autonomy-settings,usage,computer-settings,mcp-servers,scheduled-tasks,threads-storage,dictation}.css "$zen/src/zen/migration/"
+cp client/view/{ui,integrations,sign-ins,usage,usage-data,computer-settings,mcp-servers,scheduled-tasks,threads-storage,settings-sync,permission-modes,dictation-setup,tet-model,tet-settings,autonomy-settings,memory,guidance,guidance-data,guidance-session,guidance-git}.js shared/fleet-words.mjs "$zen/src/zen/migration/"
 # A tab shared from this browser runs the page script of remote tabs. An agent works the same way in both.
 ./build-seszat.sh --remote-tabs
 read -r _ remote_tabs < client/remote-tabs.sha256

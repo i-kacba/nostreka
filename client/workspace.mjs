@@ -3598,7 +3598,7 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
       }
       case "reminders": case "watches": case "library": return action(method, {});
       // Reading must not refresh the panel that asked. A saved change shows in place.
-      case "quietHours": case "backgroundSettings": case "tetModel": return action(method, params);
+      case "quietHours": case "backgroundSettings": case "autonomySettings": case "tetModel": return action(method, params);
       case "startWork": {
         const { targetEnvironmentId, text } = params;
         if (!native || !catalog?.postCheckpoints) {

@@ -77,7 +77,7 @@ const moved = { sync: "general", home: "general", downloads: "general", language
 const navigation = [
   [null, { general: "nostreka-general", appearance: "nostreka-appearance", shortcuts: "nostreka-shortcuts" }],
   ["AI", { tet: tetIcon, providers: "sparkles", usage: "selectable/stats-chart", models: "selectable/layers", guidance: "selectable/book",
-    integrations: "link", dictation: "microphone", scheduled: "history" }],
+    autonomy: "sliders", integrations: "link", dictation: "microphone", scheduled: "history" }],
   ["nostreka-computers", { fleet: "network", computer: "screen", storage: "persistent-storage" }],
   ["nostreka-browsing", { tabsBrowsing: "nostreka-tabs", search: "nostreka-search", privacy: "nostreka-privacy",
     passwordsAutofill: "nostreka-passwords", permissionsData: "nostreka-sites", advanced: "nostreka-advanced",

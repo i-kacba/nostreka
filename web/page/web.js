@@ -3237,6 +3237,15 @@ async function openIntegrations(id) {
   publish({ type: "integrationSettings", id, signIns });
 }
 
+async function openAutonomy() {
+  if (!nav.home) return;
+  if (current?.mode !== "tet" || current.readOnly || current.spaceId !== "personal") {
+    if (!await open({ mode: "tet", spaceId: "personal" })) return;
+  }
+  browse(false);
+  publish({ type: "autonomySettings" });
+}
+
 function openScheduledTasks() {
   browse(false);
   const rowFor = (environmentId, threadId) => nav.threads.find(row => row.environmentId === environmentId &&
@@ -3286,6 +3295,7 @@ const profile = button("", () => dialog(account,
     browse(false);
     publish({ type: "guidanceSettings" });
   }, "secondary", "file"),
+  nav.home && button(t("Agent autonomy", "Samodzielność agentów"), openAutonomy, "secondary", "sliders"),
   nav.environments.length > 0 && button(t("Scheduled tasks", "Zaplanowane zadania"), openScheduledTasks, "secondary", "background"),
   // Chrome on Android refuses notifications from a page. The app covers phones.
   window.Notification && !/Android/.test(navigator.userAgent) &&
