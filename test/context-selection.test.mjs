@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 import test from "node:test";
 import assert from "node:assert/strict";
-import { selectContext } from "../tet/context-selection.mjs";
+import { decisionEntries, extractBareFollowUp, selectContext } from "../tet/context-selection.mjs";
 
 const decisions = (text, extra = {}) => ({
   space: "sp-1", name: "decisions.md", itemId: "item-d", revisionId: "r1", kind: "decisions", text, ...extra,
@@ -353,4 +353,100 @@ test("a document attached to multiple current topics ranks with all titles and d
       assert.equal(result.descriptions[0].document, "garden.md", query);
     }
   }
+});
+
+test("extractBareFollowUp splits topic-prefixed and context-suffixed short follow-ups without splitting ordinary queries", () => {
+  assert.equal(extractBareFollowUp("Garden fence: a na telefonie?"), "a na telefonie?");
+  assert.equal(extractBareFollowUp("Link expiry — what about mobile?"), "what about mobile?");
+  assert.equal(extractBareFollowUp("Public preview\nA na telefonie?"), "A na telefonie?");
+  assert.equal(extractBareFollowUp("A na telefonie? (kontekst: ogrodzenie)"), "A na telefonie?");
+  assert.equal(extractBareFollowUp("A na telefonie? — temat ogrodzenie"), "A na telefonie?");
+  assert.equal(extractBareFollowUp("Kiedy wygasa link? A na telefonie?"), "A na telefonie?");
+  assert.equal(extractBareFollowUp("Where do guests pick up a pass? And on mobile?"), "And on mobile?");
+  assert.equal(extractBareFollowUp("Kiedy wygasa link?\nA na telefonie?"), "A na telefonie?");
+  assert.equal(extractBareFollowUp("Kiedy wygasa podgląd aplikacji?"), null);
+  assert.equal(extractBareFollowUp("See https://example.com/guide for rules"), null);
+});
+
+test("semantic decision lists fuse with words, keep explicit references first, protect short follow-ups and separate descriptions", () => {
+  const md = `# Decisions
+
+**Water the garden in the evening.** Less water evaporates.
+
+**Keep tools in the shed.** Nobody has to look for them.
+
+**Paint the fence green.** It matches the gate.
+
+**Mute phone alerts overnight.** Quiet hours run from 22:00 to 07:00.
+`;
+  const decSource = decisions(md, { sourceId: "sp-1" });
+  const descSource = description("fence.md", "# Fence\n\nGreen paint for the garden fence.\n", { sourceId: "sp-1" });
+  const entries = decisionEntries(decSource);
+  const byTitle = title => entries.find(e => e.title === title);
+  const hit = (title, score) => ({ sourceId: "sp-1", docKey: "decisions.md", digest: byTitle(title).digest, score });
+
+  // Colloquial Polish query with zero word overlap matches English decision via semantics, keeping semantic: true.
+  const crossLang = selectContext({
+    sources: [decSource, descSource],
+    query: "czy w nocy powiadomienia brzęczą?",
+    semantic: { used: true, lists: [[hit("Mute phone alerts overnight", 0.91)]] },
+  });
+  assert.equal(crossLang.status, "ok");
+  assert.equal(crossLang.semantic, true);
+  assert.deepEqual(crossLang.decisions.map(d => [d.title, d.reason]), [["Mute phone alerts overnight", "semantic"]]);
+  assert.deepEqual(crossLang.descriptions, []);
+
+  // Short follow-up with a misleading topic: bare-question semantic list still surfaces the right decision in top 3.
+  const followUp = selectContext({
+    sources: [decSource, descSource],
+    query: "Paint the fence green, water the garden, keep tools in the shed: a na telefonie?",
+    semantic: {
+      used: true,
+      lists: [
+        [hit("Paint the fence green", 0.88), hit("Water the garden in the evening", 0.72), hit("Keep tools in the shed", 0.65)],
+        [hit("Mute phone alerts overnight", 0.93)],
+      ],
+    },
+  });
+  assert.equal(followUp.semantic, true);
+  assert.ok(titles(followUp.decisions).includes("Mute phone alerts overnight"));
+  assert.equal(followUp.descriptions[0].document, "fence.md");
+
+  // Explicit reference stays #1 ahead of semantic hits.
+  const explicit = selectContext({
+    sources: [decSource],
+    query: "nocna cisza, patrz decisions.md#keep-tools-in-the-shed",
+    semantic: { used: true, lists: [[hit("Mute phone alerts overnight", 0.95)]] },
+  });
+  assert.deepEqual(explicit.decisions.map(d => [d.title, d.reason]), [
+    ["Keep tools in the shed", "reference"],
+    ["Mute phone alerts overnight", "semantic"],
+  ]);
+
+  // Reading by ids reports semantic: false.
+  const opened = selectContext({
+    sources: [decSource],
+    ids: [explicit.decisions[0].id],
+    semantic: { used: true, lists: [[hit("Mute phone alerts overnight", 0.95)]] },
+  });
+  assert.equal(opened.semantic, false);
+
+  // Explicitly referencing a description carries REFERENCE_SCORE to its linked decision even when absent from semantic hits.
+  const guide = description("guide.md", "# Guide\n\nSee [decisions.md#water-the-garden-in-the-evening](decisions.md#water-the-garden-in-the-evening).\n", { sourceId: "sp-1" });
+  const fromGuide = selectContext({
+    sources: [decSource, guide],
+    query: "co ustalono w guide.md",
+    semantic: {
+      used: true,
+      lists: [[
+        hit("Mute phone alerts overnight", 0.95),
+        hit("Paint the fence green", 0.90),
+        hit("Keep tools in the shed", 0.85),
+      ]],
+    },
+  });
+  assert.equal(fromGuide.semantic, true);
+  assert.equal(fromGuide.descriptions[0].document, "guide.md");
+  assert.equal(fromGuide.descriptions[0].reason, "reference");
+  assert.deepEqual([fromGuide.decisions[0].title, fromGuide.decisions[0].reason], ["Water the garden in the evening", "link"]);
 });

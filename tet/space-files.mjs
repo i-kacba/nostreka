@@ -688,7 +688,7 @@ export function createSpaceFiles(db, options = {}) {
     return updated;
   }
 
-  function readTextForEmbedding(space, row) {
+  function readTextForEmbedding(space, row, { rawOnly = false } = {}) {
     const binding = effectiveBinding(space);
     if (isLocalHost(binding.storageHostId)) {
       const local = readTextIfLocal(space, row.relPath);
@@ -702,6 +702,7 @@ export function createSpaceFiles(db, options = {}) {
       remoteTextCache.set(key, cached);
       return cached;
     }
+    if (rawOnly) return null;
     return typeof row.words === "string" && row.words.trim() ? row.words : null;
   }
 

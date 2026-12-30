@@ -38,7 +38,7 @@ function resolve(rows, caller, { space, projects = [] }) {
 
 const unavailable = { status: "unavailable", partial: true };
 
-export async function lookupContext({ access, topics, read, kata, owner }, { scope = {}, query, ids, cursor }, signal) {
+export async function lookupContext({ access, topics, read, kata, owner, embeddings, allowExternal }, { scope = {}, query, ids, cursor }, signal) {
   const current = () => {
     const state = access();
     return state?.caller && resolve(state.rows, state.caller, scope);
@@ -72,6 +72,7 @@ export async function lookupContext({ access, topics, read, kata, owner }, { sco
     }
   }
   const sources = new Array(jobs.length);
+  const deletedDecisions = new Set();
   const reads = new Map();
   // A stalled folder must not occupy the slots needed by another Space or project.
   const folders = Map.groupBy(jobs.map((job, index) => ({ ...job, index })), job => job.target.id);
@@ -90,12 +91,14 @@ export async function lookupContext({ access, topics, read, kata, owner }, { sco
       const file = await reads.get(key);
       deadline.throwIfAborted();
       if (!file || (itemId && file.itemId !== itemId)) {
+        if (metadata.kind === "decisions" && !file && allowed()) deletedDecisions.add(target.id);
         partial ||= metadata.kind !== "decisions";
         return;
       }
       sources[index] = { ...file, ...metadata, owner, space: holder.id, project: target.kataProject, sourceId: target.id };
     } catch (error) {
       signal.throwIfAborted();
+      if (metadata.kind === "decisions" && error?.status === 404 && allowed()) deletedDecisions.add(target.id);
       if (metadata.kind !== "decisions" || error?.status !== 404) partial = true;
     }
   };
@@ -111,8 +114,24 @@ export async function lookupContext({ access, topics, read, kata, owner }, { sco
   }
   signal.throwIfAborted();
   if (!allowed()) return unavailable;
+  const loaded = sources.filter(Boolean);
+  let semantic;
+  const question = typeof query === "string" ? query.trim() : "";
+  if (!ids?.length && !cursor && question && embeddings?.rankDecisions) {
+    const decisionSources = loaded.filter(source => source.kind === "decisions");
+    try {
+      semantic = await embeddings.rankDecisions(decisionSources, question, {
+        owner, allowed, signal: deadline, allowExternal, deletedSources: [...deletedDecisions],
+      });
+    } catch (error) {
+      signal.throwIfAborted();
+      semantic = { used: false };
+    }
+    signal.throwIfAborted();
+    if (!allowed()) return unavailable;
+  }
   const membership = start.groups.map(group => group.targets.map(row => row.id));
-  const result = selectContext({ membership, sources: sources.filter(Boolean), query, ids, cursor, revision: scope.revision });
+  const result = selectContext({ membership, sources: loaded, query, ids, cursor, revision: scope.revision, semantic });
   const ambiguous = !!start.choices;
   partial ||= requested.size > 0;
   return { ...result, partial, ...(result.status === "no_match" && { noMatch: true }), ...(ambiguous && { projects: start.choices }),
