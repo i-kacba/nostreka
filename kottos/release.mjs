@@ -651,7 +651,7 @@ export async function unpackRelease({ releaseDir, keyPath = defaultPublicKeyPath
     const application = join(dir, "nostreka-ai");
     if (existsSync(application)) renameSync(application, join(stagingDir, "previous"));
     renameSync(unpacked, application);
-    return { ok: true, tag: release.tag, commit: release.commit, manifest_digest: release.oci.manifest_digest, application };
+    return { ok: true, tag: release.tag, build: release.build, commit: release.commit, manifest_digest: release.oci.manifest_digest, application };
   } catch (err) {
     if (signal?.aborted) throw new ReleaseVerificationError("aborted", "Unpacking aborted.");
     throw err;
