@@ -5307,7 +5307,7 @@ export function initWindow(win) {
           checkScreenshot();
           updateAddress(win);
         }
-        if (sync.sharing) sync.changed();
+        if (sync.sharing) sync.changed("tabs");
         const tab = win.gBrowser.getTabForBrowser(browser);
         const view = tab && viewFor(tab);
         const ownPage = viewOrigin && view?.id && uri.specIgnoringRef === page(view);
@@ -5449,7 +5449,6 @@ function tabLabelChanged({ target, detail }) {
   if (detail.changed.includes("label") && (view?.threadId || view?.threadTab || view?.attachmentId || view?.path)) mark(target);
 }
 
-const threadsFilter = t("Threads ·", "Wątki ·");
 let createdTime;
 const queryMatches = new WeakMap();
 
@@ -5485,6 +5484,8 @@ function addDraftShortcuts(win) {
         return;
       }
       const text = bar.value.trim();
+      // The selected row says what Enter opens. Only a field that is still loading its rows has none.
+      if (!text && bar.view.selectedRowIndex === 0) return;
       if (text.startsWith(spaceAddress(""))) {
         event.preventDefault();
         event.stopPropagation();
@@ -5494,26 +5495,9 @@ function addDraftShortcuts(win) {
         else unavailable();
         return;
       }
-      if (!allHosts().length) {
-        if (!text.startsWith(threadsFilter)) return;
-        event.preventDefault();
-        event.stopPropagation();
-        return;
-      }
-      const matches = text ? localMatches(text, win) : [];
-      const action = matches.find(match => match.exact);
-      if (text && !action) {
-        if (text.startsWith(threadsFilter)) {
-          event.preventDefault();
-          event.stopPropagation();
-          const [first] = matches;
-          if (first) {
-            closeBar(win);
-            first.command(win);
-          }
-        }
-        return;
-      }
+      if (!allHosts().length) return;
+      const action = text && localMatches(text, win).find(match => match.exact);
+      if (text && !action) return;
       event.preventDefault();
       event.stopPropagation();
       closeBar(win);
@@ -5558,14 +5542,14 @@ function threadGroup(thread, cutoff) {
     : "Settled";
 }
 
+const addressLike = /^(?:[a-z][\w+.-]*:|(?:[^\s./]+\.)+[^\s./]+(?:\/|$))/i;
 function localMatches(query, win) {
   const owners = allHosts();
   const contactKey = catalog?.contact && catalog.contact.environmentId + "/" + catalog.contact.threadId;
   const cutoff = Date.now() - archiveAfter;
-  const filter = query.startsWith(threadsFilter);
-  const text = (filter ? query.slice(threadsFilter.length) : query).trim().toLowerCase();
+  const text = query.trim().toLowerCase();
   const matches = [];
-  if (!filter && text) {
+  if (text) {
     const filesPrefix = PathUtils.toFileURI(host.filesPath) + "/";
     const trimmed = query.trim();
     const bare = trimmed.replace(/\/$/, "");
@@ -5596,7 +5580,7 @@ function localMatches(query, win) {
       }
     }
   }
-  if (!filter && text) {
+  if (text) {
     for (const { id, name, parentId, archived } of catalog?.spaces ?? []) {
       if (parentId || !name.toLowerCase().includes(text)) continue;
       matches.push({ label: name, icon, space: !archived, archived, command: window => openSpace(window, id),
@@ -5621,6 +5605,7 @@ function localMatches(query, win) {
           recent: Date.parse(thread.lastMessageAt),
           thread,
           owner,
+          ref: { source: "seszat", environmentId: owner.environmentId, threadId: thread.id },
           command: (window) =>
             away(owner)
               ? openSettings(window, "computer")
@@ -5633,7 +5618,7 @@ function localMatches(query, win) {
         });
       }
     }
-  if (!filter && text) {
+  if (text) {
     for (const owner of owners)
       for (const file of owner.files) {
         if (file.title.toLowerCase().includes(text)) {
@@ -5657,13 +5642,13 @@ function localMatches(query, win) {
   if (catalog) {
     for (const row of catalog.history) {
       if (!row.title.toLowerCase().includes(text) || (row.live && row.ref.source !== "tet")) continue;
-      matches.push({ label: row.title, icon, recent: Date.parse(row.createdAt), archived: true,
+      matches.push({ label: row.title, icon, ref: row.ref, recent: Date.parse(row.createdAt), archived: true,
         command: window => openReference(window, row).catch(unavailable),
         createdAt: row.createdAt,
         extraPayload: { prettyName: row.ref.source === "tet" ? "Tet" : row.ref.source === "backup" ? "Nostreka" : "ChatGPT" } });
     }
     for (const file of catalog.files) {
-      if (filter || !text || !file.name.toLowerCase().includes(text)) continue;
+      if (!text || !file.name.toLowerCase().includes(text)) continue;
       matches.push({ label: file.name, icon,
         command: window => viewFile(window, homeHost(), { spaceId: file.spaceId,
           item: { id: file.id }, attachmentId: "saved-" + file.id, title: file.name }),
@@ -5688,7 +5673,7 @@ function localMatches(query, win) {
     }
   }
   const exact = byName.get(text);
-  const address = /^(?:[a-z][\w+.-]*:|(?:[^\s./]+\.)+[^\s./]+(?:\/|$))/i.test(query.trim());
+  const address = addressLike.test(query.trim());
   const destination =
     matches.find((match) => match.sameAddress) || (!address && exact?.length === 1 && exact[0]);
   if (destination) {
@@ -5706,7 +5691,7 @@ function localMatches(query, win) {
 
 export function isConversationQuery(context, win) {
   return (
-    ((windows.has(win) && (allHosts().length || context.searchString.startsWith(threadsFilter))) ||
+    ((windows.has(win) && allHosts().length) ||
       (!context.searchString && !sync.connected)) &&
     win &&
     !context.isPrivate &&
@@ -5724,16 +5709,16 @@ function matchesFor(context, win) {
   return matches;
 }
 
-// An explicit thread search or exact local destination must not fall through to web search.
+// An exact local destination must not fall through to web search.
 function priority(query, matches) {
   if (!query) return 1;
-  return query.startsWith(threadsFilter) || matches[0]?.exact ? 2 : 0;
+  return matches[0]?.exact ? 2 : 0;
 }
 
 export function conversationPriority(context, win) {
   if (!isConversationQuery(context, win)) return 0;
   const query = context.searchString;
-  const matches = query && !query.startsWith(threadsFilter) ? matchesFor(context, win) : [];
+  const matches = query ? matchesFor(context, win) : [];
   return priority(query, matches);
 }
 
@@ -5747,13 +5732,12 @@ function formatDates(actions) {
   return actions;
 }
 
-function newThreadLabel() {
+// Only what stops a new thread from starting is worth a note beside it.
+function newThreadNote() {
   const owner = defaultHost();
   if (!owner) return t("Choose a computer", "Wybierz komputer");
   if (owner.setup) return t("Set up local threads", "Skonfiguruj lokalne wątki");
   if (away(owner)) return owner.name + " · Offline";
-  const project = projectFor(owner);
-  return owner.name + " · " + (project?.title || t("No folder", "Bez folderu"));
 }
 
 // Until this profile's saved computers and account are read, having none does not mean a fresh start.
@@ -5761,76 +5745,76 @@ let startupRead = false;
 let offered;
 
 // An open new tab field keeps the actions it was opened with, so ask again when what they depend on changes.
-// The first row is always selected. A lower one means the person is already choosing.
+// Another row than the one selected at the start means that the person is already choosing.
+function atStart({ selectedRowIndex, selectedResult, visibleResults }) {
+  return selectedRowIndex < 0 || selectedResult.payload.selectFirst ||
+    (!selectedRowIndex && !visibleResults.at(-1).payload.selectFirst);
+}
 function refreshNewTab() {
   const state = JSON.stringify([startupRead, sync.connected, !!catalog, allHosts().map(h => [h.environmentId, h.ready])]);
   if (state === offered) return;
   offered = state;
   for (const { gURLBar: bar } of windows) {
-    if (bar.hasAttribute("zen-newtab") && bar.focused && !bar.value && !bar.searchMode && bar.view.selectedRowIndex < 1) bar.search("");
+    if (bar.hasAttribute("zen-newtab") && bar.focused && !bar.value && !bar.searchMode && atStart(bar.view)) bar.search("");
   }
 }
 for (const topic of [hostsTopic, statusTopic, catalogTopic]) Services.obs.addObserver(refreshNewTab, topic);
 
+const titleLimit = 3;
+const threadLimit = 5;
+
+// Pages come first. A `position` counts from the end of the list: threads stand last, above New thread.
 export function conversationActions(context, win) {
   const query = context.searchString;
   if (!win?.gURLBar.hasAttribute("zen-newtab") || PrivateBrowsingUtils.isWindowPrivate(win)) {
     return { actions: [], priority: 0 };
   }
-  const setup = startupRead && !query.trim() && !sync.connected
+  const text = query.trim();
+  const setup = startupRead && !text && !sync.connected
     ? [...(!managed && !allHosts().length ? [localAction] : []), ...(suggestImport() ? [importAction] : []), connectAction] : [];
   if ((!allHosts().length && !catalog) || !windows.has(win)) {
     return { actions: setup, priority: priority(query, []) };
   }
-  const matches = matchesFor(context, win);
-  if (query.startsWith(threadsFilter)) {
-    if (matches.length) {
-      matches[0].exact = true;
-    }
-    return { actions: formatDates(matches.slice(0, context.maxResults)), priority: 2 };
+  const matches = text ? matchesFor(context, win) : [];
+  const actions = matches.slice(0, titleLimit).map(match => ({ ...match, position: -2 }));
+  actions.push({
+    label: text ? t(`New thread: “${text}”`, `Nowy wątek: „${text}”`) : t("New thread", "Nowy wątek"),
+    icon,
+    position: -1,
+    command: (window) => openDraft(window, query).catch(unavailable),
+    extraPayload: { prettyName: newThreadNote(), ...(!text && { selectFirst: true, shortcutContent: "↵" }) },
+  });
+  return { actions: [...setup, ...formatDates(actions)], priority: priority(query, matches) };
+}
+
+// An address says nothing about a thread, so it stays in the browser.
+export function canRecallThreads(context, win) {
+  const text = context.searchString.trim();
+  return text.length > 2 && text.length <= 200 && !addressLike.test(text) && isConversationQuery(context, win);
+}
+
+/** Threads that use the typed words or are close to them in meaning, also settled ones. Each stands once, below those found by title. */
+export async function recalledThreads(context, win) {
+  const query = context.searchString.trim();
+  // Tet can be offline or still indexing, and a computer can be asleep. Whatever answers in time is enough.
+  const soon = request => Promise.race([request, new Promise(done => win.setTimeout(done, 3000, []))]).catch(() => []);
+  const lists = await Promise.all([
+    soon(broker("searchConversations", { query }).then(({ hits }) => hits.filter(hit => !hit.contact).map(hit => hit.ref))),
+    soon(broker("similarThreads", { query }).then(({ refs }) => refs)),
+  ]);
+  const key = ref => JSON.stringify([ref.source, ref.environmentId, ref.threadId]);
+  const known = new Map(localMatches("", win).map(match => [key(match.ref), match]));
+  // An imported conversation continued here is one thread.
+  for (const { ref, live } of catalog?.history ?? []) {
+    const match = live && known.get(key({ source: "seszat", ...live }));
+    if (match) known.set(key(ref), match);
   }
-  const actions = [
-    {
-      label: t("New thread", "Nowy wątek"),
-      icon,
-      command: (window) => openDraft(window, query).catch(unavailable),
-      extraPayload: { prettyName: newThreadLabel() },
-    },
-  ];
-  if (!query.trim()) {
-    actions.push({
-      label: t("Threads", "Wątki"),
-      icon,
-      command: (window) => {
-        window.gZenUIManager.handleNewTab(false, false, "tab", true);
-        window.gURLBar.search(threadsFilter + " ");
-      },
-      extraPayload: { prettyName: t("Active, settled and archived", "Aktywne, dokończone i zarchiwizowane") },
-    });
-    if (
-      Services.prefs.getBoolPref("zen.library.enabled", false) &&
-      !win.gZenVerticalTabsManager.hidesTabsToolbar &&
-      !win.gZenWorkspaces.privateWindowOrDisabled
-    ) {
-      actions.push({
-        label: t("Files", "Pliki"),
-        icon: "chrome://browser/skin/zen-icons/folder.svg",
-        command: (window) =>
-          window.ChromeUtils.importESModule("moz-src:///zen/library/ZenLibrary.mjs", {
-            global: "current",
-          }).ZenLibrary.toggle("files"),
-        extraPayload: { prettyName: t("Library", "Biblioteka") },
-      });
-    }
+  const titles = matchesFor(context, win).slice(0, titleLimit);
+  const titled = new Set(titles.map(match => match.ref && key(match.ref)));
+  const ranks = new Map();
+  for (const refs of lists) {
+    const found = new Set(refs.map(ref => known.get(key(ref))).filter(match => match && !titled.has(key(match.ref))));
+    for (const [i, match] of [...found].entries()) ranks.set(match, (ranks.get(match) ?? 0) + 1 / (61 + i));
   }
-  if (catalog) {
-    actions.push({ label: query.trim() ? t("Search threads and messages", "Szukaj w wątkach i wiadomościach") : "Spaces",
-      icon, command: window => openSpaces(window, "personal", "history", query.trim()),
-      extraPayload: { prettyName: query.trim() ? t("Search in Spaces", "Szukaj w Spaces") : t("History, notes and files", "Historia, notatki i pliki") } });
-  }
-  if (catalog && !query.trim()) actions.push({ label: "Tet", icon: "chrome://browser/content/zen-images/tet-small.svg", command: window => openTet(window),
-    extraPayload: { prettyName: t("Quick reply", "Szybka odpowiedź") } });
-  const visible = actions.concat(setup).slice(0, 7);
-  visible.push(...matches.slice(0, 7 - visible.length));
-  return { actions: formatDates(visible), priority: priority(query, matches) };
+  return formatDates([...ranks].sort((a, b) => b[1] - a[1]).slice(0, threadLimit - titles.length).map(([match]) => match));
 }

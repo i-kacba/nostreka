@@ -121,7 +121,7 @@ async function profile(client, devices, store, extra = {}) {
     },
     setTimeout: fn => { timer = fn; }, clearTimeout() {},
     Ci: {}, Cc: { "@mozilla.org/widget/useridleservice;1": { getService: () => ({
-      addIdleObserver(observer) { presence = observer; }, removeIdleObserver() { presence = null; } }) } },
+      addIdleObserver(observer, seconds) { assert.equal(seconds, 300); presence = observer; }, removeIdleObserver() { presence = null; } }) } },
     ...extra,
   });
   await sync.init({ addEventListener() {} });
@@ -350,7 +350,64 @@ test("an unattended computer reads another one's changes together, once somebody
   await a.tick();
   const { revision } = store;
   b.prefs.setBoolPref("zen.view.show-newtab-button-top", true);
+  b.sync.changed("tabs"); // A sidebar notification must not mask a settings edit.
   await b.tick();
   assert.ok(store.revision > revision);
   assert.equal(b.prefs.getBoolPref(side), false);
+});
+
+test("unchanged sidebar notifications leave remote tabs pending until the user returns", async t => {
+  directory(t);
+  const clients = await Promise.all(["A", "B"].map(name => Connect.begin(origin, name)));
+  const devices = clients.map(c => ({ id: c.id, publicKey: c.credentials().publicKey, sidebar: true }));
+  const store = { revision: 1, state: { items: {}, devices: Object.fromEntries(devices.map(d => [d.id, "Browser"])) } };
+  const space = "{12345678-1234-1234-1234-123456789012}";
+  const sidebar = runInNewContext(source("Sidebar") + "\n({ merge, checkedItems, isEmpty })", {
+    ...sharing, URL, canonicalJSON, structuredClone, allHosts: () => [],
+  });
+  async function desktop(client) {
+    let items = sidebar.checkedItems({
+      layout: { kind: "layout", data: { spaces: [space], essentialTabs: [] } },
+      [space]: { kind: "space", data: { uuid: space, name: "One" } },
+    });
+    const p = await profile(client, devices, store, {
+      ...sidebar, managed: false, connectRoutes: async () => true, localOperator: async () => null,
+      collect: () => structuredClone(items), apply(value) { items = structuredClone(value); return value; },
+    });
+    await p.sync.choose("tabs", true);
+    await p.tick();
+    return Object.assign(p, {
+      count: () => items[space].data.children.length,
+      add(i) {
+        const tabId = `1234567890-${i}`;
+        items[space].data.children.push(tabId);
+        items[tabId] = { kind: "tab", data: { tabId, workspaceUuid: space, url: `https://example.org/${i}` } };
+        items = sidebar.checkedItems(items);
+        p.sync.changed("tabs");
+      },
+    });
+  }
+  const a = await desktop(clients[0]), b = await desktop(clients[1]);
+  await a.tick();
+  const start = b.reads;
+  b.present(false);
+  for (let i = 1; i <= 6; i++) {
+    a.add(i);
+    await a.tick();
+    b.sync.directoryChanged();
+    b.sync.changed("tabs");
+    await b.tick();
+  }
+  assert.equal(b.reads, start);
+  assert.equal(b.count(), 0);
+  b.present(true);
+  await b.tick();
+  assert.equal(b.reads, start + 1);
+  assert.equal(b.count(), 6);
+  b.present(false);
+  b.add(7);
+  await b.tick();
+  a.sync.directoryChanged();
+  await a.tick();
+  assert.equal(a.count(), 7);
 });

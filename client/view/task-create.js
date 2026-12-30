@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 import { button, dialog, el, request, t } from "./ui.js";
 
-export function createTask(project, projects, onCreated) {
+// `draft` fills the form in from a report. Without a clear project the person chooses one.
+export function createTask(project, projects, onCreated, draft) {
   const title = Object.assign(el("input"), { maxLength: 240 });
   const body = Object.assign(el("textarea"), { rows: 5, maxLength: 50000 });
   const where = el("select");
+  if (draft && !project) where.append(new Option(t("Choose a project", "Wybierz projekt"), ""));
   for (const { id, name } of projects) {
     const option = new Option(name, id);
     option.dataset.project = id;
@@ -18,7 +20,7 @@ export function createTask(project, projects, onCreated) {
   let previous, once;
   const add = button(t("Create task", "Dodaj zadanie"), async () => {
     const values = { project: where.value, title: title.value.trim(), body: body.value,
-      priority: priority.value ? Number(priority.value) : undefined };
+      priority: priority.value ? Number(priority.value) : undefined, report: draft?.report, assessment: draft?.assessment };
     const signature = JSON.stringify(values);
     if (signature !== previous) once = crypto.randomUUID();
     previous = signature;
@@ -29,10 +31,19 @@ export function createTask(project, projects, onCreated) {
       if (!box.open) return;
       box.close();
       await onCreated(task);
+    } catch (error) {
+      draft?.failed();
+      throw error;
     } finally { fields.forEach(field => { field.disabled = false; }); }
   }, "primary");
-  add.disabled = true;
-  title.oninput = () => { add.disabled = !title.value.trim(); };
+  if (draft) {
+    title.value = draft.title;
+    body.value = draft.body;
+    body.rows = 12;
+  }
+  const check = () => { add.disabled = !title.value.trim() || !where.value; };
+  title.oninput = where.onchange = check;
+  check();
   const box = dialog(t("New task", "Nowe zadanie"),
     el("div", "stack new-space-task", el("label", "", t("Title", "Tytuł"), title),
       el("div", "row wrap", el("label", "grow", t("Project", "Projekt"), where), el("label", "grow", t("Priority", "Priorytet"), priority)),

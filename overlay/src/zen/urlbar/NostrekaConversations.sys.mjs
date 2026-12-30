@@ -304,20 +304,26 @@ export function installConversations(win, { locale, remoteTabs, parentOf, expand
   });
   const clearPages = clearButton(pl ? "Zamknij pozostałe karty" : "Close other tabs",
     () => workspaces.closeAllUnpinnedTabs());
-  const newTab = button("create", "plus", pl ? "Nowa karta" : "New tab",
-    () => doc.getElementById("cmd_newNavigatorTab").doCommand());
+  const newTabLabel = pl ? "Nowa karta" : "New tab";
+  const newTab = button("", "globe", newTabLabel, () => doc.getElementById("cmd_newNavigatorTab").doCommand(), true);
+  shortcutTooltip(newTab, "key_newNavigatorTab", newTabLabel);
   newTab.addEventListener("contextmenu", event => {
     event.preventDefault();
     event.stopPropagation();
     doc.getElementById("zenCreateNewPopup").openPopupAtScreen(event.screenX, event.screenY, true, event);
   });
-  const tabbar = element("div", "nostreka-tabbar", element("span", "", pl ? "Karty" : "Tabs"), clearPages, newTab);
-  for (const type of ["mousedown", "click", "dblclick"]) tabbar.addEventListener(type, e => e.stopPropagation());
+  // Above the list that scrolls, so a long list of threads never moves these away.
+  const starters = element("div", "", newTab, button("", "chat", compose, () => start(), true));
+  starters.id = "nostreka-new";
+  const tabbar = element("div", "nostreka-tabbar", element("span", "", pl ? "Karty" : "Tabs"), clearPages);
+  for (const bar of [starters, tabbar]) {
+    for (const type of ["mousedown", "click", "dblclick"]) bar.addEventListener(type, e => e.stopPropagation());
+  }
 
   const remoteToggle = button("remote-toggle", "globe", t("Remote tabs", "Zdalne karty"), () => {
     remotePanel.hidden = !remotePanel.hidden;
     remoteToggle.setAttribute("aria-expanded", String(!remotePanel.hidden));
-    remoteReload.hidden = remotePanel.hidden;
+    remoteReload.hidden = remoteNew.hidden = remotePanel.hidden;
     if (!remotePanel.hidden) { closeStatus.hidden = true; reloadRemote(); }
   }, true);
   remoteToggle.setAttribute("aria-expanded", "false");
@@ -343,7 +349,7 @@ export function installConversations(win, { locale, remoteTabs, parentOf, expand
   closeStatus.setAttribute("role", "status");
   closeStatus.hidden = remoteClose.hidden = true;
   const remotePanel = element("div", "remote-panel", remoteSearch, remoteClose, closeStatus, remoteList);
-  remotePanel.hidden = remoteReload.hidden = true;
+  remotePanel.hidden = remoteReload.hidden = remoteNew.hidden = true;
   const remoteBox = element("div", "", element("div", "remote-bar", remoteToggle, remoteReload, remoteNew), remotePanel);
   remoteBox.id = "nostreka-remote-tabs";
   for (const type of ["mousedown", "click", "dblclick"]) remoteBox.addEventListener(type, e => e.stopPropagation());
@@ -459,7 +465,7 @@ export function installConversations(win, { locale, remoteTabs, parentOf, expand
   jumpNote.setAttribute("role", "status");
   area.append(jumpNote);
   const door = element("div", "", element("div", "sky", tetButton, spacesButton),
-    element("div", "threadbar", toggle, clearThreads, find, button("create", "plus", compose, () => start())));
+    element("div", "threadbar", toggle, clearThreads, find));
   door.id = "nostreka-conversations";
   door.setAttribute("skipintoolbarset", "true");
   for (const type of ["mousedown", "click", "dblclick"]) door.addEventListener(type, e => e.stopPropagation());
@@ -870,6 +876,7 @@ export function installConversations(win, { locale, remoteTabs, parentOf, expand
     strip?.removeAttribute("nostreka-tabs-label");
     strip = next;
     if (strip) {
+      strip.parentElement.before(starters);
       strip.before(door);
       strip.after(groupsBox);
       groupsBox.after(remoteBox);
@@ -885,6 +892,7 @@ export function installConversations(win, { locale, remoteTabs, parentOf, expand
           "pictureinpicture", "soundplaying", "sharing", "multiselected", "nostreka-offline-host", "hidden", "closing", "split-view", "split-view-group"],
       });
     } else {
+      starters.remove();
       door.remove();
       groupsBox.remove();
       remoteBox.remove();

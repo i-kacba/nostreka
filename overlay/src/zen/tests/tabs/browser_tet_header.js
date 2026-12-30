@@ -48,7 +48,7 @@ add_task(async function test_tet_button_remembers_full_view() {
   }
 });
 
-// Tet must stay on the edge and the create button must fit even with both status indicators.
+// Tet must stay on the edge and Search must fit even with both status indicators.
 add_task(async function test_tet_header_geometry() {
   await window.gZenWorkspaces.promiseInitialized;
   await SpecialPowers.pushPrefEnv({ set: [["zen.view.sidebar-expanded", true]] });
@@ -72,8 +72,6 @@ add_task(async function test_tet_header_geometry() {
       ok(rect(".tet").right <= rect(".spaces").left, "Tet leaves room for Spaces");
       ok(rect(".spaces b").width >= 16 && rect(".spaces b").right <= width, "The count stays readable at " + width);
       if (width >= 144) is(rect(".threads span").left - bar.left, 14, "Threads aligns with Tabs");
-      const create = rect(".create");
-      ok(create.width && create.right <= bar.right, "Create fits at " + width);
       is(!!rect(".find").width, width > 188, "Search fits alongside the title");
       is(!!rect(".say").width, width > 212, "Speech follows the available width");
     }
@@ -83,6 +81,27 @@ add_task(async function test_tet_header_geometry() {
     is(rect(".sky").height, 0, "An empty top tier takes no space");
   } finally {
     header.remove();
+  }
+});
+
+// The names of both buttons above the list must never be cut off, and one of name and icon always shows.
+add_task(async function test_new_tab_and_thread_buttons_fit() {
+  await window.gZenWorkspaces.promiseInitialized;
+  await SpecialPowers.pushPrefEnv({ set: [["zen.view.sidebar-expanded", true]] });
+  const starters = document.getElementById("nostreka-new").cloneNode(true);
+  starters.style.cssText = "position: fixed; visibility: hidden; top: 0; left: 0; margin: 0";
+  document.body.append(starters);
+  try {
+    for (const width of [132, 155, 156, 172, 214, 215, 240, 340]) {
+      starters.style.width = width + "px";
+      for (const button of starters.children) {
+        const [icon, name] = button.children;
+        ok(button.scrollWidth <= button.clientWidth, name.textContent + " fits at " + width);
+        ok(icon.getBoundingClientRect().width || name.getBoundingClientRect().width, "The button shows what it does");
+      }
+    }
+  } finally {
+    starters.remove();
   }
 });
 

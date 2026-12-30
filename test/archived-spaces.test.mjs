@@ -254,13 +254,13 @@ test("a run waiting for its computer ends with an archived Space unless its help
 // Catches an archived Space or its threads missing from the address bar, unmarked, or ahead of everyday ones.
 test("the address bar finds archived Spaces and marks them", () => {
   const source = readFileSync(new URL("../overlay/src/zen/urlbar/Nostreka.sys.mjs", import.meta.url), "utf8");
-  const code = source.match(/^function (?:localMatches|threadGroup)\([\s\S]*?^}/gm).join("\n");
+  const code = source.match(/^const addressLike = .*|^function (?:localMatches|threadGroup)\([\s\S]*?^}/gm).join("\n");
   const opened = [];
   const thread = (id, title) => [id, { id, title, updatedAt: "2026-12-25", lastMessageAt: "2026-12-25" }];
   const owner = { environmentId: "pc", name: "PC", files: [], projects: new Map(), threads: new Map([thread("a", "Flat paint"), thread("b", "Flat rent")]) };
   const spaces = [{ id: "personal", name: "Personal" }, { id: "old", name: "Flat", archived: true }, { id: "new", name: "Flat hunt" }];
   const localMatches = runInNewContext(code + "\nlocalMatches", {
-    allHosts: () => [owner], tabs: () => [], PathUtils: { toFileURI: () => "file:///files" }, host: {}, icon: "", threadsFilter: "threads:", archiveAfter: 1,
+    allHosts: () => [owner], tabs: () => [], PathUtils: { toFileURI: () => "file:///files" }, host: {}, icon: "", archiveAfter: 1,
     groupNames: { Thread: "Thread", Archived: "Archived" }, busy: () => false, away: () => false, t: en => en, spaceLabel, listedSpace: id => spaces.find(s => s.id === id),
     openSpace: (_, id) => opened.push(id),
     catalog: { spaces, threadSpaces: { '["pc","a"]': "old", '["pc","b"]': "personal" }, history: [],
@@ -271,4 +271,26 @@ test("the address bar finds archived Spaces and marks them", () => {
     ["flat.pdf", "Saved file · Archived Space"], ["Flat", "Space · Archived"], ["Flat paint", "Thread · Archived Space · PC"]]);
   matches[3].command({});
   assert.deepEqual(opened, ["old"]);
+});
+
+// Catches a thread listed twice, one already found by its title, or a settled one missing when only its messages match.
+test("a new tab recalls threads by their words and meaning, each once", async () => {
+  const source = readFileSync(new URL("../overlay/src/zen/urlbar/Nostreka.sys.mjs", import.meta.url), "utf8");
+  const code = source.match(/^const (?:titleLimit|threadLimit) = .*|^(?:export )?async function recalledThreads\([\s\S]*?^}/gm).join("\n").replace("export ", "");
+  const ref = (threadId, messageId) => ({ source: "seszat", environmentId: "pc", threadId, messageId });
+  const rows = ["titled", "settled", "both", "a", "b", "c", "d"].map(id => ({ label: id, ref: ref(id) }));
+  const replies = {
+    searchConversations: () => ({ hits: [ref("settled", "1"), ref("settled", "2"), ref("both", "3"), ref("titled", "4")].map(ref => ({ ref }))
+      .concat({ ref: { source: "chatgpt", environmentId: "old", threadId: "import", messageId: "5" } }, { ref: ref("a", "6"), contact: true }) }),
+    similarThreads: () => ({ refs: ["both", "gone", "b", "c", "d"].map(id => ref(id, "m")) }),
+  };
+  const recall = runInNewContext(code + "\nrecalledThreads", {
+    broker: async method => replies[method](), localMatches: () => rows, matchesFor: () => [rows[0]], formatDates: list => list,
+    catalog: { history: [{ ref: { source: "chatgpt", environmentId: "old", threadId: "import" }, live: { environmentId: "pc", threadId: "a" } }] },
+  });
+  const labels = async () => [...await recall({ searchString: " disk " }, { setTimeout() {} })].map(row => row.label);
+  assert.deepEqual(await labels(), ["both", "settled", "b", "a"]);
+  // Tet is offline: the words still find their threads.
+  replies.similarThreads = () => { throw new Error("offline"); };
+  assert.deepEqual(await labels(), ["settled", "both", "a"]);
 });

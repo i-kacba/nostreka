@@ -9,6 +9,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { promoteRelease } from "../kottos/promote.mjs";
 import {
   DEFAULT_LATEST_URL,
   MANIFEST_FILE_NAME,
@@ -600,4 +601,81 @@ test("unpackRelease takes only the application, replaces an earlier one and keep
   assert.equal(readFileSync(join(app, "nostreka-ai"), "utf8"), "two");
   assert.deepEqual(leftovers(), []);
   assert.equal(existsSync(join(tmp, "opt")), false);
+});
+
+test("promotion verifies a private image, rechecks raced builds and closes the probe on interruption", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "kottos-promote-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const keyPath = join(dir, "ai.pub.pem");
+  writeFileSync(keyPath, publicKey.export({ type: "spki", format: "pem" }));
+  const commit = "1".repeat(40);
+  const build = 2500;
+  const oci = makeOciArchive(dir, OCI_ASSET_NAME, { commit, files: {
+    "opt/nostreka-ai/nostreka-ai": "app",
+    "opt/nostreka-ai/release.json": JSON.stringify({ build, commit }),
+  } });
+  const envelope = makeSignedRelease(privateKey, { build, commit, ociSha256: oci.archiveSha256 });
+  writeFileSync(join(dir, MANIFEST_FILE_NAME), JSON.stringify(envelope));
+  const options = { releaseDir: dir, keyPath };
+  const id = "sha256:" + "a".repeat(64);
+  const ref = "nostreka@" + id;
+  let staged;
+  let latest;
+  let closed = 0;
+  let attempts = 0;
+  let controller;
+  const run = async (...args) => {
+    switch (args.slice(0, 2).join(" ")) {
+      case "image list":
+        if (!latest) return { images: [] };
+        writeFileSync(join(dir, "release.json"), JSON.stringify(latest));
+        return { images: [{ id: latest.id, channels: ["latest"], path: dir }] };
+      case "image add":
+        staged = args[2];
+        assert.equal(readFileSync(join(staged, ".release/nostreka-ai/nostreka-ai"), "utf8"), "app");
+        assert.equal(existsSync(join(staged, ".release", OCI_ASSET_NAME)), false);
+        assert.equal(JSON.parse(readFileSync(join(staged, "release.json"))).build, build);
+        return { image: { id } };
+      case "open " + ref:
+        controller?.abort();
+        return { session: { id: "probe" } };
+      case "image promote":
+        assert.deepEqual(args.slice(2), [ref, "--if-latest", latest?.id ?? "none"]);
+        attempts++;
+        if (!latest) {
+          latest = { id: "B", build: build + 1 };
+          throw Object.assign(new Error("race"), { code: "channel_changed" });
+        }
+        return { image: { id } };
+      case "close probe":
+        closed++;
+        return;
+      default: assert.fail(args.join(" "));
+    }
+  };
+
+  assert.equal((await promoteRelease({ ...options, run })).promoted, false);
+  assert.equal(existsSync(staged), false);
+  assert.equal(attempts, 1);
+  assert.equal(closed, 1);
+  latest = { id: "older", build: build - 1 };
+  const result = await promoteRelease({ ...options, run });
+  assert.equal(result.promoted, true);
+  assert.equal(attempts, 2);
+  assert.equal(closed, 2);
+  latest = { ...result, id };
+  assert.equal((await promoteRelease({ ...options, run })).promoted, false);
+  assert.equal(closed, 2);
+
+  latest = undefined;
+  controller = new AbortController();
+  await assert.rejects(promoteRelease({ ...options, run, signal: controller.signal }), { name: "AbortError" });
+  assert.equal(attempts, 2);
+  assert.equal(closed, 3);
+  assert.equal(existsSync(staged), false);
+
+  writeFileSync(join(dir, OCI_ASSET_NAME), "corrupted");
+  await assert.rejects(promoteRelease({ ...options, run: () => assert.fail("unexpected Kottos call") }),
+    { code: "oci_archive_digest_mismatch" });
 });

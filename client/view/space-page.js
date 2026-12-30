@@ -95,7 +95,7 @@ export function spacePage(main) {
   // `all` is the page of every Space at once. It keeps the place and the draft of Personal.
   let state, space, all, revision, isProject, selection = 0, generation = 0, refreshing = false;
   // The empty place is Start.
-  let tab = "inProgress", filter = "", limit = 5, tasks, taskError, documents, files, topicsView, topicsPlace, board, boardPlace, showing = "", entered = "", parentCareMode;
+  let tab = "inProgress", filter = "", limit = 5, tasks, taskError, documents, files, topicsView, topicsPlace, board, boardPlace, showing = "", entered = "", parentCareMode, parentWork;
   // `left` is the row the person used last, `back` the place to return to, `closed` the thread whose Undo is on offer.
   let left, back, opened, closed, awaited;
   const done = new Set(), closing = new Set();
@@ -280,6 +280,7 @@ export function spacePage(main) {
     if (!state || !space) return;
     const spaces = state.spaces.filter(s => !s.parentId && !s.archived);
     let mode;
+    const work = all ? [] : isProject ? parentWork : care.place()?.work;
     if (all) mode = undefined;
     else if (isProject) {
       const parent = space.parentId && state.spaces.find(s => s.id === space.parentId);
@@ -291,7 +292,7 @@ export function spacePage(main) {
     const visibility = JSON.stringify(state.spaces
       .map(s => [s.id, s.parentId ?? "", !!s.archived, s.visibleToOthers !== false, s.seesOthers !== false, s.kataProject ?? ""])
       .sort((a, b) => a[0].localeCompare(b[0])));
-    reports.setContext({ all, spaces, mode, visibility });
+    reports.setContext({ all, spaces, mode, work, visibility });
   }
   const summary = el("div", "space-totals");
   care.node.append(summary);
@@ -338,7 +339,7 @@ export function spacePage(main) {
     delivery.reset();
     across.reset();
     reports.reset();
-    parentCareMode = undefined;
+    parentCareMode = parentWork = undefined;
     summary.replaceChildren();
     lastTotals = undefined;
     nav.hidden = quickFilters.hidden = delivery.summary.hidden = across.node.hidden = true;
@@ -736,6 +737,7 @@ export function spacePage(main) {
         () => request("caretaker", { spaceId: space.parentId }),
         (value, failure) => {
           parentCareMode = value?.mode ?? (failure && (failure.status === 403 || failure.status === 404) ? "none" : undefined);
+          parentWork = value?.work;
           updateReportsContext();
         },
       ),

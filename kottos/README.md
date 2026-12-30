@@ -174,6 +174,25 @@ Set `KOTTOS_BIN` (or have `kottos` in `PATH`) to also run the Kottos integration
 
 Set `NOSTREKA_AI_PACKAGE` to `kottos/.test/nostreka-ai` to run them on a test package. CI runs the non-browser tests in these files against the package it has just built, and skips the Playwright browser scenarios (S1–S5) because Playwright and Chromium are not installed in the CI job.
 
+## Keeping the last two working releases (`kottos/promote.mjs`)
+
+Use a Kottos CLI with `image promote --if-latest` on your PATH (or set `KOTTOS_BIN`). All commands must use the same Kottos state directory. For an isolated trial, set `KOTTOS_STATE_DIR` to a new directory outside the checkout.
+
+```sh
+node kottos/release.mjs prepare --out /path/to/candidate --latest
+node kottos/promote.mjs --release /path/to/candidate
+kottos image list nostreka --json
+kottos open nostreka@latest --json
+# After a second successful promotion:
+kottos open nostreka@previous --json
+```
+
+Use a separate candidate directory for each concurrent preparation. To try a specific release, replace `--latest` with `--tag <tag>`. Close each copy you open with `kottos close <session-id>`. The original local commands above still work without Kottos.
+
+Promotion verifies the signed manifest and OCI archive again, unpacks a private copy, checks the embedded build and commit, then opens the exact image by ID. The profile waits for a seeded copy to pass `/healthz`. Only then does Kottos atomically move the old `latest` to `previous` and select the new image. Running copies keep their image and data.
+
+The signed build number determines order. If another promotion wins the race, the command compares again. An older build or a repeat returns `promoted: false`. A conflicting image for the current build fails. A failed check or cancellation before promotion leaves both channels unchanged. The command closes its probe and removes its temporary files. The input directory stays yours. Unpromoted images and older releases remain subject to Kottos image garbage collection.
+
 ## Fetching and verifying a Nostreka AI release (`kottos/release.mjs`)
 
 `kottos/release.mjs` reuses the Ed25519 manifest verification from [`ai-release.mjs`](../ai-release.mjs) and verifies the Linux `amd64` OCI image archive before staging it for local test runs.

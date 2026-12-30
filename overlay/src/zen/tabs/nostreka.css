@@ -143,6 +143,17 @@
   & .urlbarView-shortcutContent { color: var(--zen-selected-color) !important; }
 }
 
+/* Show a page of rows in a new tab, with New thread always in view below them. */
+#urlbar[zen-newtab] {
+  & #urlbar-results { max-height: min(492px, 57vh); scroll-padding-block-end: 52px; }
+  & .urlbarView-row[dynamicType=zen-actions]:last-child {
+    --floor: light-dark(white, rgb(26 26 26));
+    position: sticky; bottom: 0; z-index: 1;
+    &:not([selected]) { background-image: linear-gradient(var(--floor)); }
+    &:not([selected]):hover { background-image: linear-gradient(color-mix(in srgb, currentColor 6%, var(--floor))); }
+  }
+}
+
 #urlbar:not([focused], [zen-newtab], [breakout-extend]) [nostreka-address] {
   position: relative;
 
@@ -785,12 +796,12 @@ nostreka-files {
   }
 }
 
-:is(#nostreka-conversations, .nostreka-tabbar, #nostreka-remote-tabs, #nostreka-recent) {
+:is(#nostreka-new, #nostreka-conversations, .nostreka-tabbar, #nostreka-remote-tabs, #nostreka-recent) {
   -moz-window-dragging: no-drag;
   font: 400 13px/1.35 "Inter", system-ui, sans-serif;
   text-align: start;
 }
-:is(#nostreka-conversations, .nostreka-tabbar, #nostreka-remote-tabs, #nostreka-recent) :is(button,input,select) {
+:is(#nostreka-new, #nostreka-conversations, .nostreka-tabbar, #nostreka-remote-tabs, #nostreka-recent) :is(button,input,select) {
   appearance: none;
   padding: 0;
   margin: 0;
@@ -802,7 +813,7 @@ nostreka-files {
   min-width: 0;
   min-height: 0;
 }
-:is(#nostreka-conversations, .nostreka-tabbar, #nostreka-remote-tabs, #nostreka-recent) button {
+:is(#nostreka-new, #nostreka-conversations, .nostreka-tabbar, #nostreka-remote-tabs, #nostreka-recent) button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -811,8 +822,8 @@ nostreka-files {
   border-radius: 8px;
   text-align: start;
 }
-:is(#nostreka-conversations, .nostreka-tabbar, #nostreka-remote-tabs, #nostreka-recent) button:focus-visible { outline: 2px solid currentColor; outline-offset: -2px; }
-:is(#nostreka-conversations, .nostreka-tabbar, #nostreka-remote-tabs, #nostreka-recent) svg {
+:is(#nostreka-new, #nostreka-conversations, .nostreka-tabbar, #nostreka-remote-tabs, #nostreka-recent) button:focus-visible { outline: 2px solid currentColor; outline-offset: -2px; }
+:is(#nostreka-new, #nostreka-conversations, .nostreka-tabbar, #nostreka-remote-tabs, #nostreka-recent) svg {
   display: block; flex: none; width: 17px; height: 17px; fill: none; stroke: currentColor;
   stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round;
 }
@@ -849,6 +860,28 @@ nostreka-files {
   container: conversations / inline-size;
   flex: none; margin: 5px var(--zen-toolbox-padding) 0;
 }
+#nostreka-new {
+  container: starters / inline-size;
+  flex: none; display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin: 7px var(--zen-toolbox-padding) 2px;
+  & button {
+    overflow: hidden; font-weight: 600; background: light-dark(#dfe9fe, #364868); color: light-dark(#1f4bb0, #d6e5ff);
+    &:hover { background: light-dark(#cddcfd, #42567a); }
+  }
+  & svg { width: 16px; height: 16px; }
+}
+/* The names matter more than the icons, until not even they fit. */
+@container starters (width <= 214px) {
+  #nostreka-new { & svg { display: none; } & button { font-size: 12.5px; } }
+}
+@container starters (width < 156px) {
+  #nostreka-new svg { display: block; }
+  #nostreka-new span { display: none; }
+}
+:root:not([zen-sidebar-expanded=true]) #nostreka-new {
+  grid-template-columns: 1fr; margin-inline: auto; width: 36px;
+  & svg { display: block; width: 18px; height: 18px; }
+  & span { display: none; }
+}
 /* Stays rendered while empty, so that a screen reader notices its text. */
 #nostreka-jump-note {
   position: absolute; z-index: 5; inset-inline-start: 8px; pointer-events: none;
@@ -864,7 +897,7 @@ nostreka-files {
     color: light-dark(#245aea, #90b3ff); font: inherit; font-weight: 600; cursor: pointer;
   }
 }
-:is(#nostreka-conversations, .nostreka-tabbar, #nostreka-remote-tabs) {
+:is(#nostreka-new, #nostreka-conversations, .nostreka-tabbar, #nostreka-remote-tabs) {
   font: 400 13.5px/18px NostrekaInter, system-ui;
   letter-spacing: -.1px;
   color: light-dark(#142748, #f1f6ff);
@@ -950,11 +983,6 @@ nostreka-files {
   & .threads svg { display: none; }
   & .threads[data-offline] .offline { display: block; width: 15px; height: 15px; color: var(--amber); }
   & .find { width: 32px; color: var(--dim); }
-  & .create {
-    width: 30px; height: 30px; background: light-dark(#dfe9fe, #364868); color: light-dark(#1f4bb0, #d6e5ff);
-    & svg { stroke-width: 2.1; }
-    &:hover { background: #245aea; color: white; }
-  }
   @media (prefers-reduced-motion: no-preference) {
     & button:not(.tet) { transition: background .15s, color .15s; }
     & .nk-tet { transition: translate .25s cubic-bezier(.3, 1.6, .5, 1); }
@@ -1090,7 +1118,6 @@ nostreka-files {
     & > :is(.tabbrowser-tab, tab-group) { margin-inline: var(--zen-toolbox-padding) !important; }
     & #tabbrowser-arrowscrollbox-periphery {
       order: -2 !important; margin: 9px var(--zen-toolbox-padding) 0 !important;
-      & #tabs-newtab-button { display: none !important; }
     }
   }
   & .nostreka-tabbar {
@@ -1102,9 +1129,9 @@ nostreka-files {
     }
     & > span { margin-right: auto; padding: 0 8px; font: 670 15.5px/20px Schibsted, system-ui; letter-spacing: -.45px; }
   }
-  & #tabbrowser-tabs:has(#nostreka-conversations) .pinned-tabs-container-separator,
-  & #navigator-toolbox:has(.nostreka-tabbar) #zen-create-new-button { display: none !important; }
+  & #tabbrowser-tabs:has(#nostreka-conversations) .pinned-tabs-container-separator { display: none !important; }
 }
+#navigator-toolbox:has(#nostreka-new) :is(#zen-create-new-button, #tabs-newtab-button) { display: none !important; }
 :is(#nostreka-conversations, .nostreka-tabbar) .clear {
   opacity: 0; height: 26px; border-radius: 8px; padding: 0 8px;
   font-size: 12px; font-weight: 560; color: var(--dim);
@@ -1200,7 +1227,7 @@ nostreka-files {
     &.drop { background: light-dark(#dfe9fe, #364868) !important; }
   }
 }
-:root:is([inDOMFullscreen],[customizing]) :is(#nostreka-conversations, #nostreka-space-groups, .nostreka-tabbar, #nostreka-remote-tabs, #nostreka-recent, .nostreka-space-tray) { display: none; }
+:root:is([inDOMFullscreen],[customizing]) :is(#nostreka-new, #nostreka-conversations, #nostreka-space-groups, .nostreka-tabbar, #nostreka-remote-tabs, #nostreka-recent, .nostreka-space-tray) { display: none; }
 :root[zen-sidebar-expanded=true]:not([customizing]) #navigator-toolbox:has(#nostreka-conversations) {
   --tile: light-dark(#ffffffa8, #ffffff12);
   --tile-rim: inset 0 0 0 1px light-dark(#1a2f5a0a, #ffffff0a);

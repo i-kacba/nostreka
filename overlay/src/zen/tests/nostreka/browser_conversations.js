@@ -24,20 +24,23 @@ add_task(async function test_conversation_ranking() {
   try {
     is(provider.getPriority({ searchString: "Pla" }), 0, "Partial matches leave web search in charge");
     is(provider.getPriority({ searchString: "Plan", isPrivate: true }), 0, "Private searches ignore conversations");
-    for (const searchString of ["Plan", "Threads · Plan"]) {
+    async function query(searchString) {
       const context = { searchString, trimmedLowerCaseSearchString: searchString.toLowerCase(), maxResults: 10 };
-      is(provider.getPriority(context), 2, "Exact and thread-only queries take priority over web search");
       const results = [];
       await provider.startQuery(context, (_, result) => results.push(result));
-      const titles = results.map(result => result.payload.title);
-      if (searchString === "Plan") {
-        is(titles.shift(), "New thread", "A normal query also offers a new thread");
-      }
-      Assert.deepEqual(titles, ["Plan", "Plan B", "Plan A", "Plan archive"],
-                       "Exact match first, then recent conversations, then archives");
-      Assert.deepEqual(results.filter(result => result.heuristic).map(result => result.payload.title),
-                       ["Plan"], "Enter opens the exact match");
+      return { priority: provider.getPriority(context), results };
     }
+    const { priority, results } = await query("Plan");
+    is(priority, 2, "An exact title takes priority over web search");
+    Assert.deepEqual(results.map(result => result.payload.title), ["Plan", "Plan B", "Plan A", "New thread: “Plan”"],
+                     "Exact match first, then the recent conversations, then a new thread");
+    Assert.deepEqual(results.filter(result => result.heuristic).map(result => result.payload.title),
+                     ["Plan"], "Enter opens the exact match");
+    Assert.deepEqual((await query("Pla")).results.map(result => result.suggestedIndex), [-2, -2, -2, -1],
+                     "Threads stand below the pages, above a new thread");
+    const empty = (await query("")).results.filter(result => result.suggestedIndex < 0);
+    Assert.deepEqual(empty.map(result => [result.payload.title, result.payload.selectFirst]), [["New thread", true]],
+                     "An empty field leaves the list to pages and starts on a new thread");
   } finally {
     Object.assign(host, saved);
     if (newTab === null) gURLBar.removeAttribute("zen-newtab");
@@ -71,39 +74,6 @@ add_task(function test_thread_navigation_order() {
   is(window.Nostreka.sidebarInsertionPoint(second), second, "An ordinary tab keeps its insertion point");
 });
 
-add_task(async function test_files_action_before_library_loads() {
-  const { host } = ChromeUtils.importESModule("resource:///modules/NostrekaHost.sys.mjs");
-  const { conversationActions } = ChromeUtils.importESModule("resource:///modules/Nostreka.sys.mjs");
-  const savedEnabled = host.enabled;
-  const newTab = gURLBar.getAttribute("zen-newtab");
-  host.enabled = true;
-  gURLBar.setAttribute("zen-newtab", "true");
-  try {
-    ok(!customElements.get("zen-library"), "Library is not loaded at window startup");
-    const { actions } = conversationActions({ searchString: "", maxResults: 10 }, window);
-    const filesAction = actions.find(action => action.label === "Files" || action.label === "Pliki");
-    ok(filesAction, "Files action is offered in a fresh window before Library loads");
-    filesAction.command(window);
-    const Library = customElements.get("zen-library");
-    ok(Library, "Running Files action loads ZenLibrary");
-    const lib = document.querySelector("zen-library");
-    await TestUtils.waitForCondition(
-      () => Library.libraryProgress === 1 && !lib.hasAttribute("transitioning"),
-      "Library opens on the Files section"
-    );
-    is(lib.activeTab, "files", "Library opened on the files section");
-    Library.toggle("files");
-    await TestUtils.waitForCondition(
-      () => !Library.isLibraryOpen && Library.libraryProgress === 0,
-      "Library closes cleanly"
-    );
-  } finally {
-    host.enabled = savedEnabled;
-    if (newTab === null) gURLBar.removeAttribute("zen-newtab");
-    else gURLBar.setAttribute("zen-newtab", newTab);
-  }
-});
-
 add_task(async function test_open_new_tab_field_follows_computers() {
   const { host, hostsTopic } = ChromeUtils.importESModule("resource:///modules/NostrekaHost.sys.mjs");
   const savedEnabled = host.enabled;
@@ -123,6 +93,7 @@ add_task(async function test_open_new_tab_field_follows_computers() {
       () => offers("New thread", "Nowy wątek") && !offers("Set up local AI", "Skonfiguruj lokalne AI"),
       "The open field replaces setup once a computer appears"
     );
+    ok(gURLBar.view.selectedResult.payload.selectFirst, "Enter in the empty field opens a new thread");
   } finally {
     gURLBar._zenHandleUrlbarClose?.(true, true);
     gURLBar.view.close();

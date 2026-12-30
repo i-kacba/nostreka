@@ -2799,8 +2799,8 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
     // What the person just did shows without waiting for word from the home.
     if (method === "createTask") {
       if (readOnly(v)) fail(403, "Read-only Space.");
-      const { project, title, body, priority, once } = params;
-      return library(method, spaceId, { project, title, body, priority, once }, v.cancel.signal).finally(scheduleRefresh);
+      const { project, title, body, priority, once, report, assessment } = params;
+      return library(method, spaceId, { project, title, body, priority, once, report, assessment }, v.cancel.signal).finally(scheduleRefresh);
     }
     if (method === "changeTasks") return library(method, spaceId, { changes: params.changes }, v.cancel.signal).finally(scheduleRefresh);
     if (method === "caretaker") {
