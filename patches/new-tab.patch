@@ -1,0 +1,182 @@
+diff --git a/src/browser/components/urlbar/UrlbarMuxerStandard-sys-mjs.patch b/src/browser/components/urlbar/UrlbarMuxerStandard-sys-mjs.patch
+index afb2638..902693e 100644
+--- a/src/browser/components/urlbar/UrlbarMuxerStandard-sys-mjs.patch
++++ b/src/browser/components/urlbar/UrlbarMuxerStandard-sys-mjs.patch
+@@ -2,7 +2,7 @@ diff --git a/browser/components/urlbar/UrlbarMuxerStandard.sys.mjs b/browser/com
+ index c584ece50d19bbbf0922a84e94227e0402b210eb..bf0d32e3c678d3bb897d7462db47ccb1da6e5d21 100644
+ --- a/browser/components/urlbar/UrlbarMuxerStandard.sys.mjs
+ +++ b/browser/components/urlbar/UrlbarMuxerStandard.sys.mjs
+-@@ -928,11 +928,16 @@ class MuxerUnifiedComplete extends UrlbarMuxer {
++@@ -952,11 +952,16 @@ class MuxerUnifiedComplete extends UrlbarMuxer {
+        state.context.heuristicResult &&
+        state.context.heuristicResult.providerName !=
+          "UrlbarProviderHeuristicFallback"
+@@ -19,7 +19,17 @@ index c584ece50d19bbbf0922a84e94227e0402b210eb..bf0d32e3c678d3bb897d7462db47ccb1
+        // Discard the result if a tab-to-search result was added already.
+        if (!state.canAddTabToSearch) {
+          return false;
+-@@ -1614,7 +1619,9 @@ class MuxerUnifiedComplete extends UrlbarMuxer {
++@@ -1592,7 +1597,8 @@ class MuxerUnifiedComplete extends UrlbarMuxer {
++             prevResult &&
++             prevResult.suggestedIndex == result.suggestedIndex
++           ) {
++-            index = prevIndex;
+++            // Results that share a place near the end stay in the order they came.
+++            index = result.suggestedIndex < 0 ? prevIndex + 1 : prevIndex;
++           } else {
++             index =
++               result.suggestedIndex >= 0
++@@ -1642,7 +1648,9 @@ class MuxerUnifiedComplete extends UrlbarMuxer {
+        usedLimits.maxResultCount++;
+      }
+  
+diff --git a/src/browser/components/urlbar/UrlbarProviderTopSites-sys-mjs.patch b/src/browser/components/urlbar/UrlbarProviderTopSites-sys-mjs.patch
+index 82695f0..2199fa9 100644
+--- a/src/browser/components/urlbar/UrlbarProviderTopSites-sys-mjs.patch
++++ b/src/browser/components/urlbar/UrlbarProviderTopSites-sys-mjs.patch
+@@ -33,13 +33,18 @@ index 612107e07544e8341afcc742aed845146346502e..db7ea903c8f698a9eca48ddeab3d23e8
+  
+      sites = sites.map(link => {
+        let site = {
+-@@ -185,6 +200,26 @@ export class UrlbarProviderTopSites extends UrlbarProvider {
++@@ -185,6 +200,31 @@ export class UrlbarProviderTopSites extends UrlbarProvider {
+        return site;
+      });
+  
+ +    let { currentPage } = queryContext;
+ +    let win = lazy.BrowserWindowTracker.getTopWindow();
+-+    if (currentPage && win && !win.isInitialPage(currentPage)) {
+++    if (
+++      currentPage &&
+++      win &&
+++      !win.gURLBar.hasAttribute("zen-newtab") &&
+++      !win.isInitialPage(currentPage)
+++    ) {
+ +      let tab = win.gBrowser.selectedTab;
+ +      addCallback(
+ +        this,
+diff --git a/src/browser/components/urlbar/content/UrlbarView-mjs.patch b/src/browser/components/urlbar/content/UrlbarView-mjs.patch
+index c9f76ee..4f407c5 100644
+--- a/src/browser/components/urlbar/content/UrlbarView-mjs.patch
++++ b/src/browser/components/urlbar/content/UrlbarView-mjs.patch
+@@ -39,7 +39,7 @@ index 82852e1..b7c8059 100644
+      }
+  
+      // Announce tab-to-search results to screen readers as the user types.
+-@@ -3356,6 +3353,23 @@ export class UrlbarView {
++@@ -3356,6 +3353,31 @@ export class UrlbarView {
+      return row && !row.hasAttribute("hidden");
+    }
+  
+@@ -52,6 +52,14 @@ index 82852e1..b7c8059 100644
+ +      return;
+ +    }
+ +    let firstElement = this.getFirstSelectableElement();
+++    // An empty new tab field starts on New thread, which stands last. Until old rows
+++    // are gone it can be hidden, and then nothing is selected yet.
+++    if (this.#queryContext?.results.at(-1)?.payload.selectFirst) {
+++      firstElement = this.getLastSelectableElement();
+++      if (!this.getResultFromElement(firstElement)?.payload.selectFirst) {
+++        return;
+++      }
+++    }
+ +    if (firstElement) {
+ +      this.#selectElement(firstElement, {
+ +        updateInput: false,
+@@ -63,7 +71,7 @@ index 82852e1..b7c8059 100644
+    #removeStaleRows() {
+      let row = this.#rows.lastElementChild;
+      while (row) {
+-@@ -3368,6 +3382,7 @@ export class UrlbarView {
++@@ -3368,6 +3390,7 @@ export class UrlbarView {
+        row = next;
+      }
+      this.#updateIndices();
+@@ -71,7 +79,7 @@ index 82852e1..b7c8059 100644
+  
+      // Reset actionmode if we left the actions search mode.
+      // We do this after updating the result rows to ensure the attribute stays
+-@@ -3428,6 +3443,16 @@ export class UrlbarView {
++@@ -3428,6 +3451,16 @@ export class UrlbarView {
+        if (row?.hasAttribute("row-selectable")) {
+          row?.toggleAttribute("selected", true);
+        }
+@@ -88,7 +96,7 @@ index 82852e1..b7c8059 100644
+        if (element != row) {
+          row?.toggleAttribute("descendant-selected", true);
+        }
+-@@ -3447,7 +3472,7 @@ export class UrlbarView {
++@@ -3447,7 +3480,7 @@ export class UrlbarView {
+      this.#setAccessibleFocus(setAccessibleFocus && element);
+      this.#rawSelectedElement = element;
+  
+@@ -97,7 +105,7 @@ index 82852e1..b7c8059 100644
+        let urlOverride = null;
+        if (element?.classList?.contains("urlbarView-button")) {
+          // Clear the input when a button is selected.
+-@@ -4103,7 +4128,7 @@ export class UrlbarView {
++@@ -4103,7 +4136,7 @@ export class UrlbarView {
+    }
+  
+    #enableOrDisableRowWrap() {
+@@ -106,7 +114,7 @@ index 82852e1..b7c8059 100644
+      this.#rows.toggleAttribute("wrap", wrap);
+      this.oneOffSearchButtons?.container.toggleAttribute("wrap", wrap);
+    }
+-@@ -4746,6 +4771,13 @@ export class UrlbarView {
++@@ -4746,6 +4779,13 @@ export class UrlbarView {
+    }
+  
+    on_blur() {
+diff --git a/src/zen/urlbar/ZenUBActionsProvider.sys.mjs b/src/zen/urlbar/ZenUBActionsProvider.sys.mjs
+index 2a3d2da..0a731ee 100644
+--- a/src/zen/urlbar/ZenUBActionsProvider.sys.mjs
++++ b/src/zen/urlbar/ZenUBActionsProvider.sys.mjs
+@@ -492,7 +492,13 @@ export class ZenUrlbarProviderGlobalActions extends UrlbarProvider {
+       const menu = (!queryContext.searchMode || isPrefixed) &&
+         browserMenuAction(query, ownerGlobal);
+       if (menu) actionsResults.unshift(menu);
+-      actionsResults.push(...await this.#findMatchingActions(ownerGlobal, query, isPrefixed));
++      const found = await this.#findMatchingActions(ownerGlobal, query, isPrefixed);
++      if (local) {
++        // Pages come first in a new tab. One command is enough, above the threads.
++        actionsResults.unshift(...found.slice(0, 1).map(action => ({ ...action, position: -2 })));
++      } else {
++        actionsResults.push(...found);
++      }
+     }
+     if (!actionsResults.length) {
+       return;
+@@ -520,7 +526,7 @@ export class ZenUrlbarProviderGlobalActions extends UrlbarProvider {
+           ? action.label.trimStart()
+           : queryContext.searchString,
+         heuristic,
+-        suggestedIndex: heuristic ? undefined : shown++,
++        suggestedIndex: heuristic ? undefined : (action.position ?? shown++),
+       });
+       result.commandId = action.commandId;
+       addCallback(this, result);
+diff --git a/src/zen/urlbar/ZenUBProvider.sys.mjs b/src/zen/urlbar/ZenUBProvider.sys.mjs
+index aecf9b5..1dd3566 100644
+--- a/src/zen/urlbar/ZenUBProvider.sys.mjs
++++ b/src/zen/urlbar/ZenUBProvider.sys.mjs
+@@ -6,6 +6,7 @@ import { ProvidersManager } from "moz-src:///browser/components/urlbar/UrlbarPro
+ 
+ const lazy = {};
+ ChromeUtils.defineESModuleGetters(lazy, {
++  NostrekaThreadsProvider: "resource:///modules/NostrekaThreadsProvider.sys.mjs",
+   /* eslint-disable mozilla/valid-lazy */
+   ZenUrlbarProviderGlobalActions:
+     "resource:///modules/ZenUBActionsProvider.sys.mjs",
+diff --git a/src/zen/urlbar/moz.build b/src/zen/urlbar/moz.build
+index 442c38f..b071f85 100644
+--- a/src/zen/urlbar/moz.build
++++ b/src/zen/urlbar/moz.build
+@@ -33,6 +33,7 @@ EXTRA_JS_MODULES += [
+   "NostrekaSync.sys.mjs",
+   "NostrekaTet.sys.mjs",
+   "NostrekaTetAvatar.sys.mjs",
++  "NostrekaThreadsProvider.sys.mjs",
+   "ZenNewTabPreload.sys.mjs",
+   "ZenSiteDataPanel.sys.mjs",
+   "ZenSiteSearch.sys.mjs",
