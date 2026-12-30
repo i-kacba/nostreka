@@ -1166,7 +1166,8 @@ export function createLibraryStore(db, options = {}) {
     // Format 1 workers insert synced rows into tet_guides keyed by (spaceId, kind, name) and
     // require at most one row per key. Write effective hosts/harnesses into hosts/harnesses so
     // format 1 workers enforce narrowing without knowing effectiveHosts/effectiveHarnesses.
-    return listEntries(spaceId, {
+    const generated = spaceId === DEFAULT_SPACE ? workRule() : undefined;
+    const entries = listEntries(spaceId, {
       environmentId,
       hostName,
       role: "work",
@@ -1180,6 +1181,10 @@ export function createLibraryStore(db, options = {}) {
       hosts: row.effectiveHosts ?? row.hosts ?? null,
       harnesses: row.effectiveHarnesses ?? row.harnesses ?? null,
     }));
+    // Every version of a work host knows bundled rules, so this one travels as one of them.
+    if (missing(generated, entries)) entries.push({ ...generated, id: "bundled:instruction:" + generated.name, kind: "instruction", purpose: "", files: {},
+      forRoles: "work", hosts: null, harnesses: null, invocation: "auto", enabled: true, source: "bundled", sourceKind: "bundled", sourceId: "bundled", revision: 0, updatedAt: null });
+    return entries;
   }
 
   function listForRole(spaceId = DEFAULT_SPACE, role = "tet", { environmentId, hostName, driver, includeManaged = true } = {}) {
@@ -1287,7 +1292,21 @@ export function createLibraryStore(db, options = {}) {
     }
   }
 
+  // A rule the home writes from the owner's settings, for agents at work only. Its text is read again whenever somebody asks,
+  // so the name of a renamed or hidden Space never stays in it. A change moves the revision that work hosts compare.
+  function workRule() {
+    const rule = options.workRule?.();
+    if (rule && getMeta("work_rule") !== rule.instructions) {
+      setMeta("work_rule", rule.instructions);
+      bumpRevision(DEFAULT_SPACE);
+    }
+    return rule;
+  }
+  // A rule of the person with the same name takes its place.
+  const missing = (rule, entries) => rule && !entries.some(entry => entry.kind === "instruction" && entry.name === rule.name);
+
   function compileForWork({ spaceId = DEFAULT_SPACE, driver, host, environmentId, includeSynced = true, includeManaged = true } = {}) {
+    const generated = spaceId === DEFAULT_SPACE ? workRule() : undefined;
     const rev = revision(spaceId);
     const active = listEntries(spaceId, {
       environmentId,
@@ -1317,6 +1336,8 @@ export function createLibraryStore(db, options = {}) {
         skillCandidates.push(entry);
       }
     }
+    const added = missing(generated, activeEntries) ? [generated] : [];
+    for (const { name, instructions } of added) ruleSections.push(`## ${name}\n${instructions}`);
     const resolvedSkills = resolveSkillCollisions(skillCandidates);
     for (const entry of resolvedSkills) {
       const why = describeWhy(entry, { role: "work", driver, host, environmentId });
@@ -1339,7 +1360,7 @@ export function createLibraryStore(db, options = {}) {
       revision: String(rev),
       numericRevision: rev,
       rules,
-      instructions: activeEntries.filter(row => effectiveRoleMode(row, "work") === "always")
+      instructions: [...activeEntries.filter(row => effectiveRoleMode(row, "work") === "always"), ...added]
         .map(({ name, instructions }) => ({ name, instructions })),
       skills: skillSummaries,
       entries: activeEntries,
@@ -2501,6 +2522,7 @@ export function createLibraryStore(db, options = {}) {
     listForRole,
     snapshot,
     compileForWork,
+    workRule,
     lastChange,
     edit,
     undo,

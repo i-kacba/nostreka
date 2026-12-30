@@ -3,6 +3,7 @@
 // This file only decides who works on what. No model runs here.
 import { randomUUID } from "node:crypto";
 import { busy, fail } from "../shared/seszat.mjs";
+import { always, balanced } from "./autonomy.mjs";
 import { listThreads } from "./lineage.mjs";
 import { isPullLink, pullLink, settled } from "./pull-reviews.mjs";
 
@@ -129,7 +130,7 @@ const purposes = {
     "say so with `waiting`.",
 };
 
-export function brief({ reason, tasks, earlier = [], opens = [] }, { space }) {
+export function brief({ reason, tasks, earlier = [], opens = [] }, { space, autonomy = balanced }) {
   return `${reason === "check" ? "You check" : reason === "review" ? "You look through" : reason === "release" ? "You release" : "You take on"} ${tasks.length === 1 ? "a task" : tasks.length + " tasks"} for the caretaker of the Space "${space}". ` +
     "The person agreed that this runs without them, and nobody watches this thread.\n\n" + purposes[reason] + "\n\n" +
     tasks.map(task => `- ${task.name}#${task.ref}: ${task.title}`).join("\n") + "\n\n" +
@@ -146,14 +147,13 @@ Work by the skill \`nostreka-work\`. Claim the task with \`ntsk\` before you sta
 First make sure that the task still makes sense. Close one that is already done, a duplicate or outdated, with evidence.
 Then see it through to the end: build, verify, review, merge and check it where people use it, as far as the project's own rules and the person's rules allow.
 ${reason === "release" ? "" : "Do not release a change on its own. When a tool of the person's merges and releases, hand the pull request to it and leave its review and delivery to the tool. Continue any work already requested in this thread that can proceed without the result, even within the same task. Set `waiting` on a task only when nothing but that result is left for it, and end your turn when no such work remains. Otherwise, when a change is merged and only the release is missing, set `release` in `nostreka.now`. The caretaker releases such changes together.\n"}
-Decide yourself whatever can be undone and whatever the person's own rules leave to you, and say on the task what you chose. Do yourself what your tools can do, and never ask the person to test what you can test. Bring these to the person:
-- a new look or behavior that nobody has settled
-- two decisions of theirs that contradict each other
-- anything that deletes data for good, costs money or writes to other people
-- a change of accounts or access, unless their rules leave it to you
+How much the person leaves to agents in this Space. Their own rules go before it:
+${autonomy.lines.map(line => "- " + line).join("\n")}
+Whatever stands here, bring it to them ${always}, and when two decisions of theirs contradict each other.
+Decide everything else yourself, and say on the task what you chose. Do yourself what your tools can do, and never ask the person to test what you can test.
 Their attention costs more than a mistake that is easily repaired, so first make sure that the task is still worth a question. Then ask once: look ahead for whatever else you will need from them and put it all in the same question. Set \`decide\` in \`nostreka.now\` with the question, your recommendation and the answers as \`options\`, and end your turn. The caretaker returns with the answer. Do not ask in this thread, where nobody looks.
 
-Before you end your turn, every task here is closed, paused at the person's word, held by another thread at work, or its \`nostreka.now\` says \`decide\`, \`release\` or \`waiting\`, or \`accept\` where \`nostreka.involve\` is \`accept\`${reason === "check" ? ", or has no \`state\` because work is left" : ""}. Use \`waiting\` also when you wait for a check that will wake you.`) + `
+Before you end your turn, every task here is closed, paused at the person's word, held by another thread at work, or its \`nostreka.now\` says \`decide\`, \`release\` or \`waiting\`, or \`accept\`${autonomy.acceptsAll ? "" : " where `nostreka.involve` is `accept`"}${reason === "check" ? ", or has no \`state\` because work is left" : ""}. Use \`waiting\` also when you wait for a check that will wake you.`) + `
 Write everything on the tasks in the language the person talks to their agents in, in plain words. Their rules and earlier threads show it. Older tasks may be in another one. If the person writes in this thread, follow them.`;
 }
 
@@ -222,7 +222,7 @@ const faulty = pull => `The review of ${pull.url} at commit ${pull.review.head} 
 // A message that goes back to the author of a pull request, whatever the mode of the caretaker.
 const returned = id => /^(faults|stuck|back):/.test(id);
 
-export function createCaretaker(db, { kata, handovers, problems = async () => [], callbacks = async () => [], acknowledge = async () => {}, spaces, projectsIn, readers, taskHost, start, adopt, result, write, settle, changed, now = Date.now, every = minute }) {
+export function createCaretaker(db, { kata, handovers, problems = async () => [], callbacks = async () => [], acknowledge = async () => {}, spaces, projectsIn, readers, taskHost, start, adopt, result, write, settle, changed, autonomy = () => balanced, now = Date.now, every = minute }) {
   db.exec(`CREATE TABLE IF NOT EXISTS tet_care (spaceId TEXT PRIMARY KEY, mode TEXT NOT NULL, rest INTEGER NOT NULL DEFAULT 0);
     CREATE TABLE IF NOT EXISTS tet_care_starts (uid TEXT PRIMARY KEY, starts INTEGER NOT NULL, answer TEXT);
     CREATE TABLE IF NOT EXISTS tet_care_reviews (uid TEXT PRIMARY KEY, at INTEGER NOT NULL);
@@ -354,7 +354,7 @@ export function createCaretaker(db, { kata, handovers, problems = async () => []
     const listed = job.tasks.filter(({ uid }) => tasks.some(task => task.uid === uid));
     Object.assign(job, { held: (job.held ?? 0) + 1, startId: randomUUID(), environmentId, startedAt: now(), tasks: listed, ref: undefined, messageId: undefined, sent: [],
       quiet: undefined, nudged: undefined, failures: undefined, unheard: said && { id: randomUUID(), text: said }, said: undefined,
-      text: brief({ reason, tasks: listed, earlier, opens: await kata.opens(listed.map(task => task.uid), signal) }, { space: name }) + (said ? "\n\nThe earlier thread never got this message. It is yours now:\n\n" + said : "") });
+      text: brief({ reason, tasks: listed, earlier, opens: await kata.opens(listed.map(task => task.uid), signal) }, { space: name, autonomy: autonomy(job.spaceId) }) + (said ? "\n\nThe earlier thread never got this message. It is yours now:\n\n" + said : "") });
     save(job);
     await dispatch(job);
     changed();
@@ -834,7 +834,7 @@ export function createCaretaker(db, { kata, handovers, problems = async () => []
         try { job.environmentId = taskHost(); } catch { break; }
         const earlier = [...new Set(tasks.flatMap(task => task.threadIds ?? []))].slice(-5).map(id => `t3-thread://v1/${id}`);
         const opens = ["review", "release"].includes(reason) ? [] : await kata.opens(tasks.map(task => task.uid), signal);
-        job.text = brief({ reason, tasks: listed, earlier, opens }, { space: space.name });
+        job.text = brief({ reason, tasks: listed, earlier, opens }, { space: space.name, autonomy: autonomy(space.id) });
       }
       save(job);
       if (counted) sql.run`INSERT INTO tet_care_starts VALUES (${first.uid},1,${reason === "answered" ? first.at ?? null : null})
