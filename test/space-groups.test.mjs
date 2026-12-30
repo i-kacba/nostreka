@@ -193,7 +193,7 @@ test("dissolving a folded split clears hidden pages and TabSelect skips unnecess
         if (sel === "#tabbrowser-arrowscrollbox-periphery") return node.children.find(c => c.id === "tabbrowser-arrowscrollbox-periphery") ?? null;
         return null;
       },
-      getBoundingClientRect: () => ({ top: 0 }),
+      getBoundingClientRect: () => ({ top: 0 }), ownerDocument: { getElementById: () => null },
     };
     return node;
   }
@@ -202,6 +202,7 @@ test("dissolving a folded split clears hidden pages and TabSelect skips unnecess
   periphery.id = "tabbrowser-arrowscrollbox-periphery";
   strip.append(periphery);
   root.append(strip);
+  mkEl("box").append(root);
 
   const mkTab = (spaceId, isThread = true) => {
     const tab = mkEl("tab", "tabbrowser-tab");

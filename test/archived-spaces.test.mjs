@@ -289,7 +289,7 @@ test("a new tab recalls threads by their words and meaning, each once", async ()
     catalog: { history: [{ ref: { source: "chatgpt", environmentId: "old", threadId: "import" }, live: { environmentId: "pc", threadId: "a" } }] },
   });
   const labels = async () => [...await recall({ searchString: " disk " }, { setTimeout() {} })].map(row => row.label);
-  assert.deepEqual(await labels(), ["both", "settled", "a", "b"]);
+  assert.deepEqual(await labels(), ["both", "settled", "b", "a"]);
   // Tet is offline: the words still find their threads.
   replies.similarThreads = () => { throw new Error("offline"); };
   assert.deepEqual(await labels(), ["settled", "both", "a"]);

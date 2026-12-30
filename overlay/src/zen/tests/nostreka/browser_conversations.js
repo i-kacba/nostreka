@@ -73,3 +73,30 @@ add_task(function test_thread_navigation_order() {
   is(window.Nostreka.sidebarInsertionPoint(newest), page, "Inserting before a thread targets the start of Tabs");
   is(window.Nostreka.sidebarInsertionPoint(second), second, "An ordinary tab keeps its insertion point");
 });
+
+add_task(async function test_open_new_tab_field_follows_computers() {
+  const { host, hostsTopic } = ChromeUtils.importESModule("resource:///modules/NostrekaHost.sys.mjs");
+  const savedEnabled = host.enabled;
+  const enable = value => {
+    host.enabled = value;
+    Services.obs.notifyObservers(null, hostsTopic);
+  };
+  const offers = (...labels) => Array.from(gURLBar.view.panel.querySelectorAll(".urlbarView-row"))
+    .some(row => labels.some(label => row.textContent.includes(label)));
+  enable(false);
+  gZenUIManager.handleNewTab(false, false, "tab", true);
+  try {
+    await TestUtils.waitForCondition(() => offers("Set up local AI", "Skonfiguruj lokalne AI"), "A fresh profile offers setup");
+    is(gURLBar.view.selectedRowIndex, 0, "The first action is selected for you");
+    enable(true);
+    await TestUtils.waitForCondition(
+      () => offers("New thread", "Nowy wątek") && !offers("Set up local AI", "Skonfiguruj lokalne AI"),
+      "The open field replaces setup once a computer appears"
+    );
+    ok(gURLBar.view.selectedResult.payload.selectFirst, "Enter in the empty field opens a new thread");
+  } finally {
+    gURLBar._zenHandleUrlbarClose?.(true, true);
+    gURLBar.view.close();
+    enable(savedEnabled);
+  }
+});

@@ -480,6 +480,20 @@ export function createKata(tasks) {
       };
     },
 
+    // The tasks kept for work with the person that can start once these are done, by their qualified references.
+    async opens(uids, signal) {
+      const read = async uid => (await tasks.request("GET", `/api/v1/issues/${encodeURIComponent(uid)}`, { signal })).data ?? {};
+      const next = new Map((await Promise.all(uids.map(read))).flatMap(({ links }) => links ?? [])
+        .filter(link => link.type === "blocks" && uids.includes(link.from?.uid) && link.to?.status === "open").map(link => [link.to.uid, link.to.qualified_id]));
+      const found = await Promise.all([...next].filter(([uid]) => !uids.includes(uid)).map(async ([uid, name]) => {
+        const { issue, links } = await read(uid);
+        if (!issue || blockersOf(issue, links ?? []).some(blocker => !uids.includes(blocker))) return;
+        const { together, stage } = await this.inspectIssue(uid, signal) ?? {};
+        return together && ["ready", "blocked"].includes(stage) ? name : undefined;
+      }));
+      return found.filter(Boolean);
+    },
+
     // Returns the single open task in `visibleProjectIds` explicitly linked via `seszat.threads` to any of `threadIds`.
     // Never guesses by title; returns null when zero or multiple open tasks match.
     async findTaskForThread(threadIds, visibleProjectIds, signal) {

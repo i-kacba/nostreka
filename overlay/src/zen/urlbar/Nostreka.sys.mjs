@@ -15,6 +15,7 @@ import {
   viewOrigin,
   catalog,
   catalogPending,
+  catalogTopic,
   homeOffline,
   selectedHome,
   host,
@@ -2455,8 +2456,6 @@ function connected(owner) {
   refreshFiles(owner, true);
   catalogChanged();
   for (const win of windows) {
-    if (win.gURLBar.hasAttribute("zen-newtab") && win.gURLBar.focused &&
-        !win.gURLBar.value && win.gURLBar.view.selectedRowIndex < 0) win.gURLBar.search("");
     for (const tab of tabs(win)) if (!viewFor(tab)?.attachmentId) restore(tab, owner);
     const browser = panels.get(win)?.browser;
     if (browser && !panelViews.has(browser)) mountTet(win, browser);
@@ -5216,7 +5215,6 @@ function addFleetButton(win) {
   place();
   label.textContent = button.title = t("Fleet", "Flota");
   button.setAttribute("aria-label", button.title);
-  sync.init(win).catch(() => {});
 }
 
 export function initWindow(win) {
@@ -5257,7 +5255,7 @@ export function initWindow(win) {
     }
     windows.add(win);
     SessionStore.promiseAllWindowsRestored.then(() => acceptPromptLinks(openPrompts));
-    startHost({
+    Promise.allSettled([sync.init(win), startHost({
       initialRoutes: () => sync.initialRoutes(),
       signedOut: () => ["off", "denied"].includes(sync.status),
       directory: lost => sync.directoryChanged(lost),
@@ -5295,6 +5293,9 @@ export function initWindow(win) {
         startingBrowsers.delete(frame?.browserId);
         browserStopped(frame);
       },
+    })]).then(() => {
+      startupRead = true;
+      refreshNewTab();
     });
     const checkScreenshot = installScreenshots(win, browser => screenshotTargets(win, browser));
     const progress = {
@@ -5739,6 +5740,26 @@ function newThreadNote() {
   if (away(owner)) return owner.name + " · Offline";
 }
 
+// Until this profile's saved computers and account are read, having none does not mean a fresh start.
+let startupRead = false;
+let offered;
+
+// An open new tab field keeps the actions it was opened with, so ask again when what they depend on changes.
+// Another row than the one selected at the start means that the person is already choosing.
+function atStart({ selectedRowIndex, selectedResult, visibleResults }) {
+  return selectedRowIndex < 0 || selectedResult.payload.selectFirst ||
+    (!selectedRowIndex && !visibleResults.at(-1).payload.selectFirst);
+}
+function refreshNewTab() {
+  const state = JSON.stringify([startupRead, sync.connected, !!catalog, allHosts().map(h => [h.environmentId, h.ready])]);
+  if (state === offered) return;
+  offered = state;
+  for (const { gURLBar: bar } of windows) {
+    if (bar.hasAttribute("zen-newtab") && bar.focused && !bar.value && !bar.searchMode && atStart(bar.view)) bar.search("");
+  }
+}
+for (const topic of [hostsTopic, statusTopic, catalogTopic]) Services.obs.addObserver(refreshNewTab, topic);
+
 const titleLimit = 3;
 const threadLimit = 5;
 
@@ -5749,7 +5770,7 @@ export function conversationActions(context, win) {
     return { actions: [], priority: 0 };
   }
   const text = query.trim();
-  const setup = !text && !sync.connected
+  const setup = startupRead && !text && !sync.connected
     ? [...(!managed && !allHosts().length ? [localAction] : []), ...(suggestImport() ? [importAction] : []), connectAction] : [];
   if ((!allHosts().length && !catalog) || !windows.has(win)) {
     return { actions: setup, priority: priority(query, []) };

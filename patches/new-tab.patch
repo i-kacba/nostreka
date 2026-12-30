@@ -56,7 +56,7 @@ index 82695f0..2199fa9 100644
  +      addCallback(
  +        this,
 diff --git a/src/browser/components/urlbar/content/UrlbarView-mjs.patch b/src/browser/components/urlbar/content/UrlbarView-mjs.patch
-index c9f76ee..c9e54ca 100644
+index c9f76ee..4f407c5 100644
 --- a/src/browser/components/urlbar/content/UrlbarView-mjs.patch
 +++ b/src/browser/components/urlbar/content/UrlbarView-mjs.patch
 @@ -39,7 +39,7 @@ index 82852e1..b7c8059 100644
@@ -64,64 +64,67 @@ index c9f76ee..c9e54ca 100644
   
       // Announce tab-to-search results to screen readers as the user types.
 -@@ -3356,6 +3353,23 @@ export class UrlbarView {
-+@@ -3356,6 +3353,26 @@ export class UrlbarView {
++@@ -3356,6 +3353,31 @@ export class UrlbarView {
       return row && !row.hasAttribute("hidden");
     }
   
-@@ -51,7 +51,10 @@ index 82852e1..b7c8059 100644
- +    if (firstResult?.heuristic && !this.#shouldShowHeuristic(firstResult)) {
+@@ -52,6 +52,14 @@ index 82852e1..b7c8059 100644
  +      return;
  +    }
--+    let firstElement = this.getFirstSelectableElement();
-++    // An empty new tab field starts on New thread, which stands last.
-++    let firstElement = this.#queryContext?.results.at(-1)?.payload.selectFirst
-++      ? this.getLastSelectableElement()
-++      : this.getFirstSelectableElement();
+ +    let firstElement = this.getFirstSelectableElement();
+++    // An empty new tab field starts on New thread, which stands last. Until old rows
+++    // are gone it can be hidden, and then nothing is selected yet.
+++    if (this.#queryContext?.results.at(-1)?.payload.selectFirst) {
+++      firstElement = this.getLastSelectableElement();
+++      if (!this.getResultFromElement(firstElement)?.payload.selectFirst) {
+++        return;
+++      }
+++    }
  +    if (firstElement) {
  +      this.#selectElement(firstElement, {
  +        updateInput: false,
-@@ -63,7 +66,7 @@ index 82852e1..b7c8059 100644
+@@ -63,7 +71,7 @@ index 82852e1..b7c8059 100644
     #removeStaleRows() {
       let row = this.#rows.lastElementChild;
       while (row) {
 -@@ -3368,6 +3382,7 @@ export class UrlbarView {
-+@@ -3368,6 +3385,7 @@ export class UrlbarView {
++@@ -3368,6 +3390,7 @@ export class UrlbarView {
         row = next;
       }
       this.#updateIndices();
-@@ -71,7 +74,7 @@ index 82852e1..b7c8059 100644
+@@ -71,7 +79,7 @@ index 82852e1..b7c8059 100644
   
       // Reset actionmode if we left the actions search mode.
       // We do this after updating the result rows to ensure the attribute stays
 -@@ -3428,6 +3443,16 @@ export class UrlbarView {
-+@@ -3428,6 +3446,16 @@ export class UrlbarView {
++@@ -3428,6 +3451,16 @@ export class UrlbarView {
         if (row?.hasAttribute("row-selectable")) {
           row?.toggleAttribute("selected", true);
         }
-@@ -88,7 +91,7 @@ index 82852e1..b7c8059 100644
+@@ -88,7 +96,7 @@ index 82852e1..b7c8059 100644
         if (element != row) {
           row?.toggleAttribute("descendant-selected", true);
         }
 -@@ -3447,7 +3472,7 @@ export class UrlbarView {
-+@@ -3447,7 +3475,7 @@ export class UrlbarView {
++@@ -3447,7 +3480,7 @@ export class UrlbarView {
       this.#setAccessibleFocus(setAccessibleFocus && element);
       this.#rawSelectedElement = element;
   
-@@ -97,7 +100,7 @@ index 82852e1..b7c8059 100644
+@@ -97,7 +105,7 @@ index 82852e1..b7c8059 100644
         let urlOverride = null;
         if (element?.classList?.contains("urlbarView-button")) {
           // Clear the input when a button is selected.
 -@@ -4103,7 +4128,7 @@ export class UrlbarView {
-+@@ -4103,7 +4131,7 @@ export class UrlbarView {
++@@ -4103,7 +4136,7 @@ export class UrlbarView {
     }
   
     #enableOrDisableRowWrap() {
-@@ -106,7 +109,7 @@ index 82852e1..b7c8059 100644
+@@ -106,7 +114,7 @@ index 82852e1..b7c8059 100644
       this.#rows.toggleAttribute("wrap", wrap);
       this.oneOffSearchButtons?.container.toggleAttribute("wrap", wrap);
     }
 -@@ -4746,6 +4771,13 @@ export class UrlbarView {
-+@@ -4746,6 +4774,13 @@ export class UrlbarView {
++@@ -4746,6 +4779,13 @@ export class UrlbarView {
     }
   
     on_blur() {
