@@ -113,7 +113,7 @@ const purposes = {
   next: "The person asked for progress in this Space and left the choice of tasks open. This one is next. " + agreed,
   resume: "Somebody started this and stopped. Read how it stands and the last messages of its earlier threads before you touch anything. " +
     "Continue from what exists. If the person asked there to pause it, set `nostreka.paused` to true and leave it.",
-  check: "These look finished or have waited long for something. Find out how each one stands now. Try things in the real product where you can, " +
+  check: "These look finished or have waited long for something. Find out how each one stands now. Try things in the real product where you can, or on a clean test installation, which counts as much, " +
     "one visit for all of them. Close what works with evidence. Finish something small that is missing. If more is missing, release your claim " +
     "and remove the `state` from `nostreka.now`, with `text` saying what is left. If something is still pending, renew `waiting` and " +
     "replace the old `wakeAt` with the next UTC check time or omit it when an external service will report back. " +
@@ -146,14 +146,14 @@ Work by the skill \`nostreka-work\`. Claim the task with \`ntsk\` before you sta
 First make sure that the task still makes sense. Close one that is already done, a duplicate or outdated, with evidence.
 Then see it through to the end: build, verify, review, merge and check it where people use it, as far as the project's own rules and the person's rules allow.
 ${reason === "release" ? "" : "Do not release a change on its own. When a tool of the person's merges and releases, hand the pull request to it and leave its review and delivery to the tool. Continue any work already requested in this thread that can proceed without the result, even within the same task. Set `waiting` on a task only when nothing but that result is left for it, and end your turn when no such work remains. Otherwise, when a change is merged and only the release is missing, set `release` in `nostreka.now`. The caretaker releases such changes together.\n"}
-Decide yourself whatever can be undone and whatever the person's own rules leave to you, and say on the task what you chose. Do yourself what your tools can do. Bring these to the person:
+Decide yourself whatever can be undone and whatever the person's own rules leave to you, and say on the task what you chose. Do yourself what your tools can do, and never ask the person to test what you can test. Bring these to the person:
 - a new look or behavior that nobody has settled
 - two decisions of theirs that contradict each other
 - anything that deletes data for good, costs money or writes to other people
 - a change of accounts or access, unless their rules leave it to you
 Their attention costs more than a mistake that is easily repaired, so first make sure that the task is still worth a question. Then ask once: look ahead for whatever else you will need from them and put it all in the same question. Set \`decide\` in \`nostreka.now\` with the question, your recommendation and the answers as \`options\`, and end your turn. The caretaker returns with the answer. Do not ask in this thread, where nobody looks.
 
-Before you end your turn, every task here is closed, paused at the person's word, held by another thread at work, or its \`nostreka.now\` says \`decide\`, \`accept\`, \`release\` or \`waiting\`${reason === "check" ? ", or has no \`state\` because work is left" : ""}. Use \`waiting\` also when you wait for a check that will wake you.`) + `
+Before you end your turn, every task here is closed, paused at the person's word, held by another thread at work, or its \`nostreka.now\` says \`decide\`, \`release\` or \`waiting\`, or \`accept\` where \`nostreka.involve\` is \`accept\`${reason === "check" ? ", or has no \`state\` because work is left" : ""}. Use \`waiting\` also when you wait for a check that will wake you.`) + `
 Write everything on the tasks in the language the person talks to their agents in, in plain words. Their rules and earlier threads show it. Older tasks may be in another one. If the person writes in this thread, follow them.`;
 }
 

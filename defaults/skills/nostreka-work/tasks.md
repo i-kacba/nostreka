@@ -76,7 +76,8 @@ ntsk --project <project> meta set <ref> nostreka.now --json-value \
 - `state` is `working`, `review` (a pull request is handed over and somebody
   reads it), `waiting` (for a result outside your control), `check` (you still have to verify it), `release` (merged, only a
   release is missing), `live`, `decide` (the person has to choose) or
-  `accept` (ready for the person to try).
+  `accept` (ready for the person to try, only where `nostreka.involve` is
+  `accept`).
 - `text` says in one to three sentences what works, what does not and since
   when. `next` says what comes next.
 - A tool that merges or releases signs its own update with `by`. Leave that
@@ -115,6 +116,10 @@ ntsk --project <project> meta set <ref> nostreka.now --json-value \
 
   If the wish is old, first remind the person when and what they asked for.
   Before you call it outdated, check what does that job now.
+- The person accepts only the tickets they marked for it. Check every other one
+  yourself and close it with evidence. A clean test installation counts like the
+  live product when that one would need the person. Name in the closing message
+  what nobody could check, instead of asking them to try it.
 - For `accept` list every step only the person can do and what should happen.
   Accepting closes the ticket, so a step missing here is lost.
 - The person reads this without opening anything else. Say what a finding or

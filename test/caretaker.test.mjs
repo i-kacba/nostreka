@@ -1112,6 +1112,14 @@ test("whoever takes on a task reads first what was agreed", () => {
   }
 });
 
+// Catches results that wait for the person's acceptance although they never asked to see them.
+test("only what the person marked goes to them for acceptance", () => {
+  const text = brief({ reason: "check", tasks: [{ name: "studio", ref: "ab12", title: "Start faster" }] }, { space: "Work" });
+  assert.match(text, /clean test installation, which counts as much/);
+  assert.match(text, /never ask the person to test what you can test/);
+  assert.match(text, /or `accept` where `nostreka\.involve` is `accept`/);
+});
+
 // Catches a task marked as waiting, or a turn that ends, while work that needs no result is still left.
 test("whoever hands a change to a tool first finishes what does not depend on it", () => {
   const tasks = [{ name: "studio", ref: "ab12", title: "Start faster" }];
