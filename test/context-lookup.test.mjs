@@ -139,3 +139,19 @@ test("semantic ranking errors fall back immediately to word matches and index, a
   });
   assert.deepEqual(await shared.lookup({ query: "gate" }), { status: "unavailable", partial: true });
 });
+
+// Catches a question that still reaches the embedding provider, or results found just before the person turned lookup off.
+test("lookup that is off sends nothing to the embedding provider and drops what was already found", async () => {
+  let off = true, ranked = 0;
+  const { caller, space, project, services, lookup } = fixture({ embeddings: { async rankDecisions() {
+    ranked++;
+    off = true;
+    return { used: true, lists: [[]] };
+  } } });
+  services.access = () => ({ caller, rows: [caller, space, project], off });
+  assert.equal((await lookup()).status, "off");
+  assert.equal(ranked, 0);
+  off = false;
+  const late = await lookup();
+  assert.deepEqual([late.status, late.decisions, ranked], ["off", undefined, 1]);
+});

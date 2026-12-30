@@ -7,7 +7,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
 import { peekThread } from "../build/seszat/client/notices.mjs";
-import { createHome } from "../build/seszat/tet/service.mjs";
+import { connectOwnerMethods, createHome } from "../build/seszat/tet/service.mjs";
 import { homeGrant } from "../build/seszat/shared/remote.mjs";
 import * as integration from "../client/view/integration.js";
 
@@ -57,9 +57,9 @@ async function openHome(t, count) {
   await found.promise;
   const own = (method, spaceId, params = {}) => home.call(method, spaceId, params, t.signal, true);
   const grant = homeGrant({ homeEnvironmentId: "home", async request({ method, spaceId, params }, signal) {
-    return { status: 200, data: { value: await home.call(method, spaceId, params, signal) } };
+    return { status: 200, data: { value: await home.call(method, spaceId, params, signal, connectOwnerMethods.has(method)) } };
   } });
-  const ask = async (method, spaceId) => (await grant.request({ method, spaceId }, t.signal)).data.value;
+  const ask = async (method, spaceId, params) => (await grant.request({ method, spaceId, params }, t.signal)).data.value;
   return { dir, home, ledger, own, ask, restart, missing: missing.promise };
 }
 
@@ -207,7 +207,7 @@ test("a cited entry opens in the version that was read, says when it is old, and
 
 // Catches Tet's switch reaching threads that work on their own, or the other way round.
 test("Tet and a thread have their own lookup switch", { timeout: 15000 }, async t => {
-  const { own, restart } = await openHome(t, 1);
+  const { own, ask, restart } = await openHome(t, 1);
   const { threadId } = await own("reserve", "personal", { environmentId: "paired" });
   await own("spaceFilesWrite", "personal", { path: "decisions.md", text: "**Gate.** Open at noon.", baseRevisionId: null });
   const status = async () => [(await own("agentLookupContext", "personal", { query: "gate" })).status,
@@ -220,6 +220,12 @@ test("Tet and a thread have their own lookup switch", { timeout: 15000 }, async 
   await own("conversationLookup", "personal", { ref: { environmentId: "paired", threadId }, off: true });
   await own("conversationLookup", "personal", { off: false });
   assert.deepEqual(await status(), ["ok", "off"]);
+  // The phone and the web reach the home through Connect, which passes on only some methods as the owner's.
+  const ref = { source: "seszat", environmentId: "paired", threadId };
+  await ask("conversationLookup", "personal", { off: true });
+  await ask("conversationLookup", "personal", { ref, off: false });
+  assert.deepEqual(await status(), ["off", "ok"]);
+  assert.deepEqual((await ask("catalog", "personal")).lookupOff, { tet: true, threads: [] });
 });
 
 // Catches a page that asks the ledger project by project, floods it, loses every task to one broken project,

@@ -47,6 +47,11 @@ import { createUpdateMonitor } from "./updates.mjs";
 import { isQuietTime } from "./watch-guidance.mjs";
 import { workHosts } from "./work-hosts.mjs";
 
+// What the owner's own devices may do through Connect as the owner. The home refuses the rest of its owner-only methods there.
+export const connectOwnerMethods = new Set(["catalog", "reserve", "finishHandoff", "sendTet", "respondTet", "searchSettings", "memoryPages", "contactMemory",
+  "backgroundSettings", "tetModel", "integrations", "resolveIntegrationAction", "panel", "helper", "search", "similarThreads", "delivery", "frictionReports", "conversationLookup",
+  "routingSettings", "updateModelRouting", "resetModelRouting", "resolveGuidanceProposal", "spaceStorageStatus", "setSpaceStorage", "recreateSpaceFolder"]);
+
 const imported = ref => ["chatgpt", "backup"].includes(ref?.source);
 // What the home does on a pull request by itself once the person agrees (pull-delivery.mjs). The settings offer only these.
 const automated = ["merge", "update", "retry", "release"];
