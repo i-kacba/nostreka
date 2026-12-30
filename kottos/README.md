@@ -187,7 +187,7 @@ NOSTREKA_AI_PACKAGE="$PWD/kottos/.release/nostreka-ai" node --test \
 
 Set `KOTTOS_BIN` (or have `kottos` in `PATH`) to also run the Kottos integration test in `test/kottos-conversation.test.mjs`. Browser tests in `test/kottos-conversation.test.mjs`, `test/kottos-spaces.test.mjs` and `test/kottos-check.test.mjs` skip cleanly when Playwright or Chromium is not installed. `test/kottos-spaces.test.mjs` also breaks the product source on purpose, once for each scenario, and checks that the scenario fails. It needs `client/node_modules`, like `--overlay`.
 
-Set `NOSTREKA_AI_PACKAGE` to `kottos/.test/nostreka-ai` to run them on a test package. CI runs the non-browser tests in these files against the package it has just built, and skips the Playwright browser scenarios (S1–S5) because Playwright and Chromium are not installed in the CI job.
+Set `NOSTREKA_AI_PACKAGE` to `kottos/.test/nostreka-ai` to run them on a test package. In CI, the `linux-x64` job runs the non-browser `node --test` suites in these files against the package it has just built (skipping the Playwright tests in those files because Chromium is not installed there), while the separate `ui-tests` job runs all five browser scenarios (`S1`–`S5`) through [`kottos/ci-ui.mjs`](#running-ui-scenarios-in-github-actions-kottosci-uimjs).
 
 ## Keeping the last two working releases (`kottos/promote.mjs`)
 
