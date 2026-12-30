@@ -646,6 +646,7 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
   caretaker = assistant.kata && createCaretaker(db, {
     handovers, problems: signal => delivery.problems(signal),
     callbacks: signal => delivery.callbacks(signal), acknowledge: id => delivery.acknowledge(id),
+    reports: (space, signal) => frictionReports.nextBatch(space, signal),
     kata: assistant.kata, readers, projectsIn, changed, result: (s, job, signal) => assistant.jobResult(s, job, signal, { inputsOnly: true }), taskHost: () => work.taskHost(), now: config.now,
     spaces: () => granted(home) ? lib.spaces().filter(row => !row.archived && !row.kataProject) : [],
     start: (s, { environmentId, title, text, commandId, onReserved }, signal) =>
@@ -774,7 +775,7 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
       return [{ threadId: thread.id, title: thread.title, at, ...(quiet && { quietSince: new Date(at).toISOString() }),
         status: thread.pendingRuntimeRequest ? "asks the person" : active ? "running" : "ended its turn", ...(hiddenHelper && { caretaker: true }) }];
     }).sort((a, b) => b.at - a.at);
-    const setting = caretaker && !row.kataProject && !row.archived && projects.length ? caretaker.read(row) : undefined;
+    const setting = caretaker && !row.kataProject && !row.archived ? caretaker.read(row) : undefined;
     return { space: row.name, ...spaceStatus({ projects, board, threads, away, offset, now,
       caretaker: setting && { mode: setting.mode, threads: setting.threads, rest: setting.rest, ...(setting.host === false && { cannotStart: true }),
         reviewsPullRequests: setting.reviews, work: setting.work.map(({ reason, tasks }) => ({ reason, tasks: tasks.map(task => task.title) })) } }) };
@@ -864,7 +865,7 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
     }
     if ([name, description, archived, moveTo, mode, threads, reviews].every(value => value === undefined)) fail(400, "Nothing to change.");
     if (mode !== undefined || threads !== undefined || reviews !== undefined) {
-      if (!caretaker || isProject || archived || (row.archived && archived !== false)) fail(400, "Only an active Space with projects has a caretaker.");
+      if (!caretaker || isProject || archived || (row.archived && archived !== false)) fail(400, "Only an active Space has a caretaker.");
       caretaker.set(row, { mode, threads, reviews });
     }
     if (row.id === "personal" && archived) fail(400, "Personal always stays available.");
