@@ -1019,11 +1019,11 @@ test("an agent assesses reports in batches and each keeps one result while what 
   const together = await report("Krok planu nie ma opisu", { task: "studio#" + child.short_id });
   const claim = await report("Polecenie claim nie przypisuje wątku do zadania", { location: "ntsk" });
   const large = await report("Lista zadań przekracza limit odpowiedzi", { location: "ntsk" });
-  const inProject = await report("Test zależy od kolejności plików", { space: "studio" });
   const copy = await report("Kopiowanie wymaga katalogu", { task: "studio#" + closed.short_id });
   const exception = await report("Kontrola kopii wymaga równych rewizji");
   const moving = await report("Otwarcie pliku pokazuje pusty ekran");
   const last = await report("Nazwy zakładek pękają w środku słowa");
+  const inProject = await report("Test zależy od kolejności plików", { space: "studio" });
 
   // The oldest five of one scope. The paused matter, the plan kept to the person and the project stay out.
   let batch = await next();
@@ -1138,7 +1138,7 @@ test("the person hands a confirmed problem over once, only to a project that see
   const assess = (row, params) => home.call("agentAssessReport", { environmentId: "home", threadId: reviewer, report: row.id, conclusion: "Wniosek", ...params });
   const confirmed = { verdict: "confirmed", evidence: "Powtórzone", proposal: "Popraw i powtórz próbę" };
   const result = async (row, space = open.id) => (await home.call("frictionReports", {}, space)).groups.flatMap(group => group.entries).find(entry => entry.id === row.id)?.assessment;
-  const make = (row, project = studio, more = {}, space = open.id) => home.call("createTask", { report: row.id, project: project.id, title: "Napraw", body: "Opis", once: randomUUID(), ...more }, space);
+  const make = async (row, project = studio, more = {}, space = open.id) => home.call("createTask", { report: row.id, assessment: (await result(row, space))?.id, project: project.id, title: "Napraw", body: "Opis", once: randomUUID(), ...more }, space);
   const refused = status => error => error.status === status;
 
   const first = await report("Kopiowanie wymaga katalogu"), doubtful = await report("Strona czasem miga"), local = await report("Test zależy od kolejności", { space: "studio" });
@@ -1177,14 +1177,52 @@ test("the person hands a confirmed problem over once, only to a project that see
   assert.notEqual((await make(back)).ref, made.ref);
   assert.equal(await count(), 2);
 
+  // Tasks made the task, but its answer never reached the home. A retry from the project's own view, which offers only that
+  // project, finds the task in the other one. Two views at once share one try as well.
+  using db = new DatabaseSync(join(home.dir, "tet.sqlite"), { timeout: 5000 });
+  const unsettle = (row, attempt, minutes = 0) => db.prepare("UPDATE tet_friction_repairs SET taskUid=NULL, draft='{\"title\":\"Stara treść\",\"body\":\"\"}', attempt=coalesce(?,attempt), at=? WHERE reportId=?")
+    .run(attempt ?? null, new Date(Date.now() - minutes * 60_000).toISOString(), row.id);
+  const elsewhere = await make(local, tools);
+  assert.equal(elsewhere.project, tools.id);
+  unsettle(local);
+  assert.deepEqual(await make(local, studio, { title: "Inny tytuł" }, studio.id), elsewhere);
+  assert.equal(await count(), 3);
+  const both = await report("Skrypt gubi argumenty", { space: "studio" });
+  await assess(both, confirmed);
+  const [fromSpace, fromProject] = await Promise.all([make(both, tools), make(both, studio, {}, studio.id)]);
+  assert.deepEqual(fromProject, fromSpace);
+  assert.equal(await count(), 4);
+
+  // The words of a result that no longer holds reach no task, neither from an open form nor from an unsettled try.
+  const move = async (threadId, from, to) => {
+    const target = { ref: { source: "seszat", environmentId: "home", threadId }, to };
+    await home.call("move", { ...target, preview: (await home.call("previewMove", target, from)).preview }, from);
+  };
+  const older = await report("Okno nie zapamiętuje rozmiaru"), newer = await report("Rozmiar okna wraca do domyślnego");
+  await assess(older, confirmed);
+  await assess(newer, { ...confirmed, evidence: "Tylko w drugim wątku", same: [older.id] });
+  const read = (await result(older)).id;
+  await make(older);
+  assert.equal(await count(), 5);
+  unsettle(older, "never-arrived");
+  await move(newer.threadId, open.id, secret.id);
+  assert.notEqual((await result(older)).id, read);
+  assert.equal((await result(older)).evidence, confirmed.evidence);
+  await assert.rejects(make(older, studio, { assessment: read }), refused(409));
+  await assert.rejects(make(older, studio, { assessment: undefined }), refused(409));
+  await assert.rejects(make(older), refused(503));
+  unsettle(older, "never-arrived", 5);
+  const fresh = await make(older);
+  assert.equal((await home.tasksApi("GET", `${studio.issues}/${fresh.ref}`)).data.issue.title, "Napraw");
+  assert.equal(await count(), 6);
+
   // Out of sight, the repair is neither shown nor made again. A report whose thread has left cannot be handed over.
   await home.call("editSpace", { id: studio.id, parentId: secret.id });
   seen = await result(back);
   assert.deepEqual([seen?.task, seen?.repairIn], [undefined, undefined]);
   const moving = await report("Pusty ekran po otwarciu pliku");
   await assess(moving, confirmed);
-  const target = { ref: { source: "seszat", environmentId: "home", threadId: moving.threadId }, to: secret.id };
-  await home.call("move", { ...target, preview: (await home.call("previewMove", target, open.id)).preview }, open.id);
+  await move(moving.threadId, open.id, secret.id);
   await assert.rejects(make(moving, tools), refused(404));
-  assert.equal(await count(), 2);
+  assert.equal(await count(), 6);
 });

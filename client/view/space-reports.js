@@ -17,8 +17,8 @@ const verdictOf = ({ verdict, task }) => !verdicts[verdict] ? undefined :
 const sameResult = (a, b) => a?.at === b?.at && a?.conclusion === b?.conclusion && a?.verdict === b?.verdict && a?.task?.uid === b?.task?.uid;
 
 // What the new task says, in plain text as tasks show it. The person reads and changes it before it is created.
-export function taskDraft({ id, symptom, impact, location, source, assessment: { conclusion, evidence, proposal, serious } }) {
-  return { report: id, title: symptom.slice(0, 240), body: [
+export function taskDraft({ id, symptom, impact, location, source, assessment: { id: assessment, conclusion, evidence, proposal, serious } }) {
+  return { report: id, assessment, title: symptom.slice(0, 240), body: [
     symptom,
     t("Effect: ", "Skutek: ") + impact,
     location && t("Location: ", "Gdzie: ") + location,
@@ -43,7 +43,8 @@ export function spaceReports({ openTask, openSource, openSpace, spaceName, isPro
   let availableSpaces = [];
   let caretakerMode; // "off" | "care" | "act" | "none" | undefined
   let reviews = [];
-  let taskBox;
+  // The open form and the result its text repeats.
+  let taskBox, handing;
   let visibilityKey;
   let data = null;
   let loadError = false;
@@ -152,7 +153,19 @@ export function spaceReports({ openTask, openSource, openSpace, spaceName, isPro
     taskBox = createTask(own, repairIn.map(id => ({ id, name: spaceName(id) })), task => {
       void load(true);
       return openTask({ projectId: task.project, ref: task.ref });
-    }, taskDraft(entry));
+    }, { ...taskDraft(entry), failed: () => void load(true) });
+    handing = { entry: entry.id, result: entry.assessment.id };
+  }
+
+  // Another result, or none, withdraws the form, because its text must not reach a task any more.
+  function checkForm() {
+    if (!handing) return;
+    if (taskBox.open && data?.groups?.some(group => group.entries.some(({ id, assessment }) => id === handing.entry && assessment?.id === handing.result))) return;
+    if (taskBox.open) {
+      taskBox.close();
+      flash(t("What was found out about this problem has changed. The form was closed.", "Wynik oceny tego problemu się zmienił. Formularz został zamknięty."));
+    }
+    handing = undefined;
   }
 
   // The caretaker's thread that assesses reports now. It is stopped like any other thread.
@@ -303,6 +316,7 @@ export function spaceReports({ openTask, openSource, openSpace, spaceName, isPro
   }
 
   function draw() {
+    checkForm();
     node.hidden = unsupported;
     toggle.setAttribute("aria-expanded", String(expanded));
     refreshBtn.hidden = !expanded || allMode;
@@ -444,7 +458,7 @@ export function spaceReports({ openTask, openSource, openSpace, spaceName, isPro
     loadError = false;
     openMenuId = null;
     taskBox?.close();
-    taskBox = undefined;
+    taskBox = handing = undefined;
     openGroups.clear();
     openResults.clear();
     deleting.clear();

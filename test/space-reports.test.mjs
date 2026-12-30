@@ -715,7 +715,7 @@ test("shows what an assessment found out, tells the repair from the source task 
   const task = (ref, title, stage = "ready") => ({ uid: ref, project: "plan", projectId: "plan", ref, title, link: "", stage });
   const at = "2026-12-30T08:00:00Z";
   const entry = (id, assessment, more = {}) => ({ id, symptom: "Problem " + id, impact: "Impact " + id, location: null, seenCount: 1, createdAt: at, updatedAt: at,
-    source: { kind: "thread", environmentId: "pc", threadId: "t-" + id, link: "" }, task: null, ...(assessment && { assessment: { conclusion: "Conclusion " + id, at, ...assessment } }), ...more });
+    source: { kind: "thread", environmentId: "pc", threadId: "t-" + id, link: "" }, task: null, ...(assessment && { assessment: { id: "result-" + id, conclusion: "Conclusion " + id, at, ...assessment } }), ...more });
   const group = (entries, more = {}) => ({ id: "g-" + entries[0].id, spaceId: "home", symptom: entries[0].symptom, impact: entries[0].impact, location: null, count: entries.length,
     totalSeen: entries.length, firstSeenAt: at, lastSeenAt: at, tasks: [], entries, ...more });
   const confirmed = { verdict: "confirmed", evidence: "Seen on main", proposal: "Create the folder and copy again" };
@@ -770,7 +770,25 @@ test("shows what an assessment found out, tells the repair from the source task 
   await tick();
   assert.deepEqual(h.asked.filter(([method]) => method === "openTaskThread").map(([, { threadId }]) => threadId), ["t-review"]);
 
-  // The form leaves with the access to what it shows.
+  // The form stays while its result holds, also when the task is there already, and leaves once another one does.
+  const refresh = async () => { page.reportsSection().querySelector(".report-head").querySelector(".tool").click(); await tick(); };
+  const { assessment } = groups[7].entries[0];
+  assessment.task = task("fix3", "Repair h");
+  await refresh();
+  assert.equal(h.forms.at(-1).open, true);
+  assert.equal(second[3].assessment, "result-h");
+  assessment.id = "result-new";
+  second[3].failed();
+  await tick();
+  assert.equal(h.forms.at(-1).open, false);
+  assert.ok(h.notices.some(text => /has changed\. The form was closed/.test(text)));
+  delete assessment.task;
+  await refresh();
+  page.reportsSection().querySelector(".report-hand-over").click();
+  await tick();
+  assert.equal(h.forms.at(-1).open, true);
+
+  // It also leaves with the access to what it shows.
   page.set({ spaces: spaces.map(space => space.id === "plan" ? { ...space, parentId: "solo" } : space) });
   assert.equal(h.forms.at(-1).open, false);
   page.close();

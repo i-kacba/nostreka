@@ -20,7 +20,7 @@ export function createTask(project, projects, onCreated, draft) {
   let previous, once;
   const add = button(t("Create task", "Dodaj zadanie"), async () => {
     const values = { project: where.value, title: title.value.trim(), body: body.value,
-      priority: priority.value ? Number(priority.value) : undefined, report: draft?.report };
+      priority: priority.value ? Number(priority.value) : undefined, report: draft?.report, assessment: draft?.assessment };
     const signature = JSON.stringify(values);
     if (signature !== previous) once = crypto.randomUUID();
     previous = signature;
@@ -31,6 +31,9 @@ export function createTask(project, projects, onCreated, draft) {
       if (!box.open) return;
       box.close();
       await onCreated(task);
+    } catch (error) {
+      draft?.failed();
+      throw error;
     } finally { fields.forEach(field => { field.disabled = false; }); }
   }, "primary");
   if (draft) {

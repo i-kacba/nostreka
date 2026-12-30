@@ -381,6 +381,7 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
       return shared.size === 1 ? { ...row, parentId: [...shared][0] } : row;
     });
   }
+  let projectsRead = false;
   async function discoverProjects() {
     if (projectDiscovery) {
       projectRefreshQueued = true;
@@ -404,6 +405,7 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
       links = result.links;
       decisions = result.decisions;
       if (lib.linkProjects(rows) || updated) changed();
+      projectsRead = true;
       await ensurePendingRemoteFolders();
       if (signal.aborted) return;
       await assistant.taskReviews.refresh(signal).catch(() => {});
@@ -620,6 +622,7 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
     findSpace: (caller, query, wanted) => findAgentSpace(caller, query, wanted),
     contact: () => conversation.contact(),
     now: config.now,
+    projectsReady: () => projectsRead ? undefined : discoverProjects(),
   });
   const grants = handovers && createDeliveryGrants(db, {
     handovers, now: config.now, hosts: () => work.deliveryHosts().map(host => ({ ...host, actions: host.actions.filter(action => automated.includes(action)) })),
@@ -1559,14 +1562,14 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
       // The board of a Space or of one project. The person's changes and answers go to the ledger as theirs.
       case "createTask": {
         const project = available(!space.archived && (space.kataProject ? [space] : projectsIn(s)).find(row => row.id === p.project && !row.archived));
-        const { title, body = "", priority, once, report } = p;
+        const { title, body = "", priority, once, report, assessment } = p;
         if (typeof title !== "string" || !title.trim() || title.length > 240 || typeof body !== "string" || body.length > 50_000 ||
             (priority !== undefined && (!Number.isInteger(priority) || priority < 0 || priority > 4)) ||
             typeof once !== "string" || !/^[A-Za-z0-9_-]{12,80}$/.test(once)) fail(400, "Invalid task.");
         // From a report it can already have a task, also in another project.
         const { project: into, ref } = report === undefined ? { project: project.id, ref: await available(assistant.kata).create(project, { actor: "owner",
           title: title.trim(), body, priority, once: "owner:" + project.id + ":" + once }, signal) } :
-          await frictionReports.repair(space, { report, project: project.id, title: title.trim(), body, priority }, signal);
+          await frictionReports.repair(space, { report, assessment, project: project.id, title: title.trim(), body, priority }, signal);
         signal.throwIfAborted();
         available(granted(home) && lib.spaces().some(row => row.id === into && (report !== undefined || row.id === s || row.parentId === s)));
         projectEdits++;
