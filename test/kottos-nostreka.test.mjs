@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -111,5 +111,38 @@ test("an interrupted start leaves no process behind", options, async t => {
   while (!/host ready/.test(child.log)) await once(child.stderr, "data");
   child.kill("SIGINT");
   assert.deepEqual(await child.done, [1, null]);
+  await ended(data);
+});
+
+test("replacing the test package during startup fails instead of reporting a stale manifest", options, async t => {
+  const pkg = join(folder(t), "nostreka-ai");
+  cpSync(root, pkg, { recursive: true, verbatimSymlinks: true });
+  writeFileSync(join(pkg, "test-package.json"), JSON.stringify({
+    version: 1,
+    kind: "nostreka-test-package",
+    revision: "aaaa11111111",
+    inputs_sha256: "1111",
+  }) + "\n");
+
+  const data = folder(t);
+  const child = spawn(process.execPath, [script, "run", "--data", data, "--package", pkg],
+    { env: { PATH: process.env.PATH }, stdio: ["ignore", "pipe", "pipe"] });
+  let stderr = "";
+  child.stderr.on("data", chunk => { stderr += chunk; });
+  const done = once(child, "exit");
+  t.after(async () => { child.kill("SIGTERM"); await done; });
+
+  while (!/host ready/.test(stderr)) await once(child.stderr, "data");
+  // Swap manifest after serve() read it at startup and before final web starts.
+  writeFileSync(join(pkg, "test-package.json"), JSON.stringify({
+    version: 1,
+    kind: "nostreka-test-package",
+    revision: "bbbb22222222",
+    inputs_sha256: "2222",
+  }) + "\n");
+
+  const [code] = await done;
+  assert.equal(code, 1);
+  assert.match(stderr, /Test package at .* changed during startup \(aaaa11111111 -> bbbb22222222\)/);
   await ended(data);
 });

@@ -121,6 +121,76 @@ test("a mismatch between the built package and the running copy fails with an er
   assert.ok(report.scenarios.every(s => s.result === "not_run"));
 });
 
+test("replacing the shared test package after manifest read does not affect or pass the running check", async t => {
+  const dir = repository(tempDir(t, "swap"), { "tet/space-files.mjs": "export const x = 1;\n" });
+  write(dir, "tet/space-files.mjs", "export const x = 2;\n");
+  const sharedPkg = join(tempDir(t, "shared-pkg"), "nostreka-ai");
+  const manifestA = { version: 1, kind: "nostreka-test-package", revision: "aaaa11111111", inputs_sha256: "1111" };
+  const manifestB = { version: 1, kind: "nostreka-test-package", revision: "bbbb22222222", inputs_sha256: "2222" };
+
+  // Case 1: sharedPkg is replaced on disk during startInstance, while startInstance runs from its private copy.
+  let runDirSeen = null;
+  let manifestInRunDirAfterSwap = null;
+  const isolated = await checkChange({
+    source: dir,
+    base: "main",
+    artifactsDir: tempDir(t, "art1"),
+    testPackage: sharedPkg,
+    verifyBrowser: async () => {},
+    buildPackage: async ({ out }) => {
+      mkdirSync(out, { recursive: true });
+      writeFileSync(join(out, "test-package.json"), JSON.stringify(manifestA) + "\n");
+      writeFileSync(join(out, "marker.txt"), "from-A");
+      return manifestA;
+    },
+    startInstance: async ({ data, packageDir }) => {
+      runDirSeen = packageDir;
+      // Simulate another parallel check.mjs replacing the shared testPackage during startup/seed().
+      writeFileSync(join(sharedPkg, "test-package.json"), JSON.stringify(manifestB) + "\n");
+      writeFileSync(join(sharedPkg, "marker.txt"), "from-B");
+      manifestInRunDirAfterSwap = JSON.parse(readFileSync(join(packageDir, "test-package.json"), "utf8"));
+      throw new Error("stop after verifying isolation");
+    },
+  });
+  assert.equal(isolated.result, "error");
+  assert.match(isolated.error, /stop after verifying isolation/);
+  assert.notEqual(runDirSeen, sharedPkg, "checkChange should run from a private copy of the test package");
+  assert.equal(manifestInRunDirAfterSwap.revision, manifestA.revision, "private copy must stay on package A after shared dir swaps to B");
+  assert.equal(existsSync(runDirSeen), false, "private package copy should be cleaned up in finally");
+
+  // Case 2: even if the running directory's manifest changes after startInstance read A and returns cached A,
+  // checkChange re-checks the manifest on disk and fails instead of proceeding.
+  const sharedPkg2 = join(tempDir(t, "shared-pkg2"), "nostreka-ai");
+  let stopped = false;
+  const stale = await checkChange({
+    source: dir,
+    base: "main",
+    artifactsDir: tempDir(t, "art2"),
+    testPackage: sharedPkg2,
+    verifyBrowser: async () => {},
+    buildPackage: async ({ out }) => {
+      mkdirSync(out, { recursive: true });
+      writeFileSync(join(out, "test-package.json"), JSON.stringify(manifestA) + "\n");
+      return manifestA;
+    },
+    startInstance: async ({ data, packageDir }) => {
+      const cachedBeforeSwap = JSON.parse(readFileSync(join(packageDir, "test-package.json"), "utf8"));
+      writeFileSync(join(packageDir, "test-package.json"), JSON.stringify(manifestB) + "\n");
+      return {
+        origin: "http://127.0.0.1:1",
+        data,
+        release: {},
+        test_package: cachedBeforeSwap,
+        stop: async () => { stopped = true; },
+      };
+    },
+  });
+  assert.equal(stale.result, "error");
+  assert.match(stale.error, /Built test package aaaa11111111.*running copy used bbbb22222222/);
+  assert.equal(stopped, true);
+  assert.ok(stale.scenarios.every(s => s.result === "not_run"));
+});
+
 test("the author can add an area that the files don't show", () => {
   const { coverage, uncovered_areas } = planCheck(["client/view/task-create.js"], { uncovered: ["mobile"] });
   assert.deepEqual([coverage, uncovered_areas], ["covered_partial", ["mobile"]]);

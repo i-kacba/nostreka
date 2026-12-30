@@ -185,7 +185,7 @@ export async function checkChange({ source, base = "origin/main", artifactsDir, 
     return report;
   }
 
-  let data, instance;
+  let data, pkgTemp, instance;
   try {
     // Finds a missing browser before a build that can take minutes.
     await verifyBrowser();
@@ -201,12 +201,25 @@ export async function checkChange({ source, base = "origin/main", artifactsDir, 
       report.timings_sec.build = seconds(started);
     }
 
+    let runPackageDir = chosen.packageDir;
+    if (expectedTestPackage && existsSync(chosen.packageDir)) {
+      assertMatchingPackage(expectedTestPackage, readTestPackage(chosen.packageDir), chosen.packageDir);
+      pkgTemp = mkdtempSync(join(tmpdir(), "kottos-check-pkg-"));
+      runPackageDir = join(pkgTemp, "nostreka-ai");
+      await execFileAsync("cp", ["-a", "--reflink=auto", chosen.packageDir, runPackageDir], { signal });
+      assertMatchingPackage(expectedTestPackage, readTestPackage(runPackageDir), chosen.packageDir);
+      assertMatchingPackage(expectedTestPackage, readTestPackage(chosen.packageDir), chosen.packageDir);
+    }
+
     data = mkdtempSync(join(tmpdir(), "kottos-check-"));
     const started = Date.now();
-    instance = await startInstance({ data, packageDir: chosen.packageDir, overlay: chosen.overlay, signal });
+    instance = await startInstance({ data, packageDir: runPackageDir, overlay: chosen.overlay, signal });
     report.timings_sec.start = seconds(started);
     const { release, test_package: built, overlay } = instance;
-    assertMatchingPackage(expectedTestPackage, built, chosen.packageDir);
+    assertMatchingPackage(expectedTestPackage, built, runPackageDir);
+    if (expectedTestPackage && existsSync(runPackageDir)) {
+      assertMatchingPackage(expectedTestPackage, readTestPackage(runPackageDir), runPackageDir);
+    }
     Object.assign(report.package, built ? { test_revision: built.revision } : { release_build: release.build, release_commit: release.commit },
       overlay && { overlay_sha256: overlay.sha256, overlay_files: overlay.changed_files, unverified_files: overlay.unverified_files });
 
@@ -217,7 +230,7 @@ export async function checkChange({ source, base = "origin/main", artifactsDir, 
       console.error(`${scenario.id}: ${scenario.checks}`);
       try {
         await runConversationSuite({ scenarios: [scenario.id], origin: instance.origin, data: instance.data,
-          packageDir: chosen.packageDir, artifactsDir, signal });
+          packageDir: runPackageDir, artifactsDir, signal });
         scenario.result = "passed";
       } catch (error) {
         scenario.result = signal?.aborted ? "interrupted" : "failed";
@@ -226,6 +239,9 @@ export async function checkChange({ source, base = "origin/main", artifactsDir, 
       scenario.seconds = seconds(began);
     }
     signal?.throwIfAborted();
+    if (expectedTestPackage && existsSync(runPackageDir)) {
+      assertMatchingPackage(expectedTestPackage, readTestPackage(runPackageDir), runPackageDir);
+    }
     report.result = report.scenarios.every(({ result }) => result === "passed") ? "passed" : "failed";
   } catch (error) {
     report.result = signal?.aborted ? "interrupted" : "error";
@@ -233,6 +249,7 @@ export async function checkChange({ source, base = "origin/main", artifactsDir, 
   } finally {
     await instance?.stop();
     if (data) rmSync(data, { recursive: true, force: true });
+    if (pkgTemp) rmSync(pkgTemp, { recursive: true, force: true });
   }
   return report;
 }
