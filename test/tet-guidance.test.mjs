@@ -365,7 +365,7 @@ test("sync guidance route enforces scope filtering, authorize gating, dated offl
   const rawSync = await grant({ method: "syncSnapshot", spaceId: "personal", params: { environmentId: "draugr", hostName: "draugr", afterRevision: -1 } });
   assert.equal(rawSync.status, 200);
   const syncedNames = rawSync.data.value.entries.map(e => e.name);
-  assert.deepEqual(syncedNames, ["language", "planning"]);
+  assert.deepEqual(syncedNames, ["language", "planning", "agent-autonomy"]);
   assert.equal(rawSync.data.value.proposals, undefined);
   assert.equal(rawSync.data.value.lastChange, undefined);
 

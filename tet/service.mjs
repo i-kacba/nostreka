@@ -49,7 +49,7 @@ import { workHosts } from "./work-hosts.mjs";
 
 // What the owner's own devices may do through Connect as the owner. The home refuses the rest of its owner-only methods there.
 export const connectOwnerMethods = new Set(["catalog", "reserve", "finishHandoff", "sendTet", "respondTet", "searchSettings", "memoryPages", "contactMemory",
-  "backgroundSettings", "tetModel", "integrations", "resolveIntegrationAction", "panel", "helper", "search", "similarThreads", "delivery", "frictionReports", "conversationLookup",
+  "backgroundSettings", "autonomySettings", "tetModel", "integrations", "resolveIntegrationAction", "panel", "helper", "search", "similarThreads", "delivery", "frictionReports", "conversationLookup",
   "routingSettings", "updateModelRouting", "resetModelRouting", "resolveGuidanceProposal", "spaceStorageStatus", "setSpaceStorage", "recreateSpaceFolder"]);
 
 const imported = ref => ["chatgpt", "backup"].includes(ref?.source);
@@ -645,6 +645,7 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
     callbacks: signal => delivery.callbacks(signal), acknowledge: id => delivery.acknowledge(id),
     kata: assistant.kata, readers, projectsIn, changed, result: (s, job, signal) => assistant.jobResult(s, job, signal, { inputsOnly: true }), taskHost: () => work.taskHost(), now: config.now,
     spaces: () => granted(home) ? lib.spaces().filter(row => !row.archived && !row.kataProject) : [],
+    autonomy: assistant.autonomy.inSpace,
     start: (s, { environmentId, title, text, commandId, onReserved }, signal) =>
       call("startWork", s, { targetEnvironmentId: environmentId, title, text, files: [], commandId, onReserved }, signal),
     write: (s, p, signal) => control(s, "write", p, signal),
@@ -735,12 +736,14 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
     ({ id, name, description, archived, ...(kataProject && { project: kataProject }), ...(parentId && { space: lib.space(parentId).name }),
       ...(caretaker && !kataProject && !parentId && !archived && (({ mode, threads, reviews }) => ({ caretaker: mode, caretakerThreads: threads, reviewPullRequests: reviews }))(caretaker.read({ id }))) });
 
-  async function listAgentSpaces(caller, { includeArchived = false }, signal) {
+  async function listAgentSpaces(caller, { includeArchived = false }, signal, atWork) {
     const rows = lib.spaces().filter(row => (includeArchived || !row.archived || row.id === caller.id) && agentSees(caller)(row));
     const projects = new Set(rows.filter(row => row.kataProject).map(row => row.id));
     const overview = projects.size ? await assistant.kata.overview(projects, signal).catch(() => null) : new Map();
     signal.throwIfAborted();
-    return { currentSpaceId: caller.id, ...(!overview && { tasksUnavailable: true }),
+    // Tet asks without a computer. What agents at work may decide is not its business.
+    const autonomy = atWork ? assistant.autonomy.exception(caller) : undefined;
+    return { currentSpaceId: caller.id, ...(autonomy && { autonomy }), ...(!overview && { tasksUnavailable: true }),
       spaces: rows.map(row => ({ ...describeSpace(row), ...overview?.get(row.id) })) };
   }
 
@@ -1231,7 +1234,7 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
         if (method === "agentSpaceStatus") return agentSpaceStatus(caller, p, signal);
         if (method === "agentSpaceReport") return agentSpaceReport(caller, p, signal);
         if (method === "agentMoveToSpace") return agentMove(caller, p, signal);
-        return method === "agentListSpaces" ? listAgentSpaces(caller, p, signal) : modified(await editAgentSpace(caller, p, signal));
+        return method === "agentListSpaces" ? listAgentSpaces(caller, p, signal, p.environmentId !== undefined) : modified(await editAgentSpace(caller, p, signal));
       }
       // An owner conversation on a host uses the integrations enabled in its own Space, resolved as for its files.
       // A confirm tool becomes a pending action linked to that conversation.
@@ -1366,6 +1369,9 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
       case "backgroundSettings":
         if (!ownerRequest) fail(403, "Use your own Tet home.");
         return assistant.backgroundSettings(p);
+      case "autonomySettings":
+        if (!ownerRequest) fail(403, "Use your own Tet home.");
+        return Object.keys(p ?? {}).length ? modified(assistant.autonomy.settings(p)) : assistant.autonomy.settings();
       case "tetModel": {
         if (!ownerRequest) fail(403, "Use your own Tet home.");
         const settings = await home.model.settings(p);

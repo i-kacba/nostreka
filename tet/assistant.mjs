@@ -15,6 +15,7 @@ import { searchTerms } from "../client/search.mjs";
 import { readAttachment } from "../client/transcript.mjs";
 import { answerWork, workFile, workResult } from "./jobs.mjs";
 import { ownsThread } from "./lineage.mjs";
+import { createAutonomy } from "./autonomy.mjs";
 import { createBackgroundWork } from "./background-work.mjs";
 import { createPages } from "./pages.mjs";
 import { createPeople } from "./people.mjs";
@@ -82,7 +83,8 @@ export function createAssistant(db, { home, hosts, readers = hosts, lib, helpers
   const now = config.now ?? Date.now;
   const sessionIdleMs = config.sessionIdleMs ?? DEFAULT_SESSION_IDLE_MS;
   const sessionTokenThreshold = config.sessionTokenThreshold ?? DEFAULT_SESSION_TOKEN_THRESHOLD;
-  const skills = createSkills(db, home, config.libraryOptions);
+  const autonomy = createAutonomy(db, () => lib.spaces());
+  const skills = createSkills(db, home, { ...config.libraryOptions, workRule: autonomy.rule });
   const gitSources = homeDir
     ? createGitSourceManager({
         home: homeDir,
@@ -2032,6 +2034,7 @@ export function createAssistant(db, { home, hosts, readers = hosts, lib, helpers
     syncSnapshot(s, { afterRevision, afterFormat, guidanceFormat, environmentId, hostName, refused } = {}) {
       const negotiatedFormat = Number(guidanceFormat) >= 2 ? 2 : 1;
       const includeManaged = negotiatedFormat >= 2;
+      skills.workRule();
       const currentRev = skills.revision(s);
       if (environmentId && typeof refused === "boolean") {
         const last = hostSyncs.get(environmentId);
@@ -2104,7 +2107,7 @@ export function createAssistant(db, { home, hosts, readers = hosts, lib, helpers
     },
     deliver, people, pages, prepare, newModel, followModel, shouldStartFresh, dispatchTurn, invalidateSession, recordReadThreads,
     background: { ...matters, ensureReleaseDestination, deliverRelease },
-    backgroundWork,
+    backgroundWork, autonomy,
     // The person's switches. Memory and ideas keep their own choice while background work is off.
     async backgroundSettings({ work, memory, ideas }) {
       if (work !== undefined) backgroundWork.set(work);
