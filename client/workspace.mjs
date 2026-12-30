@@ -328,6 +328,13 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
     if (method === "askMemory" && !result.citations.every(visible)) fail(403, "Memory access changed.");
     return result;
   }
+  // Whether the person turned off lookup_context in this conversation. Undefined where they cannot choose.
+  function lookupOff(v) {
+    const off = !homeOffline && !readOnly(v) && catalog?.lookupOff;
+    if (!off) return;
+    if (v.mode === "tet") return off.tet;
+    if (v.mode === "thread" && v.ref && !v.parentThreadId) return off.threads.some(ref => threadKey(ref) === threadKey(v.ref));
+  }
   function currentSpace(v) {
     if (v.mode === "tet") return v.spaceId || "personal";
     const ref = v.parentThreadId ? liveRef(v.environmentId, v.parentThreadId) : v.ref;
@@ -926,7 +933,7 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
         catalog.integrationActions?.filter(a => a.origin?.threadId === catalog.contact.threadId) : undefined,
       entrusted: v.mode === "tet" && !homeOffline ? catalog?.entrusted : v.panel.entrusted,
       pageRevision: v.mode === "tet" ? catalog?.pageRevision : undefined,
-      memoryRevision: memoryRevision(v), guidanceHome: guidanceHome(v),
+      memoryRevision: memoryRevision(v), guidanceHome: guidanceHome(v), lookupOff: lookupOff(v),
       requests: v.contactOnly && !catalog?.tetQuestions ? [] :
         [...live.requests.map(card => withChoices(v, host, card)), ...childCards(v)],
       // What a page needs to know about its requests, see hear in client/view/pages.js.
@@ -2751,6 +2758,8 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
       ...(always !== undefined && { always }) }, signal);
   }
 
+  const citation = ({ space, itemId, revisionId, line }) => ({ space, itemId, revisionId, line });
+
   async function spaceCall(v, spaceId, method, params, transfer) {
     const space = catalog?.spaces.find(s => s.id === spaceId);
     if (!space || homeOffline) fail(403, "Space unavailable.");
@@ -2778,6 +2787,7 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
     if (method === "spaceStorageBindings") return library(method, spaceId, {}, v.cancel.signal);
     if (method === "spaceStorageStatus" || method === "recreateSpaceFolder") return storageCall(v, method, {});
     if (method === "taskBoard") return library(method, spaceId, {}, v.cancel.signal);
+    if (method === "citedSource") return library(method, spaceId, citation(params), v.cancel.signal);
     if (method === "documentLinks") return library(method, spaceId, { name: params.name }, v.cancel.signal);
     if (method === "spaceDecisions") return library(method, spaceId, {}, v.cancel.signal);
     if (method === "documentDecisions") {
@@ -2878,7 +2888,7 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
       fail(409, "Wait for the thread to load.");
     if (v.threadTab && method === "reference" && params.ref?.fileId)
       return { ref: visibleFile(v, params.ref).ref, spaceId: currentSpace(v) };
-    if (v.threadTab && !["inspectThread", "readThreadResource", "previewFile", "workDetail", "resolveTask", "threadMediaOpen",
+    if (v.threadTab && !["inspectThread", "readThreadResource", "previewFile", "workDetail", "resolveTask", "citedSource", "threadMediaOpen",
       "threadMediaSend", "threadMediaRead", "threadMediaControl", "threadMediaClose", "threadSessionClose", "threadSessionReopen", "separateThreadTab", "remoteSignIn", "threadTabOpened", "waitingRequests"].includes(method))
       fail(403, "Use the thread to perform this action.");
     const { signal } = v.cancel;
@@ -3048,6 +3058,10 @@ export function workspace({ hosts, emit, native, watchJobs, answerLink, pickedFi
         if (v.mode !== "tet" || readOnly(v) || memoryRevision(v) === undefined) fail(403, "Use your own Tet conversation.");
         return action(method, { provider: params.provider, apiKey: params.apiKey });
       case "resolveTask": return action(method, { uid: params.uid, paused: params.paused });
+      case "citedSource": return action(method, citation(params));
+      case "conversationLookup":
+        if (lookupOff(v) === undefined) fail(403, "Use your own conversation.");
+        return library(method, "personal", { ...(v.mode === "thread" && { ref: v.ref }), off: params.off === true }, signal).finally(scheduleRefresh);
       case "spaceStorageBindings": return action(method, {});
       case "spaceStorageStatus": return storageCall(v, method, {});
       case "recreateSpaceFolder":

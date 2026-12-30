@@ -47,6 +47,11 @@ import { createUpdateMonitor } from "./updates.mjs";
 import { isQuietTime } from "./watch-guidance.mjs";
 import { workHosts } from "./work-hosts.mjs";
 
+// What the owner's own devices may do through Connect as the owner. The home refuses the rest of its owner-only methods there.
+export const connectOwnerMethods = new Set(["catalog", "reserve", "finishHandoff", "sendTet", "respondTet", "searchSettings", "memoryPages", "contactMemory",
+  "backgroundSettings", "tetModel", "integrations", "resolveIntegrationAction", "panel", "helper", "search", "similarThreads", "delivery", "frictionReports", "conversationLookup",
+  "routingSettings", "updateModelRouting", "resetModelRouting", "resolveGuidanceProposal", "spaceStorageStatus", "setSpaceStorage", "recreateSpaceFolder"]);
+
 const imported = ref => ["chatgpt", "backup"].includes(ref?.source);
 // What the home does on a pull request by itself once the person agrees (pull-delivery.mjs). The settings offer only these.
 const automated = ["merge", "update", "retry", "release"];
@@ -1084,12 +1089,14 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
         if (!fromTet && (s !== "personal" || typeof p.environmentId !== "string" || !p.environmentId ||
             typeof p.threadId !== "string" || !p.threadId)) fail(403, "Conversation unavailable.");
         let originUnavailable = false, denied = false;
+        const chain = [];
         if (!fromTet) {
           // A fresh cross-host delegate can be listed before the parent host has been read.
           let ref = liveRef(p.environmentId, p.threadId);
           const seen = new Set();
           while (ref && !seen.has(ref)) {
             seen.add(ref);
+            chain.push(ref);
             await loadThreads(readers, [ref]).catch(() => { originUnavailable = true; });
             signal.throwIfAborted();
             const host = readers.get(ref.environmentId);
@@ -1105,7 +1112,7 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
           if (denied || !granted(home)) return null;
           // Discovery can temporarily omit empty projects. Their stored access rules still apply.
           const rows = method === "agentContextAccess" ? lib.allSpaces() : lib.spaces();
-          let id = s, helper = fromTet;
+          let id = s, helper = fromTet, serves = fromTet;
           if (!fromTet) {
             const ref = liveRef(p.environmentId, p.threadId);
             const root = sourceThread(readers, ref);
@@ -1115,14 +1122,18 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
             id = lib.spaceOf(ref, { requireAssignment: root !== ref });
             const source = root ?? ref;
             helper = assistant.background.holds(source) || conversation.isContact(source);
+            serves = assistant.background.serves(source) || conversation.isContact(source);
             const matter = assistant.background.spaceOfThread(source);
             if (matter && !lib.canRead(matter, ref)) return null;
           }
           const caller = rows.find(row => row.id === id);
-          if (!caller || !helper) return { rows, caller };
+          // The switch of a conversation covers whoever works for it. A parent that cannot be read now may have it off.
+          const off = chain.some(lib.lookupOff) || (serves && lib.lookupOff(null));
+          if (!off && originUnavailable && method === "agentLookupContext" && lib.lookupsOff().threads.length) return null;
+          if (!caller || !helper) return { rows, caller, off };
           const personal = rows.find(row => row.id === "personal");
           if (!personal || !sees(personal, caller)) return null;
-          return { caller, rows: rows.filter(row => sees(personal, row)) };
+          return { caller, off, rows: rows.filter(row => sees(personal, row)) };
         };
         if (method === "agentContextAccess") {
           // The engine compares these at turn start, so do not fetch any documents here.
@@ -1298,7 +1309,7 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
       const moving = config.mergedEngineId && (method === "move" || method === "previewMove");
       if (home.tetOnly && (p.handoffFrom?.environmentId === homeEnvironmentId ||
           (method === "finishHandoff" && p.environmentId === homeEnvironmentId))) requireWorker();
-      for (const ref of [moving ? null : p.ref, p.thread, p.statement, p.origin]) {
+      for (const ref of [moving || method === "conversationLookup" ? null : p.ref, p.thread, p.statement, p.origin]) {
         if (ref && (ref.source === "seszat" || !ref.source) && !visibleToContact(ref)) fail(403, "Only Tet is available on this home.");
       }
       // A dedicated home can contribute the Tet conversation, never worker threads.
@@ -1636,6 +1647,23 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
         available(granted(home) && lib.spaces().some(row => row.id === s && row.kataProject === space.kataProject));
         return tasksResult?.source ? { ...tasksResult, source: await documentLinks.describe(space, tasksResult.source, signal) } : tasksResult;
       }
+      case "citedSource": {
+        const result = await documentLinks.cited(space, p, signal);
+        available(granted(home));
+        return result;
+      }
+      case "conversationLookup": {
+        if (!ownerRequest) fail(403, "Use your own Tet home.");
+        const { ref, off } = p;
+        if (typeof off !== "boolean") fail(400, "Choose on or off.");
+        // A subagent follows its thread, so the choice belongs to the thread that started the work.
+        const live = ref && liveRef(ref.environmentId, ref.threadId);
+        if (live) await loadThreads(readers, [live]).catch(() => {});
+        const root = live && sourceThread(readers, live);
+        if (root === null) fail(404, "Thread unavailable.");
+        lib.setLookupOff(root ?? live ?? null, off);
+        return modified({ off });
+      }
       case "documentLinks": {
         const result = await documentLinks.of(space, p, signal);
         available(granted(home) && lib.spaces().some(row => row.id === s));
@@ -1750,6 +1778,7 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
           // Tells a client that taskBoard, changeTasks and answerTask are here, without reading a whole board to find out.
           taskBoard: !!assistant.kata,
           caretaker: !!caretaker,
+          lookupOff: ownerRequest ? lib.lookupsOff() : undefined,
           decisionsPartial: decisions?.partial, integrationActions: assistant.integrationActions(ownerRequest ? named : visibleMatter),
           entrusted: assistant.background.allEntrusted(ownerRequest ? named : visibleMatter),
           integrationSignIns: ownerRequest ? assistant.integrationSignIns(named) : undefined,

@@ -1519,7 +1519,7 @@ async function handle(entry, method, params, current = () => valid(entry)) {
       view.taskSource = task?.source;
       return task;
     }
-    if (method.startsWith("spaceFiles") || ["spaceTasks", "spaceDocuments", "spaceTopics", "editSpaceTopics", "spaceDecisions", "documentDecisions", "projectTasks", "projectDocuments", "resolveTaskProposal", "documentLinks", "taskBoard", "createTask", "changeTasks", "answerTask", "caretaker", "delivery", "frictionReports"].includes(method))
+    if (method.startsWith("spaceFiles") || ["spaceTasks", "spaceDocuments", "spaceTopics", "editSpaceTopics", "spaceDecisions", "documentDecisions", "projectTasks", "projectDocuments", "resolveTaskProposal", "documentLinks", "citedSource", "taskBoard", "createTask", "changeTasks", "answerTask", "caretaker", "delivery", "frictionReports"].includes(method))
       return call(method, params);
     if (method === "openTet" && view.mode === "space") {
       const target = params.spaceId && listedSpace(params.spaceId) ? params.spaceId : spaceId;
@@ -1560,7 +1560,7 @@ async function handle(entry, method, params, current = () => valid(entry)) {
       if (!listedSpace(listed?.spaceId) || (!view.all && holder(listed.spaceId) !== spaceId) || !target) throw new Error("Thread unavailable");
       return listedThread(win, target, threadId, listed.spaceId, method, params);
     }
-    if (method !== "openLink" && method !== "openTask") throw new Error("Unavailable in project view");
+    if (!["openLink", "openTask", "openSource"].includes(method)) throw new Error("Unavailable in project view");
   }
   if (view.attachmentId) throw new Error("Inactive file view");
   if (view.threadTab) {
@@ -1586,7 +1586,7 @@ async function handle(entry, method, params, current = () => valid(entry)) {
         await broker("update", { id });
         return true;
       }
-      case "openThreadTab": case "openLink": case "openTask": case "threadTabComment":
+      case "openThreadTab": case "openLink": case "openTask": case "openSource": case "threadTabComment":
       case "inspectThread": case "readThreadResource": case "previewFile": case "workDetail": case "waitingRequests": break;
       case "openFile":
         if (!params.ref?.fileId) throw new Error("Missing file");
@@ -1864,6 +1864,13 @@ async function handle(entry, method, params, current = () => valid(entry)) {
       if (current()) return openSpace(win, spaceId, { issue }, separate);
       return;
     }
+    case "openSource": {
+      const { space, itemId, revisionId, line } = params;
+      const cited = { space, itemId, revisionId, line };
+      const { spaceId, name } = await call("citedSource", cited);
+      if (current()) return openSpace(win, spaceId, { name, cited }, separate);
+      return;
+    }
     case "openLink": {
       const url = new URL(params.url);
       if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) break;
@@ -1948,6 +1955,7 @@ async function handle(entry, method, params, current = () => valid(entry)) {
     case "stop": case "cancelQueued": case "retryTet": case "focusMessage": case "react": case "older": case "watch": case "pause":
     case "resume": case "cancel": case "readNotification": case "helper": case "startWork":
     case "steerWork": case "stopWork": case "editSpace": case "spaceDeletePreview": case "deleteSpace": case "createSpace":
+    case "conversationLookup":
     case "previewMove": case "move": case "search": case "library": case "saveFile":
     case "saveNote": case "undoSave": case "moveSaved": case "askMemory":
       return call(method, params);

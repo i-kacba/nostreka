@@ -71,10 +71,28 @@ export function taskLink(href) {
   };
 }
 
+// An entry that an answer cites, in the version that was read.
+export function sourceLink(href) {
+  const [, space, itemId, revisionId, line] = /^nostreka:\/\/document\/([^/?#\s]+)\/([^/?#\s]+)\/([^/?#\s]+)(?:#L([1-9]\d{0,6}))?$/.exec(href) ?? [];
+  if (!space) return;
+  return async () => {
+    try {
+      await request("openSource", { space, itemId, revisionId, line: line && Number(line) });
+    } catch (error) {
+      if (error.name === "AbortError") throw error;
+      throw new Error(error.status === 404 ?
+        t("This source is no longer available here.", "To źródło nie jest już tu dostępne.") :
+        t("Couldn’t open the source. Check your connection and try again.", "Nie udało się otworzyć źródła. Sprawdź połączenie i spróbuj ponownie."));
+    }
+  };
+}
+
 function target(href, links) {
   if (!href) return;
   const task = links && taskLink(href);
   if (task) return { action: task };
+  const source = links && sourceLink(href);
+  if (source) return { icon: FileText, action: source };
   // Older messages of an imported chat have no files or threads to open, but a web address still works.
   if (/^https?:\/\//i.test(href) && URL.canParse(href)) {
     const url = new URL(href);
@@ -201,7 +219,7 @@ function Link({ children, href }) {
   if (!link) return children;
   const uid = links && taskUid(href);
   const Icon = link.icon || (link.position ? FileText : ArrowUpRight);
-  const button = <button type="button" className="md-link" title={uid ? undefined : href} data-file-path={link.position?.path} onClick={event => {
+  const button = <button type="button" className="md-link" title={uid || href.startsWith("nostreka://document/") ? undefined : href} data-file-path={link.position?.path} onClick={event => {
     const element = event.currentTarget;
     run(element, () => link.action(event));
   }}><Links.Provider value={null}>{children}</Links.Provider><Icon aria-hidden="true" /></button>;
