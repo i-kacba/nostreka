@@ -126,7 +126,8 @@ async function choosePackage({ source, files, releaseDir, testPackage, signal })
       if (!existsSync(packageDir)) continue;
       try {
         const { changedWebFiles } = inspectWorktreeChanges(source, packageDir);
-        return changedWebFiles.length
+        // inputs.sha256 lacks some files of the web UI, so a changed product file always gets an overlay.
+        return productFiles.length || changedWebFiles.length
           ? { variant: "overlay", packageDir, overlay: source, reason: `apart from the web UI, the worktree is the same as ${name}` }
           : { variant: "package", packageDir, reason: `the worktree is the same as ${name}` };
       } catch (error) {
@@ -144,7 +145,15 @@ const seconds = since => Math.round((Date.now() - since) / 100) / 10;
 /** Runs the whole check. It always returns a report, also after an error or an interruption. */
 export async function checkChange({ source, base = "origin/main", artifactsDir, uncovered, signal,
   releaseDir = here(".release"), testPackage = here(".test/nostreka-ai") }) {
-  const change = await readChange(source, base, signal);
+  let change;
+  try {
+    change = await readChange(source, base, signal);
+  } catch (error) {
+    // Without the changed files nothing can be said about coverage.
+    return { version: 1, result: signal?.aborted ? "interrupted" : "error", error: readable(signal?.aborted ? signal.reason : error),
+      coverage: null, uncovered_areas: [], source: resolve(source), base, build_mode: null, package: null, areas: [], scenarios: [],
+      timings_sec: {}, artifacts: artifactsDir };
+  }
   const plan = planCheck(change.files, { uncovered });
   const { files, ...revision } = change;
   const report = {
@@ -226,6 +235,9 @@ const COVERAGE = {
 /** The report as Markdown for a pull request or a task. */
 export function formatReport(report) {
   const short = commit => commit?.slice(0, 12);
+  if (!report.coverage) return [`## Kottos check: ${report.result}`, "",
+    `${RESULTS[report.result]} The changed files are unknown, so nothing was chosen, run or verified.`, "",
+    `- Error: ${report.error}`, "", `Evidence: \`${report.artifacts}\``, ""].join("\n");
   const lines = [`## Kottos check: ${report.result}`, "",
     `${RESULTS[report.result]} Coverage: \`${report.coverage}\`, ${COVERAGE[report.coverage]}.`, "",
     `- Change: \`${short(report.base_commit)}..${short(report.head_commit)}\`${report.uncommitted ? " with uncommitted changes" : ""}`];
