@@ -106,6 +106,10 @@ test("CLI argument parsing and provider config defaults", () => {
 
   assert.equal(parseCliArgs(["--overlay", "."]).overlay, ".");
 
+  const withPkg = parseCliArgs(["--with-kottos", "--package", "/tmp/custom-nostreka-ai"]);
+  assert.equal(withPkg.kottosBin, "kottos");
+  assert.equal(withPkg.packageDir, "/tmp/custom-nostreka-ai");
+
   const cfg = buildProviderConfig({ s2LeakAfterInterrupt: 2 });
   assert.equal(cfg.rules.length, 3);
   assert.equal(cfg.rules[0].match, S1_PROMPT);
@@ -149,6 +153,48 @@ test("runConversationSuite rejects --origin without --data and honors AbortSigna
     /Interrupted by SIGINT/,
   );
   assert.ok(Date.now() - started < 5_000, "openKottosSession should abort promptly on signal");
+});
+
+test("openKottosSession uses the requested --package instead of the release", async t => {
+  const dir = tempDir(t, "kottos-n12-pkg-");
+  const recordPath = join(dir, "recorded.json");
+  const fakeKottos = join(dir, "fake-kottos.mjs");
+  writeFileSync(fakeKottos, [
+    `#!${process.execPath}`,
+    'import { readFileSync, writeFileSync } from "node:fs";',
+    "const args = process.argv.slice(2);",
+    'const profilePath = args[1];',
+    'const policyIdx = args.indexOf("--policy");',
+    'const policyPath = policyIdx >= 0 ? args[policyIdx + 1] : null;',
+    `writeFileSync(${JSON.stringify(recordPath)}, JSON.stringify({`,
+    "  args, profilePath, profile: JSON.parse(readFileSync(profilePath, 'utf8')),",
+    "  policyPath, policy: policyPath ? JSON.parse(readFileSync(policyPath, 'utf8')) : null,",
+    "}));",
+    `console.log(JSON.stringify({ session: { id: "s1", endpoint: "http://127.0.0.1:9999", volume_dir: ${JSON.stringify(dir)} } }));`,
+    "",
+  ].join("\n"), { mode: 0o755 });
+
+  const defaultPkg = fileURLToPath(new URL("../kottos/.release/nostreka-ai", import.meta.url));
+  const testPkg = fileURLToPath(new URL("../kottos/.test/nostreka-ai", import.meta.url));
+  const customPkg = join(dir, "custom-nostreka-ai");
+  const nostrekaPath = fileURLToPath(new URL("../kottos/nostreka.mjs", import.meta.url));
+
+  await openKottosSession({ kottosBin: fakeKottos, packageDir: defaultPkg });
+  let recorded = JSON.parse(readFileSync(recordPath, "utf8"));
+  assert.equal(recorded.profilePath, fileURLToPath(new URL("../kottos/kottos.profile.json", import.meta.url)));
+
+  await openKottosSession({ kottosBin: fakeKottos, packageDir: testPkg });
+  recorded = JSON.parse(readFileSync(recordPath, "utf8"));
+  assert.equal(recorded.profilePath, fileURLToPath(new URL("../kottos/kottos.test.profile.json", import.meta.url)));
+
+  await openKottosSession({ kottosBin: fakeKottos, packageDir: customPkg });
+  recorded = JSON.parse(readFileSync(recordPath, "utf8"));
+  assert.deepEqual(recorded.profile.command, [join(customPkg, "node"), nostrekaPath, "run", "--package", customPkg]);
+  assert.ok(recorded.profile.permissions.files.some(f => f.path === customPkg && f.access === "read"));
+  if (recorded.policyPath) {
+    assert.notEqual(join(recorded.profilePath, ".."), join(recorded.policyPath, ".."), "temporary policy must sit outside the profile directory");
+  }
+  assert.equal(existsSync(recorded.profilePath), false, "temporary profile should be cleaned up after kottos open");
 });
 
 test("CLI terminates promptly on SIGTERM while waiting on kottos open", browserOptions, async t => {

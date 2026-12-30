@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
-import { checkChange, formatReport, planCheck, readChange } from "../kottos/check.mjs";
+import { assertMatchingPackage, checkChange, formatReport, planCheck, readChange } from "../kottos/check.mjs";
 import { inspectWorktreeChanges } from "../kottos/overlay.mjs";
 import { loadPlaywright, resolveChromiumExecutable } from "../kottos/playwright.mjs";
 import { makeOverlayWorktree } from "./fixtures/kottos-worktree.mjs";
@@ -41,7 +41,8 @@ const summary = files => {
 };
 
 test("the changed files choose the scenarios and the coverage", () => {
-  assert.deepEqual(summary(["client/view/task-create.js", "test/space-page.test.mjs"]), { coverage: "covered_full", scenarios: "s5", uncovered: "" });
+  assert.deepEqual(summary(["client/view/task-create.js", "test/space-page.test.mjs"]), { coverage: "covered_partial", scenarios: "s5", uncovered: "" });
+  assert.deepEqual(summary(["client/view/document.jsx", "client/view/space-page.js"]), { coverage: "covered_partial", scenarios: "s3 s4", uncovered: "" });
   assert.deepEqual(summary(["client/view/conversation.jsx", "client/view/usage.js"]),
     { coverage: "covered_partial", scenarios: "s1 s2", uncovered: "other views of the web app" });
   assert.deepEqual(summary(["tet/space-files.mjs"]), { coverage: "covered_partial", scenarios: "s3 s4", uncovered: "mobile" });
@@ -49,6 +50,75 @@ test("the changed files choose the scenarios and the coverage", () => {
   assert.deepEqual(summary(["connect/pair.mjs"]), { coverage: "uncovered", scenarios: "", uncovered: "Connect and pairing, mobile" });
   assert.deepEqual(summary(["docs/a.html", "README.md"]), { coverage: "not_needed", scenarios: "", uncovered: "" });
   assert.deepEqual(summary(["brand-new/thing.mjs"]), { coverage: "uncovered", scenarios: "", uncovered: "files without a rule in kottos/check.mjs" });
+});
+
+test("passed scenarios never claim the change itself was verified", () => {
+  const plan = planCheck(["client/view/document.jsx", "client/view/space-page.js"]);
+  assert.equal(plan.coverage, "covered_partial");
+  const text = formatReport({
+    version: 1,
+    result: "passed",
+    coverage: plan.coverage,
+    uncovered_areas: plan.uncovered_areas,
+    base_commit: "a1b8d406aa700a251a16b31df706b6245a3a751c",
+    head_commit: "9233fafef7909dd340b6597b913c3bf4afc0d99e",
+    uncommitted: false,
+    build_mode: "overlay",
+    package: { reason: "apart from the web UI, the worktree is the same as the release", release_build: 2232, release_commit: "8fb8889b2ccf" },
+    areas: plan.areas,
+    scenarios: [
+      { id: "S3", checks: "switching between Spaces", result: "passed", seconds: 13.9 },
+      { id: "S4", checks: "saving a document", result: "passed", seconds: 5.8 },
+    ],
+    timings_sec: { start: 24 },
+    artifacts: "/tmp/check-anchor",
+  });
+  assert.doesNotMatch(text, /covered_full|cover every changed area/i);
+  assert.match(text, /the change itself was not verified/);
+  assert.match(text, /\| S3: switching between Spaces \| passed \|/);
+  assert.match(text, /\| S4: saving a document \| passed \|/);
+  assert.match(text, /- The change itself: S3, S4 only check basic flows and do not verify that the changed behavior works\./);
+  assert.match(text, /- Only a part: Space documents \(`client\/view\/document\.jsx`\)/);
+  assert.match(text, /- Only a part: Spaces \(`client\/view\/space-page\.js`\)/);
+});
+
+test("a mismatch between the built package and the running copy fails with an error", async t => {
+  assertMatchingPackage(
+    { revision: "aaaa1111", inputs_sha256: "1111" },
+    { revision: "aaaa1111", inputs_sha256: "1111" },
+    "/tmp/pkg",
+  );
+  assert.throws(
+    () => assertMatchingPackage({ revision: "aaaa1111", inputs_sha256: "1111" }, null, "/tmp/pkg"),
+    /did not report a test package/,
+  );
+  assert.throws(
+    () => assertMatchingPackage({ revision: "aaaa1111", inputs_sha256: "1111" }, { revision: "bbbb2222", inputs_sha256: "2222" }, "/tmp/pkg"),
+    /Built test package aaaa1111.*running copy used bbbb2222/,
+  );
+
+  const dir = repository(tempDir(t, "mismatch"), { "tet/space-files.mjs": "export const x = 1;\n" });
+  write(dir, "tet/space-files.mjs", "export const x = 2;\n");
+  let stopped = false;
+  const report = await checkChange({
+    source: dir,
+    base: "main",
+    artifactsDir: tempDir(t, "art"),
+    testPackage: join(tempDir(t, "pkg"), "nostreka-ai"),
+    verifyBrowser: async () => {},
+    buildPackage: async () => ({ revision: "aaaa11111111", inputs_sha256: "1111" }),
+    startInstance: async ({ data }) => ({
+      origin: "http://127.0.0.1:1",
+      data,
+      release: {},
+      test_package: { revision: "bbbb22222222", inputs_sha256: "2222" },
+      stop: async () => { stopped = true; },
+    }),
+  });
+  assert.equal(report.result, "error");
+  assert.match(report.error, /Built test package aaaa11111111.*running copy used bbbb22222222/);
+  assert.equal(stopped, true);
+  assert.ok(report.scenarios.every(s => s.result === "not_run"));
 });
 
 test("the author can add an area that the files don't show", () => {

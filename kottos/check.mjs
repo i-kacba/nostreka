@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs, promisify, stripVTControlCharacters } from "node:util";
 import { runConversationSuite, startStandaloneNostreka } from "./conversation.mjs";
 import { inspectWorktreeChanges, isSupportedOverlayFile } from "./overlay.mjs";
-import { buildTestPackage } from "./package.mjs";
+import { buildTestPackage, readTestPackage } from "./package.mjs";
 import { launchBrowser } from "./playwright.mjs";
 import { prepareRelease, unpackRelease } from "./release.mjs";
 
@@ -25,8 +25,8 @@ export const SCENARIO_NAMES = {
 };
 const ALL = Object.keys(SCENARIO_NAMES);
 
-// The first matching rule wins. "covered": the scenarios exercise what the file is for. "partial":
-// they run its code, but would miss many mistakes in it. "none": no scenario reaches it.
+// The first matching rule wins. "partial": the scenarios exercise this area's basic flows, but
+// do not verify the specific change. "none": no scenario reaches it.
 // A file without a rule counts as "none", so new code never looks verified by accident.
 const RULES = [
   { area: "agent rules and skills", coverage: "none", match: /^defaults\// },
@@ -34,14 +34,14 @@ const RULES = [
     match: /^(docs|test|updates|homebrew|arch|\.github)\/|^host\/tests\/|\.test\.m?js$|\.md$|^(LICENSE|TRADEMARK|NOTICE)|^\.git(ignore|attributes)$|^release\.sh$/ },
   { area: "test scenarios and their tools", coverage: "partial", scenarios: ALL, match: /^kottos\// },
 
-  { area: "conversation", coverage: "covered", scenarios: ["s1", "s2"],
+  { area: "conversation", coverage: "partial", scenarios: ["s1", "s2"],
     match: /^client\/(transcript\.mjs|view\/(composer|conversation)\.jsx)$/ },
   { area: "conversation details", coverage: "partial", scenarios: ["s1", "s2"],
     match: /^client\/(t3\/|thread(-[a-z]+)?\.mjs$|view\/(composer|conversation|messages|message-fold|new-messages|markdown|rich-blocks|work|thread-status|thread-tabs)\.)|^tet\/(conversations|threads|thread-states)\.mjs$/ },
-  { area: "Spaces", coverage: "covered", scenarios: ["s3"], match: /^client\/view\/(space-page|spaces)\.js$/ },
-  { area: "Space documents", coverage: "covered", scenarios: ["s3", "s4"],
+  { area: "Spaces", coverage: "partial", scenarios: ["s3"], match: /^client\/view\/(space-page|spaces)\.js$/ },
+  { area: "Space documents", coverage: "partial", scenarios: ["s3", "s4"],
     match: /^client\/view\/(space-editor\.jsx|space-edit-session\.js|document\.jsx)$|^tet\/space-files\.mjs$/ },
-  { area: "new task form", coverage: "covered", scenarios: ["s5"], match: /^client\/view\/task-create\.js$/ },
+  { area: "new task form", coverage: "partial", scenarios: ["s5"], match: /^client\/view\/task-create\.js$/ },
   { area: "Space details", coverage: "partial", scenarios: ["s3", "s4", "s5"],
     match: /^client\/view\/(space-(files|home|lines|links|path)|project|task-list|task-board|task-table|files|file-links|document-links)\.(js|css)$|^client\/home\.mjs$|^shared\/spaces\.mjs$|^tet\/(kata|tasks|task-board|documents)\.mjs$/ },
 
@@ -83,7 +83,7 @@ export function planCheck(files, { uncovered = [] } = {}) {
   const relevant = all.filter(({ coverage }) => coverage !== "not_needed");
   const coverage = !relevant.length && !missing.size ? "not_needed"
     : !scenarios.size ? "uncovered"
-    : missing.size || relevant.some(({ coverage }) => coverage !== "covered") ? "covered_partial" : "covered_full";
+    : "covered_partial";
   return { areas: all, scenarios: ALL.filter(id => scenarios.has(id)), coverage, uncovered_areas: [...missing] };
 }
 
@@ -125,11 +125,12 @@ async function choosePackage({ source, files, releaseDir, testPackage, signal })
     for (const [packageDir, name] of [[release, "the release"], [testPackage, "the earlier test package"]]) {
       if (!existsSync(packageDir)) continue;
       try {
+        const expectedTestPackage = readTestPackage(packageDir);
         const { changedWebFiles } = inspectWorktreeChanges(source, packageDir);
         // inputs.sha256 lacks some files of the web UI, so a changed product file always gets an overlay.
         return productFiles.length || changedWebFiles.length
-          ? { variant: "overlay", packageDir, overlay: source, reason: `apart from the web UI, the worktree is the same as ${name}` }
-          : { variant: "package", packageDir, reason: `the worktree is the same as ${name}` };
+          ? { variant: "overlay", packageDir, overlay: source, expectedTestPackage, reason: `apart from the web UI, the worktree is the same as ${name}` }
+          : { variant: "package", packageDir, expectedTestPackage, reason: `the worktree is the same as ${name}` };
       } catch (error) {
         if (error.code !== "full_build_required") throw error;
       }
@@ -142,9 +143,26 @@ async function choosePackage({ source, files, releaseDir, testPackage, signal })
 const readable = error => stripVTControlCharacters(String(error?.message ?? error)).trim().slice(0, 4000);
 const seconds = since => Math.round((Date.now() - since) / 100) / 10;
 
+/** Confirms the running copy matches the test package that was built or selected for this check. */
+export function assertMatchingPackage(expected, actual, packageDir) {
+  if (!expected) return;
+  if (!actual) {
+    throw new Error(`Expected test package ${expected.revision} (inputs ${expected.inputs_sha256}), but the running copy from ${packageDir} did not report a test package.`);
+  }
+  if (actual.revision !== expected.revision || actual.inputs_sha256 !== expected.inputs_sha256) {
+    throw new Error(
+      `Built test package ${expected.revision} (inputs ${expected.inputs_sha256}), `
+      + `but the running copy used ${actual.revision} (inputs ${actual.inputs_sha256}). `
+      + `Another check may have replaced ${packageDir}.`,
+    );
+  }
+}
+
 /** Runs the whole check. It always returns a report, also after an error or an interruption. */
 export async function checkChange({ source, base = "origin/main", artifactsDir, uncovered, signal,
-  releaseDir = here(".release"), testPackage = here(".test/nostreka-ai") }) {
+  releaseDir = here(".release"), testPackage = here(".test/nostreka-ai"),
+  buildPackage = buildTestPackage, startInstance = startStandaloneNostreka,
+  verifyBrowser = async () => (await launchBrowser()).close() }) {
   let change;
   try {
     change = await readChange(source, base, signal);
@@ -170,23 +188,25 @@ export async function checkChange({ source, base = "origin/main", artifactsDir, 
   let data, instance;
   try {
     // Finds a missing browser before a build that can take minutes.
-    await (await launchBrowser()).close();
+    await verifyBrowser();
     const relevant = plan.areas.filter(({ coverage }) => coverage !== "not_needed").flatMap(area => area.files);
     const chosen = await choosePackage({ source: change.source, files: relevant, releaseDir, testPackage, signal });
     report.build_mode = chosen.variant;
     report.package = { reason: chosen.reason };
+    let expectedTestPackage = chosen.expectedTestPackage ?? null;
     if (chosen.variant === "full_package") {
       const started = Date.now();
       console.error(`Building a full test package: ${chosen.reason}.`);
-      await buildTestPackage({ source: change.source, out: testPackage, signal });
+      expectedTestPackage = await buildPackage({ source: change.source, out: testPackage, signal });
       report.timings_sec.build = seconds(started);
     }
 
     data = mkdtempSync(join(tmpdir(), "kottos-check-"));
     const started = Date.now();
-    instance = await startStandaloneNostreka({ data, packageDir: chosen.packageDir, overlay: chosen.overlay, signal });
+    instance = await startInstance({ data, packageDir: chosen.packageDir, overlay: chosen.overlay, signal });
     report.timings_sec.start = seconds(started);
     const { release, test_package: built, overlay } = instance;
+    assertMatchingPackage(expectedTestPackage, built, chosen.packageDir);
     Object.assign(report.package, built ? { test_revision: built.revision } : { release_build: release.build, release_commit: release.commit },
       overlay && { overlay_sha256: overlay.sha256, overlay_files: overlay.changed_files, unverified_files: overlay.unverified_files });
 
@@ -226,8 +246,7 @@ const RESULTS = {
   not_needed: "Nothing was run. The change does not touch the product.",
 };
 const COVERAGE = {
-  covered_full: "the scenarios cover every changed area",
-  covered_partial: "the scenarios cover only a part of the change",
+  covered_partial: "the scenarios check basic flows only; the change itself was not verified",
   uncovered: "no scenario covers the change",
   not_needed: "nothing to cover",
 };
@@ -258,7 +277,11 @@ export function formatReport(report) {
   }
 
   const names = files => files.slice(0, 5).map(file => `\`${file}\``).join(", ") + (files.length > 5 ? ` and ${files.length - 5} more` : "");
-  const entries = report.areas.filter(({ coverage }) => coverage === "none").map(({ area, files }) => `- No scenario: ${area} (${names(files)})`);
+  const entries = [];
+  if (report.scenarios.length) {
+    entries.push(`- The change itself: ${report.scenarios.map(({ id }) => id).join(", ")} only check basic flows and do not verify that the changed behavior works.`);
+  }
+  entries.push(...report.areas.filter(({ coverage }) => coverage === "none").map(({ area, files }) => `- No scenario: ${area} (${names(files)})`));
   for (const area of report.uncovered_areas.filter(area => !report.areas.some(entry => entry.area === area && entry.coverage === "none")))
     entries.push(area === "mobile" ? "- No scenario: mobile. The phone may use this API or a copy of this code. Check `nostreka/mobile`." : `- No scenario: ${area}`);
   for (const { area, files, scenarios } of report.areas.filter(({ coverage }) => coverage === "partial"))
