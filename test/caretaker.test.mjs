@@ -326,6 +326,41 @@ test("what is done only with the person stays with them", { timeout: 30000 }, as
   assert.ok(sent.at(-1).text.includes("#" + first));
 });
 
+// Catches a plan that stops at the person's checkpoint while nothing tells them, and their answer that reaches nobody.
+test("finished work puts the question on the person's own task, and their answer starts an agent", { timeout: 30000 }, async t => {
+  const { refs, sent, threads, say, set, block, answer, end, stop, mode, pass, stage } =
+    await openSpace(t, ["Debate", "Checkpoint", "Needs more", "Other work", "Not theirs"]);
+  const [debate, checkpoint, more, other, plain] = refs;
+  for (const ref of [checkpoint, more]) await set(ref, { involve: "together" });
+  for (const ref of [checkpoint, more, plain]) await block(ref, debate);
+  await block(more, other);
+  await say(other, { state: "waiting" });
+  await set(debate, { priority: 0 });
+  await mode("care");
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].text, new RegExp(`clears the way for studio#${checkpoint}, which the person keeps`));
+  await say(checkpoint, { state: "decide", next: "Go on?" });
+  await end(debate);
+  stop(sent[0].id, "completed");
+  await pass(minute);
+  assert.equal(sent.length, 1);
+  await answer(checkpoint, "Go on without the machine.");
+  await pass(minute);
+  assert.equal(sent.length, 2);
+  assert.match(sent[1].text, new RegExp(`studio#${checkpoint}[^]*Do exactly what the answer says and nothing beyond it`));
+  // Work that stops halfway through an answer is not forgotten either.
+  await say(checkpoint, { state: "working" });
+  stop(sent[1].id, "completed");
+  await pass(minute);
+  await pass(31 * minute);
+  assert.deepEqual([sent.length, sent[2].id, sent[2].nudge], [3, sent[1].id, true]);
+  await end(checkpoint);
+  stop(sent[1].id, "completed");
+  await pass(minute);
+  assert.equal((await stage(checkpoint)).stage, "done");
+  assert.equal(threads.size, 2);
+});
+
 // Catches questions to the person about work that only ran into the limits of its models.
 test("failed turns are tried again for hours before the person hears of them", { timeout: 30000 }, async t => {
   const { refs, sent, set, stop, mode, pass, stage } = await openSpace(t, ["First"]);
@@ -436,6 +471,32 @@ test("silence is a reason to check the run, never to interrupt it or start a sec
   await pass(minute);
   assert.equal(sent.length, 2);
   assert.notEqual(sent[0].title, sent[1].title);
+});
+
+// Catches a command that hangs in the background and keeps a place and its task for as long as the computer runs.
+test("a command left in the background gives the place back after an hour", { timeout: 30000 }, async t => {
+  const { refs, sent, threads, set, say, stop, most, mode, pass } = await openSpace(t, ["Unfinished", "Handed on", "Next"]);
+  await most(1);
+  for (const [index, ref] of refs.entries()) if (index < 2) await set(ref, { priority: 0 });
+  await mode("care");
+  const leave = id => {
+    stop(id, "completed");
+    Object.assign(threads.get(id).shell, { hasBackgroundTasks: true });
+  };
+  const [first] = refs.filter(ref => sent[0].text.includes("#" + ref)), second = refs.slice(0, 2).find(ref => ref !== first);
+  await say(first, { state: "working" });
+  leave(sent[0].id);
+  await pass(50 * minute);
+  assert.equal(sent.length, 1);
+  await pass(10 * minute);
+  assert.deepEqual([sent.length, sent[1].id, sent[1].nudge], [2, sent[0].id, true]);
+  // Now it only waits for a result, so the next task gets the place.
+  await say(first, { state: "waiting" });
+  leave(sent[0].id);
+  Object.assign(threads.get(sent[0].id).shell, { updatedAt: new Date().toISOString() });
+  await pass(hour);
+  assert.equal(sent.length, 3);
+  assert.ok(sent[2].text.includes("#" + second));
 });
 
 test("a known wait or a fresh turn is not unexplained silence", () => {
@@ -1008,6 +1069,26 @@ test("a closed thread leaves its open pull requests in one question", { timeout:
   assert.deepEqual(task.threadIds, ["main"]);
 });
 
+// Catches a question to the person for every pull request that a closed thread forgot.
+test("with the caretaker on, an agent settles what a closed thread left open", { timeout: 30000 }, async t => {
+  const { clock, threads, sent, bind, board, mode, reviews, pass } = await openSpace(t, []);
+  await bind("github.com/studio/app");
+  await mode("care");
+  await reviews(true);
+  threads.set("main", { shell: { id: "main", title: "Speed up", updatedAt: new Date(clock.now).toISOString(), activeRunId: null, settledAt: new Date(clock.now + minute).toISOString(),
+    pullRequests: [{ url: pull(1), source: "agent", snapshot: { state: "open" } }] }, result: { status: "completed" } });
+  const { warn } = console, warnings = [];
+  console.warn = (...args) => warnings.push(args.join(" "));
+  t.after(() => { console.warn = warn; });
+  await pass(2 * minute);
+  await pass(minute);
+  assert.deepEqual(warnings, []);
+  const [task, ...more] = await board();
+  assert.deepEqual([more.length, task.go, task.stage === "decide"], [0, true, false]);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].text, /t3-thread:\/\/v1\/main/);
+});
+
 // Catches one release per change, a visit per finished task, and taking work from an agent that is still on it.
 test("finished work goes in one go and busy threads keep theirs", () => {
   const now = Date.parse("2026-12-25T12:00:00Z");
@@ -1029,6 +1110,14 @@ test("whoever takes on a task reads first what was agreed", () => {
     const text = brief({ reason, tasks: [{ name: "studio", ref: "ab12", title: "Start faster" }], earlier: ["t3-thread://v1/earlier"] }, { space: "Work" });
     assert.match(text, /Read first what the task and its earlier threads agreed[^]*Do not propose again[^]*t3-thread:\/\/v1\/earlier/, reason);
   }
+});
+
+// Catches results that wait for the person's acceptance although they never asked to see them.
+test("only what the person marked goes to them for acceptance", () => {
+  const text = brief({ reason: "check", tasks: [{ name: "studio", ref: "ab12", title: "Start faster" }] }, { space: "Work" });
+  assert.match(text, /clean test installation, which counts as much/);
+  assert.match(text, /never ask the person to test what you can test/);
+  assert.match(text, /or `accept` where `nostreka\.involve` is `accept`/);
 });
 
 // Catches a task marked as waiting, or a turn that ends, while work that needs no result is still left.

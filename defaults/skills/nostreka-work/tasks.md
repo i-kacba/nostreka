@@ -76,7 +76,8 @@ ntsk --project <project> meta set <ref> nostreka.now --json-value \
 - `state` is `working`, `review` (a pull request is handed over and somebody
   reads it), `waiting` (for a result outside your control), `check` (you still have to verify it), `release` (merged, only a
   release is missing), `live`, `decide` (the person has to choose) or
-  `accept` (ready for the person to try).
+  `accept` (ready for the person to try, only where `nostreka.involve` is
+  `accept`).
 - `text` says in one to three sentences what works, what does not and since
   when. `next` says what comes next.
 - A tool that merges or releases signs its own update with `by`. Leave that
@@ -95,6 +96,12 @@ ntsk --project <project> meta set <ref> nostreka.now --json-value \
   `ntsk meta set <ref> nostreka.waitForLive --json-value '["<uid>"]'`.
   Those links wait for closure or a delivered result in `live` or `accept`.
   Every other wait needs `wakeAt` or a pull request on its way.
+- Use `decide` for what the person cares about: how the product looks and
+  behaves, conflicting wishes, and what their rules reserve for them. Settle
+  yourself what can be undone or what those rules leave to you, and say in
+  `text` what you chose. Do yourself what your tools can do. Before you ask,
+  make sure the task is still worth it, and put everything you will need from
+  them in that one question.
 - For `decide` write one question in `next` with your recommendation, and give
   the answers in `options`, the one you recommend first. The person picks one
   with a single tap and can add a note or answer in their own words. Give two
@@ -109,6 +116,10 @@ ntsk --project <project> meta set <ref> nostreka.now --json-value \
 
   If the wish is old, first remind the person when and what they asked for.
   Before you call it outdated, check what does that job now.
+- The person accepts only the tickets they marked for it. Check every other one
+  yourself and close it with evidence. A clean test installation counts like the
+  live product when that one would need the person. Name in the closing message
+  what nobody could check, instead of asking them to try it.
 - For `accept` list every step only the person can do and what should happen.
   Accepting closes the ticket, so a step missing here is lost.
 - The person reads this without opening anything else. Say what a finding or
@@ -154,6 +165,8 @@ Call `space_status`. For long sections use `byStage` for counts. Pass
 `nextOffset` as `offset` to see the next page of open tasks. Check all
 pages for decisions, approvals and outdated waits before ruling them out.
 The home keeps the answer ready, so don't read threads or task lists for it.
+`forPersonToLead` lists what is set to `together` and could go on or waits for
+a check. Mention it when other work depends on it.
 
 - Start with one sentence: whether anything needs them or has got stuck. Then
   name what waits for them, what stands still and what goes on by itself.
@@ -216,7 +229,10 @@ person. Change them only when they ask for it.
   work on it only in a conversation the person leads, and only on the step
   they asked for there. Don't take it up, continue it or close it on your
   own, and don't set `nostreka.go`. The caretaker leaves it alone, so
-  nobody checks or releases it unless you two do. Set it when they say
+  nobody checks or releases it unless you two do. When your finished work
+  leaves them a decision on such a ticket, set `decide` on it with the
+  question and your recommendation. Nothing else tells them that it is their
+  turn. Set `together` when they say
   they want to do something together or under their eyes. On a plan it
   covers every subtask, also later ones. When you write a plan that
   replaces machines, moves or deletes data or changes access, propose it
