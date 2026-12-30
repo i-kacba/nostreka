@@ -1,0 +1,320 @@
+// SPDX-License-Identifier: MPL-2.0
+// Automated Playwright conversation tests (N05): unit checks, standalone S1/S2,
+// intentional regression detection (reload message loss & post-stop leak), and Kottos mode.
+import assert from "node:assert/strict";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import {
+  assertS1History,
+  assertS2History,
+  buildProviderConfig,
+  openKottosSession,
+  parseCliArgs,
+  runConversationSuite,
+  runScenarioS1,
+  runScenarioS2,
+  S1_PROMPT,
+  S1_REPLY,
+  S2_FOLLOWUP_PROMPT,
+  S2_FOLLOWUP_REPLY,
+  S2_LONG_PROMPT,
+  startStandaloneNostreka,
+} from "../kottos/conversation.mjs";
+import { launchBrowser, loadPlaywright, resolveChromiumExecutable } from "../kottos/playwright.mjs";
+
+const conversationScript = fileURLToPath(new URL("../kottos/conversation.mjs", import.meta.url));
+
+const root = process.env.NOSTREKA_AI_PACKAGE;
+
+async function detectBrowserSkipReason() {
+  if (!root) return "Set NOSTREKA_AI_PACKAGE to an unpacked package.";
+  try {
+    const pw = await loadPlaywright();
+    const bin = resolveChromiumExecutable(pw.chromium);
+    if (!bin) return 'No Chromium browser found. Run "npx --prefix kottos playwright install chromium".';
+    return false;
+  } catch (error) {
+    return error.message;
+  }
+}
+
+function detectKottosBin() {
+  if (process.env.KOTTOS_BIN && existsSync(process.env.KOTTOS_BIN)) return process.env.KOTTOS_BIN;
+  const check = spawnSync("kottos", ["version"], { encoding: "utf8" });
+  return check.status === 0 ? "kottos" : null;
+}
+
+const browserSkipReason = await detectBrowserSkipReason();
+const browserOptions = { skip: browserSkipReason, timeout: 180_000 };
+
+function tempDir(t, prefix = "kottos-n05-") {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function processes(data) {
+  return readdirSync("/proc").filter(pid => {
+    try { return /^\d+$/.test(pid) && readFileSync(`/proc/${pid}/environ`, "utf8").split("\0").includes("HOME=" + data); }
+    catch { return false; }
+  });
+}
+
+async function assertNoProcesses(data) {
+  for (let i = 0; i < 100 && processes(data).length; i++) await delay(100);
+  assert.deepEqual(processes(data), []);
+}
+
+function assertValidZip(path) {
+  assert.ok(existsSync(path), `Expected trace archive at ${path}`);
+  const stat = statSync(path);
+  assert.ok(stat.size > 100, `Expected non-empty trace archive at ${path}, got ${stat.size} bytes`);
+  const header = readFileSync(path).subarray(0, 2).toString("ascii");
+  assert.equal(header, "PK", `Expected ZIP magic header in ${path}`);
+}
+
+function assertValidPng(path) {
+  assert.ok(existsSync(path), `Expected screenshot at ${path}`);
+  const stat = statSync(path);
+  assert.ok(stat.size > 100, `Expected non-empty screenshot at ${path}, got ${stat.size} bytes`);
+  const magic = readFileSync(path).subarray(0, 8);
+  assert.deepEqual([...magic], [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], `Expected PNG magic header in ${path}`);
+}
+
+test("CLI argument parsing and provider config defaults", () => {
+  const def = parseCliArgs([]);
+  assert.equal(def.help, false);
+  assert.deepEqual(def.scenarios, ["s1", "s2"]);
+  assert.equal(def.kottosBin, undefined);
+  assert.equal(def.injectReloadMessageLoss, false);
+
+  const custom = parseCliArgs(["--scenario", "s1", "--with-kottos", "--inject-reload-loss"]);
+  assert.deepEqual(custom.scenarios, ["s1"]);
+  assert.equal(custom.kottosBin, "kottos");
+  assert.equal(custom.injectReloadMessageLoss, true);
+
+  assert.throws(
+    () => parseCliArgs(["--origin", "http://127.0.0.1:12345"]),
+    /--origin requires --data/,
+  );
+
+  const cfg = buildProviderConfig({ s2LeakAfterInterrupt: 2 });
+  assert.equal(cfg.rules.length, 3);
+  assert.equal(cfg.rules[0].match, S1_PROMPT);
+  assert.equal(cfg.rules[0].text, S1_REPLY);
+  assert.equal(cfg.rules[1].match, S2_LONG_PROMPT);
+  assert.equal(cfg.rules[1].leakAfterInterrupt, 2);
+  assert.equal(cfg.rules[2].match, S2_FOLLOWUP_PROMPT);
+  assert.equal(cfg.rules[2].text, S2_FOLLOWUP_REPLY);
+});
+
+test("runConversationSuite rejects --origin without --data and honors AbortSignal", async t => {
+  await assert.rejects(
+    () => runConversationSuite({ origin: "http://127.0.0.1:12345" }),
+    /--origin requires --data/,
+  );
+
+  const aborted = new AbortController();
+  aborted.abort(new Error("Interrupted by SIGTERM."));
+  await assert.rejects(
+    () => runConversationSuite({ signal: aborted.signal }),
+    /Interrupted by SIGTERM/,
+  );
+  await assert.rejects(
+    () => openKottosSession({ kottosBin: "/nonexistent-kottos", signal: aborted.signal }),
+    /Interrupted by SIGTERM/,
+  );
+
+  // Verify openKottosSession terminates a slow kottos open immediately on abort.
+  const dir = tempDir(t, "kottos-n05-abort-");
+  const fakeKottos = join(dir, "fake-kottos.sh");
+  writeFileSync(fakeKottos, "#!/bin/sh\nsleep 30\n", { mode: 0o755 });
+  const midAbort = new AbortController();
+  const started = Date.now();
+  setTimeout(() => midAbort.abort(new Error("Interrupted by SIGINT.")), 150);
+  await assert.rejects(
+    () => openKottosSession({ kottosBin: fakeKottos, signal: midAbort.signal }),
+    /Interrupted by SIGINT/,
+  );
+  assert.ok(Date.now() - started < 5_000, "openKottosSession should abort promptly on signal");
+});
+
+test("CLI terminates promptly on SIGTERM while waiting on kottos open", browserOptions, async t => {
+  const dir = tempDir(t, "kottos-n05-sigterm-");
+  const fakeKottos = join(dir, "fake-kottos.sh");
+  const marker = join(dir, "started");
+  writeFileSync(fakeKottos, `#!/bin/sh\ntouch "${marker}"\nexec sleep 30\n`, { mode: 0o755 });
+
+  const child = spawn(process.execPath, [conversationScript, "--kottos-bin", fakeKottos, "--artifacts", join(dir, "art")], {
+    env: process.env,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let stderr = "";
+  child.stderr.on("data", chunk => { stderr += chunk; });
+  const done = once(child, "exit");
+
+  const deadline = Date.now() + 15_000;
+  while (!existsSync(marker) && Date.now() < deadline) await delay(50);
+  assert.ok(existsSync(marker), `fake kottos never started: ${stderr}`);
+
+  const sentAt = Date.now();
+  child.kill("SIGTERM");
+  const [code] = await done;
+  assert.equal(code, 1);
+  assert.match(stderr, /Interrupted by SIGTERM/);
+  assert.ok(Date.now() - sentAt < 5_000, `CLI took too long to exit after SIGTERM (${Date.now() - sentAt}ms)`);
+});
+
+test("S1 and S2 history assertions detect missing messages, wrong order, and post-stop growth", () => {
+  assertS1History([
+    { role: "user", text: S1_PROMPT, streaming: false },
+    { role: "assistant", text: S1_REPLY, streaming: false },
+  ], { phase: "unit" });
+
+  assert.throws(
+    () => assertS1History([{ role: "user", text: S1_PROMPT, streaming: false }], { phase: "after reload" }),
+    /S1 \(after reload\): assistant reply "Pong S1-001" missing/,
+  );
+
+  assert.throws(
+    () => assertS1History([
+      { role: "assistant", text: S1_REPLY, streaming: false },
+      { role: "user", text: S1_PROMPT, streaming: false },
+    ], { phase: "after reload" }),
+    /must precede assistant reply/,
+  );
+
+  assertS2History([
+    { role: "user", text: S2_LONG_PROMPT, streaming: false },
+    { role: "assistant", text: "CHUNK-01\n\nCHUNK-02", streaming: false },
+    { role: "user", text: S2_FOLLOWUP_PROMPT, streaming: false },
+    { role: "assistant", text: S2_FOLLOWUP_REPLY, streaming: false },
+  ], { phase: "unit", expectedStoppedText: "CHUNK-01\n\nCHUNK-02" });
+
+  assert.throws(
+    () => assertS2History([
+      { role: "user", text: S2_LONG_PROMPT, streaming: false },
+      { role: "assistant", text: "CHUNK-01\n\nCHUNK-02\n\nLEAK-01", streaming: false },
+      { role: "user", text: S2_FOLLOWUP_PROMPT, streaming: false },
+      { role: "assistant", text: S2_FOLLOWUP_REPLY, streaming: false },
+    ], { phase: "after reload", expectedStoppedText: "CHUNK-01\n\nCHUNK-02" }),
+    /interrupted reply changed/,
+  );
+});
+
+test("S1 and S2 pass standalone without Kottos, preserve traces, and clean up processes", browserOptions, async t => {
+  const data = tempDir(t, "kottos-n05-data-");
+  const artifacts = tempDir(t, "kottos-n05-art-");
+
+  const instance = await startStandaloneNostreka({ data, packageDir: root });
+  t.after(() => instance.stop());
+
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+
+  const s1 = await runScenarioS1({
+    browser,
+    origin: instance.origin,
+    data: instance.data,
+    packageDir: root,
+    artifactsDir: artifacts,
+  });
+  assert.equal(s1.ok, true);
+  assertValidZip(s1.trace);
+  assertValidPng(s1.screenshot);
+
+  const s2 = await runScenarioS2({
+    browser,
+    origin: instance.origin,
+    data: instance.data,
+    packageDir: root,
+    artifactsDir: artifacts,
+  });
+  assert.equal(s2.ok, true);
+  assertValidZip(s2.trace);
+  assertValidPng(s2.screenshot);
+
+  await instance.stop();
+  await assertNoProcesses(data);
+});
+
+test("intentional regressions fail S1 (reload message loss) and S2 (post-stop leak) while preserving traces", browserOptions, async t => {
+  const data = tempDir(t, "kottos-n05-reg-data-");
+  const artifacts = tempDir(t, "kottos-n05-reg-art-");
+
+  const instance = await startStandaloneNostreka({ data, packageDir: root });
+  t.after(() => instance.stop());
+
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+
+  await assert.rejects(
+    () => runScenarioS1({
+      browser,
+      origin: instance.origin,
+      data: instance.data,
+      packageDir: root,
+      artifactsDir: artifacts,
+      injectReloadMessageLoss: true,
+    }),
+    /S1 \(after reload\): assistant reply "Pong S1-001" missing/,
+  );
+  assertValidZip(join(artifacts, "s1-trace.zip"));
+  assertValidPng(join(artifacts, "s1-after-reload.png"));
+
+  await assert.rejects(
+    () => runScenarioS2({
+      browser,
+      origin: instance.origin,
+      data: instance.data,
+      packageDir: root,
+      artifactsDir: artifacts,
+      providerConfig: buildProviderConfig({ s2LeakAfterInterrupt: 2 }),
+    }),
+    /S2 \(after Stop\): (content grew after Stop|leaked post-interrupt chunks detected)/,
+  );
+  assertValidZip(join(artifacts, "s2-trace.zip"));
+  assertValidPng(join(artifacts, "s2-after-reload.png"));
+
+  await instance.stop();
+  await assertNoProcesses(data);
+});
+
+const kottosBin = detectKottosBin();
+const kottosOptions = {
+  skip: browserSkipReason || (!kottosBin && "Install kottos in PATH or set KOTTOS_BIN to run Kottos integration test."),
+  timeout: 180_000,
+};
+
+test("S1 and S2 pass through Kottos and attach traces and screenshots to session evidence", kottosOptions, async t => {
+  const stateDir = tempDir(t, "kottos-n05-state-");
+  const artifacts = tempDir(t, "kottos-n05-kart-");
+
+  const summary = await runConversationSuite({
+    scenarios: ["s1", "s2"],
+    packageDir: root,
+    artifactsDir: artifacts,
+    kottosBin,
+    kottosStateDir: stateDir,
+  });
+
+  assert.equal(summary.ok, true);
+  assert.equal(summary.mode, "kottos");
+  assert.equal(summary.results.length, 2);
+  assert.equal(summary.kottos?.session?.outcome, "passed");
+
+  const sessionId = summary.kottos.session.id;
+  const evidence = JSON.parse(execFileSync(kottosBin, ["evidence", sessionId, "--state-dir", stateDir, "--json"], {
+    encoding: "utf8",
+  }));
+  assert.equal(evidence.ok, true);
+  assert.equal(evidence.evidence.outcome, "passed");
+  const names = evidence.evidence.artifacts.map(a => a.name).sort();
+  assert.deepEqual(names, ["s1-after-reload.png", "s1-trace.zip", "s2-after-reload.png", "s2-trace.zip"]);
+});
