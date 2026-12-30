@@ -21,6 +21,7 @@ import { createTasksClient, startTasksDaemon } from "../build/seszat/tet/tasks.m
 
 const CLI_SCRIPT = new URL("../build/seszat/storage/files-cli.mjs", import.meta.url).pathname;
 const PULLS_SCRIPT = new URL("../build/seszat/storage/pulls-cli.mjs", import.meta.url).pathname;
+const REPORTS_SCRIPT = new URL("../build/seszat/storage/reports-cli.mjs", import.meta.url).pathname;
 const TOKEN_ENV = "NOSTREKA_TEST_INTEGRATION_TOKEN";
 const json = value => ({ content: [{ type: "text", text: JSON.stringify(value) }] });
 
@@ -300,6 +301,17 @@ test("an agent quietly saves a difficulty in its own Space, also without a task"
   const raw = await fetch(descriptor.url.replace(/\/tasks$/, "/spaces/friction"), { method: "POST", body: JSON.stringify(report),
     headers: { authorization: `Bearer ${descriptor.token}`, "x-seszat-thread-id": "thread-owner" } });
   assert.deepEqual(await raw.json(), { saved: true });
+
+  // The command takes the reports of the calling thread's Space and saves a result. A turn without the bridge gets nothing.
+  const reports = async (args, turn = env) => JSON.parse((await promisify(execFile)(process.execPath, [REPORTS_SCRIPT, ...args],
+    { env: { SESZAT_THREAD_ID: "thread-owner", ...turn } })).stdout);
+  const { reports: [{ id }] } = await reports(["next"]);
+  const result = ["assess", id, "--verdict", "unproven", "--conclusion", "The guide was rewritten since", "--missing", "The link that failed"];
+  assert.deepEqual(await reports(result), { saved: true, report: id });
+  assert.deepEqual(await reports(result), { saved: true, report: id });
+  await assert.rejects(reports([...result, "--serious"]), { code: 2 });
+  await assert.rejects(reports(["next"], {}), { code: 1 });
+  assert.equal((await groups())[0].entries.find(entry => entry.id === id).assessment.missing, "The link that failed");
 
   // The agent cannot choose the Space, thread or task.
   for (const extra of [{ space: secret.id }, { threadId: "thread-two" }, { task: "studio#a1b2" }]) {

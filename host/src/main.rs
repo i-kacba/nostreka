@@ -25,6 +25,7 @@ Usage: nostreka-ai install
        nostreka-ai files spaces | list | stat | get | put | mkdir | mv | rm | mcp
        nostreka-ai onedrive get | put
        nostreka-ai pulls hand-over | status
+       nostreka-ai reports next | assess
        nostreka-ai settings-sync on [--use shared|local] | off | status
        nostreka-ai mcp
        nostreka-ai web [--host-only] [--port PORT]
@@ -257,6 +258,12 @@ fn main() -> ExitCode {
             return finish(
                 exec_node(&root, "storage/pulls-cli.mjs", rest),
                 "Nostreka pull requests unavailable",
+            );
+        }
+        "reports" => {
+            return finish(
+                exec_node(&root, "storage/reports-cli.mjs", rest),
+                "Nostreka reports unavailable",
             );
         }
         "mcp" if rest.is_empty() => {
