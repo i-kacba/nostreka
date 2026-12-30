@@ -5,12 +5,13 @@
 import { execFile, spawn } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { parseArgs, promisify } from "node:util";
+import { OVERLAY_MANIFEST_FILE, prepareOverlay } from "./overlay.mjs";
 import { PROVIDER_MODEL } from "./provider.mjs";
 
 const run = promisify(execFile);
@@ -149,18 +150,53 @@ async function seed(root, data, origin, signal, env, { waitForProvider = false }
 }
 
 /** Runs until the signal aborts. Calls ready() once a browser can ask for access. */
-export async function serve({ root, data, port, provider = "controlled", providerConfig, signal, ready }) {
+export async function serve({ root, data, port, overlay, artifacts, provider = "controlled", providerConfig, signal, ready }) {
   data = resolve(data);
   if (!["controlled", "none"].includes(provider)) throw new Error(`Unsupported provider mode: ${provider}. Use controlled or none.`);
   mkdirSync(data, { recursive: true, mode: 0o700 });
   if (readdirSync(data).length) throw new Error(`${data} is not empty. A clean Nostreka needs a new data directory.`);
   const env = environment(data, { provider, providerConfig });
   const work = join(data, "work");
+  const app = join(root, "nostreka-ai");
+  const node = join(root, "node");
+  let overlayResult = null;
+  if (overlay) {
+    try {
+      overlayResult = await prepareOverlay({
+        overlay,
+        root,
+        bundleOut: join(data, "overlay/bundle"),
+        runtimeDir: join(data, "overlay/runtime"),
+        signal,
+      });
+    } catch (error) {
+      rmSync(join(data, "overlay"), { recursive: true, force: true });
+      throw error;
+    }
+    if (artifacts) {
+      mkdirSync(resolve(artifacts), { recursive: true, mode: 0o700 });
+      writeFileSync(
+        join(resolve(artifacts), OVERLAY_MANIFEST_FILE),
+        JSON.stringify({
+          version: overlayResult.manifest.version,
+          kind: overlayResult.manifest.kind,
+          sha256: overlayResult.manifest.sha256,
+          base_release: overlayResult.manifest.base_release,
+          base_inputs_sha256: overlayResult.manifest.base_inputs_sha256,
+          changed_files: overlayResult.manifest.changed_files,
+          unverified_files: overlayResult.manifest.unverified_files ?? [],
+          excluded_private_files: overlayResult.manifest.excluded_private_files,
+          file_count: Object.keys(overlayResult.manifest.files).length,
+        }, null, 2) + "\n",
+      );
+    }
+  }
   for (const dir of [env.NOSTREKA_HOME, env.TMPDIR, work]) mkdirSync(dir, { mode: 0o700 });
   if (provider === "controlled") installControlledProvider(data);
-  const app = join(root, "nostreka-ai");
   const started = [];
-  const web = async port => start(app, ["web", "--port", String(port)], env, "web ready", signal, started);
+  const web = async port => overlayResult
+    ? start(node, [overlayResult.runtime.webMain, "--port", String(port)], env, "web ready", signal, started)
+    : start(app, ["web", "--port", String(port)], env, "web ready", signal, started);
   try {
     const host = await start(app, ["serve", work], env, "host ready", signal, started);
     // The real port opens only after the data is there, so /healthz means ready to test.
@@ -175,7 +211,22 @@ export async function serve({ root, data, port, provider = "controlled", provide
     const providerInfo = provider === "controlled"
       ? { mode: "controlled", model: PROVIDER_MODEL, config: env.NOSTREKA_KOTTOS_PROVIDER_CONFIG, log: env.NOSTREKA_KOTTOS_PROVIDER_LOG }
       : { mode: "none" };
-    const instance = { origin: `http://127.0.0.1:${port}`, data, release: { build, commit }, provider: providerInfo, spaces };
+    const instance = {
+      origin: `http://127.0.0.1:${port}`,
+      data,
+      release: { build, commit },
+      provider: providerInfo,
+      ...(overlayResult ? {
+        overlay: {
+          source: overlayResult.manifest.source,
+          sha256: overlayResult.manifest.sha256,
+          changed_files: overlayResult.manifest.changed_files,
+          unverified_files: overlayResult.manifest.unverified_files ?? [],
+          bundle: overlayResult.manifest.bundle,
+        },
+      } : {}),
+      spaces,
+    };
     writeFileSync(join(data, "instance.json"), JSON.stringify(instance, null, 2) + "\n");
     ready?.(instance);
     const aborted = new Promise(done => signal.addEventListener("abort", () => done(), { once: true }));
@@ -187,13 +238,14 @@ export async function serve({ root, data, port, provider = "controlled", provide
 }
 
 const usage = `Usage:
-  node kottos/nostreka.mjs run [--data <new-dir>] [--port <port>] [--package <dir>] [--provider controlled|none] [--provider-config <file>]
+  node kottos/nostreka.mjs run [--data <new-dir>] [--port <port>] [--package <dir>] [--overlay <dir>] [--provider controlled|none] [--provider-config <file>]
   node kottos/nostreka.mjs web --data <dir> [--package <dir>] list | approve <id> | revoke <id>`;
 
 async function main([command, ...args]) {
   const { values, positionals } = parseArgs({ args, allowPositionals: true, options: {
     data: { type: "string", default: process.env.KOTTOS_VOLUME }, port: { type: "string", default: process.env.PORT },
     package: { type: "string", default: fileURLToPath(new URL(".release/nostreka-ai", import.meta.url)) },
+    overlay: { type: "string", default: process.env.KOTTOS_OVERLAY },
     provider: { type: "string", default: process.env.NOSTREKA_KOTTOS_PROVIDER ?? "controlled" },
     "provider-config": { type: "string", default: process.env.NOSTREKA_KOTTOS_PROVIDER_CONFIG },
   } });
@@ -213,6 +265,8 @@ async function main([command, ...args]) {
     root,
     data: values.data,
     port,
+    overlay: values.overlay,
+    artifacts: process.env.KOTTOS_ARTIFACTS,
     provider: values.provider,
     providerConfig: values["provider-config"],
     signal: stopping.signal,
