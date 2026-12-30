@@ -6,7 +6,6 @@ import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import {
-  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -29,8 +28,8 @@ import {
   OVERLAY_MANIFEST_FILE,
   verifyOverlayBundle,
 } from "../kottos/overlay.mjs";
+import { makeOverlayWorktree } from "./fixtures/kottos-worktree.mjs";
 
-const repoRoot = fileURLToPath(new URL("..", import.meta.url));
 const nostrekaScript = fileURLToPath(new URL("../kottos/nostreka.mjs", import.meta.url));
 const overlayScript = fileURLToPath(new URL("../kottos/overlay.mjs", import.meta.url));
 const packageRoot = process.env.NOSTREKA_AI_PACKAGE;
@@ -336,53 +335,6 @@ function sha256Bytes(buf) {
   return createHash("sha256").update(buf).digest("hex");
 }
 
-// Prepares a disposable worktree copy matching NOSTREKA_AI_PACKAGE's base revision.
-function makeOverlayWorktree(t, pkgDir = packageRoot) {
-  const wt = makeTempDir(t, "kottos-n06a-e2e-wt-");
-  const releaseMeta = existsSync(join(pkgDir, "release.json"))
-    ? JSON.parse(readFileSync(join(pkgDir, "release.json"), "utf8"))
-    : null;
-  const releaseCommit = releaseMeta?.commit;
-  let exportedFromGit = false;
-  const gitRef = typeof releaseCommit === "string" && /^[0-9a-f]{40}$/.test(releaseCommit)
-    ? releaseCommit
-    : "HEAD";
-  const hasCommit = spawnSync("git", ["-C", repoRoot, "cat-file", "-e", `${gitRef}^{commit}`], { encoding: "utf8" });
-  if (hasCommit.status === 0) {
-    const archive = spawnSync("git", ["-C", repoRoot, "archive", "--format=tar", gitRef], { maxBuffer: 256 * 1024 * 1024 });
-    assert.equal(archive.status, 0, archive.stderr?.toString());
-    const untar = spawnSync("tar", ["-xf", "-", "-C", wt], { input: archive.stdout });
-    assert.equal(untar.status, 0, untar.stderr?.toString());
-    exportedFromGit = true;
-  }
-  if (!exportedFromGit) {
-    const inputsText = readFileSync(join(pkgDir, "inputs.sha256"), "utf8");
-    for (const line of inputsText.split(/\r?\n/)) {
-      const match = /^[0-9a-f]{64} [ *](.+)$/.exec(line);
-      if (!match) continue;
-      const src = join(repoRoot, match[1]);
-      if (!existsSync(src)) continue;
-      const dst = join(wt, match[1]);
-      mkdirSync(dirname(dst), { recursive: true });
-      cpSync(src, dst);
-    }
-    for (const extra of [
-      "overlay/src/zen/urlbar/NostrekaTetAvatar.sys.mjs",
-      "overlay/src/zen/tabs/nostreka-tet.css",
-    ]) {
-      if (existsSync(join(repoRoot, extra))) {
-        mkdirSync(dirname(join(wt, extra)), { recursive: true });
-        cpSync(join(repoRoot, extra), join(wt, extra));
-      }
-    }
-  }
-  // Link client/node_modules from the repo so esbuild can bundle without copying hundreds of MB.
-  const nodeModules = join(repoRoot, "client/node_modules");
-  assert.equal(existsSync(nodeModules), true, "Expected client/node_modules to be installed for E2E overlay test.");
-  symlinkSync(nodeModules, join(wt, "client/node_modules"));
-  return wt;
-}
-
 function launchNostreka(t, data, extraArgs = [], extraEnv = {}) {
   const child = spawn(
     process.execPath,
@@ -409,7 +361,7 @@ async function openInstance(t, data, extraArgs = [], extraEnv = {}) {
 }
 
 test("compares clean release vs local web UI overlay, excludes private files, preserves release, and rejects non-UI edits", e2eOptions, async t => {
-  const wt = makeOverlayWorktree(t);
+  const wt = makeOverlayWorktree(makeTempDir(t, "kottos-n06a-e2e-wt-"), packageRoot);
 
   // Skip only if the unpacked package was built from a different revision than the current checkout.
   try {

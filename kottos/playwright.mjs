@@ -4,6 +4,7 @@ import { execFile } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
@@ -148,6 +149,11 @@ export async function openSpace(page, spaceName, { timeout = 30_000 } = {}) {
   await page.locator("form.space-compose textarea").waitFor({ state: "visible", timeout });
 }
 
+/** Opens an area of the current Space page, such as Home, Tasks or Files. */
+export async function openSpaceArea(page, area) {
+  await page.locator(".space-nav button").filter({ hasText: new RegExp(`^${escapeRegExp(area)}(?:\\d+)?$`) }).click();
+}
+
 /** Starts a new thread in the given Space by sending its opening message from the Space page. */
 export async function startThreadInSpace(page, spaceName, text, { timeout = 30_000 } = {}) {
   await openSpace(page, spaceName, { timeout });
@@ -203,6 +209,43 @@ export async function readTimelineMessages(page) {
       };
     });
   });
+}
+
+/** Repeats check() until it returns a truthy value. */
+export async function waitForCondition(what, check, timeout = 30_000, signal) {
+  const end = Date.now() + timeout;
+  let lastError;
+  while (Date.now() <= end) {
+    signal?.throwIfAborted();
+    try {
+      const value = await check();
+      if (value) return value;
+    } catch (error) {
+      signal?.throwIfAborted();
+      lastError = error;
+    }
+    await delay(100, undefined, { signal });
+  }
+  throw new Error(`Timed out waiting for ${what}.${lastError ? ` Last error: ${lastError.message}` : ""}`);
+}
+
+/** Waits until the given assistant message has finished and returns the timeline. */
+export async function waitForAssistantComplete(page, { assistantIndex, expectedText, timeout = 30_000, signal }) {
+  return waitForCondition(
+    `assistant message #${assistantIndex} containing "${expectedText}" to finish`,
+    async () => {
+      const messages = await readTimelineMessages(page);
+      const assistants = messages.filter(m => m.role === "assistant");
+      const target = assistants[assistantIndex];
+      if (!target || target.streaming) return null;
+      if (expectedText && !target.text.includes(expectedText)) return null;
+      const stopVisible = await page.locator("[data-composer-stop]").isVisible().catch(() => false);
+      if (stopVisible) return null;
+      return messages;
+    },
+    timeout,
+    signal,
+  );
 }
 
 function escapeRegExp(value) {

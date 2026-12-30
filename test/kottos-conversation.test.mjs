@@ -90,7 +90,7 @@ function assertValidPng(path) {
 test("CLI argument parsing and provider config defaults", () => {
   const def = parseCliArgs([]);
   assert.equal(def.help, false);
-  assert.deepEqual(def.scenarios, ["s1", "s2"]);
+  assert.deepEqual(def.scenarios, ["s1", "s2", "s3", "s4", "s5"]);
   assert.equal(def.kottosBin, undefined);
   assert.equal(def.injectReloadMessageLoss, false);
 
@@ -103,6 +103,8 @@ test("CLI argument parsing and provider config defaults", () => {
     () => parseCliArgs(["--origin", "http://127.0.0.1:12345"]),
     /--origin requires --data/,
   );
+
+  assert.equal(parseCliArgs(["--overlay", "."]).overlay, ".");
 
   const cfg = buildProviderConfig({ s2LeakAfterInterrupt: 2 });
   assert.equal(cfg.rules.length, 3);
@@ -118,6 +120,10 @@ test("runConversationSuite rejects --origin without --data and honors AbortSigna
   await assert.rejects(
     () => runConversationSuite({ origin: "http://127.0.0.1:12345" }),
     /--origin requires --data/,
+  );
+  await assert.rejects(
+    () => runConversationSuite({ origin: "http://127.0.0.1:12345", data: "/tmp", overlay: "." }),
+    /cannot be used with --origin/,
   );
 
   const aborted = new AbortController();
@@ -292,12 +298,11 @@ const kottosOptions = {
   timeout: 180_000,
 };
 
-test("S1 and S2 pass through Kottos and attach traces and screenshots to session evidence", kottosOptions, async t => {
+test("every scenario passes through Kottos and attaches traces and screenshots to session evidence", kottosOptions, async t => {
   const stateDir = tempDir(t, "kottos-n05-state-");
   const artifacts = tempDir(t, "kottos-n05-kart-");
 
   const summary = await runConversationSuite({
-    scenarios: ["s1", "s2"],
     packageDir: root,
     artifactsDir: artifacts,
     kottosBin,
@@ -306,7 +311,7 @@ test("S1 and S2 pass through Kottos and attach traces and screenshots to session
 
   assert.equal(summary.ok, true);
   assert.equal(summary.mode, "kottos");
-  assert.equal(summary.results.length, 2);
+  assert.equal(summary.results.length, 5);
   assert.equal(summary.kottos?.session?.outcome, "passed");
 
   const sessionId = summary.kottos.session.id;
@@ -316,5 +321,8 @@ test("S1 and S2 pass through Kottos and attach traces and screenshots to session
   assert.equal(evidence.ok, true);
   assert.equal(evidence.evidence.outcome, "passed");
   const names = evidence.evidence.artifacts.map(a => a.name).sort();
-  assert.deepEqual(names, ["s1-after-reload.png", "s1-trace.zip", "s2-after-reload.png", "s2-trace.zip"]);
+  assert.deepEqual(names, [
+    "s1-after-reload.png", "s1-trace.zip", "s2-after-reload.png", "s2-trace.zip", "s3-after-switch.png", "s3-trace.zip",
+    "s4-after-reload.png", "s4-trace.zip", "s5-after-reload.png", "s5-form.png", "s5-trace.zip",
+  ]);
 });

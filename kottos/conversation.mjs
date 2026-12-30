@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 // Automated Playwright conversation scenarios (S1: send + reload history; S2: stop + follow-up)
-// runnable both with Kottos and locally without Kottos.
+// and the command that runs every scenario, with Kottos or without it. S3 to S5 are in spaces.mjs.
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -16,8 +16,11 @@ import {
   readTimelineMessages,
   sendMessage,
   startThreadInSpace,
+  waitForAssistantComplete,
+  waitForCondition,
   withTracedPage,
 } from "./playwright.mjs";
+import { runScenarioS3, runScenarioS4, runScenarioS5 } from "./spaces.mjs";
 
 const execFileAsync = promisify(execFile);
 const nostrekaScript = fileURLToPath(new URL("nostreka.mjs", import.meta.url));
@@ -95,41 +98,6 @@ export function assertS2History(messages, {
     );
   }
   assert.equal(messages[assistant2].streaming, false, `S2 (${phase}): follow-up assistant reply must finish streaming.`);
-}
-
-async function waitForCondition(what, check, timeout = 30_000, signal) {
-  const end = Date.now() + timeout;
-  let lastError;
-  while (Date.now() <= end) {
-    signal?.throwIfAborted();
-    try {
-      const value = await check();
-      if (value) return value;
-    } catch (error) {
-      signal?.throwIfAborted();
-      lastError = error;
-    }
-    await delay(100, undefined, { signal });
-  }
-  throw new Error(`Timed out waiting for ${what}.${lastError ? ` Last error: ${lastError.message}` : ""}`);
-}
-
-async function waitForAssistantComplete(page, { assistantIndex, expectedText, timeout = 30_000, signal }) {
-  return waitForCondition(
-    `assistant message #${assistantIndex} containing "${expectedText}" to finish`,
-    async () => {
-      const messages = await readTimelineMessages(page);
-      const assistants = messages.filter(m => m.role === "assistant");
-      const target = assistants[assistantIndex];
-      if (!target || target.streaming) return null;
-      if (expectedText && !target.text.includes(expectedText)) return null;
-      const stopVisible = await page.locator("[data-composer-stop]").isVisible().catch(() => false);
-      if (stopVisible) return null;
-      return messages;
-    },
-    timeout,
-    signal,
-  );
 }
 
 /** S1: Create a thread in Projekt Alfa, send a message, verify streamed reply and reload persistence. */
@@ -325,9 +293,13 @@ export async function runScenarioS2({
   };
 }
 
+const SCENARIOS = { s1: runScenarioS1, s2: runScenarioS2, s3: runScenarioS3, s4: runScenarioS4, s5: runScenarioS5 };
+
 /** Starts a clean Nostreka instance directly via kottos/nostreka.mjs (without Kottos). */
-export async function startStandaloneNostreka({ data, packageDir = defaultPackageDir, signal }) {
-  const child = spawn(process.execPath, [nostrekaScript, "run", "--data", resolve(data), "--package", resolve(packageDir)], {
+export async function startStandaloneNostreka({ data, packageDir = defaultPackageDir, overlay, signal }) {
+  const args = [nostrekaScript, "run", "--data", resolve(data), "--package", resolve(packageDir)];
+  if (overlay) args.push("--overlay", resolve(overlay));
+  const child = spawn(process.execPath, args, {
     env: { PATH: process.env.PATH },
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -356,12 +328,14 @@ export async function openKottosSession({
   profile = defaultProfilePath,
   policy,
   stateDir,
+  overlay,
   signal,
 } = {}) {
   signal?.throwIfAborted();
   const args = ["open", resolve(profile), "--json"];
   if (policy) args.push("--policy", resolve(policy));
   if (stateDir) args.push("--state-dir", resolve(stateDir));
+  if (overlay) args.push("--overlay", resolve(overlay));
   let stdout;
   try {
     ({ stdout } = await execFileAsync(kottosBin, args, { env: process.env, timeout: 150_000, signal }));
@@ -394,9 +368,9 @@ export async function openKottosSession({
   };
 }
 
-/** Runs the requested scenarios (s1, s2, or all) against a fresh or existing Nostreka instance. */
+/** Runs the requested scenarios against a fresh or existing Nostreka instance. */
 export async function runConversationSuite({
-  scenarios = ["s1", "s2"],
+  scenarios = Object.keys(SCENARIOS),
   origin,
   data,
   packageDir = defaultPackageDir,
@@ -406,6 +380,7 @@ export async function runConversationSuite({
   kottosStateDir,
   kottosProfile = defaultProfilePath,
   executablePath,
+  overlay,
   providerConfig,
   injectReloadMessageLoss = false,
   signal,
@@ -414,9 +389,10 @@ export async function runConversationSuite({
   if (origin && !data) {
     throw new Error("--origin requires --data <dir> so browser approvals and provider config target the same instance.");
   }
+  if (origin && overlay) throw new Error("--overlay starts a new copy, so it cannot be used with --origin.");
   const selected = scenarios.map(s => s.toLowerCase());
   for (const s of selected) {
-    if (!["s1", "s2"].includes(s)) throw new Error(`Unknown scenario "${s}". Expected s1, s2, or all.`);
+    if (!Object.hasOwn(SCENARIOS, s)) throw new Error(`Unknown scenario "${s}". Expected ${Object.keys(SCENARIOS).join(", ")}, or all.`);
   }
 
   const outDir = artifactsDir ? resolve(artifactsDir) : mkdtempSync(join(tmpdir(), "kottos-n05-artifacts-"));
@@ -425,6 +401,10 @@ export async function runConversationSuite({
   const browser = await launchBrowser({ executablePath });
   const onAbort = () => { browser.close().catch(() => {}); };
   signal?.addEventListener("abort", onAbort, { once: true });
+  const evidence = () => {
+    const files = readdirSync(outDir).filter(f => selected.includes(f.split("-")[0])).map(f => join(outDir, f));
+    return { screenshots: files.filter(f => f.endsWith(".png")), artifacts: files.filter(f => f.endsWith("-trace.zip")) };
+  };
   const results = [];
   let kottosSession = null;
   let standalone = null;
@@ -441,49 +421,37 @@ export async function runConversationSuite({
         profile: kottosProfile,
         policy: kottosPolicy,
         stateDir: kottosStateDir,
+        overlay,
         signal,
       });
       targetOrigin = kottosSession.origin;
       targetData = kottosSession.data;
     } else if (!targetOrigin) {
       tempData = data ? resolve(data) : mkdtempSync(join(tmpdir(), "kottos-n05-data-"));
-      standalone = await startStandaloneNostreka({ data: tempData, packageDir, signal });
+      standalone = await startStandaloneNostreka({ data: tempData, packageDir, overlay, signal });
       targetOrigin = standalone.origin;
       targetData = standalone.data;
     }
 
     for (const s of selected) {
       signal?.throwIfAborted();
-      if (s === "s1") {
-        results.push(await runScenarioS1({
-          browser,
-          origin: targetOrigin,
-          data: targetData,
-          packageDir,
-          artifactsDir: outDir,
-          providerConfig: providerConfig ?? buildProviderConfig(),
-          injectReloadMessageLoss,
-          signal,
-        }));
-      } else if (s === "s2") {
-        results.push(await runScenarioS2({
-          browser,
-          origin: targetOrigin,
-          data: targetData,
-          packageDir,
-          artifactsDir: outDir,
-          providerConfig: providerConfig ?? buildProviderConfig(),
-          signal,
-        }));
-      }
+      results.push(await SCENARIOS[s]({
+        browser,
+        origin: targetOrigin,
+        data: targetData,
+        packageDir,
+        artifactsDir: outDir,
+        providerConfig,
+        injectReloadMessageLoss,
+        signal,
+      }));
     }
 
     let kottosClose = null;
     if (kottosSession) {
       kottosClose = await kottosSession.close({
         result: "pass",
-        screenshots: results.map(r => r.screenshot),
-        artifacts: results.map(r => r.trace),
+        ...evidence(),
       });
       kottosSession = null;
     }
@@ -497,9 +465,7 @@ export async function runConversationSuite({
     };
   } catch (error) {
     if (kottosSession) {
-      const screenshots = ["s1-after-reload.png", "s2-after-reload.png"].map(f => join(outDir, f)).filter(existsSync);
-      const artifacts = ["s1-trace.zip", "s2-trace.zip"].map(f => join(outDir, f)).filter(existsSync);
-      await kottosSession.close({ result: "fail", screenshots, artifacts }).catch(() => {});
+      await kottosSession.close({ result: "fail", ...evidence() }).catch(() => {});
     }
     throw error;
   } finally {
@@ -511,7 +477,7 @@ export async function runConversationSuite({
 }
 
 const usage = `Usage:
-  node kottos/conversation.mjs [--scenario s1,s2|all] [--artifacts <dir>] [--package <dir>]
+  node kottos/conversation.mjs [--scenario s1,s2,s3,s4,s5|all] [--artifacts <dir>] [--package <dir>] [--overlay <dir>]
                                [--origin <url> --data <dir>]
                                [--with-kottos] [--kottos-bin <path>] [--kottos-policy <file>] [--kottos-state-dir <dir>]
                                [--provider-config <file>] [--inject-reload-loss]`;
@@ -524,6 +490,7 @@ export function parseCliArgs(argv) {
       scenario: { type: "string", default: "all" },
       artifacts: { type: "string" },
       package: { type: "string", default: process.env.NOSTREKA_AI_PACKAGE || defaultPackageDir },
+      overlay: { type: "string" },
       origin: { type: "string" },
       data: { type: "string" },
       "with-kottos": { type: "boolean", default: false },
@@ -541,7 +508,7 @@ export function parseCliArgs(argv) {
     throw new Error("--origin requires --data <dir> so browser approvals and provider config target the same instance.");
   }
   const scenarios = values.scenario === "all"
-    ? ["s1", "s2"]
+    ? Object.keys(SCENARIOS)
     : values.scenario.split(",").map(s => s.trim()).filter(Boolean);
   const kottosBin = values["kottos-bin"] || (values["with-kottos"] ? "kottos" : undefined);
   const providerConfig = values["provider-config"]
@@ -552,6 +519,7 @@ export function parseCliArgs(argv) {
     scenarios,
     artifactsDir: values.artifacts,
     packageDir: values.package,
+    overlay: values.overlay,
     origin: values.origin,
     data: values.data,
     kottosBin,
