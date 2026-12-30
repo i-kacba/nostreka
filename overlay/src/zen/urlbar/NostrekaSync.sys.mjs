@@ -482,7 +482,7 @@ class SidebarSync {
       this.#status(this.status);
       return;
     }
-    if (this.sharing && this.tabs) this.changed();
+    if (this.sharing && this.tabs) this.changed("tabs");
   };
 
   #networkChanged = () => {
@@ -2515,9 +2515,10 @@ class SidebarSync {
     this.changed();
   }
 
-  changed() {
+  changed(source) {
     if (!this.connected || this.#stopping || this.#collecting || this.status === "denied") return;
-    this.#dirty = true;
+    // A sidebar notification can be a no-op. Never downgrade a pending edit or retry.
+    this.#dirty = source === "tabs" ? this.#dirty || "tabs" : true;
     this.#watch?.abort();
     if (!this.#failures) this.#schedule(400);
   }
@@ -2696,7 +2697,21 @@ class SidebarSync {
     return changes;
   }
 
+  async #collectTabs() {
+    this.#collecting = true;
+    try {
+      return await collect();
+    } finally {
+      this.#collecting = false;
+    }
+  }
+
   async #exchange() {
+    // SessionSaver and background navigation can report the same shared tabs repeatedly.
+    if (this.#resting && this.#attached && this.#latest && this.#dirty === "tabs") {
+      this.#dirty = false;
+      if (this.tabs && !same(await this.#collectTabs(), this.#local.items)) this.#dirty = true;
+    }
     // What another computer changed can wait until somebody is here to see it. One read then brings all of it, instead
     // of one for every page opened there. Access was checked before this, and changes made here never wait.
     this.#behind = this.#resting && this.#attached && !!this.#latest && !this.#dirty;
@@ -2713,12 +2728,7 @@ class SidebarSync {
     const { tabs } = this;
     let current, fresh, items = state.items;
     if (tabs) {
-      this.#collecting = true;
-      try {
-        current = await collect();
-      } finally {
-        this.#collecting = false;
-      }
+      current = await this.#collectTabs();
       // Only a computer that joins has no base.
       fresh = !Object.keys(this.#local.items).length && !!state.items.layout && isEmpty(current);
       items = merge(this.#local.items, fresh ? {} : current, state.items);
