@@ -313,7 +313,8 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
   const catalog = createCatalog(lib, hosts, readers, ref => assistant.background.spaceOfThread(ref));
   const spaceTopics = createSpaceTopics(db, lib);
   embeddings = createEmbeddings(db, { lib, hosts: readers, home, config, directory: dirname(path),
-    contact: () => conversation.contact(), owner });
+    contact: () => conversation.contact(), owner,
+    readDecision: (space, relPath, opts) => spaceDecisions.readTextFile(space, relPath, opts) });
   const memory = createMemory({ db, contact: () => conversation.contact(), lib, hosts: readers, home, embeddings });
   const conversation = createConversations(db, { lib, catalog, hosts, home, memory, changed });
   const helpers = createDynamicHelpers(db, { home, lib, projectDocumentOp, changed });

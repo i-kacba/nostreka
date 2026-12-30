@@ -319,7 +319,7 @@ test("background embeddings.sync indexes decisions.md per entry from library and
   assert.equal(db.prepare("SELECT count(*) n FROM tet_decision_vectors WHERE sourceId=?").get(garden.id).n, 0);
 });
 
-test("remote Space decisions keep vectors across mismatched home/host itemIds and empty remote text cache", async t => {
+test("remote Space decisions backfill from authorized remote read when cache and vectors are empty, and keep vectors across mismatched home/host itemIds", async t => {
   using db = new DatabaseSync(":memory:");
   const lib = createLibrary(db);
   const remote = lib.createSpace({ name: "Remote", seesOthers: true, visibleToOthers: true });
@@ -338,6 +338,7 @@ test("remote Space decisions keep vectors across mismatched home/host itemIds an
       dataless INTEGER NOT NULL DEFAULT 0
     );
     CREATE TABLE lib_file_migrations (itemId TEXT PRIMARY KEY, status TEXT NOT NULL);
+    CREATE TABLE lib_storage_cursors (hostId TEXT PRIMARY KEY, cursor INTEGER NOT NULL, updatedAt TEXT NOT NULL);
   `);
 
   const entries = [
@@ -349,26 +350,37 @@ test("remote Space decisions keep vectors across mismatched home/host itemIds an
 
   db.prepare(`INSERT INTO lib_space_files (spaceId, itemId, revisionId, relPath, searchable, sha256, words, deleted, dataless)
     VALUES (?, 'home-item-1', 'rev-1', 'decisions.md', 'text', 'sha-1', ?, 0, 0)`).run(remote.id, foldedWords);
+  // Saved cursor with no new remote changes (e.g. upgraded home or restart + model switch).
+  db.prepare(`INSERT INTO lib_storage_cursors (hostId, cursor, updatedAt) VALUES ('remote-host', 42, '2026-12-29T00:00:00Z')`).run();
 
-  let rawCacheWarm = true;
+  // Cold start: remote raw text cache is empty and tet_decision_vectors is empty.
   const libWithSpaceFiles = {
     ...lib,
     spaceFiles: {
       enabled: true,
       readTextForEmbedding(_sp, row, { rawOnly = false } = {}) {
-        if (rawCacheWarm) return rawMarkdown;
         return rawOnly ? null : row.words;
       },
     },
   };
 
+  let remoteOffline = false;
+  let remoteReads = 0;
+  const readDecision = async (_sp, name, { recheck }) => {
+    remoteReads++;
+    if (remoteOffline) throw new Error("Storage host offline");
+    if (recheck && !recheck()) return null;
+    return { name, itemId: "host-item-99", revisionId: "rev-1", text: rawMarkdown };
+  };
+
   const requests = mockOpenAiEmbeddings(t);
-  const embeddings = createEmbeddings(db, { lib: libWithSpaceFiles, hosts: new Map(), home: {}, config: {}, owner: "owner" });
+  const embeddings = createEmbeddings(db, { lib: libWithSpaceFiles, hosts: new Map(), home: {}, config: {}, owner: "owner", readDecision });
   t.after(() => embeddings.close());
   await embeddings.settings({ provider: "openai", apiKey: "sk-test-key" });
-  await embeddings.sync();
 
-  // First sync embedded all 12 entries using the stable docKey.
+  // First background sync with empty cache and no vectors: backfills via authorized readDecision.
+  await embeddings.sync();
+  assert.equal(remoteReads, 1);
   assert.equal(db.prepare("SELECT count(*) n FROM tet_decision_vectors WHERE sourceId=?").get(remote.id).n, 12);
 
   // Lookup reads from the storage host, which returns a different itemId ('host-item-99').
@@ -395,24 +407,17 @@ test("remote Space decisions keep vectors across mismatched home/host itemIds an
   assert.equal(requests.length - beforeLookup, 1);
   assert.equal(db.prepare("SELECT count(*) n FROM tet_decision_vectors WHERE sourceId=?").get(remote.id).n, 12);
 
-  // Second sync sends zero decision entries.
+  // Second background sync with empty cache sends zero decision entries and makes zero remote reads.
   const beforeSecondSync = requests.length;
+  const readsBeforeSecondSync = remoteReads;
   await embeddings.sync();
   assert.equal(requests.length, beforeSecondSync);
+  assert.equal(remoteReads, readsBeforeSecondSync);
   assert.equal(db.prepare("SELECT count(*) n FROM tet_decision_vectors WHERE sourceId=?").get(remote.id).n, 12);
 
-  // Simulate home restart: remote raw text cache is now empty (only folded `row.words` remains).
-  rawCacheWarm = false;
-  const beforeThirdSync = requests.length;
+  // Offline remote host during a revision change preserves existing good vectors.
+  db.prepare(`UPDATE lib_space_files SET revisionId='rev-2' WHERE spaceId=?`).run(remote.id);
+  remoteOffline = true;
   await embeddings.sync();
-  assert.equal(requests.length, beforeThirdSync);
   assert.equal(db.prepare("SELECT count(*) n FROM tet_decision_vectors WHERE sourceId=?").get(remote.id).n, 12);
-
-  // Lookup still succeeds semantically with zero entry re-embeddings.
-  const beforeAfterRestart = requests.length;
-  const afterRestart = await lookup("czy przepustka dla gości wygasa jutro rano?");
-  assert.equal(afterRestart.status, "ok");
-  assert.equal(afterRestart.semantic, true);
-  assert.equal(afterRestart.decisions[0].title, "Temporary visitor pass expires after 24 hours");
-  assert.equal(requests.length - beforeAfterRestart, 1);
 });

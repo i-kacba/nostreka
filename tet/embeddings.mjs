@@ -190,7 +190,7 @@ function vectorIndex(sql, width, hasSpaceFiles) {
   return { put, evict, scan, postFor };
 }
 
-export function createEmbeddings(db, { lib, hosts, home, contact, directory, config, owner: homeOwner = "local" }) {
+export function createEmbeddings(db, { lib, hosts, home, contact, directory, config, owner: homeOwner = "local", readDecision }) {
   const sql = db.createTagStore();
   db.exec(`
     CREATE TABLE IF NOT EXISTS tet_search (id INTEGER PRIMARY KEY CHECK(id=1), provider TEXT, model TEXT, apiKey TEXT, ready INTEGER);
@@ -593,17 +593,48 @@ export function createEmbeddings(db, { lib, hosts, home, contact, directory, con
           sql.run`DELETE FROM tet_decision_vectors WHERE owner=${homeOwner} AND sourceId=${row.spaceId} AND docKey=${DECISIONS_DOC_KEY}`;
         }
       }
+      const width = dimensions[engine.provider];
       for (const row of liveRows) {
         engine.signal.throwIfAborted();
         if (row.searchable !== "text") continue;
         const sp = lib.space(row.spaceId);
         if (!sp) continue;
-        // Remote files whose raw Markdown is not cached in memory must be skipped so folded `row.words` never overwrites good vectors.
-        const content = lib.spaceFiles.readTextForEmbedding(sp, row, { rawOnly: true });
-        if (typeof content !== "string") continue;
+        // Remote files whose raw Markdown is not cached in memory must never fall back to folded `row.words`.
+        // When vectors for the current revision and model are missing (e.g. after upgrade or model switch),
+        // read the original file through the authorized remote reader instead.
+        let content = lib.spaceFiles.readTextForEmbedding(sp, row, { rawOnly: true });
+        let revisionId = row.revisionId ?? "";
+        if (typeof content !== "string") {
+          const indexedForRevision = revisionId && sql.get`SELECT 1 FROM tet_decision_vectors
+            WHERE owner=${homeOwner} AND sourceId=${row.spaceId} AND docKey=${DECISIONS_DOC_KEY}
+              AND revisionId=${revisionId} AND provider=${engine.provider} AND model=${engine.model}
+              AND dimensions=${width} AND length(vector)=${width * 4} LIMIT 1`;
+          if (indexedForRevision || typeof readDecision !== "function") continue;
+          let remoteFile;
+          try {
+            remoteFile = await readDecision(sp, row.relPath, {
+              signal: AbortSignal.any([engine.signal, AbortSignal.timeout(8000)]),
+              recheck: () => Boolean(lib.space(row.spaceId) &&
+                sql.get`SELECT 1 FROM lib_space_files WHERE itemId=${row.itemId} AND revisionId=${row.revisionId} AND deleted=0 AND dataless=0`),
+            });
+          } catch (error) {
+            skip(engine, pass, "decisions", error);
+            continue;
+          }
+          engine.signal.throwIfAborted();
+          if (!remoteFile || typeof remoteFile.text !== "string") continue;
+          if (!lib.space(row.spaceId) ||
+              !sql.get`SELECT 1 FROM lib_space_files WHERE itemId=${row.itemId} AND revisionId=${row.revisionId} AND deleted=0 AND dataless=0`) {
+            continue;
+          }
+          if (remoteFile.revisionId && revisionId && remoteFile.revisionId !== revisionId) continue;
+          content = remoteFile.text;
+          revisionId = remoteFile.revisionId ?? revisionId;
+        }
         await syncDecisionSource(engine, {
-          owner: homeOwner, sourceId: row.spaceId, docKey: DECISIONS_DOC_KEY, revisionId: row.revisionId ?? "", text: content,
-        }, () => Boolean(sql.get`SELECT 1 FROM lib_space_files WHERE itemId=${row.itemId} AND revisionId=${row.revisionId} AND deleted=0 AND dataless=0`), pass);
+          owner: homeOwner, sourceId: row.spaceId, docKey: DECISIONS_DOC_KEY, revisionId, text: content,
+        }, () => Boolean(lib.space(row.spaceId) &&
+          sql.get`SELECT 1 FROM lib_space_files WHERE itemId=${row.itemId} AND revisionId=${row.revisionId} AND deleted=0 AND dataless=0`), pass);
       }
     }
     const revRows = sql.all`SELECT seq,id,spaceId,revisionId,data,
