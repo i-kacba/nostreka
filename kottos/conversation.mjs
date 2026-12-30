@@ -97,22 +97,24 @@ export function assertS2History(messages, {
   assert.equal(messages[assistant2].streaming, false, `S2 (${phase}): follow-up assistant reply must finish streaming.`);
 }
 
-async function waitForCondition(what, check, timeout = 30_000) {
+async function waitForCondition(what, check, timeout = 30_000, signal) {
   const end = Date.now() + timeout;
   let lastError;
   while (Date.now() <= end) {
+    signal?.throwIfAborted();
     try {
       const value = await check();
       if (value) return value;
     } catch (error) {
+      signal?.throwIfAborted();
       lastError = error;
     }
-    await delay(100);
+    await delay(100, undefined, { signal });
   }
   throw new Error(`Timed out waiting for ${what}.${lastError ? ` Last error: ${lastError.message}` : ""}`);
 }
 
-async function waitForAssistantComplete(page, { assistantIndex, expectedText, timeout = 30_000 }) {
+async function waitForAssistantComplete(page, { assistantIndex, expectedText, timeout = 30_000, signal }) {
   return waitForCondition(
     `assistant message #${assistantIndex} containing "${expectedText}" to finish`,
     async () => {
@@ -126,6 +128,7 @@ async function waitForAssistantComplete(page, { assistantIndex, expectedText, ti
       return messages;
     },
     timeout,
+    signal,
   );
 }
 
@@ -140,7 +143,9 @@ export async function runScenarioS1({
   providerConfig = buildProviderConfig(),
   injectReloadMessageLoss = false,
   timeout = 45_000,
+  signal,
 }) {
+  signal?.throwIfAborted();
   const startedAt = Date.now();
   mkdirSync(artifactsDir, { recursive: true });
   writeFileSync(join(resolve(data), "provider-config.json"), JSON.stringify(providerConfig, null, 2) + "\n");
@@ -159,6 +164,7 @@ export async function runScenarioS1({
       assistantIndex: 0,
       expectedText: S1_REPLY,
       timeout,
+      signal,
     });
     assertS1History(beforeReload, { phase: "before reload" });
 
@@ -197,7 +203,7 @@ export async function runScenarioS1({
     const afterReload = await waitForCondition("timeline messages after reload", async () => {
       const messages = await readTimelineMessages(page);
       return messages.length > 0 ? messages : null;
-    }, timeout);
+    }, timeout, signal);
 
     assertS1History(afterReload, { phase: "after reload" });
 
@@ -233,7 +239,9 @@ export async function runScenarioS2({
   providerConfig = buildProviderConfig(),
   settleMs = 1500,
   timeout = 45_000,
+  signal,
 }) {
+  signal?.throwIfAborted();
   const startedAt = Date.now();
   mkdirSync(artifactsDir, { recursive: true });
   writeFileSync(join(resolve(data), "provider-config.json"), JSON.stringify(providerConfig, null, 2) + "\n");
@@ -254,7 +262,7 @@ export async function runScenarioS2({
       const firstAssistant = messages.find(m => m.role === "assistant");
       const stopVisible = await page.locator("[data-composer-stop]").isVisible().catch(() => false);
       return Boolean(firstAssistant?.text.includes("CHUNK-01") && stopVisible);
-    }, timeout);
+    }, timeout, signal);
 
     await page.locator("[data-composer-stop]").click();
 
@@ -270,7 +278,7 @@ export async function runScenarioS2({
     const stoppedText = stoppedAssistant.text;
 
     // Wait longer than multiple chunk intervals and assert no late chunks are appended.
-    await delay(settleMs);
+    await delay(settleMs, undefined, { signal });
     const afterSettle = await readTimelineMessages(page);
     const settledAssistant = afterSettle.find(m => m.role === "assistant");
     assert.ok(settledAssistant, "S2 (after settle): interrupted assistant message disappeared.");
@@ -288,6 +296,7 @@ export async function runScenarioS2({
       assistantIndex: 1,
       expectedText: S2_FOLLOWUP_REPLY,
       timeout,
+      signal,
     });
     assertS2History(beforeReload, { phase: "before reload", expectedStoppedText: stoppedText });
 
@@ -297,7 +306,7 @@ export async function runScenarioS2({
     const afterReload = await waitForCondition("both turns after reload", async () => {
       const messages = await readTimelineMessages(page);
       return messages.length >= 4 ? messages : null;
-    }, timeout);
+    }, timeout, signal);
     assertS2History(afterReload, { phase: "after reload", expectedStoppedText: stoppedText });
 
     return {
@@ -347,14 +356,17 @@ export async function openKottosSession({
   profile = defaultProfilePath,
   policy,
   stateDir,
+  signal,
 } = {}) {
+  signal?.throwIfAborted();
   const args = ["open", resolve(profile), "--json"];
   if (policy) args.push("--policy", resolve(policy));
   if (stateDir) args.push("--state-dir", resolve(stateDir));
   let stdout;
   try {
-    ({ stdout } = await execFileAsync(kottosBin, args, { env: process.env, timeout: 150_000 }));
+    ({ stdout } = await execFileAsync(kottosBin, args, { env: process.env, timeout: 150_000, signal }));
   } catch (error) {
+    if (signal?.aborted) throw signal.reason ?? error;
     const detail = [error.stdout, error.stderr].filter(Boolean).join("\n").trim();
     throw new Error(`kottos open failed: ${detail || error.message}`);
   }
@@ -398,6 +410,10 @@ export async function runConversationSuite({
   injectReloadMessageLoss = false,
   signal,
 } = {}) {
+  signal?.throwIfAborted();
+  if (origin && !data) {
+    throw new Error("--origin requires --data <dir> so browser approvals and provider config target the same instance.");
+  }
   const selected = scenarios.map(s => s.toLowerCase());
   for (const s of selected) {
     if (!["s1", "s2"].includes(s)) throw new Error(`Unknown scenario "${s}". Expected s1, s2, or all.`);
@@ -407,12 +423,15 @@ export async function runConversationSuite({
   mkdirSync(outDir, { recursive: true });
 
   const browser = await launchBrowser({ executablePath });
+  const onAbort = () => { browser.close().catch(() => {}); };
+  signal?.addEventListener("abort", onAbort, { once: true });
   const results = [];
   let kottosSession = null;
   let standalone = null;
   let tempData = null;
 
   try {
+    signal?.throwIfAborted();
     let targetOrigin = origin;
     let targetData = data;
 
@@ -422,10 +441,11 @@ export async function runConversationSuite({
         profile: kottosProfile,
         policy: kottosPolicy,
         stateDir: kottosStateDir,
+        signal,
       });
       targetOrigin = kottosSession.origin;
       targetData = kottosSession.data;
-    } else if (!targetOrigin || !targetData) {
+    } else if (!targetOrigin) {
       tempData = data ? resolve(data) : mkdtempSync(join(tmpdir(), "kottos-n05-data-"));
       standalone = await startStandaloneNostreka({ data: tempData, packageDir, signal });
       targetOrigin = standalone.origin;
@@ -433,6 +453,7 @@ export async function runConversationSuite({
     }
 
     for (const s of selected) {
+      signal?.throwIfAborted();
       if (s === "s1") {
         results.push(await runScenarioS1({
           browser,
@@ -442,6 +463,7 @@ export async function runConversationSuite({
           artifactsDir: outDir,
           providerConfig: providerConfig ?? buildProviderConfig(),
           injectReloadMessageLoss,
+          signal,
         }));
       } else if (s === "s2") {
         results.push(await runScenarioS2({
@@ -451,6 +473,7 @@ export async function runConversationSuite({
           packageDir,
           artifactsDir: outDir,
           providerConfig: providerConfig ?? buildProviderConfig(),
+          signal,
         }));
       }
     }
@@ -480,6 +503,7 @@ export async function runConversationSuite({
     }
     throw error;
   } finally {
+    signal?.removeEventListener("abort", onAbort);
     await browser.close().catch(() => {});
     if (standalone) await standalone.stop().catch(() => {});
     if (tempData && !data) rmSync(tempData, { recursive: true, force: true });
@@ -513,6 +537,9 @@ export function parseCliArgs(argv) {
   });
   if (values.help) return { help: true };
   if (positionals.length) throw new Error(usage);
+  if (values.origin && !values.data) {
+    throw new Error("--origin requires --data <dir> so browser approvals and provider config target the same instance.");
+  }
   const scenarios = values.scenario === "all"
     ? ["s1", "s2"]
     : values.scenario.split(",").map(s => s.trim()).filter(Boolean);

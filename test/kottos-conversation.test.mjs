@@ -2,16 +2,19 @@
 // Automated Playwright conversation tests (N05): unit checks, standalone S1/S2,
 // intentional regression detection (reload message loss & post-stop leak), and Kottos mode.
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 import {
   assertS1History,
   assertS2History,
   buildProviderConfig,
+  openKottosSession,
   parseCliArgs,
   runConversationSuite,
   runScenarioS1,
@@ -24,6 +27,8 @@ import {
   startStandaloneNostreka,
 } from "../kottos/conversation.mjs";
 import { launchBrowser, loadPlaywright, resolveChromiumExecutable } from "../kottos/playwright.mjs";
+
+const conversationScript = fileURLToPath(new URL("../kottos/conversation.mjs", import.meta.url));
 
 const root = process.env.NOSTREKA_AI_PACKAGE;
 
@@ -94,6 +99,11 @@ test("CLI argument parsing and provider config defaults", () => {
   assert.equal(custom.kottosBin, "kottos");
   assert.equal(custom.injectReloadMessageLoss, true);
 
+  assert.throws(
+    () => parseCliArgs(["--origin", "http://127.0.0.1:12345"]),
+    /--origin requires --data/,
+  );
+
   const cfg = buildProviderConfig({ s2LeakAfterInterrupt: 2 });
   assert.equal(cfg.rules.length, 3);
   assert.equal(cfg.rules[0].match, S1_PROMPT);
@@ -102,6 +112,63 @@ test("CLI argument parsing and provider config defaults", () => {
   assert.equal(cfg.rules[1].leakAfterInterrupt, 2);
   assert.equal(cfg.rules[2].match, S2_FOLLOWUP_PROMPT);
   assert.equal(cfg.rules[2].text, S2_FOLLOWUP_REPLY);
+});
+
+test("runConversationSuite rejects --origin without --data and honors AbortSignal", async t => {
+  await assert.rejects(
+    () => runConversationSuite({ origin: "http://127.0.0.1:12345" }),
+    /--origin requires --data/,
+  );
+
+  const aborted = new AbortController();
+  aborted.abort(new Error("Interrupted by SIGTERM."));
+  await assert.rejects(
+    () => runConversationSuite({ signal: aborted.signal }),
+    /Interrupted by SIGTERM/,
+  );
+  await assert.rejects(
+    () => openKottosSession({ kottosBin: "/nonexistent-kottos", signal: aborted.signal }),
+    /Interrupted by SIGTERM/,
+  );
+
+  // Verify openKottosSession terminates a slow kottos open immediately on abort.
+  const dir = tempDir(t, "kottos-n05-abort-");
+  const fakeKottos = join(dir, "fake-kottos.sh");
+  writeFileSync(fakeKottos, "#!/bin/sh\nsleep 30\n", { mode: 0o755 });
+  const midAbort = new AbortController();
+  const started = Date.now();
+  setTimeout(() => midAbort.abort(new Error("Interrupted by SIGINT.")), 150);
+  await assert.rejects(
+    () => openKottosSession({ kottosBin: fakeKottos, signal: midAbort.signal }),
+    /Interrupted by SIGINT/,
+  );
+  assert.ok(Date.now() - started < 5_000, "openKottosSession should abort promptly on signal");
+});
+
+test("CLI terminates promptly on SIGTERM while waiting on kottos open", browserOptions, async t => {
+  const dir = tempDir(t, "kottos-n05-sigterm-");
+  const fakeKottos = join(dir, "fake-kottos.sh");
+  const marker = join(dir, "started");
+  writeFileSync(fakeKottos, `#!/bin/sh\ntouch "${marker}"\nexec sleep 30\n`, { mode: 0o755 });
+
+  const child = spawn(process.execPath, [conversationScript, "--kottos-bin", fakeKottos, "--artifacts", join(dir, "art")], {
+    env: process.env,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let stderr = "";
+  child.stderr.on("data", chunk => { stderr += chunk; });
+  const done = once(child, "exit");
+
+  const deadline = Date.now() + 15_000;
+  while (!existsSync(marker) && Date.now() < deadline) await delay(50);
+  assert.ok(existsSync(marker), `fake kottos never started: ${stderr}`);
+
+  const sentAt = Date.now();
+  child.kill("SIGTERM");
+  const [code] = await done;
+  assert.equal(code, 1);
+  assert.match(stderr, /Interrupted by SIGTERM/);
+  assert.ok(Date.now() - sentAt < 5_000, `CLI took too long to exit after SIGTERM (${Date.now() - sentAt}ms)`);
 });
 
 test("S1 and S2 history assertions detect missing messages, wrong order, and post-stop growth", () => {
