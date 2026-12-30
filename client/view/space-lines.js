@@ -44,7 +44,7 @@ export function spaceLines(open) {
         const own = tasks.filter(task => holder.get(task.project) === id);
         if (!rows.has(id)) {
           rows.set(id, rowFor(id));
-          rows.get(id).care.show(spaces.some(s => s.parentId === id));
+          rows.get(id).care.show(true);
           void rows.get(id).care.load();
         }
         const row = rows.get(id);
