@@ -36,12 +36,15 @@ async function ended(data) {
   assert.deepEqual(processes(data), []);
 }
 
-async function until(what, check, timeout = 30_000) {
+async function until(what, check, timeout = 30_000, describe) {
   const end = Date.now() + timeout;
   while (true) {
     const value = await check();
     if (value) return value;
-    if (Date.now() > end) throw new Error(`Timed out waiting for ${what}.`);
+    if (Date.now() > end) {
+      const detail = describe ? `\n${await describe()}` : "";
+      throw new Error(`Timed out waiting for ${what}.${detail}`);
+    }
     await delay(100);
   }
 }
@@ -150,6 +153,22 @@ test("plan resolution handles directives, Tet context stripping, and config rule
   });
   assert.equal(fromRule.mode, "error");
   assert.equal(fromRule.errorMessage, "Rule error");
+
+  // Replayed directives inside Tet's JSON turn context must not override the current turn's request.
+  const replayedError = resolvePlan(
+    JSON.stringify({ recentConversation: [{ text: '[kottos:reply text="Old" chunks=4 delay=10]' }] }) +
+      '\n\n[kottos:error message="Current failure"]',
+  );
+  assert.equal(replayedError.mode, "error");
+  assert.equal(replayedError.errorMessage, "Current failure");
+
+  const replayedPlain = resolvePlan(
+    JSON.stringify({ recentConversation: [{ text: "[kottos:stream chunks=25 delay=150]" }] }) +
+      "\n\nKrótka odpowiedź S2-B",
+  );
+  assert.equal(replayedPlain.mode, "stream");
+  assert.equal(replayedPlain.numbered, false);
+  assert.equal(replayedPlain.text, "Kottos reply: Krótka odpowiedź S2-B");
 });
 
 test("CLI subcommands handle --version, mcp list, and exec with output schema", t => {
@@ -264,6 +283,10 @@ function assistantMessages(polled) {
   return (viewState(polled)?.messages ?? []).filter(m => m.role === "assistant");
 }
 
+function systemMessages(polled) {
+  return (viewState(polled)?.messages ?? []).filter(m => m.role === "system");
+}
+
 function isRunning(polled) {
   const s = viewState(polled);
   return Boolean(s?.running || s?.activeRunId || s?.steerRunId || s?.sending);
@@ -330,10 +353,9 @@ test("packaged Nostreka runs Seszat and Tet separately through the controlled pr
   });
   const seszatAfterError = await until("Seszat error state", async () => {
     const state = await client("poll", { id: seszatId });
-    const raw = JSON.stringify(state);
-    if (!isRunning(state) && raw.includes("Simulated Seszat failure")) return state;
-  });
-  assert.match(JSON.stringify(seszatAfterError), /Simulated Seszat failure/);
+    if (!isRunning(state) && systemMessages(state).some(m => (m.text ?? "").includes("Simulated Seszat failure"))) return state;
+  }, 30_000, async () => JSON.stringify({ state: viewState(await client("poll", { id: seszatId })), log: readFileSync(copy.provider.log, "utf8") }));
+  assert.ok(systemMessages(seszatAfterError).some(m => (m.text ?? "").includes("Simulated Seszat failure")));
 
   await client("call", {
     id: seszatId,
@@ -391,10 +413,9 @@ test("packaged Nostreka runs Seszat and Tet separately through the controlled pr
   });
   const tetAfterError = await until("Tet error state", async () => {
     const state = await client("poll", { id: tetId });
-    const raw = JSON.stringify(state);
-    if (!isRunning(state) && raw.includes("Simulated Tet failure")) return state;
-  });
-  assert.match(JSON.stringify(tetAfterError), /Simulated Tet failure/);
+    if (!isRunning(state) && systemMessages(state).some(m => (m.text ?? "").includes("Simulated Tet failure"))) return state;
+  }, 30_000, async () => JSON.stringify({ state: viewState(await client("poll", { id: tetId })), log: readFileSync(copy.provider.log, "utf8") }));
+  assert.ok(systemMessages(tetAfterError).some(m => (m.text ?? "").includes("Simulated Tet failure")));
 
   await client("call", {
     id: tetId,

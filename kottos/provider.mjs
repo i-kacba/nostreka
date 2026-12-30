@@ -49,16 +49,39 @@ function positiveInt(value, fallback, min = 0) {
   return Number.isInteger(n) && n >= min ? n : fallback;
 }
 
-/** Extracts the person's text from either a plain Seszat prompt or a Tet context envelope. */
-export function extractUserText(raw) {
-  const text = String(raw ?? "").trim();
+/** Isolates the current user request from Seszat/Tet wrappers and replayed conversation context. */
+export function extractCurrentMessage(raw) {
+  let text = String(raw ?? "").trim();
   if (!text) return "";
-  // Tet wraps messages with XML-like context tags before the final message body, or JSON context.
-  const withoutBlocks = text
+  const marker = "\nCurrent request:\n";
+  const markerAt = text.lastIndexOf(marker);
+  if (markerAt !== -1) text = text.slice(markerAt + marker.length).trim();
+  text = text
     .replace(/<(?:context|archive|memory|selection|guidance)[^>]*>[\s\S]*?<\/(?:context|archive|memory|selection|guidance)>/gi, "")
     .trim();
-  const lines = (withoutBlocks || text).split(/\r?\n/).map(line => line.trim()).filter(Boolean);
-  return (lines.at(-1) ?? text).slice(0, 240);
+  // Tet prepends a JSON state/replay object before the user's message on fresh or warm turns.
+  const lines = text.split(/\r?\n/);
+  while (lines.length > 1) {
+    const first = lines[0].trim();
+    if (!first) { lines.shift(); continue; }
+    if (first.startsWith("{") && first.endsWith("}")) {
+      try {
+        JSON.parse(first);
+        lines.shift();
+        continue;
+      } catch { /* Not a standalone JSON context line. */ }
+    }
+    break;
+  }
+  return lines.join("\n").trim() || String(raw ?? "").trim();
+}
+
+/** Extracts the person's text from either a plain Seszat prompt or a Tet context envelope. */
+export function extractUserText(raw) {
+  const current = extractCurrentMessage(raw);
+  if (!current) return "";
+  const lines = current.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  return (lines.at(-1) ?? current).slice(0, 240);
 }
 
 /** Splits text into N non-empty chunks (or fewer if text is shorter). */
@@ -73,7 +96,7 @@ function splitIntoChunks(text, count) {
 
 /** Resolves how this turn should behave from prompt directives, config file, or defaults. */
 export function resolvePlan(rawPrompt, config = loadConfig()) {
-  const raw = String(rawPrompt ?? "");
+  const current = extractCurrentMessage(rawPrompt);
   const defaults = {
     mode: config.mode ?? "stream",
     chunks: positiveInt(config.chunks, DEFAULT_CHUNKS, 1),
@@ -89,14 +112,15 @@ export function resolvePlan(rawPrompt, config = loadConfig()) {
   let matched = { ...defaults };
   if (Array.isArray(config.rules)) {
     for (const rule of config.rules) {
-      if (rule?.match && raw.includes(rule.match)) {
+      if (rule?.match && current.includes(rule.match)) {
         matched = { ...matched, ...rule };
         break;
       }
     }
   }
 
-  const directive = raw.match(/\[kottos:(stream|error|reply)\b([^\]]*)\]/i);
+  const directives = [...current.matchAll(/\[kottos:(stream|error|reply)\b([^\]]*)\]/gi)];
+  const directive = directives.at(-1);
   if (directive) {
     const kind = directive[1].toLowerCase();
     const attrs = parseDirectiveAttrs(directive[2] ?? "");
@@ -132,7 +156,7 @@ export function resolvePlan(rawPrompt, config = loadConfig()) {
       };
     }
     if (kind === "reply") {
-      const text = attrs.text ?? extractUserText(raw.replace(directive[0], "").trim());
+      const text = attrs.text ?? extractUserText(current.replace(directive[0], "").trim());
       return {
         mode: "stream",
         chunks: positiveInt(attrs.chunks, matched.chunks, 1),
@@ -147,7 +171,7 @@ export function resolvePlan(rawPrompt, config = loadConfig()) {
     }
   }
 
-  const userText = extractUserText(raw);
+  const userText = extractUserText(current);
   const replyText = matched.text ?? `${matched.replyPrefix}${userText}`;
   return {
     ...matched,
@@ -343,7 +367,9 @@ function runAppServer() {
 
     try {
       if (plan.mode === "error" && plan.failAfter === 0) {
-        if (plan.delayMs > 0) await delay(plan.delayMs, undefined, { signal: controller.signal }).catch(() => {});
+        // Give CodexAdapter time to finish registering activeTurns before emitting terminal turn/completed.
+        const waitMs = Math.max(plan.delayMs, 100);
+        await delay(waitMs, undefined, { signal: controller.signal }).catch(() => {});
         if (!state.interrupted) {
           failTurn(plan.errorMessage);
           return;
