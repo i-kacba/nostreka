@@ -136,6 +136,10 @@ test("detects private and secret file paths", () => {
     ".env.local",
     "web/page/.env",
     "web/page/api-secret.js",
+    "web/page/api-key.js",
+    "web/page/api_key.js",
+    "web/page/key.js",
+    "web/page/local.js",
     "web/page/session_token.js",
     "web/page/private.pem",
     "web/page/dev.local.css",
@@ -435,6 +439,8 @@ test("compares clean release vs local web UI overlay, excludes private files, pr
     ".env": "TOP_SECRET=should-never-ship\n",
     "web/page/.env": "WEB_SECRET=should-never-ship\n",
     "web/page/my-secret.js": "console.log('secret');\n",
+    "web/page/api-key.js": "export const apiKey = 'should-never-ship';\n",
+    "web/page/local.js": "export const localOnly = true;\n",
     "web/page/private-notes.txt": "private text\n",
   });
   symlinkSync(outsideFile, join(wt, "web/page/escape.js"));
@@ -473,12 +479,14 @@ test("compares clean release vs local web UI overlay, excludes private files, pr
   assert.equal(overlaidViewCss.includes("kottos-n06a-view-css-marker"), true);
 
   // 3. Confirm private files, escaping symlinks, and symlinks to .env inside the worktree are excluded.
-  for (const forbidden of ["/.env", "/my-secret.js", "/private-notes.txt", "/escape.js", "/config.js"]) {
+  for (const forbidden of ["/.env", "/my-secret.js", "/api-key.js", "/local.js", "/private-notes.txt", "/escape.js", "/config.js"]) {
     const res = await fetch(`${overlaid.origin}${forbidden}`);
     assert.equal(res.status, 404, `expected 404 for ${forbidden}`);
   }
   assert.equal(existsSync(join(overlaid.overlay.bundle, "web/page/.env")), false);
   assert.equal(existsSync(join(overlaid.overlay.bundle, "web/page/my-secret.js")), false);
+  assert.equal(existsSync(join(overlaid.overlay.bundle, "web/page/api-key.js")), false);
+  assert.equal(existsSync(join(overlaid.overlay.bundle, "web/page/local.js")), false);
   assert.equal(existsSync(join(overlaid.overlay.bundle, "web/page/private-notes.txt")), false);
   assert.equal(existsSync(join(overlaid.overlay.bundle, "web/page/escape.js")), false);
   assert.equal(existsSync(join(overlaid.overlay.bundle, "web/page/config.js")), false);

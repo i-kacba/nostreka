@@ -43,8 +43,7 @@ const PRIVATE_EXTENSIONS = new Set([
 ]);
 
 const PRIVATE_NAME_PATTERN =
-  /(^|[._-])(secret|secrets|token|tokens|credential|credentials|password|passwords|private|id_rsa|id_ed25519|id_ecdsa|netrc)([._-]|$)/i;
-const LOCAL_NAME_PATTERN = /\.local(\.|$)/i;
+  /(^|[._-])(secret|secrets|token|tokens|key|keys|local|credential|credentials|password|passwords|private|id_rsa|id_ed25519|id_ecdsa|netrc)([._-]|$)/i;
 
 // Directories where every matching file is part of inputs.sha256 (outside the web UI layer).
 // browser/ has non-runtime release helpers alongside the six files pinned in inputs.sha256,
@@ -96,7 +95,6 @@ export function isPrivatePath(relPosix) {
     if (segment.startsWith(".")) return true;
     const ext = extname(segment).toLowerCase();
     if (PRIVATE_EXTENSIONS.has(ext)) return true;
-    if (LOCAL_NAME_PATTERN.test(segment)) return true;
     if (PRIVATE_NAME_PATTERN.test(segment)) return true;
   }
   return false;
@@ -443,7 +441,7 @@ async function loadEsbuild(sourceReal) {
   return import(pathToFileURL(esbuildEntry).href);
 }
 
-function assertCleanMetafileInputs(metafile, sourceReal, clientDir) {
+function assertCleanMetafileInputs(metafile, sourceReal, clientDir, releaseInputPaths) {
   const nodeModulesPath = join(clientDir, "node_modules");
   const nodeModulesReal = existsSync(nodeModulesPath) ? realpathSync(nodeModulesPath) : null;
   const sourceInputs = [];
@@ -458,7 +456,7 @@ function assertCleanMetafileInputs(metafile, sourceReal, clientDir) {
     }
     const rel = toPosix(relative(sourceReal, real));
     if (rel.startsWith("client/node_modules/")) continue;
-    if (isPrivatePath(rel)) {
+    if (!releaseInputPaths.has(rel) && isPrivatePath(rel)) {
       throw new OverlayError(
         "private_file_included",
         "Refusing to include a private file in the web UI overlay bundle.",
@@ -631,7 +629,7 @@ export async function buildWebOverlay({ source, root, out, signal }) {
       minify: true,
       metafile: true,
     });
-    const bundledInputs = [...assertCleanMetafileInputs(pagesResult.metafile, sourceReal, clientDir)];
+    const bundledInputs = [...assertCleanMetafileInputs(pagesResult.metafile, sourceReal, clientDir, releaseInputPaths)];
     signal?.throwIfAborted();
 
     const appResult = await build({
@@ -648,7 +646,7 @@ export async function buildWebOverlay({ source, root, out, signal }) {
       loader: { ".woff2": "file", ".woff": "empty", ".ttf": "empty", ".svg": "dataurl" },
       external: ["./ui.js", "./bridge.js"],
     });
-    bundledInputs.push(...assertCleanMetafileInputs(appResult.metafile, sourceReal, clientDir));
+    bundledInputs.push(...assertCleanMetafileInputs(appResult.metafile, sourceReal, clientDir, releaseInputPaths));
     signal?.throwIfAborted();
 
     // Any bundled input missing from inputs.sha256 cannot be diffed against the release;
