@@ -138,6 +138,7 @@ export function createLibrary(db, sourceThread = ref => ref, options = {}) {
     CREATE TABLE IF NOT EXISTS lib_handoffs(
       id TEXT PRIMARY KEY, source TEXT NOT NULL, target TEXT UNIQUE NOT NULL REFERENCES lib_threads(key) ON DELETE CASCADE,
       expires INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS lib_lookup_off(key TEXT PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS lib_removed(key TEXT PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS lib_messages(
       seq INTEGER PRIMARY KEY, thread TEXT REFERENCES lib_threads ON DELETE CASCADE,
@@ -561,6 +562,7 @@ export function createLibrary(db, sourceThread = ref => ref, options = {}) {
       sql.run`INSERT INTO lib_threads(key,spaceId,placedBy)
         SELECT ${json(ref)},spaceId,placedBy FROM lib_threads WHERE key=${json(source)}`;
       sql.run`INSERT INTO lib_handoffs VALUES (${handoffId},${json(source)},${json(ref)},${Date.now() + 7 * 86400000})`;
+      sql.run`INSERT INTO lib_lookup_off SELECT ${json(ref)} FROM lib_lookup_off WHERE key=${json(source)}`;
       return { ...ref, handoffId };
     });
   }
@@ -573,9 +575,35 @@ export function createLibrary(db, sourceThread = ref => ref, options = {}) {
       const result = sql.run`DELETE FROM lib_handoffs WHERE id=${handoffId} AND source=${json(source)} AND target=${json(target)}`;
       if (!result.changes) return false;
       if (arrived) moveContinuation(source, target);
-      else sql.run`DELETE FROM lib_threads WHERE key=${json(target)} AND info IS NULL`;
+      else {
+        sql.run`DELETE FROM lib_threads WHERE key=${json(target)} AND info IS NULL`;
+        sql.run`DELETE FROM lib_lookup_off WHERE key=${json(target)}`;
+      }
       return true;
     });
+  }
+
+  // Conversations in which the person turned lookup_context off. Tet has one conversation, whichever thread holds it now.
+  const lookupKey = ref => ref ? json(threadRef(ref)) : 'tet';
+  const lookupOff = ref => !!sql.get`SELECT 1 FROM lib_lookup_off WHERE key=${lookupKey(ref)}`;
+  function setLookupOff(ref, off) {
+    check(typeof off === 'boolean');
+    atomic(() => {
+      const key = lookupKey(ref);
+      // A copy on its way to another computer goes along.
+      const keys = [key, ...sql.all`SELECT target FROM lib_handoffs WHERE source=${key}`.map(row => row.target)];
+      for (const at of keys) {
+        if (off) sql.run`INSERT OR IGNORE INTO lib_lookup_off VALUES (${at})`;
+        else sql.run`DELETE FROM lib_lookup_off WHERE key=${at}`;
+      }
+    });
+  }
+  function lookupsOff() {
+    const keys = sql.all`SELECT key FROM lib_lookup_off`.map(row => row.key);
+    return { tet: keys.includes('tet'), threads: keys.filter(key => key !== 'tet').map(key => {
+      const { environmentId, threadId } = JSON.parse(key);
+      return { environmentId, threadId };
+    }) };
   }
 
   // An imported chat goes along when the thread that continues it moves to another computer.
@@ -1441,7 +1469,7 @@ export function createLibrary(db, sourceThread = ref => ref, options = {}) {
     return { space: space(id), status: storageStatus(id, { all: true }) };
   }
 
-  return { spaces, space, allSpaces, assignments, reserveHandoff, finishHandoff, moveContinuation, handoffs, linkProjects, renameProject, createSpace, updateSpace, spaceDeletePreview, deleteSpace, move, assign, keep, unplaced, place, spaceOf, environmentOf, canRead, canReadRestored, page,
+  return { spaces, space, allSpaces, assignments, lookupOff, setLookupOff, lookupsOff, reserveHandoff, finishHandoff, moveContinuation, handoffs, linkProjects, renameProject, createSpace, updateSpace, spaceDeletePreview, deleteSpace, move, assign, keep, unplaced, place, spaceOf, environmentOf, canRead, canReadRestored, page,
     continuation, linkContinuation, importConversation, inventory, remove, threads, open, file, fileSize,
     search, readHit, items, item, documents, versions, versionHistory, note, save, undo,
     spaceFiles, reconcileSpaceFiles, storageBindings, storageStatus, setDefaultStorage, setSpaceStorage, recreateSpaceFolder, uncreatedSpaces, markSpaceFolderCreated };

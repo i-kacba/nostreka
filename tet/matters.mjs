@@ -2024,6 +2024,12 @@ export function createMatters(db, {
     (data->>'$.work.ref.environmentId'=${environmentId} AND data->>'$.work.ref.threadId'=${threadId}) OR
     (data->>'$.reservedRef.environmentId'=${environmentId} AND data->>'$.reservedRef.threadId'=${threadId}))`;
 
+  // Whether the thread works only for Tet. One that the person started, or keeps in Threads, is a conversation of their own.
+  const serves = ({ environmentId, threadId }) => sql.all`SELECT data FROM tet_matters WHERE kind='job' AND (
+    (data->>'$.work.ref.environmentId'=${environmentId} AND data->>'$.work.ref.threadId'=${threadId}) OR
+    (data->>'$.reservedRef.environmentId'=${environmentId} AND data->>'$.reservedRef.threadId'=${threadId}))`
+    .some(row => { const data = JSON.parse(row.data); return !data.adopted && !added(data); });
+
   // The Space of the matter Tet still looks after in this thread.
   const spaceOfThread = ({ environmentId, threadId }) => sql.get`SELECT spaceId FROM tet_matters WHERE kind='job'
     AND status IN ('active','delivered') AND data->>'$.work.ref.environmentId'=${environmentId}
@@ -2036,7 +2042,7 @@ export function createMatters(db, {
     if (added(data) && data.work) return { space: row.spaceId, ref: data.work.ref };
   }
 
-  return { list, reminders, monitors, entrusted, allEntrusted, endedEntrusted, entrustedActive, add, launch, launched, adopt, agentMatter, threadMatters, adopts, holds, spaceOfThread, write, stop, read, fileRun, tell, manage, postpone, check, afterMessage, unavailable, initiative, setInitiative, setIdeas, ideasOn, ideas,
+  return { list, reminders, monitors, entrusted, allEntrusted, endedEntrusted, entrustedActive, add, launch, launched, adopt, agentMatter, threadMatters, adopts, holds, serves, spaceOfThread, write, stop, read, fileRun, tell, manage, postpone, check, afterMessage, unavailable, initiative, setInitiative, setIdeas, ideasOn, ideas,
     onCard, contactWork, labelHelpers,
     cardStates(since = 0) {
       const result = [];

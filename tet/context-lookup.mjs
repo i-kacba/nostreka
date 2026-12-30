@@ -37,25 +37,32 @@ function resolve(rows, caller, { space, projects = [] }) {
 }
 
 const unavailable = { status: "unavailable", partial: true };
+const turnedOff = { status: "off", note: "The person turned this lookup off in this conversation. Do not look for the same material in another way. " +
+  "When they name a document themselves, read it with scope.documents and no query or ids." };
 
 export async function lookupContext({ access, topics, read, kata, owner }, { scope = {}, query, ids, cursor }, signal) {
   const current = () => {
     const state = access();
-    return state?.caller && resolve(state.rows, state.caller, scope);
+    if (!state?.caller || (state.off && !named)) return null;
+    return resolve(state.rows, state.caller, scope);
   };
+  // While the lookup is off, only documents named by path can be read, and nothing is searched or listed beside them.
+  const named = scope.documents?.length > 0 && query === undefined && !ids && !cursor?.startsWith("i:");
+  const { off } = access() ?? {};
+  if (off && !named) return turnedOff;
   const start = current();
   if (!start) return unavailable;
   const snapshot = JSON.stringify(start);
-  const allowed = () => JSON.stringify(current()) === snapshot;
+  const allowed = () => JSON.stringify(current()) === snapshot && (off || !access()?.off);
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(8000)]);
   const jobs = [];
   let partial = start.partial;
-  const descriptions = !cursor?.startsWith("i:") && (query || ids || cursor);
+  const descriptions = off || (!cursor?.startsWith("i:") && (query || ids || cursor));
   const requested = new Set(descriptions ? scope.documents : []);
   for (const { holder, targets } of start.groups) {
-    const entries = descriptions ? topics.read(holder, { allowedSpaces: targets, readOnly: true }).topics : [];
+    const entries = descriptions && !off ? topics.read(holder, { allowedSpaces: targets, readOnly: true }).topics : [];
     for (const target of targets) {
-      jobs.push({ holder, target, name: "decisions.md", kind: "decisions" });
+      if (!off) jobs.push({ holder, target, name: "decisions.md", kind: "decisions" });
       const docs = entries.filter(row => row.targetSpaceId === target.id);
       for (const doc of docs) {
         if (!["current", "plans"].includes(doc.category) || doc.targetPath === "decisions.md" || !/\.md$/i.test(doc.targetPath)) continue;
@@ -65,7 +72,7 @@ export async function lookupContext({ access, topics, read, kata, owner }, { sco
       for (const ref of requested) {
         if (!ref || (ref.space !== target.id && ref.space !== target.kataProject) || typeof ref.name !== "string") continue;
         requested.delete(ref);
-        if (ref.name === "decisions.md" || docs.some(doc => doc.targetPath === ref.name)) continue;
+        if ((ref.name === "decisions.md" && !off) || docs.some(doc => doc.targetPath === ref.name)) continue;
         if (!/\.md$/i.test(ref.name)) { partial = true; continue; }
         jobs.push({ holder, target, name: ref.name, kind: "description" });
       }
@@ -110,9 +117,9 @@ export async function lookupContext({ access, topics, read, kata, owner }, { sco
     deadline.removeEventListener("abort", expired.resolve);
   }
   signal.throwIfAborted();
-  if (!allowed()) return unavailable;
+  if (!allowed()) return !off && access()?.off ? turnedOff : unavailable;
   const membership = start.groups.map(group => group.targets.map(row => row.id));
-  const result = selectContext({ membership, sources: sources.filter(Boolean), query, ids, cursor, revision: scope.revision });
+  const result = selectContext({ membership, sources: sources.filter(Boolean), query, ids, cursor, revision: scope.revision, whole: off });
   const ambiguous = !!start.choices;
   partial ||= requested.size > 0;
   return { ...result, partial, ...(result.status === "no_match" && { noMatch: true }), ...(ambiguous && { projects: start.choices }),

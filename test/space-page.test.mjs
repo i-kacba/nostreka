@@ -156,6 +156,72 @@ test("Tet and a paired thread read the same current context, and lose it on a mo
   assert.equal((await agent({ scope: { space: space.id } })).index.total, 1);
 });
 
+// Catches a citation that shows another version or entry than the one read, or outlives access to it.
+test("a cited entry opens in the version that was read, says when it is old, and follows its document", { timeout: 15000 }, async t => {
+  const { own, home } = await openHome(t, 1);
+  const space = await own("createSpace", "personal", { name: "Garden" });
+  const studio = await own("createSpace", "personal", { name: "Studio" });
+  await own("editSpace", "personal", { id: kata(1), parentId: space.id });
+  const write = (path, text, baseRevisionId = null) => own("spaceFilesWrite", kata(1), { path, text, baseRevisionId });
+  const book = await write("decisions.md", "# Rules\n\n**Gate hours.** Open at noon.\n\nException: closed in winter.\n\n**Paths.** Keep left.");
+  const note = await write("gate.md", "# Gate\n\nUse the north entrance.\n\n## Keys\n\nAsk at the shed.");
+  const scope = { projects: ["p1"], documents: [{ space: "p1", name: "gate.md" }] };
+  const found = await own("agentLookupContext", space.id, { scope, query: "gate hours keys shed" });
+  const parse = link => {
+    const [, space, itemId, revisionId, line] = /^nostreka:\/\/document\/([^/]+)\/([^/]+)\/([^/#]+)(?:#L(\d+))?$/.exec(link);
+    return { space, itemId, revisionId, line: line && Number(line) };
+  };
+  const rule = parse(found.decisions.find(row => row.title === "Gate hours").link);
+  const keys = parse(found.descriptions[0].link);
+  assert.deepEqual(rule, { space: kata(1), itemId: book.itemId, revisionId: book.revisionId, line: 3 });
+  const open = (cite, from = space.id) => own("citedSource", from, cite);
+  const first = await open(rule);
+  assert.deepEqual([first.spaceId, first.name, first.isCurrent, first.decision.slug], [kata(1), "decisions.md", true, "gate-hours"]);
+  assert.match(first.decision.text, /noon/);
+  const part = await open(keys);
+  assert.deepEqual([part.name, part.anchor, part.section], ["gate.md", "keys", { title: "Keys", text: "## Keys\n\nAsk at the shed." }]);
+
+  // The first rule is another one now. The link still means the old one.
+  await write("decisions.md", "# Rules\n\n**Benches.** Paint them green.\n\n**Gate hours.** Open at ten.", book.revisionId);
+  const old = await open(rule);
+  assert.deepEqual([old.isCurrent, old.revisionId, old.decision.title], [false, book.revisionId, "Gate hours"]);
+  assert.match(old.decision.text, /noon/);
+
+  await own("spaceFilesMove", kata(1), { from: "gate.md", to: "entrance.md" });
+  assert.equal((await open(keys)).name, "entrance.md");
+  const { preview } = await own("previewMove", kata(1), { id: note.itemId, to: studio.id });
+  await own("moveSaved", kata(1), { id: note.itemId, to: studio.id, preview });
+  assert.deepEqual([(await open(keys)).spaceId, (await open(keys)).anchor], [studio.id, "keys"]);
+  assert.deepEqual({ ...await open({ ...keys, revisionId: "gone" }), spaceId: undefined },
+    { spaceId: undefined, space: "Studio", project: false, itemId: note.itemId, name: "entrance.md", gone: true });
+
+  await own("editSpace", "personal", { id: studio.id, visibleToOthers: false });
+  await assert.rejects(open(keys), { status: 404 });
+  assert.equal((await open(keys, studio.id)).name, "entrance.md");
+  await own("editSpace", "personal", { id: space.id, visibleToOthers: false });
+  await assert.rejects(open(rule, "personal"), { status: 404 });
+  assert.equal((await open(rule)).name, "decisions.md");
+  for (const bad of [{}, { ...rule, line: -1 }, { ...rule, itemId: "../decisions.md\0" }]) await assert.rejects(open(bad), { status: 400 });
+  await assert.rejects(home.call("conversationLookup", "personal", { off: true }, t.signal, false), { status: 403 });
+});
+
+// Catches Tet's switch reaching threads that work on their own, or the other way round.
+test("Tet and a thread have their own lookup switch", { timeout: 15000 }, async t => {
+  const { own, restart } = await openHome(t, 1);
+  const { threadId } = await own("reserve", "personal", { environmentId: "paired" });
+  await own("spaceFilesWrite", "personal", { path: "decisions.md", text: "**Gate.** Open at noon.", baseRevisionId: null });
+  const status = async () => [(await own("agentLookupContext", "personal", { query: "gate" })).status,
+    (await own("agentLookupContext", "personal", { environmentId: "paired", threadId, query: "gate" })).status];
+  assert.deepEqual(await status(), ["ok", "ok"]);
+  await own("conversationLookup", "personal", { off: true });
+  assert.deepEqual(await status(), ["off", "ok"]);
+  await restart();
+  assert.deepEqual(await status(), ["off", "ok"]);
+  await own("conversationLookup", "personal", { ref: { environmentId: "paired", threadId }, off: true });
+  await own("conversationLookup", "personal", { off: false });
+  assert.deepEqual(await status(), ["ok", "off"]);
+});
+
 // Catches a page that asks the ledger project by project, floods it, loses every task to one broken project,
 // or shows tasks from an archived project or another Space.
 test("one request returns the tasks of a Space's projects", { timeout: 10000 }, async t => {

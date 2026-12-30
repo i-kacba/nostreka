@@ -6,7 +6,7 @@ import { runInNewContext } from "node:vm";
 import { portalNavigation } from "../build/seszat/web/page/exchange.js";
 
 const source = path => readFileSync(new URL("../" + path, import.meta.url), "utf8");
-const markdown = source("client/view/markdown.jsx").replace("export function taskLink", "function taskLink").match(/^(function taskUid\([\s\S]*?^function target\([\s\S]*?^})/m)[1];
+const markdown = source("client/view/markdown.jsx").replaceAll("export function", "function").match(/^(function taskUid\([\s\S]*?^function target\([\s\S]*?^})/m)[1];
 const uid = "01H00000000000000000000999";
 const legacy = "https://work.nostreka.dev/kata?issue=" + uid;
 
@@ -75,6 +75,52 @@ test("task links resolve and open the task in its Space on desktop and web", asy
   assert.deepEqual(calls, [["host", "open", undefined], ...lookup, ...lookup]);
   hosts.delete("tet");
   await assert.rejects(web(portal.post, thread.id)("openTask", { uid }), { status: 503 });
+});
+
+// Catches a citation that opens in the Space of the conversation, loses the version that was read, or asks the computer of a thread
+// about something only the home knows.
+test("a cited source opens where its document is now, in the version that was read, on desktop and web", async () => {
+  const cite = { space: "p1", itemId: "item", revisionId: "r1", line: 12 };
+  const href = "nostreka://document/p1/item/r1#L12", opened = [], asked = [];
+  const answer = (method, params, spaceId) => {
+    assert.equal(method, "citedSource");
+    asked.push([spaceId, { ...params }]);
+    return { spaceId: "target", name: "decisions.md" };
+  };
+  const handle = runInNewContext("(" + source("overlay/src/zen/urlbar/Nostreka.sys.mjs").match(/^async function handle\([\s\S]*?^}/m)[0] + ")", {
+    ownerOf: () => ({}), panels: new Map(), threadTabDescriptor: () => true, broker: async (_, data) => answer(data.method, data.params),
+    openSpace: (_, spaceId, { name, cited }) => opened.push([spaceId, name, { ...cited }]) });
+  let homeSpace;
+  const lookups = [];
+  const hosts = new Map(["host", "tet"].map(service => [service, {
+    route: { host: service, service },
+    nav: service === "tet" ? { home: true, homeId: "home", spaces: [{ id: "garden", name: "Garden" }],
+      assignments: [{ ref: { environmentId: "host", threadId: "thread" }, spaceId: "garden" }] } : { environments: [], threads: [] },
+    async request(action, data) {
+      if (action === "open") { homeSpace = data.spaceId; return { id: service + "-view", ...(service === "host" && { state: { environmentId: "host", threadId: "thread" } }) }; }
+      if (action === "conversationLookup") { lookups.push([service, { ...data.ref }, data.off]); return { off: data.off }; }
+      if (action === "call") { assert.equal(service, "tet"); return answer(data.method, data.params, homeSpace); }
+    },
+  }]));
+  const portal = runInNewContext(source("web/page/portal.js").replace(/^import .*$/gm, "")
+    .replace("export function", "function").replace("const hosts = new Map();", "") + "\nconnectPortal({})",
+    { hosts, portalNavigation, AbortController, crypto, setTimeout: () => 0, clearTimeout() {}, t: en => en });
+  const { value: thread } = await portal.post("open", { mode: "thread", operator: "host", environmentId: "host", threadId: "thread" });
+  const web = runInNewContext(source("web/page/web.js").match(/^bind\(async [\s\S]*?^}, sessionStorage\);/m)[0], {
+    bind: callback => callback, sessionStorage: {}, view: { id: thread.id, controller: {} }, post: portal.post, tabViewers: new Set(), tabThread: "remote-tab",
+    open: ({ mode, spaceId, section }) => { assert.equal(mode, "space"); opened.push([spaceId, section.name, { ...section.cited }]); } });
+  for (const request of [web, ...[{}, { mode: "tet" }, { mode: "space" }, { threadTab: { kind: "file" } }]
+    .map(view => (method, params) => handle({ view }, method, params, () => true))]) {
+    await runInNewContext(markdown + "\ntarget", { URL, request, FileText: {} })(href, {}).action();
+    assert.deepEqual(opened.pop(), ["target", "decisions.md", cite]);
+  }
+  // The thread's own Space decides what the person can open from it.
+  assert.deepEqual(asked[0], ["garden", cite]);
+  await portal.post("call", { id: thread.id, method: "conversationLookup", params: { off: true } });
+  assert.deepEqual(lookups, [["tet", { environmentId: "host", threadId: "thread" }, true]]);
+  const target = runInNewContext(markdown + "\ntarget", { URL, FileText: {}, splitFilePathPosition: path => ({ path }) });
+  for (const bad of ["nostreka://document/p1/item", href + "x", "nostreka://document/p1/item/r1/x", "nostreka://document/p1/item/r1#L0"])
+    assert.equal(target(bad, { canRead: () => false, findFile() {} }), undefined, bad);
 });
 
 // Catches a request for every link to the same task, an old answer over a newer choice, and a failed pause that stays on the screen.

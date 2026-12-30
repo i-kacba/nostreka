@@ -67,6 +67,25 @@ function blocksOf(markdown) {
   return blocks.map(block => ({ ...block, text: block.lines.join("\n").trim() }));
 }
 
+// The revision is part of the link, so a line in it always means the same entry.
+function linkTo({ sourceId, itemId, revisionId }, line) {
+  if (!sourceId || !itemId || !revisionId || revisionId.startsWith("ext:")) return null;
+  return `nostreka://document/${sourceId}/${itemId}/${revisionId}${line ? "#L" + line : ""}`;
+}
+
+/** The entry that a link names in the revision it was read from. */
+export function entryAt(name, text, line, spaceId) {
+  if (!line) return {};
+  if (/^decisions\.md$/i.test(name)) {
+    const found = parseDecisions(text, { spaceId, includeSource: true }).decisions.find(decision => decision.line === line);
+    if (!found) return {};
+    const { markdown: _, section: __, line: ___, ...decision } = found;
+    return { decision };
+  }
+  const heading = blocksOf(text).find(block => block.level && block.line === line);
+  return heading ? { anchor: decisionSlug(heading.title), section: { title: heading.title, text: heading.text } } : {};
+}
+
 function decisionItems(source) {
   const { decisions, unparsed } = parseDecisions(source.text, { includeSource: true });
   if (unparsed) {
@@ -260,6 +279,7 @@ function pickAcross(ranked, limit, groupOf) {
 
 function describe(item) {
   const { source, key } = item.doc;
+  const link = linkTo(source, item.whole || item.uncertain ? undefined : item.line);
   return {
     id: item.id,
     kind: item.kind,
@@ -270,6 +290,7 @@ function describe(item) {
     document: source.name,
     ...(source.itemId ? { itemId: source.itemId } : {}),
     revisionId: source.revisionId,
+    ...(link ? { link } : {}),
     ...(item.line ? { line: item.line } : {}),
     ...(item.kind === "decision" ? {} : { documentId: `${key}.0` }),
     ...(item.uncertain ? { uncertain: true } : {}),
@@ -363,15 +384,16 @@ function buildIndex(docs, revision, page) {
 /**
  * Lists, finds or opens decisions and descriptions. Precedence: cursor, ids, query, then the index alone.
  * `sources` must contain only documents the reader may see now, in the order they should be listed.
+ * `whole` reads all of them from the beginning.
  */
-export function selectContext({ sources = [], membership, query, ids, cursor, revision } = {}) {
+export function selectContext({ sources = [], membership, query, ids, cursor, revision, whole } = {}) {
   const docs = load(sources);
   const current = digest([membership, ...docs.filter(doc => doc.source.kind === "decisions").map(doc => doc.key)]).slice(0, 12);
   const changed = Boolean(revision) && revision !== current;
   const fullIndex = () => ({ ...buildIndex(docs, current, 0), ...(changed ? { changed: true } : {}) });
   const result = fields => ({ status: "ok", semantic: false, index: { revision: current }, decisions: [], descriptions: [], cursor: null, ...fields });
 
-  let wanted = ids?.length ? [...new Set(ids)] : null;
+  let wanted = ids?.length ? [...new Set(ids)] : whole ? docs.map(doc => doc.items[0].id) : null;
   let offset = 0;
   if (cursor) {
     const list = /^i:([\w-]+):(\d+)$/.exec(cursor);

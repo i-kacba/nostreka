@@ -879,6 +879,20 @@ export function connectPortal({ gate, resetView, renderNav, open, active, restor
       if (views.get(data.id) !== view) throw ended();
       return { value };
     }
+    if (action === "call" && ["citedSource", "conversationLookup"].includes(body.method) && view?.host.route.service === "host") {
+      const [home, other] = grants("tet");
+      if (other || !home?.request || !home.nav?.homeId) throw offline();
+      let value;
+      if (body.method === "citedSource") value = await callHome(home, view, lastSpace(view)?.id ?? "personal", body.method, body.params, signal);
+      else {
+        if (!view.threadId || view.parentThreadId || view.readOnly) throw ended();
+        const { environmentId, threadId } = view;
+        value = await home.request("conversationLookup", { ref: { environmentId, threadId }, off: body.params.off === true }, signal);
+        readNavigation(home);
+      }
+      if (views.get(data.id) !== view) throw ended();
+      return { value };
+    }
     if (action === "call" && body.method?.startsWith("spaceFiles")) {
       return { value: await spaceFiles(data.id, body.method, body.params, signal) };
     }

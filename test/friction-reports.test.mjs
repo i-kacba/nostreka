@@ -208,6 +208,55 @@ test("an unavailable thread list defers the access comparison for both a root an
   for (const ref of [plain, child]) assert.deepEqual((await access(ref)).spaces, ["personal"]);
 });
 
+// Catches a switch that a delegate, a restart, a move to another computer or an unreachable parent gets around.
+test("a conversation without lookup keeps it off for its delegates, across a restart and on another computer", { timeout: 30000 }, async t => {
+  let home = await startHome(t);
+  const garden = await home.call("createSpace", { name: "Garden" });
+  const { threadId } = await home.call("reserve", { environmentId: "home" }, garden.id);
+  const { threadId: other } = await home.call("reserve", { environmentId: "home" }, garden.id);
+  const main = { environmentId: "home", threadId }, child = { environmentId: "laptop", threadId: "child" };
+  home.threads.home.push({ id: threadId }, { id: other });
+  home.threads.laptop.push({ id: child.threadId, delegatedFrom: main });
+  home.list();
+  await home.call("spaceFilesWrite", { path: "decisions.md", text: "**Garden rule.** Open at noon.", baseRevisionId: null }, garden.id);
+  await home.call("spaceFilesWrite", { path: "gate.md", text: "# Gate\n\nUse the north entrance.", baseRevisionId: null }, garden.id);
+  const read = (ref, args = {}) => home.call("agentLookupContext", { ...ref, query: "garden", ...args });
+  const states = async () => Promise.all([main, child, { environmentId: "home", threadId: other }].map(async ref => (await read(ref)).status));
+  assert.deepEqual(await states(), ["ok", "ok", "ok"]);
+  const access = await home.call("agentContextAccess", child);
+
+  // Asking for a subagent switches the thread that it works for.
+  await home.call("conversationLookup", { ref: child, off: true });
+  assert.deepEqual((await home.call("catalog", {})).lookupOff, { tet: false, threads: [main] });
+  assert.deepEqual(await states(), ["off", "off", "ok"]);
+  assert.deepEqual(await home.call("agentContextAccess", child), access);
+  for (const args of [{ query: undefined }, { query: undefined, ids: ["any"] }, { scope: { documents: [{ space: garden.id, name: "gate.md" }] } }])
+    assert.equal((await read(main, args)).status, "off");
+  // A document that the person names is still there, without anything beside it.
+  const named = await read(child, { query: undefined, scope: { documents: [{ space: garden.id, name: "gate.md" }] } });
+  assert.equal(named.status, "ok");
+  assert.equal(named.index.sources, undefined);
+  assert.deepEqual([named.decisions, named.descriptions.map(row => row.text)], [[], ["# Gate\n\nUse the north entrance."]]);
+
+  await home.stopChild();
+  const list = home.threads.home;
+  home.threads.home = null;
+  home = await startHome(t, home);
+  // The parent may have it off, and nobody can tell now.
+  assert.notEqual((await read(child)).status, "ok");
+  home.threads.home = list;
+  home.list();
+  assert.deepEqual(await states(), ["off", "off", "ok"]);
+
+  const moved = await home.call("reserve", { environmentId: "laptop", handoffFrom: main }, garden.id);
+  home.threads.laptop.push({ id: moved.threadId });
+  home.list();
+  assert.equal((await read({ environmentId: "laptop", threadId: moved.threadId })).status, "off");
+  await home.call("conversationLookup", { ref: main, off: false });
+  assert.equal((await read({ environmentId: "laptop", threadId: moved.threadId })).status, "ok");
+  assert.deepEqual(await states(), ["ok", "ok", "ok"]);
+});
+
 test("persists friction reports without Tasks/caretaker, survives restart, distinguishes retry/resumption/independent, and deletes cleanly", { timeout: 60_000 }, async t => {
   let home = await startHome(t);
   const ops = await home.call("createSpace", { name: "Ops" });

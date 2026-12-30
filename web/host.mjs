@@ -315,7 +315,7 @@ export function connect({ hosts, tet, storageHosts, standaloneLibrary, remote = 
     const waiting = thread?.workState == null ? thread?.pendingRuntimeRequest : thread.workState === "waiting";
     const inbox = { contact, unread: catalog?.unread ?? 0, notices: catalog?.notices, waitingJobs: catalog?.waitingJobs,
       integrationActions: catalog?.integrationActions?.filter(a => a.origin),
-      integrationSignIns: catalog?.integrationSignIns,
+      integrationSignIns: catalog?.integrationSignIns, lookupOff: catalog?.lookupOff,
       taskLinks: catalog?.taskLinks, decisions: catalog?.decisions, decisionsPartial: catalog?.decisionsPartial,
       contactWaiting: waiting ?? catalog?.contactWaiting, contactPresence: catalog?.contactPresence };
     if (homeOnly) return { environments: [], threads: [], home: !!catalog, homeId: catalog?.homeEnvironmentId, ...inbox,
@@ -486,7 +486,7 @@ export function connect({ hosts, tet, storageHosts, standaloneLibrary, remote = 
     if (!v.pagesOnly && method === "scheduledTasks") return tasks(v.client, params, signal);
     if (!v.pagesOnly && method === "peekThreads") return app.peekThreads(params, signal);
     if (mode === "space") {
-      if (!spaceFileMethods.includes(method) && !["spaceTasks", "spaceDocuments", "spaceTopics", "editSpaceTopics", "spaceDecisions", "documentDecisions", "projectTasks", "projectDocuments", "resolveTaskProposal", "resolveTask", "documentLinks", "taskBoard", "createTask", "changeTasks", "answerTask", "caretaker", "delivery", "frictionReports", "spaceStorageBindings", "spaceStorageStatus", "recreateSpaceFolder"].includes(method))
+      if (!spaceFileMethods.includes(method) && !["spaceTasks", "spaceDocuments", "spaceTopics", "editSpaceTopics", "spaceDecisions", "documentDecisions", "projectTasks", "projectDocuments", "resolveTaskProposal", "resolveTask", "documentLinks", "citedSource", "taskBoard", "createTask", "changeTasks", "answerTask", "caretaker", "delivery", "frictionReports", "spaceStorageBindings", "spaceStorageStatus", "recreateSpaceFolder"].includes(method))
         fail(403, "Unavailable in Space view.");
       const result = await call(method, params);
       check(v);
@@ -587,7 +587,7 @@ export function connect({ hosts, tet, storageHosts, standaloneLibrary, remote = 
       case "backgroundCommand": case "threadCommand": case "retryMessage": case "rewindMessage": case "limitRecovery": case "skills":
       case "visit": case "older": case "inspectThread": case "changePermissions": case "devLink": case "prepareLocation": case "retryLocation": case "editQueued": case "promoteQueued": case "resumeQueue": case "refreshPullRequests": case "workDetail": case "previewFile": case "waitingRequests":
       case "checkProviders": case "chooseModel": case "choosePermissions": case "curateModels": case "react": case "search": case "library": case "startWork":
-      case "resolveGuidanceProposal": case "resolveTask":
+      case "resolveGuidanceProposal": case "resolveTask": case "citedSource": case "conversationLookup":
       case "spaceStorageBindings": case "spaceStorageStatus": case "setSpaceStorage": case "recreateSpaceFolder":
       case "integrations":
       case "searchSettings": case "memoryPages": case "contactMemory": case "reminders": case "watches": case "changeReminder": case "quietHours": case "backgroundSettings": case "tetModel":
