@@ -2,6 +2,7 @@
 // Durable friction reports per Space (Stage A): quiet capture, idempotent retries,
 // resumption collapsing, obvious-repeat grouping within an access scope, read-only
 // linking to existing tasks, and live visibility checks on every operation.
+// An agent takes the oldest unassessed reports in one batch and saves one result for each. No model runs here.
 import { createHash, randomUUID } from "node:crypto";
 import { fail, liveRef } from "../shared/seszat.mjs";
 import { heldProjects, sees } from "../shared/spaces.mjs";
@@ -9,12 +10,29 @@ import { heldProjects, sees } from "../shared/spaces.mjs";
 const MAX_SYMPTOM = 300;
 const MAX_IMPACT = 300;
 const MAX_LOCATION = 240;
+const MAX_CONCLUSION = 600;
+const MAX_PROPOSAL = 1000;
+const BATCH = 5;
+const EARLIER = 8;
 const REQUEST_ID_RE = /^[A-Za-z0-9_.:-]{8,128}$/;
 const TASK_UID_RE = /^[a-z0-9]{26}$/i;
 const TASK_REF_RE = /^[a-z0-9]+$/i;
 const ALLOWED_RECORD_KEYS = new Set([
   "symptom", "impact", "location", "space", "task", "requestId",
   // Authenticated host/caller context fields forwarded by the bridge.
+  "environmentId", "threadId", "parentThreadId", "hostName",
+]);
+
+// What an assessment must say for each verdict. `serious` marks a risk that is still there.
+const VERDICTS = {
+  confirmed: { needs: ["evidence", "proposal"], serious: true },
+  handled: { needs: ["task"], serious: true },
+  unproven: { needs: ["missing"], serious: true },
+  gone: { needs: ["evidence"] },
+  expected: { needs: ["evidence"] },
+};
+const ASSESSMENT_KEYS = new Set([
+  "report", "verdict", "conclusion", "evidence", "missing", "proposal", "task", "same", "serious",
   "environmentId", "threadId", "parentThreadId", "hostName",
 ]);
 
@@ -48,6 +66,15 @@ const fold = text => text
 const normalizeLocation = loc => (loc
   ? loc.trim().toLowerCase().replace(/\\/g, "/").replace(/\/+/g, "/").replace(/^\/+|\/+$/g, "")
   : "");
+
+// Different words for the same problem often share only their stems.
+const stems = row => new Set(fold([row.symptom, row.impact, row.location ?? ""].join(" ")).split(/[^\p{L}\p{N}]+/u)
+  .filter(word => word.length > 3).map(word => word.slice(0, 5)));
+function likeness(a, b) {
+  const left = stems(a), right = stems(b);
+  const shared = left.intersection(right).size / Math.max(1, Math.min(left.size, right.size));
+  return shared + (a.location && normalizeLocation(a.location) === normalizeLocation(b.location) ? 1 : 0);
+}
 
 const hash = value => createHash("sha256").update(JSON.stringify(value)).digest("base64url");
 
@@ -118,6 +145,20 @@ export function createFrictionReports(db, { lib, sourceThread, kata = null, find
       reportId TEXT NOT NULL,
       workKey TEXT NOT NULL,
       PRIMARY KEY (reportId, workKey)
+    );
+    CREATE TABLE IF NOT EXISTS tet_friction_assessments (
+      reportId TEXT PRIMARY KEY,
+      verdict TEXT NOT NULL,
+      conclusion TEXT NOT NULL,
+      evidence TEXT,
+      missing TEXT,
+      proposal TEXT,
+      serious INTEGER NOT NULL DEFAULT 0,
+      taskUid TEXT,
+      sourceTaskUid TEXT,
+      same TEXT NOT NULL,
+      payloadHash TEXT NOT NULL,
+      at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS tet_friction_reports_space ON tet_friction_reports (spaceId);
     CREATE INDEX IF NOT EXISTS tet_friction_reports_project ON tet_friction_reports (projectId);
@@ -196,6 +237,17 @@ export function createFrictionReports(db, { lib, sourceThread, kata = null, find
     const projectSpace = lib.spaces().find(row => row.id === inspected.spaceId && row.kataProject);
     if (!projectSpace || !sees(viewerA, projectSpace) || !sees(viewerB, projectSpace)) return null;
     return formatTask(inspected, projectSpace);
+  }
+
+  async function inspectNamed(caller, parsed, signal) {
+    if (!kata) fail(503, "Tasks are unavailable.");
+    const query = parsed.uid
+      ? parsed.uid
+      : { space: findSpace(caller, parsed.project, row => Boolean(row.kataProject)), ref: parsed.ref };
+    const inspected = await kata.inspectIssue(query, signal);
+    signal?.throwIfAborted();
+    if (!inspected) fail(404, "Task unavailable.");
+    return inspected;
   }
 
   // Record a friction report from an authenticated call context.
@@ -324,13 +376,7 @@ export function createFrictionReports(db, { lib, sourceThread, kata = null, find
     let linkedTask = null;
     let linkedTaskInfo = null;
     if (parsedTask) {
-      if (!kata) fail(503, "Tasks are unavailable.");
-      const query = parsedTask.uid
-        ? parsedTask.uid
-        : { space: findSpace(caller, parsedTask.project, row => Boolean(row.kataProject)), ref: parsedTask.ref };
-      const inspected = await kata.inspectIssue(query, signal);
-      signal?.throwIfAborted();
-      if (!inspected) fail(404, "Task unavailable.");
+      const inspected = await inspectNamed(caller, parsedTask, signal);
       const projectSpace = lib.spaces().find(row => row.id === inspected.spaceId && row.kataProject);
       if (!projectSpace || !sees(caller, projectSpace) || !sees(target, projectSpace)) {
         fail(403, "Task is not visible from this conversation.");
@@ -539,73 +585,191 @@ export function createFrictionReports(db, { lib, sourceThread, kata = null, find
     return [...direct, ...fromProjects];
   }
 
+  // The reports `readerSpace` may see right now. Catches moved threads, hidden Spaces, excluded from Tet and removed threads.
+  function visibleNow(readerSpace) {
+    const allSpaces = lib.spaces();
+    const spaces = new Map(allSpaces.map(row => [row.id, row]));
+    const reader = spaces.get(readerSpace.id);
+    if (!reader) fail(404, "Space not found.");
+    const rows = candidateRowsFor(reader, allSpaces).flatMap(row => {
+      const proj = row.projectId && spaces.get(row.projectId);
+      if (row.projectId && (!proj || !sees(reader, proj))) return [];
+      const srcSpace = resolveSourceSpace(row, spaces);
+      return srcSpace && sees(reader, srcSpace) ? [{ row, srcSpace }] : [];
+    });
+    return { reader, spaces, rows };
+  }
+
+  // The visible reports with the tasks that they and their assessments name. Visibility is read again after the wait for
+  // Tasks. `tasks` leaves out what could not be read, and has null for a task that is gone.
+  async function load(readerSpace, signal) {
+    const before = visibleNow(readerSpace).rows;
+    const known = new Set(before.map(({ row }) => row.id));
+    const uids = new Set(before.flatMap(({ row }) => [row.taskUid, savedAssessment(row.id)?.taskUid]).filter(Boolean));
+    const tasks = new Map();
+    await Promise.all([...uids].map(async uid => {
+      try {
+        if (kata) tasks.set(uid, await kata.inspectIssue(uid, signal));
+      } catch {
+        signal?.throwIfAborted();
+      }
+    }));
+    signal?.throwIfAborted();
+    const { reader, spaces, rows } = visibleNow(readerSpace);
+    return { reader, spaces, rows: rows.filter(({ row }) => known.has(row.id)), tasks, tasksUnavailable: tasks.size < uids.size };
+  }
+
+  function visibleTask(uid, { reader, spaces, tasks }) {
+    const inspected = uid && tasks.get(uid);
+    const project = inspected && spaces.get(inspected.spaceId);
+    return project?.kataProject && sees(reader, project) ? formatTask(inspected, project) : null;
+  }
+
+  const savedAssessment = id => sql.get`SELECT * FROM tet_friction_assessments WHERE reportId=${id}`;
+
+  // The assessments that still hold for this reader, by report. One that rests on a report or task that is gone or hidden
+  // could repeat what it said, so it counts as never made. While Tasks is away it is kept back as `unknown`.
+  function assessed(state) {
+    const visible = new Set(state.rows.map(({ row }) => row.id));
+    const found = new Map();
+    for (const id of visible) {
+      const saved = savedAssessment(id);
+      if (!saved) continue;
+      const same = JSON.parse(saved.same);
+      if (!same.every(other => visible.has(other))) continue;
+      // Also the task where the problem was noticed, if the agent could read it.
+      const named = [saved.taskUid, saved.sourceTaskUid].filter(Boolean);
+      if (named.some(uid => state.tasks.has(uid) && !visibleTask(uid, state))) continue;
+      const task = visibleTask(saved.taskUid, state), unknown = named.some(uid => !state.tasks.has(uid));
+      found.set(id, { saved, same, task, unknown });
+    }
+    return found;
+  }
+
+  // A later report of the same problem brings new evidence, so its result also answers the earlier ones it names.
+  function currentAssessment(id, found) {
+    if (!found.has(id)) return null;
+    let latest = id;
+    const seen = new Set([id]);
+    for (const known of seen) {
+      for (const [other, { same }] of found) if (same.includes(known)) seen.add(other);
+      if (found.get(known).saved.at > found.get(latest).saved.at) latest = known;
+    }
+    const { saved, same, task, unknown } = found.get(latest);
+    if (unknown) return null;
+    return {
+      verdict: saved.verdict,
+      conclusion: saved.conclusion,
+      ...(saved.evidence && { evidence: saved.evidence }),
+      ...(saved.missing && { missing: saved.missing }),
+      ...(saved.proposal && { proposal: saved.proposal }),
+      ...(saved.serious && { serious: true }),
+      ...(task && { task }),
+      ...(same.length && { same }),
+      ...(latest !== id && { from: latest }),
+      at: saved.at,
+    };
+  }
+
+  // The person paused the work a report comes from, or keeps it to themselves. Unread counts as held.
+  const held = (row, tasks) => !!row.taskUid && (!tasks.has(row.taskUid) || !!(tasks.get(row.taskUid)?.paused || tasks.get(row.taskUid)?.together));
+
+  const scopeOf = ({ row, srcSpace }) => JSON.stringify([row.projectId ?? row.spaceId, accessBoundary(srcSpace)]);
+
+  const described = ({ row }, state) => ({
+    id: row.id,
+    symptom: row.symptom,
+    impact: row.impact,
+    location: row.location ?? null,
+    seenCount: row.seenCount,
+    createdAt: row.createdAt,
+    source: formatSource(row),
+    task: visibleTask(row.taskUid, state),
+  });
+
+  // The oldest reports without an assessment, from one project or from the Space itself and with one access boundary.
+  // Nothing is reserved: after an interruption the same call returns what is still left.
+  async function nextBatch(readerSpace, signal) {
+    const state = await load(readerSpace, signal);
+    const found = assessed(state);
+    const open = state.rows.filter(({ row }) => !found.has(row.id) && !held(row, state.tasks))
+      .sort((a, b) => a.row.createdAt.localeCompare(b.row.createdAt) || a.row.id.localeCompare(b.row.id));
+    const scope = open.length && scopeOf(open[0]);
+    const batch = open.filter(item => scopeOf(item) === scope).slice(0, BATCH);
+    const earlier = state.rows
+      .flatMap(item => {
+        const assessment = scopeOf(item) === scope && currentAssessment(item.row.id, found);
+        return assessment ? [{ item, assessment, like: Math.max(...batch.map(({ row }) => likeness(row, item.row))) }] : [];
+      })
+      .sort((a, b) => b.like - a.like || b.item.row.createdAt.localeCompare(a.item.row.createdAt))
+      .slice(0, EARLIER);
+    const project = batch[0]?.row.projectId && state.spaces.get(batch[0].row.projectId);
+    return {
+      spaceId: state.reader.id,
+      ...(project && { project: project.kataProject }),
+      reports: batch.map(item => described(item, state)),
+      earlier: earlier.map(({ item, assessment }) => ({ ...described(item, state), assessment })),
+      ...(state.tasksUnavailable && { tasksUnavailable: true }),
+    };
+  }
+
+  // Saves what an agent found out about one report. Changes neither the report nor any task.
+  async function assess(readerSpace, params, signal) {
+    for (const key of Object.keys(params)) if (!ASSESSMENT_KEYS.has(key)) fail(400, `Unsupported assessment field: ${key}.`);
+    const { report: id, verdict, serious = false, same: named = [] } = params;
+    if (typeof id !== "string" || !id) fail(400, "Name the report.");
+    const rule = Object.hasOwn(VERDICTS, verdict ?? "") ? VERDICTS[verdict] : fail(400, `Choose a verdict: ${Object.keys(VERDICTS).join(", ")}.`);
+    const text = {
+      conclusion: shortText(params.conclusion, "conclusion", MAX_CONCLUSION, true),
+      evidence: shortText(params.evidence, "evidence", MAX_CONCLUSION, rule.needs.includes("evidence")),
+      missing: shortText(params.missing, "missing", MAX_CONCLUSION, rule.needs.includes("missing")),
+      proposal: shortText(params.proposal, "proposal", MAX_PROPOSAL, rule.needs.includes("proposal")),
+    };
+    if (text.proposal && verdict !== "confirmed") fail(400, "Only a confirmed problem takes a proposal.");
+    if (typeof serious !== "boolean" || (serious && !rule.serious)) fail(400, "Only a risk that is still there can be serious.");
+    if (!Array.isArray(named) || named.length > BATCH + EARLIER || named.some(other => typeof other !== "string" || other === id)) fail(400, "Invalid list of reports with the same cause.");
+    const same = [...new Set(named)].sort();
+    const parsed = parseTaskInput(params.task);
+    if (!!parsed !== rule.needs.includes("task")) fail(400, "Name the task that repairs the problem with the verdict handled, and only there.");
+    const repair = parsed && await inspectNamed(readerSpace, parsed, signal);
+
+    const state = await load(readerSpace, signal);
+    const item = state.rows.find(({ row }) => row.id === id);
+    if (!item) fail(404, "Report not found.");
+    const payloadHash = hash([verdict, text, serious, repair?.uid ?? "", same]);
+    const saved = assessed(state).get(id)?.saved;
+    if (saved?.payloadHash === payloadHash) return { saved: true, report: id };
+    if (saved) fail(409, "This report already has an assessment. New evidence comes with a new report that names this one as the same problem.");
+    if (item.row.taskUid && !state.tasks.has(item.row.taskUid)) fail(503, "Tasks are unavailable.");
+    if (held(item.row, state.tasks)) fail(409, "The person paused the task of this report or keeps it to themselves. Leave the report alone.");
+    const scope = scopeOf(item);
+    if (!same.every(other => state.rows.some(item => item.row.id === other && scopeOf(item) === scope))) {
+      fail(409, "A report you named is no longer available here. Fetch the batch again.");
+    }
+    if (repair) {
+      state.tasks.set(repair.uid, repair);
+      if (!visibleTask(repair.uid, state)) fail(403, "Task is not visible from this conversation.");
+      if (repair.stage === "done") fail(409, "That task is closed. Check whether the problem is gone or still there.");
+    }
+    sql.run`INSERT OR REPLACE INTO tet_friction_assessments
+      (reportId, verdict, conclusion, evidence, missing, proposal, serious, taskUid, sourceTaskUid, same, payloadHash, at)
+      VALUES (${id}, ${verdict}, ${text.conclusion}, ${text.evidence}, ${text.missing}, ${text.proposal}, ${Number(serious)},
+        ${repair?.uid ?? null}, ${visibleTask(item.row.taskUid, state)?.uid ?? null}, ${JSON.stringify(same)}, ${payloadHash}, ${new Date(now()).toISOString()})`;
+    return { saved: true, report: id };
+  }
+
   // List visible grouped friction reports for `readerSpace`, checking source and task visibility live.
   async function list(readerSpace, signal) {
-    const allSpaces = lib.spaces();
-    const spaceMap = new Map(allSpaces.map(row => [row.id, row]));
-    const reader = spaceMap.get(readerSpace.id);
-    if (!reader) fail(404, "Space not found.");
-
-    const rows = candidateRowsFor(reader, allSpaces);
-    const visibleRows = [];
-    for (const row of rows) {
-      // Check target project visibility if project-scoped.
-      if (row.projectId) {
-        const proj = spaceMap.get(row.projectId);
-        if (!proj || !sees(reader, proj)) continue;
-      }
-      // Check live source visibility (catches moved threads, hidden Spaces, excluded from Tet, removed threads).
-      const srcSpace = resolveSourceSpace(row, spaceMap);
-      if (!srcSpace || !sees(reader, srcSpace)) continue;
-      visibleRows.push({ row, srcSpace });
-    }
-
-    // Resolve unique linked tasks read-only and verify their live visibility.
-    let tasksUnavailable = false;
-    const taskCache = new Map();
-    const uniqueTaskUids = [...new Set(visibleRows.map(({ row }) => row.taskUid).filter(Boolean))];
-    if (uniqueTaskUids.length) {
-      if (!kata) {
-        tasksUnavailable = true;
-      } else {
-        await Promise.all(uniqueTaskUids.map(async uid => {
-          try {
-            const inspected = await kata.inspectIssue(uid, signal);
-            taskCache.set(uid, inspected);
-          } catch {
-            signal?.throwIfAborted();
-            tasksUnavailable = true;
-            taskCache.set(uid, null);
-          }
-        }));
-      }
-    }
-    signal?.throwIfAborted();
-
-    // Re-read spaces after async task lookups in case visibility changed mid-request.
-    const latestSpaces = new Map(lib.spaces().map(row => [row.id, row]));
-    const latestReader = latestSpaces.get(reader.id);
-    if (!latestReader) fail(404, "Space not found.");
+    const state = await load(readerSpace, signal);
+    const { reader: latestReader, spaces: latestSpaces, tasksUnavailable } = state;
+    const found = assessed(state);
 
     const groupsMap = new Map();
     let totalReports = 0;
 
-    for (const { row } of visibleRows) {
-      if (row.projectId) {
-        const proj = latestSpaces.get(row.projectId);
-        if (!proj || !sees(latestReader, proj)) continue;
-      }
-      const srcSpace = resolveSourceSpace(row, latestSpaces);
-      if (!srcSpace || !sees(latestReader, srcSpace)) continue;
-
-      let task = null;
-      if (row.taskUid) {
-        const inspected = taskCache.get(row.taskUid);
-        const taskProj = inspected && latestSpaces.get(inspected.spaceId);
-        if (inspected && taskProj && taskProj.kataProject && sees(latestReader, taskProj)) {
-          task = formatTask(inspected, taskProj);
-        }
-      }
+    for (const { row, srcSpace } of state.rows) {
+      const task = visibleTask(row.taskUid, state);
+      const assessment = currentAssessment(row.id, found);
 
       const effectiveSpaceId = row.projectId
         ? (latestSpaces.get(row.projectId)?.parentId ?? row.spaceId)
@@ -655,6 +819,7 @@ export function createFrictionReports(db, { lib, sourceThread, kata = null, find
         location: row.location ?? null,
         source: formatSource(row),
         task,
+        ...(assessment && { assessment }),
         seenCount: row.seenCount,
         createdAt: row.createdAt,
         updatedAt: row.updatedAt,
@@ -705,6 +870,7 @@ export function createFrictionReports(db, { lib, sourceThread, kata = null, find
     atomic(() => {
       sql.run`UPDATE tet_friction_requests SET deleted=1 WHERE reportId=${id}`;
       sql.run`DELETE FROM tet_friction_work_keys WHERE reportId=${id}`;
+      sql.run`DELETE FROM tet_friction_assessments WHERE reportId=${id}`;
       sql.run`DELETE FROM tet_friction_reports WHERE id=${id}`;
     });
     return { removed: id };
@@ -718,9 +884,10 @@ export function createFrictionReports(db, { lib, sourceThread, kata = null, find
       const placeholders = ids.map(() => "?").join(",");
       db.prepare(`DELETE FROM tet_friction_requests WHERE reportId IN (${placeholders})`).run(...ids);
       db.prepare(`DELETE FROM tet_friction_work_keys WHERE reportId IN (${placeholders})`).run(...ids);
+      db.prepare(`DELETE FROM tet_friction_assessments WHERE reportId IN (${placeholders})`).run(...ids);
       db.prepare(`DELETE FROM tet_friction_reports WHERE id IN (${placeholders})`).run(...ids);
     });
   }
 
-  return { record, list, remove, purgeSpace };
+  return { record, list, nextBatch, assess, remove, purgeSpace };
 }
