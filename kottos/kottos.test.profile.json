@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "name": "nostreka-test",
+  "description": "Clean Nostreka from a test package built with package.mjs, with fictional Spaces, documents, tasks and a controlled local model provider",
+  "command": [".test/nostreka-ai/node", "nostreka.mjs", "run", "--package", ".test/nostreka-ai"],
+  "permissions": { "tools": ["sh", "dirname", "git"] },
+  "healthcheck": {
+    "path": "/healthz",
+    "timeout_seconds": 120
+  }
+}

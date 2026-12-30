@@ -12,6 +12,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { parseArgs, promisify } from "node:util";
 import { OVERLAY_MANIFEST_FILE, prepareOverlay } from "./overlay.mjs";
+import { readTestPackage, TEST_PACKAGE_FILE } from "./package.mjs";
 import { PROVIDER_MODEL } from "./provider.mjs";
 
 const run = promisify(execFile);
@@ -159,6 +160,11 @@ export async function serve({ root, data, port, overlay, artifacts, provider = "
   const work = join(data, "work");
   const app = join(root, "nostreka-ai");
   const node = join(root, "node");
+  const testPackage = readTestPackage(root);
+  if (testPackage && artifacts) {
+    mkdirSync(resolve(artifacts), { recursive: true, mode: 0o700 });
+    writeFileSync(join(resolve(artifacts), TEST_PACKAGE_FILE), JSON.stringify(testPackage, null, 2) + "\n");
+  }
   let overlayResult = null;
   if (overlay) {
     try {
@@ -215,6 +221,7 @@ export async function serve({ root, data, port, overlay, artifacts, provider = "
       origin: `http://127.0.0.1:${port}`,
       data,
       release: { build, commit },
+      ...(testPackage ? { test_package: testPackage } : {}),
       provider: providerInfo,
       ...(overlayResult ? {
         overlay: {

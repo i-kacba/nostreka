@@ -4,6 +4,7 @@ import { spawnSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, readFileSync, symlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { readTestPackage } from "../../kottos/package.mjs";
 
 const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
 
@@ -12,7 +13,7 @@ export function makeOverlayWorktree(wt, pkgDir) {
   const releaseMeta = existsSync(join(pkgDir, "release.json"))
     ? JSON.parse(readFileSync(join(pkgDir, "release.json"), "utf8"))
     : null;
-  const releaseCommit = releaseMeta?.commit;
+  const releaseCommit = releaseMeta?.commit ?? readTestPackage(pkgDir)?.revision;
   let exportedFromGit = false;
   const gitRef = typeof releaseCommit === "string" && /^[0-9a-f]{40}$/.test(releaseCommit)
     ? releaseCommit
