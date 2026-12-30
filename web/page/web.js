@@ -3312,6 +3312,7 @@ get("filter").ariaLabel = t("Search threads and messages", "Szukaj w wątkach i 
 get("filter").setAttribute("aria-controls", "recent");
 get("recent").ariaLabel = threads;
 get("recent").tabIndex = -1;
+get("shortcuts").ariaLabel = t("Navigation", "Nawigacja");
 get("search").prepend(icon("search"));
 get("search").append(Object.assign(tool(t("Close search", "Zamknij wyszukiwanie"), "close", () => { leaveSearch(); get("recent").focus({ preventScroll: true }); }), { id: "leave-search" }));
 get("search").querySelector("kbd").textContent = /Mac/.test(navigator.platform) ? "⌘ K" : "Ctrl K";

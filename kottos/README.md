@@ -18,9 +18,9 @@ The change is everything that differs from the point where your branch left `--b
 - **Scenarios**: `RULES` in `kottos/check.mjs` maps files to areas and areas to S1–S5. Update them when you add a scenario. A file without a rule is reported as uncovered.
 - **Variant**: `build_mode` in the report says what ran and `package` identifies it.
   - `overlay` puts a change of the web UI on the latest release, which is downloaded when `kottos/.release` is missing, or on the test package from an earlier check.
-  - `full_package` builds `kottos/.test/nostreka-ai` when the change reaches further or `main` has moved on since the release. The next check of a web change can then use that package.
+  - `full_package` builds `kottos/.test/nostreka-ai` when the change reaches further or `main` has moved on since the release. The next check of a web change can then use that package. `check.mjs` compares the built test package with the running copy and fails if another check replaced it.
   - `package` runs a finished package as it is, when only files in `kottos/` changed and the package has the same sources.
-- **Coverage**: `covered_full`, `covered_partial`, `uncovered` or `not_needed`, with the areas that no scenario reaches. It describes the choice of scenarios, not their result. The files can't show whether a change of the web UI also belongs on the phone. Add `--uncovered mobile` when it does.
+- **Coverage**: `covered_partial`, `uncovered` or `not_needed`, with the areas that no scenario reaches. Fixed scenarios only check basic flows and do not verify the change itself, so the report never claims full coverage. The files can't show whether a change of the web UI also belongs on the phone. Add `--uncovered mobile` when it does.
 - **Report**: `report.md`, ready to paste into the pull request, and `report.json`, next to the traces and screenshots of every scenario. One failed scenario doesn't stop the others. After an error or Ctrl+C the report says which ones did not finish, and the copy and its data are gone. When the changed files can't be read, for example without the base commit, `coverage` is `null`.
 - **Exit code**: `0` when every chosen scenario passed or the product did not change, `2` when no scenario covers the change, otherwise `1`.
 
@@ -152,10 +152,10 @@ Run standalone (without Kottos):
 node kottos/conversation.mjs --artifacts /tmp/kottos-n05
 ```
 
-Run through Kottos (opens a session from `kottos/kottos.profile.json`, runs the scenarios, and attaches traces and screenshots on `kottos close`):
+Run through Kottos (opens a session from `kottos/kottos.profile.json`, or from `kottos/kottos.test.profile.json` / a generated profile when `--package` points elsewhere, runs the scenarios, and attaches traces and screenshots on `kottos close`):
 
 ```sh
-node kottos/conversation.mjs --with-kottos --artifacts /tmp/kottos-n05
+node kottos/conversation.mjs --with-kottos [--package /path/to/nostreka-ai] --artifacts /tmp/kottos-n05
 ```
 
 Or attach to an already-open Kottos session:
@@ -187,7 +187,7 @@ NOSTREKA_AI_PACKAGE="$PWD/kottos/.release/nostreka-ai" node --test \
 
 Set `KOTTOS_BIN` (or have `kottos` in `PATH`) to also run the Kottos integration test in `test/kottos-conversation.test.mjs`. Browser tests in `test/kottos-conversation.test.mjs`, `test/kottos-spaces.test.mjs` and `test/kottos-check.test.mjs` skip cleanly when Playwright or Chromium is not installed. `test/kottos-spaces.test.mjs` also breaks the product source on purpose, once for each scenario, and checks that the scenario fails. It needs `client/node_modules`, like `--overlay`.
 
-Set `NOSTREKA_AI_PACKAGE` to `kottos/.test/nostreka-ai` to run them on a test package. CI runs them against the package it has just built.
+Set `NOSTREKA_AI_PACKAGE` to `kottos/.test/nostreka-ai` to run them on a test package. CI runs the non-browser tests in these files against the package it has just built, and skips the Playwright browser scenarios (S1–S5) because Playwright and Chromium are not installed in the CI job.
 
 ## Keeping the last two working releases (`kottos/promote.mjs`)
 

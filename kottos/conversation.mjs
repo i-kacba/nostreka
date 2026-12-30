@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
@@ -23,9 +23,12 @@ import {
 import { runScenarioS3, runScenarioS4, runScenarioS5 } from "./spaces.mjs";
 
 const execFileAsync = promisify(execFile);
+const kottosDir = fileURLToPath(new URL(".", import.meta.url));
 const nostrekaScript = fileURLToPath(new URL("nostreka.mjs", import.meta.url));
 const defaultPackageDir = fileURLToPath(new URL(".release/nostreka-ai", import.meta.url));
+const testPackageDir = fileURLToPath(new URL(".test/nostreka-ai", import.meta.url));
 const defaultProfilePath = fileURLToPath(new URL("kottos.profile.json", import.meta.url));
+const testProfilePath = fileURLToPath(new URL("kottos.test.profile.json", import.meta.url));
 
 export const S1_PROMPT = "Ping S1-001";
 export const S1_REPLY = "Pong S1-001";
@@ -322,18 +325,72 @@ export async function startStandaloneNostreka({ data, packageDir = defaultPackag
   return { ...instance, stop };
 }
 
+function defaultUserPolicyPath() {
+  const configDir = process.env.XDG_CONFIG_HOME || join(homedir(), ".config");
+  return join(configDir, "kottos", "policy.json");
+}
+
+const canonical = path => {
+  const abs = resolve(path);
+  try { return realpathSync(abs); } catch { return abs; }
+};
+
+function resolveKottosProfile({ profile, packageDir, policy }) {
+  if (profile) {
+    return { profilePath: resolve(profile), policyPath: policy ? resolve(policy) : undefined, cleanup: () => {} };
+  }
+  const pkg = canonical(packageDir || defaultPackageDir);
+  if (pkg === canonical(defaultPackageDir)) {
+    return { profilePath: defaultProfilePath, policyPath: policy ? resolve(policy) : undefined, cleanup: () => {} };
+  }
+  if (pkg === canonical(testPackageDir)) {
+    return { profilePath: testProfilePath, policyPath: policy ? resolve(policy) : undefined, cleanup: () => {} };
+  }
+  const tempDir = mkdtempSync(join(tmpdir(), "kottos-profile-"));
+  const profileDir = join(tempDir, "profile");
+  mkdirSync(profileDir, { recursive: true });
+  const baseProfile = JSON.parse(readFileSync(defaultProfilePath, "utf8"));
+  const resolvedKottosDir = canonical(kottosDir);
+  const files = [
+    { path: resolvedKottosDir, access: "read" },
+    { path: pkg, access: "read" },
+  ];
+  const customProfile = {
+    ...baseProfile,
+    command: [join(pkg, "node"), canonical(nostrekaScript), "run", "--package", pkg],
+    permissions: {
+      ...baseProfile.permissions,
+      files,
+    },
+  };
+  const profilePath = join(profileDir, "kottos.profile.json");
+  writeFileSync(profilePath, JSON.stringify(customProfile, null, 2) + "\n");
+  let policyPath = policy ? resolve(policy) : undefined;
+  if (!policyPath && !existsSync(defaultUserPolicyPath())) {
+    policyPath = join(tempDir, "policy.json");
+    writeFileSync(policyPath, JSON.stringify({ version: 1, files }, null, 2) + "\n");
+  }
+  return {
+    profilePath,
+    policyPath,
+    cleanup: () => rmSync(tempDir, { recursive: true, force: true }),
+  };
+}
+
 /** Opens a Nostreka session through the Kottos CLI and returns a handle that attaches evidence on close. */
 export async function openKottosSession({
   kottosBin = "kottos",
-  profile = defaultProfilePath,
+  profile,
+  packageDir,
   policy,
   stateDir,
   overlay,
   signal,
 } = {}) {
   signal?.throwIfAborted();
-  const args = ["open", resolve(profile), "--json"];
-  if (policy) args.push("--policy", resolve(policy));
+  const resolved = resolveKottosProfile({ profile, packageDir, policy });
+  const args = ["open", resolved.profilePath, "--json"];
+  if (resolved.policyPath) args.push("--policy", resolved.policyPath);
   if (stateDir) args.push("--state-dir", resolve(stateDir));
   if (overlay) args.push("--overlay", resolve(overlay));
   let stdout;
@@ -343,6 +400,8 @@ export async function openKottosSession({
     if (signal?.aborted) throw signal.reason ?? error;
     const detail = [error.stdout, error.stderr].filter(Boolean).join("\n").trim();
     throw new Error(`kottos open failed: ${detail || error.message}`);
+  } finally {
+    resolved.cleanup();
   }
   const parsed = JSON.parse(stdout);
   const session = parsed.session ?? parsed;
@@ -378,7 +437,7 @@ export async function runConversationSuite({
   kottosBin,
   kottosPolicy,
   kottosStateDir,
-  kottosProfile = defaultProfilePath,
+  kottosProfile,
   executablePath,
   overlay,
   providerConfig,
@@ -419,6 +478,7 @@ export async function runConversationSuite({
       kottosSession = await openKottosSession({
         kottosBin,
         profile: kottosProfile,
+        packageDir,
         policy: kottosPolicy,
         stateDir: kottosStateDir,
         overlay,
