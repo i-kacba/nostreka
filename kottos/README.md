@@ -15,7 +15,7 @@ node kottos/release.mjs unpack --release kottos/.release
 Start a copy with a new data directory. Start another one with its own directory to compare two copies.
 
 ```sh
-node kottos/nostreka.mjs run --data /path/to/new-dir [--port PORT]
+node kottos/nostreka.mjs run --data /path/to/new-dir [--port PORT] [--provider controlled|none] [--provider-config FILE]
 ```
 
 Or let Kottos provide the directory, the port and the isolation. Keep its state directory outside the repository, as it is by default.
@@ -24,7 +24,7 @@ Or let Kottos provide the directory, the port and the isolation. Keep its state 
 kottos open kottos/kottos.profile.json --json
 ```
 
-Both run `serve` and `web` from the official image with the layout of its `/data`, and pass on none of your environment, sign-ins or pairings. The copy contains two Spaces, `Projekt Alfa` and `Projekt Alfa-bis`, each with its own Tasks project, a task and a document `notatki.md`. No AI provider is set up. The web port opens only when all of this is ready, usually within ten seconds, so `/healthz` also tells that the data is there. `run` prints the address and the IDs as one line of JSON and saves them as `instance.json` in the data directory.
+Both run `serve` and `web` from the official image with the layout of its `/data`, and pass on none of your environment, sign-ins or pairings. The copy contains two Spaces, `Projekt Alfa` and `Projekt Alfa-bis`, each with its own Tasks project, a task and a document `notatki.md`. By default, `run` also wires a local controlled model provider (`kottos/provider.mjs`) into the copy's `PATH` so both Seszat and Tet run deterministically without network calls or Inference; pass `--provider none` to start without a model provider. The web port opens only when the fixtures and provider are ready, usually within ten seconds, so `/healthz` also tells that the copy is ready to test. `run` prints the address, provider metadata and Space IDs as one line of JSON and saves them as `instance.json` in the data directory.
 
 ### Approving a browser
 
@@ -41,10 +41,24 @@ A copy knows only the requests made to it. An ID from another copy is refused.
 
 Press Ctrl+C, or run `kottos close <session>`. Every process of the copy ends, also when you interrupt it while it starts. Kottos removes the data. Without Kottos the directory stays for you to inspect and delete, and `run` refuses a directory that is not empty. After `kill -9` without Kottos, end the remaining processes yourself.
 
+### Controlled model provider (`kottos/provider.mjs`)
+
+`kottos/provider.mjs` implements the Codex CLI (`--version`, `mcp list --json`, `exec`) and `codex app-server` JSON-RPC 2.0 protocol over stdio, so an unmodified packaged Nostreka AI release uses it for both Seszat threads and Tet without dev-only Replay or external Inference calls.
+
+Each turn can be controlled in two ways:
+
+1. **Prompt directives** (highest priority):
+   - `[kottos:reply text="Pong S1-001" chunks=4 delay=20]` — streams deterministic text across `chunks` deltas.
+   - `[kottos:stream chunks=15 delay=200]` — streams paragraph-delimited `CHUNK-01`…`CHUNK-15` deltas so Seszat's paragraph streaming flushes live before completion; add `leakAfterInterrupt=2` to simulate late deltas after `turn/interrupt`.
+   - `[kottos:error message="Simulated failure" after=0]` — emits a non-retriable protocol error (`error` notification + `turn/completed` with `status: "failed"`), either immediately or after `after` chunks.
+2. **Dynamic config file** (`<data>/provider-config.json` or `--provider-config <file>`), re-read on each turn, supporting default options and `rules: [{ match, mode, chunks, delayMs, failAfter, errorMessage, leakAfterInterrupt, text }]`.
+
+Sanitized turn lifecycle events (without secrets) are written to `<data>/provider-events.jsonl`.
+
 ### Tests
 
 ```sh
-NOSTREKA_AI_PACKAGE="$PWD/kottos/.release/nostreka-ai" node --test test/kottos-nostreka.test.mjs
+NOSTREKA_AI_PACKAGE="$PWD/kottos/.release/nostreka-ai" node --test test/kottos-release.test.mjs test/kottos-nostreka.test.mjs test/kottos-provider.test.mjs
 ```
 
 CI runs them against the package it has just built.

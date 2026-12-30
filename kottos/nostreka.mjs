@@ -11,8 +11,10 @@ import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { parseArgs, promisify } from "node:util";
+import { PROVIDER_MODEL } from "./provider.mjs";
 
 const run = promisify(execFile);
+const providerScript = fileURLToPath(new URL("provider.mjs", import.meta.url));
 
 // The similar names are deliberate: they expose data that leaks between Spaces.
 export const FIXTURE = [
@@ -20,11 +22,29 @@ export const FIXTURE = [
   { name: "Projekt Alfa-bis", project: "alfa-bis", document: "notatki.md", text: "Wersja startowa Alfa-bis", task: "Sprawdzić raport Alfa-bis" },
 ];
 
+function shellQuote(value) {
+  return `'${String(value).replaceAll("'", "'\\''")}'`;
+}
+
 // The same layout as the official image, with the data directory in place of /data.
 // Nothing else comes from the caller, whose own Nostreka and providers stay out.
-export function environment(data) {
-  return { HOME: data, NOSTREKA_HOME: join(data, "host"), CODEX_HOME: join(data, ".codex"), TMPDIR: join(data, "tmp"),
+export function environment(data, { provider = "none", providerConfig } = {}) {
+  const env = { HOME: data, NOSTREKA_HOME: join(data, "host"), CODEX_HOME: join(data, ".codex"), TMPDIR: join(data, "tmp"),
     PATH: "/usr/bin:/bin", LANG: "C.UTF-8" };
+  if (provider === "controlled") {
+    env.PATH = `${join(data, "bin")}:${env.PATH}`;
+    env.NOSTREKA_KOTTOS_PROVIDER_CONFIG = providerConfig ? resolve(providerConfig) : join(data, "provider-config.json");
+    env.NOSTREKA_KOTTOS_PROVIDER_LOG = join(data, "provider-events.jsonl");
+  }
+  return env;
+}
+
+function installControlledProvider(data) {
+  const bin = join(data, "bin");
+  mkdirSync(bin, { recursive: true, mode: 0o700 });
+  mkdirSync(join(data, ".codex"), { recursive: true, mode: 0o700 });
+  const shim = `#!/bin/sh\nexec ${shellQuote(process.execPath)} ${shellQuote(providerScript)} "$@"\n`;
+  writeFileSync(join(bin, "codex"), shim, { mode: 0o755 });
 }
 
 async function freePort() {
@@ -91,8 +111,7 @@ export function webClient(origin) {
 
 // Creates the fixture the way a person and an agent would: Spaces, documents and tasks
 // through the web app, Tasks projects with ntsk.
-async function seed(root, data, origin, signal) {
-  const env = environment(data);
+async function seed(root, data, origin, signal, env, { waitForProvider = false } = {}) {
   const web = webClient(origin);
   const { id: request } = await web("begin");
   await run(join(root, "nostreka-ai"), ["web", "approve", request], { env, signal });
@@ -119,18 +138,26 @@ async function seed(root, data, origin, signal) {
     await web("call", { id: view, method: "createTask", params: { project: linked.id, title: task, body: "", once: randomUUID() } });
     result.push({ id: space.id, name, projectId: linked.id, project, document, task });
   }
+  if (waitForProvider) {
+    await until("the controlled model provider", signal, async () => {
+      const settings = await web("call", { id: page, method: "tetModel", params: {} }).catch(() => null);
+      return settings?.providers?.some(p => p.models?.some(m => m.model === PROVIDER_MODEL)) ?? false;
+    });
+  }
   await web("logout");
   return result;
 }
 
 /** Runs until the signal aborts. Calls ready() once a browser can ask for access. */
-export async function serve({ root, data, port, signal, ready }) {
+export async function serve({ root, data, port, provider = "controlled", providerConfig, signal, ready }) {
   data = resolve(data);
+  if (!["controlled", "none"].includes(provider)) throw new Error(`Unsupported provider mode: ${provider}. Use controlled or none.`);
   mkdirSync(data, { recursive: true, mode: 0o700 });
   if (readdirSync(data).length) throw new Error(`${data} is not empty. A clean Nostreka needs a new data directory.`);
-  const env = environment(data);
+  const env = environment(data, { provider, providerConfig });
   const work = join(data, "work");
   for (const dir of [env.NOSTREKA_HOME, env.TMPDIR, work]) mkdirSync(dir, { mode: 0o700 });
+  if (provider === "controlled") installControlledProvider(data);
   const app = join(root, "nostreka-ai");
   const started = [];
   const web = async port => start(app, ["web", "--port", String(port)], env, "web ready", signal, started);
@@ -139,13 +166,16 @@ export async function serve({ root, data, port, signal, ready }) {
     // The real port opens only after the data is there, so /healthz means ready to test.
     const setup = await freePort();
     const preparing = await web(setup);
-    const spaces = await seed(root, data, `http://127.0.0.1:${setup}`, signal);
+    const spaces = await seed(root, data, `http://127.0.0.1:${setup}`, signal, env, { waitForProvider: provider === "controlled" });
     await stop(preparing);
     port ??= await freePort();
     const final = await web(port);
     // A package that was built outside a release has no build number or commit.
     const { build, commit } = JSON.parse(readFileSync(join(root, "release.json"), "utf8")) ?? {};
-    const instance = { origin: `http://127.0.0.1:${port}`, data, release: { build, commit }, spaces };
+    const providerInfo = provider === "controlled"
+      ? { mode: "controlled", model: PROVIDER_MODEL, config: env.NOSTREKA_KOTTOS_PROVIDER_CONFIG, log: env.NOSTREKA_KOTTOS_PROVIDER_LOG }
+      : { mode: "none" };
+    const instance = { origin: `http://127.0.0.1:${port}`, data, release: { build, commit }, provider: providerInfo, spaces };
     writeFileSync(join(data, "instance.json"), JSON.stringify(instance, null, 2) + "\n");
     ready?.(instance);
     const aborted = new Promise(done => signal.addEventListener("abort", () => done(), { once: true }));
@@ -157,13 +187,15 @@ export async function serve({ root, data, port, signal, ready }) {
 }
 
 const usage = `Usage:
-  node kottos/nostreka.mjs run [--data <new-dir>] [--port <port>] [--package <dir>]
+  node kottos/nostreka.mjs run [--data <new-dir>] [--port <port>] [--package <dir>] [--provider controlled|none] [--provider-config <file>]
   node kottos/nostreka.mjs web --data <dir> [--package <dir>] list | approve <id> | revoke <id>`;
 
 async function main([command, ...args]) {
   const { values, positionals } = parseArgs({ args, allowPositionals: true, options: {
     data: { type: "string", default: process.env.KOTTOS_VOLUME }, port: { type: "string", default: process.env.PORT },
     package: { type: "string", default: fileURLToPath(new URL(".release/nostreka-ai", import.meta.url)) },
+    provider: { type: "string", default: process.env.NOSTREKA_KOTTOS_PROVIDER ?? "controlled" },
+    "provider-config": { type: "string", default: process.env.NOSTREKA_KOTTOS_PROVIDER_CONFIG },
   } });
   const root = resolve(values.package);
   if (command === "web" && values.data && ["list", "approve", "revoke"].includes(positionals[0])) {
@@ -177,7 +209,15 @@ async function main([command, ...args]) {
     throw new Error(usage);
   const stopping = new AbortController();
   for (const name of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(name, () => stopping.abort(new Error(`Interrupted by ${name}.`)));
-  await serve({ root, data: values.data, port, signal: stopping.signal, ready: instance => console.log(JSON.stringify(instance)) });
+  await serve({
+    root,
+    data: values.data,
+    port,
+    provider: values.provider,
+    providerConfig: values["provider-config"],
+    signal: stopping.signal,
+    ready: instance => console.log(JSON.stringify(instance)),
+  });
 }
 
 if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
