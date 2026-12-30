@@ -36,7 +36,8 @@ import { createFollowUps } from "./schedules.mjs";
 import { createFrictionReports } from "./friction-reports.mjs";
 import { tetNotifier } from "./notifier.mjs";
 import { followPresence } from "./presence.mjs";
-import { createTetModel } from "./model.mjs";
+import { createDailyReport } from "./daily-report.mjs";
+import { createTetModel, toolFree } from "./model.mjs";
 import { createQuietHours } from "./quiet-hours.mjs";
 import { createDocumentLinks } from "./document-links.mjs";
 import { proxyTasksRpc } from "./tasks.mjs";
@@ -658,6 +659,13 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
       await (ref.environmentId === homeEnvironmentId ? conversation.adopt(s, ref, commandId, signal) :
         work.call(ref.environmentId, "adopt", { space: s, threadId: ref.threadId, commandId }, signal));
     },
+  });
+
+  const dailyReport = caretaker && createDailyReport(db, {
+    spaces: () => lib.spaces(), care: space => caretaker.read(space), settings: assistant.autonomy.settings,
+    enabled: () => granted(home) && home.ready && assistant.backgroundWork.enabled, quietHours, now: config.now,
+    events: assistant.kata.events, write: (prompt, schema, signal) => toolFree(home, "helper", prompt, schema, signal),
+    deliver: (...args) => assistant.deliver("personal", ...args),
   });
 
   addons = addonState({ home, readers, lib,
@@ -2132,6 +2140,7 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
       void embeddings.sync();
       assistant.sync();
       void updates.flush();
+      dailyReport?.start();
       watches.start();
       notifier.start();
       presence.sync();
@@ -2151,6 +2160,7 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
       await embeddings.close();
       projectSync.abort();
       clearTimeout(projectTimer);
+      await dailyReport?.close();
       caretaker?.close();
       delivery?.close();
       work.close();
