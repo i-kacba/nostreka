@@ -1,0 +1,132 @@
+// SPDX-License-Identifier: MPL-2.0
+// Checks what kottos/package.mjs adds around the release build, with a stand-in for build-seszat.sh.
+import assert from "node:assert/strict";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { buildTestPackage, readTestPackage } from "../kottos/package.mjs";
+
+const script = fileURLToPath(new URL("../kottos/package.mjs", import.meta.url));
+const options = { skip: process.platform !== "linux" && "Test packages are built on Linux." };
+const sum = "0".repeat(64);
+
+const build = `#!/usr/bin/env bash
+set -euo pipefail
+release=1.2.3
+release_commit=${"a".repeat(40)}
+tasks_release=0.1.2
+tasks_commit=${"b".repeat(40)}
+if [[ \${1-} == --upstream ]]; then exit 0; fi
+if [[ -e slow ]]; then echo $$ > "$SESZAT_INPUTS"; sleep 60; fi
+if [[ -e broken ]]; then exit 3; fi
+mkdir -p build/seszat
+if [[ -n \${NOSTREKA_AI_BUILD-}\${NOSTREKA_AI_UPDATE_KEY-} ]]; then echo '{"build":1}'; else echo null; fi > build/seszat/release.json
+cp -R tet build/seszat/
+sha256sum tet/* > build/seszat/inputs.sha256
+echo "$NOSTREKA_REVISION" > build/seszat/NOTICE
+`;
+
+function write(root, files) {
+  for (const [name, text] of Object.entries(files)) {
+    mkdirSync(dirname(join(root, name)), { recursive: true });
+    writeFileSync(join(root, name), text, { mode: name.endsWith(".sh") ? 0o755 : 0o644 });
+  }
+}
+
+function setup(t) {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "kottos-n06b-")));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const source = join(dir, "source");
+  write(source, {
+    "build-seszat.sh": build,
+    "seszat/SHA256SUMS": ["seszat-1.2.3-source.tar.gz", "seszat-contracts-1.2.3.tgz", "seszat-sdk-1.2.3.tgz", "seszat-server-1.2.3.tgz"]
+      .map(name => `${sum}  ${name}\n`).join(""),
+    "tasks/SHA256SUMS": ["ntsk-darwin-arm64.tar.gz", "ntsk-linux-x64.tar.gz", "tasks-source.tar.gz"].map(name => `${sum}  ${name}\n`).join(""),
+    "tet/main.mjs": "original\n",
+    ".gitignore": "/build/\n/ignored/\n/tet/ignored.mjs\n",
+  });
+  const git = (...args) => execFileSync("git", ["-C", source, "-c", "user.name=T", "-c", "user.email=t@localhost", ...args], { encoding: "utf8" }).trim();
+  git("init", "-q");
+  git("add", "-A");
+  git("commit", "-q", "-m", "base");
+  return { dir, source, git, out: join(dir, "out/nostreka-ai") };
+}
+
+test("a test package holds the uncommitted worktree under its own revision", options, async t => {
+  const { source, git, out } = setup(t);
+  const clean = await buildTestPackage({ source, out });
+  assert.notEqual(clean.revision, git("rev-parse", "HEAD"));
+  assert.deepEqual(clean.changed_files, []);
+
+  write(source, { "tet/main.mjs": "changed\n", "tet/new.mjs": "new\n", "tet/ignored.mjs": "mine\n" });
+  const before = [git("status", "--porcelain"), git("for-each-ref"), git("rev-parse", "HEAD")];
+  // Settings of a release job must not turn the result into an official release.
+  process.env.NOSTREKA_AI_BUILD = "7";
+  t.after(() => { delete process.env.NOSTREKA_AI_BUILD; });
+  const changed = await buildTestPackage({ source, out });
+
+  assert.deepEqual([git("status", "--porcelain"), git("for-each-ref"), git("rev-parse", "HEAD")], before);
+  assert.equal(readFileSync(join(out, "release.json"), "utf8"), "null\n");
+  assert.equal(readFileSync(join(out, "tet/main.mjs"), "utf8"), "changed\n");
+  assert.deepEqual(readdirSync(join(out, "tet")).sort(), ["main.mjs", "new.mjs"]);
+  assert.deepEqual(changed.changed_files, ["tet/main.mjs", "tet/new.mjs"]);
+  assert.equal(changed.base_commit, before[2]);
+  assert.equal(readFileSync(join(out, "NOTICE"), "utf8").trim(), changed.revision);
+  assert.equal(git("show", `${changed.revision}:tet/main.mjs`), "changed");
+  assert.equal(changed.sources.seszat.version, "1.2.3");
+  const { package: path, ...manifest } = changed;
+  assert.equal(path, out);
+  assert.deepEqual(readTestPackage(out), manifest);
+
+  // The same sources keep their revision.
+  assert.equal((await buildTestPackage({ source, out })).revision, changed.revision);
+  assert.notEqual(changed.revision, clean.revision);
+});
+
+test("other directories are never replaced", options, async t => {
+  const { dir, source, out } = setup(t);
+  write(out, { "mine.txt": "keep" });
+  await assert.rejects(buildTestPackage({ source, out }), /not empty/);
+  assert.equal(readFileSync(join(out, "mine.txt"), "utf8"), "keep");
+  await assert.rejects(buildTestPackage({ source, out: join(source, "tracked") }), /does not ignore/);
+  await assert.rejects(buildTestPackage({ source, out: dir }), /not empty|contains/);
+  assert.ok(existsSync(join((await buildTestPackage({ source, out: join(source, "ignored/pkg") })).package, "NOTICE")));
+});
+
+test("a failed or interrupted build keeps the previous package and leaves nothing behind", options, async t => {
+  const { dir, source, out } = setup(t);
+  const { revision } = await buildTestPackage({ source, out });
+  write(source, { broken: "" });
+  await assert.rejects(buildTestPackage({ source, out }), /build-seszat\.sh failed \(3\)/);
+
+  write(source, { slow: "" });
+  const pid = join(dir, "pid");
+  const child = spawn(process.execPath, [script, "build", "--source", source, "--out", out],
+    { env: { ...process.env, SESZAT_INPUTS: pid }, stdio: ["ignore", "ignore", "pipe"] });
+  let log = "";
+  child.stderr.on("data", chunk => { log += chunk; });
+  while (!existsSync(pid) || !readFileSync(pid, "utf8").trim()) {
+    assert.equal(child.exitCode, null, log);
+    await delay(50);
+  }
+  child.kill("SIGTERM");
+  assert.deepEqual(await once(child, "exit"), [1, null]);
+  assert.match(log, /Interrupted by SIGTERM/);
+  assert.equal(existsSync(`/proc/${readFileSync(pid, "utf8").trim()}`), false);
+
+  assert.deepEqual(readdirSync(dirname(out)), ["nostreka-ai"]);
+  assert.equal(readTestPackage(out).revision, revision);
+});
+
+test("a copy starts from the kottos directory alone, as in the Kottos sandbox", t => {
+  const dir = mkdtempSync(join(tmpdir(), "kottos-n06b-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  for (const name of readdirSync(dirname(script)).filter(name => name.endsWith(".mjs"))) cpSync(join(dirname(script), name), join(dir, name));
+  const { stderr } = spawnSync(process.execPath, [join(dir, "nostreka.mjs")], { env: {}, encoding: "utf8" });
+  assert.match(stderr, /^Usage:/);
+});

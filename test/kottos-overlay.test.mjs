@@ -29,6 +29,7 @@ import {
   OVERLAY_MANIFEST_FILE,
   verifyOverlayBundle,
 } from "../kottos/overlay.mjs";
+import { readTestPackage } from "../kottos/package.mjs";
 
 const repoRoot = fileURLToPath(new URL("..", import.meta.url));
 const nostrekaScript = fileURLToPath(new URL("../kottos/nostreka.mjs", import.meta.url));
@@ -342,7 +343,7 @@ function makeOverlayWorktree(t, pkgDir = packageRoot) {
   const releaseMeta = existsSync(join(pkgDir, "release.json"))
     ? JSON.parse(readFileSync(join(pkgDir, "release.json"), "utf8"))
     : null;
-  const releaseCommit = releaseMeta?.commit;
+  const releaseCommit = releaseMeta?.commit ?? readTestPackage(pkgDir)?.revision;
   let exportedFromGit = false;
   const gitRef = typeof releaseCommit === "string" && /^[0-9a-f]{40}$/.test(releaseCommit)
     ? releaseCommit
