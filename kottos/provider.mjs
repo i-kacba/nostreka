@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Deterministic local model provider speaking Codex's CLI and app-server JSON-RPC protocol.
 // Works with an unmodified packaged Nostreka AI release for both Seszat and Tet without network calls.
+import { randomUUID } from "node:crypto";
 import { appendFileSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
@@ -257,6 +258,8 @@ async function runExec(args) {
 function runAppServer() {
   const threads = new Map();
   const activeTurns = new Map();
+  // Real codex app-server emits globally unique IDs; Seszat derives DB primary keys from native IDs.
+  const processTag = randomUUID().slice(0, 8);
   let nextThreadSeq = 1;
   let nextTurnSeq = 1;
   let nextItemSeq = 1;
@@ -325,8 +328,8 @@ function runAppServer() {
     activeTurns.set(turnId, state);
 
     const startedAt = nowSeconds();
-    const userItemId = `item-user-${nextItemSeq++}`;
-    const agentItemId = `item-agent-${nextItemSeq++}`;
+    const userItemId = `kottos-user-${processTag}-${nextItemSeq++}`;
+    const agentItemId = `kottos-agent-${processTag}-${nextItemSeq++}`;
     const userItem = {
       id: userItemId,
       type: "userMessage",
@@ -536,20 +539,20 @@ function runAppServer() {
         return respond(id, { marketplaces: [] });
 
       case "thread/start": {
-        const threadId = `kottos-thread-${nextThreadSeq++}`;
+        const threadId = `kottos-thread-${processTag}-${nextThreadSeq++}`;
         const thread = makeThread(threadId, params);
         logEvent({ kind: "thread/start", threadId, ephemeral: thread.ephemeral, hasTools: Boolean(params.dynamicTools?.length) });
         return respond(id, threadResponse(thread));
       }
 
       case "thread/resume": {
-        const threadId = params.threadId || `kottos-thread-${nextThreadSeq++}`;
+        const threadId = params.threadId || `kottos-thread-${processTag}-${nextThreadSeq++}`;
         const thread = makeThread(threadId, params);
         return respond(id, threadResponse(thread));
       }
 
       case "thread/read": {
-        const thread = makeThread(params.threadId || `kottos-thread-${nextThreadSeq++}`, params);
+        const thread = makeThread(params.threadId || `kottos-thread-${processTag}-${nextThreadSeq++}`, params);
         return respond(id, { thread });
       }
 
@@ -580,7 +583,7 @@ function runAppServer() {
       case "turn/start": {
         const threadId = params.threadId;
         makeThread(threadId);
-        const turnId = `kottos-turn-${nextTurnSeq++}`;
+        const turnId = `kottos-turn-${processTag}-${nextTurnSeq++}`;
         const rawPrompt = Array.isArray(params.input)
           ? params.input.filter(item => item?.type === "text").map(item => item.text).join("\n")
           : "";
