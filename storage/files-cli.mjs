@@ -597,7 +597,8 @@ function parseFlags(argv) {
       flags.out = arg.slice("--out=".length);
     } else if (arg === "-h" || arg === "--help") {
       flags.help = true;
-    } else if (arg.startsWith("-") && arg !== "-") {
+    // The random ID of a link can begin with a hyphen.
+    } else if (arg.startsWith("-") && arg !== "-" && !/^[\w-]{43}$/.test(arg)) {
       throw Object.assign(new Error(`Unknown flag: ${arg}`), { status: 400 });
     } else {
       pos.push(arg);
