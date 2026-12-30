@@ -15,13 +15,31 @@ node kottos/release.mjs unpack --release kottos/.release
 Start a copy with a new data directory. Start another one with its own directory to compare two copies.
 
 ```sh
-node kottos/nostreka.mjs run --data /path/to/new-dir [--port PORT]
+node kottos/nostreka.mjs run --data /path/to/new-dir [--port PORT] [--overlay /path/to/worktree]
 ```
 
 Or let Kottos provide the directory, the port and the isolation. Keep its state directory outside the repository, as it is by default.
 
 ```sh
 kottos open kottos/kottos.profile.json --json
+kottos open kottos/kottos.profile.json --overlay . --json
+```
+
+### Replacing the web UI from a local worktree (`--overlay`)
+
+Passing `--overlay <worktree>` (or `KOTTOS_OVERLAY`, set by `kottos open ... --overlay .`) builds the web UI assets (`client/view/`, `client/t3/` UI components, `client/browser-page.mjs`, `client/link-page.mjs`, `web/page/` and brand SVGs) from the local worktree into the session's data directory and serves them on top of the untouched unpacked release.
+
+- **Original release preserved**: `kottos/.release/nostreka-ai` is never modified; clean and overlaid copies run side-by-side against the same unpacked release.
+- **Hash registration**: the deterministic SHA-256 of the built web bundle is recorded in `instance.json` (`overlay.sha256`), printed on stdout, and saved to `overlay-manifest.json` in `KOTTOS_ARTIFACTS` when running under Kottos.
+- **Private files excluded**: dotfiles (`.env`, `.ntsk.toml`, ...), secret/token/key/local patterns, disallowed file extensions under `web/page/`, and symlinks escaping the worktree are excluded from the bundle.
+- **Full build detection**: before starting, the worktree is checked against the unpacked release's `inputs.sha256`. Any change outside the supported web UI layer (for example `host/`, `tet/`, `shared/`, `web/*.mjs`, `client/*.mjs`, `client/t3/*.mjs`, `client/package*.json`, or desktop-only `client/view/file.*`) fails immediately and reports that a full build is required instead of appearing to succeed.
+- **Prerequisites**: `client/node_modules` must be installed in the overlay worktree (`npm ci --prefix client --ignore-scripts --include=optional`).
+
+You can also build and verify an overlay bundle standalone and pass the resulting bundle directory to `--overlay`:
+
+```sh
+node kottos/overlay.mjs build --source . --out /path/to/overlay-bundle [--package kottos/.release/nostreka-ai]
+node kottos/overlay.mjs verify --bundle /path/to/overlay-bundle [--package kottos/.release/nostreka-ai]
 ```
 
 Both run `serve` and `web` from the official image with the layout of its `/data`, and pass on none of your environment, sign-ins or pairings. The copy contains two Spaces, `Projekt Alfa` and `Projekt Alfa-bis`, each with its own Tasks project, a task and a document `notatki.md`. No AI provider is set up. The web port opens only when all of this is ready, usually within ten seconds, so `/healthz` also tells that the data is there. `run` prints the address and the IDs as one line of JSON and saves them as `instance.json` in the data directory.
@@ -44,7 +62,7 @@ Press Ctrl+C, or run `kottos close <session>`. Every process of the copy ends, a
 ### Tests
 
 ```sh
-NOSTREKA_AI_PACKAGE="$PWD/kottos/.release/nostreka-ai" node --test test/kottos-nostreka.test.mjs
+NOSTREKA_AI_PACKAGE="$PWD/kottos/.release/nostreka-ai" node --test test/kottos-nostreka.test.mjs test/kottos-overlay.test.mjs
 ```
 
 CI runs them against the package it has just built.

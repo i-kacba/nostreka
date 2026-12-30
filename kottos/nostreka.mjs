@@ -5,12 +5,13 @@
 import { execFile, spawn } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { parseArgs, promisify } from "node:util";
+import { OVERLAY_MANIFEST_FILE, prepareOverlay } from "./overlay.mjs";
 
 const run = promisify(execFile);
 
@@ -124,16 +125,50 @@ async function seed(root, data, origin, signal) {
 }
 
 /** Runs until the signal aborts. Calls ready() once a browser can ask for access. */
-export async function serve({ root, data, port, signal, ready }) {
+export async function serve({ root, data, port, overlay, artifacts, signal, ready }) {
   data = resolve(data);
   mkdirSync(data, { recursive: true, mode: 0o700 });
   if (readdirSync(data).length) throw new Error(`${data} is not empty. A clean Nostreka needs a new data directory.`);
   const env = environment(data);
   const work = join(data, "work");
-  for (const dir of [env.NOSTREKA_HOME, env.TMPDIR, work]) mkdirSync(dir, { mode: 0o700 });
   const app = join(root, "nostreka-ai");
+  const node = join(root, "node");
+  let overlayResult = null;
+  if (overlay) {
+    try {
+      overlayResult = await prepareOverlay({
+        overlay,
+        root,
+        bundleOut: join(data, "overlay/bundle"),
+        runtimeDir: join(data, "overlay/runtime"),
+        signal,
+      });
+    } catch (error) {
+      rmSync(join(data, "overlay"), { recursive: true, force: true });
+      throw error;
+    }
+    if (artifacts) {
+      mkdirSync(resolve(artifacts), { recursive: true, mode: 0o700 });
+      writeFileSync(
+        join(resolve(artifacts), OVERLAY_MANIFEST_FILE),
+        JSON.stringify({
+          version: overlayResult.manifest.version,
+          kind: overlayResult.manifest.kind,
+          sha256: overlayResult.manifest.sha256,
+          base_release: overlayResult.manifest.base_release,
+          base_inputs_sha256: overlayResult.manifest.base_inputs_sha256,
+          changed_files: overlayResult.manifest.changed_files,
+          excluded_private_files: overlayResult.manifest.excluded_private_files,
+          file_count: Object.keys(overlayResult.manifest.files).length,
+        }, null, 2) + "\n",
+      );
+    }
+  }
+  for (const dir of [env.NOSTREKA_HOME, env.TMPDIR, work]) mkdirSync(dir, { mode: 0o700 });
   const started = [];
-  const web = async port => start(app, ["web", "--port", String(port)], env, "web ready", signal, started);
+  const web = async port => overlayResult
+    ? start(node, [overlayResult.runtime.webMain, "--port", String(port)], env, "web ready", signal, started)
+    : start(app, ["web", "--port", String(port)], env, "web ready", signal, started);
   try {
     const host = await start(app, ["serve", work], env, "host ready", signal, started);
     // The real port opens only after the data is there, so /healthz means ready to test.
@@ -145,7 +180,20 @@ export async function serve({ root, data, port, signal, ready }) {
     const final = await web(port);
     // A package that was built outside a release has no build number or commit.
     const { build, commit } = JSON.parse(readFileSync(join(root, "release.json"), "utf8")) ?? {};
-    const instance = { origin: `http://127.0.0.1:${port}`, data, release: { build, commit }, spaces };
+    const instance = {
+      origin: `http://127.0.0.1:${port}`,
+      data,
+      release: { build, commit },
+      ...(overlayResult ? {
+        overlay: {
+          source: overlayResult.manifest.source,
+          sha256: overlayResult.manifest.sha256,
+          changed_files: overlayResult.manifest.changed_files,
+          bundle: overlayResult.manifest.bundle,
+        },
+      } : {}),
+      spaces,
+    };
     writeFileSync(join(data, "instance.json"), JSON.stringify(instance, null, 2) + "\n");
     ready?.(instance);
     const aborted = new Promise(done => signal.addEventListener("abort", () => done(), { once: true }));
@@ -157,13 +205,14 @@ export async function serve({ root, data, port, signal, ready }) {
 }
 
 const usage = `Usage:
-  node kottos/nostreka.mjs run [--data <new-dir>] [--port <port>] [--package <dir>]
+  node kottos/nostreka.mjs run [--data <new-dir>] [--port <port>] [--package <dir>] [--overlay <dir>]
   node kottos/nostreka.mjs web --data <dir> [--package <dir>] list | approve <id> | revoke <id>`;
 
 async function main([command, ...args]) {
   const { values, positionals } = parseArgs({ args, allowPositionals: true, options: {
     data: { type: "string", default: process.env.KOTTOS_VOLUME }, port: { type: "string", default: process.env.PORT },
     package: { type: "string", default: fileURLToPath(new URL(".release/nostreka-ai", import.meta.url)) },
+    overlay: { type: "string", default: process.env.KOTTOS_OVERLAY },
   } });
   const root = resolve(values.package);
   if (command === "web" && values.data && ["list", "approve", "revoke"].includes(positionals[0])) {
@@ -177,7 +226,15 @@ async function main([command, ...args]) {
     throw new Error(usage);
   const stopping = new AbortController();
   for (const name of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(name, () => stopping.abort(new Error(`Interrupted by ${name}.`)));
-  await serve({ root, data: values.data, port, signal: stopping.signal, ready: instance => console.log(JSON.stringify(instance)) });
+  await serve({
+    root,
+    data: values.data,
+    port,
+    overlay: values.overlay,
+    artifacts: process.env.KOTTOS_ARTIFACTS,
+    signal: stopping.signal,
+    ready: instance => console.log(JSON.stringify(instance)),
+  });
 }
 
 if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
