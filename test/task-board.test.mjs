@@ -463,6 +463,14 @@ test("the status of a Space says what waits, goes on and is missing", { timeout:
   assert.deepEqual([working.tasks.map(row => row.threadAtWork), threads.total], [[true, false], 2]);
 });
 
+// Catches a plan that waits for the person while the answer to "how do we stand" says that nothing does.
+test("what only the person can move is named", () => {
+  const task = (ref, stage, more) => ({ project: "p", ref, uid: ref, title: ref, stage, createdAt: "2026-12-24T10:00:00Z", updatedAt: "2026-12-24T10:00:00Z", together: "", ...more });
+  const { forPersonToLead } = spaceStatus({ projects: [{ id: "p", kataProject: "plan" }], threads: [], now: Date.now(), board: { tasks: [task("ready", "ready"), task("done", "check"),
+    task("blocked", "blocked"), task("plan", "ready", { children: { open: 1, total: 1 } }), task("theirs", "ready", { together: undefined })] } });
+  assert.deepEqual([forPersonToLead.total, forPersonToLead.tasks.map(row => row.title)], [2, ["done", "ready"]]);
+});
+
 test("quiet threads stay visible beyond the latest thirty, even without a task", () => {
   const quietSince = "2026-12-24T10:00:00Z";
   const threads = Array.from({ length: 30 }, (_, i) => ({ threadId: String(i), status: "ended its turn" }));

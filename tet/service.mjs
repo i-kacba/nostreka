@@ -1060,7 +1060,7 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
     }
     if ([
       "getGuidance", "editGuidance", "syncSnapshot", "agentEditGuidance", "tasksProxy", "spaceFilesResolve", "spaceFilesHomeOp",
-      "integrationsFind", "integrationsCall", "integrationsTransfer", "agentContextAccess", "agentLookupContext", "agentListSpaces", "agentSpaceStatus", "agentSpaceReport", "agentEditSpace", "agentMoveToSpace", "agentHandOverPull", "agentClaimPull", "agentPullStatus", "agentRecordReview", "agentReadModelPolicy", "agentEditModelPolicy", "recordFrictionReport", "agentDocumentSource", "placeThread", "addonState", "seszatPreferences", "undoGuidance", "resolveGuidanceProposal",
+      "integrationsFind", "integrationsCall", "integrationsTransfer", "agentContextAccess", "agentLookupContext", "agentListSpaces", "agentSpaceStatus", "agentSpaceReport", "agentEditSpace", "agentMoveToSpace", "agentHandOverPull", "agentClaimPull", "agentPullStatus", "agentRecordReview", "agentReadModelPolicy", "agentEditModelPolicy", "recordFrictionReport", "agentNextReports", "agentAssessReport", "agentDocumentSource", "placeThread", "addonState", "seszatPreferences", "undoGuidance", "resolveGuidanceProposal",
       "importRepoSource", "removeRepoSource", "listGitSources", "attachGitSource", "updateGitSourceScope", "refreshGitSource", "detachGitSource",
     ].includes(method)) {
       if (!ownerRequest) fail(403, "Guidance access unavailable.");
@@ -1208,6 +1208,16 @@ export function createHome(path, config, announce = () => {}, tasks = null) {
           context = { kind: "tet" };
         }
         const result = await frictionReports.record(caller, p, context, signal);
+        onChanged();
+        return result;
+      }
+      if (method === "agentNextReports" || method === "agentAssessReport") {
+        if (s !== "personal") fail(403, "Reports bridge requires the Personal sync scope.");
+        await meetThread(p);
+        if (typeof p.threadId !== "string" || !p.threadId || !lib.spaceOf(liveRef(p.environmentId, p.threadId))) fail(403, "Conversation unavailable.");
+        const caller = agentSpace(p.environmentId, p.threadId, p.parentThreadId);
+        if (method === "agentNextReports") return frictionReports.nextBatch(caller, signal);
+        const result = await frictionReports.assess(caller, p, signal);
         onChanged();
         return result;
       }

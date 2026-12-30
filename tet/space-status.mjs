@@ -26,6 +26,8 @@ export function spaceStatus({ projects, board, threads, caretaker, away = [], no
     ...(quiet.some(thread => task.threadIds?.includes(thread.threadId)) && { noVisibleProgress: true }),
     ...(lists.working.includes(task.stage) && { threadAtWork: !!task.threadIds?.some(id => running.has(id)) }) });
   const closed = board.tasks.filter(task => task.stage === "done" && Date.parse(task.closedAt) > now - day);
+  const yours = open.filter(task => task.together !== undefined && !task.children?.open && ["ready", "check"].includes(task.stage))
+    .sort((a, b) => (b.stage === "check") - (a.stage === "check") || Date.parse(a.createdAt) - Date.parse(b.createdAt));
   const known = new Set(Object.values(lists).flat());
   return {
     ...Object.fromEntries(Object.entries(lists).map(([key, stages]) => {
@@ -39,6 +41,8 @@ export function spaceStatus({ projects, board, threads, caretaker, away = [], no
       const next = offset + LONGEST;
       return [key, { total: rows.length, byStage, tasks, ...(next < rows.length && { nextOffset: next }) }];
     })),
+    // Nobody but the person moves these, and no question on the task says so.
+    ...(yours.length && { forPersonToLead: { total: yours.length, tasks: yours.slice(0, LONGEST).map(task => ({ ...entry(task), text: undefined, next: undefined })) } }),
     notStarted: open.filter(task => !known.has(task.stage)).length,
     closedInLastDay: { total: closed.length, titles: closed.slice(0, LONGEST).map(task => task.title) },
     threads: { total: threads.length, latest: threads.slice(0, LONGEST).map(describe),

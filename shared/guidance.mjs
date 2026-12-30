@@ -51,7 +51,7 @@ export function guidanceGrant(tet, { device, guidance, current, signal, permanen
       // Only read-only filtered snapshots, authorize-gated agent edits and allowlisted Tasks RPCs are allowed.
       if (!["syncSnapshot", "agentEditGuidance", "tasksProxy", "spaceFilesResolve", "spaceFilesHomeOp",
         "integrationsFind", "integrationsCall", "integrationsTransfer", "agentListSpaces", "agentSpaceStatus", "agentContextAccess", "agentLookupContext", "agentSpaceReport", "agentEditSpace", "agentMoveToSpace", "agentHandOverPull", "agentClaimPull", "agentPullStatus", "agentRecordReview",
-        "agentReadModelPolicy", "agentEditModelPolicy", "recordFrictionReport", "agentDocumentSource", "placeThread", "addonState", "seszatPreferences"].includes(method)) {
+        "agentReadModelPolicy", "agentEditModelPolicy", "recordFrictionReport", "agentNextReports", "agentAssessReport", "agentDocumentSource", "placeThread", "addonState", "seszatPreferences"].includes(method)) {
         return denied;
       }
       if (params.environmentId !== undefined && params.environmentId !== environmentId) {

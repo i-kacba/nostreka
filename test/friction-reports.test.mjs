@@ -972,3 +972,139 @@ test("links existing tasks read-only without title matching, exposes pause and i
   });
   assert.equal(spoofed.status, 403);
 });
+
+// Catches a batch that skips old reports or mixes scopes, a result lost or doubled by a restart, one that opens again without
+// new evidence, one that outlives what it rests on, work on a matter the person paused, and any change of a task.
+test("an agent assesses reports in batches and each keeps one result while what it rests on stays visible", { timeout: 60_000 }, async t => {
+  let home = await startHome(t);
+  const open = await home.call("createSpace", { name: "Open" });
+  const secret = await home.call("createSpace", { name: "Secret", visibleToOthers: false });
+  const { data: { project } } = await home.tasksApi("POST", "/api/v1/projects", { name: "studio", actor: "agent" });
+  const projectId = "kata-" + project.uid.toLowerCase();
+  while (!(await home.call("agentListSpaces")).spaces.some(row => row.id === projectId)) await delay(50);
+  await home.call("editSpace", { id: projectId, parentId: open.id });
+  const issues = `/api/v1/projects/${project.id}/issues`;
+  const create = async (title, metadata) => (await home.tasksApi("POST", issues, { title, actor: "agent", metadata })).data.issue;
+  const source = await create("Zmiana paska bocznego"), closed = await create("Porządki w skryptach"), repair = await create("Naprawa przypisania wątku");
+  const plan = await create("Plan prywatny", { "nostreka.involve": "together" }), child = await create("Krok planu");
+  await home.tasksApi("POST", `${issues}/${child.short_id}/links`, { type: "parent", to_ref: plan.short_id, actor: "agent" });
+  const finish = await home.tasksApi("POST", `${issues}/${closed.short_id}/actions/close`, { actor: "agent", reason: "done", message: "Skrypty uporządkowane, sprawdzone i opisane w README projektu.",
+    evidence: [{ type: "test", command: "node --test" }] });
+  assert.equal(finish.status, 200, JSON.stringify(finish.data));
+  const pause = value => home.tasksApi("POST", `${issues}/${source.short_id}/metadata`, { actor: "agent", patch: { "nostreka.paused": value } });
+  await pause(true);
+
+  const thread = async (space = open.id) => {
+    const { threadId } = await home.call("reserve", { environmentId: "home" }, space);
+    home.threads.home.push({ id: threadId, title: "Wątek" });
+    home.list();
+    return threadId;
+  };
+  const report = async (symptom, extra = {}, threadId) => {
+    await delay(3);
+    const own = threadId ?? await thread();
+    const { id } = await home.call("recordFrictionReport", { environmentId: "home", threadId: own, symptom, impact: "Dłuższa praca", ...extra });
+    return { id, threadId: own };
+  };
+  const reviewer = await thread();
+  const ask = (method, params = {}, threadId = reviewer) => home.call(method, { environmentId: "home", threadId, ...params });
+  const next = threadId => ask("agentNextReports", {}, threadId);
+  const ids = rows => rows.map(row => row.id);
+  const assess = (row, params) => ask("agentAssessReport", { report: row.id, conclusion: "Wniosek " + row.id, ...params });
+  const confirmed = { verdict: "confirmed", evidence: "Powtórzone na bieżącej wersji", proposal: "Popraw i powtórz tę samą próbę" };
+  const entries = async () => new Map((await home.call("frictionReports", {}, open.id)).groups.flatMap(group => group.entries).map(entry => [entry.id, entry]));
+  const refused = status => error => error.status === status;
+
+  const paused = await report("Pasek boczny gubi szerokość", { task: "studio#" + source.short_id });
+  const together = await report("Krok planu nie ma opisu", { task: "studio#" + child.short_id });
+  const claim = await report("Polecenie claim nie przypisuje wątku do zadania", { location: "ntsk" });
+  const large = await report("Lista zadań przekracza limit odpowiedzi", { location: "ntsk" });
+  const inProject = await report("Test zależy od kolejności plików", { space: "studio" });
+  const copy = await report("Kopiowanie wymaga katalogu", { task: "studio#" + closed.short_id });
+  const exception = await report("Kontrola kopii wymaga równych rewizji");
+  const moving = await report("Otwarcie pliku pokazuje pusty ekran");
+  const last = await report("Nazwy zakładek pękają w środku słowa");
+
+  // The oldest five of one scope. The paused matter, the plan kept to the person and the project stay out.
+  let batch = await next();
+  assert.deepEqual(ids(batch.reports), ids([claim, large, copy, exception, moving]));
+  assert.deepEqual([batch.project, batch.earlier], [undefined, []]);
+  // Closing the task it was noticed in proves nothing, and a closed task is no repair in progress.
+  assert.equal(batch.reports[2].task.stage, "done");
+  for (const row of [paused, together]) await assert.rejects(assess(row, confirmed), refused(409));
+  await assert.rejects(assess(copy, { verdict: "handled", task: "studio#" + closed.short_id }), refused(409));
+  await assert.rejects(assess(copy, { ...confirmed, proposal: undefined }), refused(400));
+  await assert.rejects(assess(copy, { verdict: "unproven" }), refused(400));
+
+  // Two of five are saved before the interruption. The same place does not join two problems.
+  await assess(claim, { verdict: "handled", task: "studio#" + repair.short_id });
+  await assess(large, { verdict: "unproven", missing: "Rozmiar odpowiedzi", serious: true });
+  await home.stopChild();
+  home = await startHome(t, home);
+  batch = await next();
+  assert.deepEqual(ids(batch.reports), ids([copy, exception, moving, last]));
+  assert.deepEqual(ids(batch.earlier).sort(), ids([claim, large]).sort());
+  await assess(large, { verdict: "unproven", missing: "Rozmiar odpowiedzi", serious: true });
+  await assert.rejects(assess(large, { verdict: "gone", evidence: "Inny wynik" }), refused(409));
+
+  // The thread of a report moves to a hidden Space during the assessment, and another report is deleted.
+  const move = async (threadId, from, to) => {
+    const target = { ref: { source: "seszat", environmentId: "home", threadId }, to };
+    await home.call("move", { ...target, preview: (await home.call("previewMove", target, from)).preview }, from);
+  };
+  await move(moving.threadId, open.id, secret.id);
+  await assert.rejects(assess(moving, confirmed), refused(404));
+  await assert.rejects(assess(copy, { ...confirmed, same: [moving.id] }), refused(409));
+  await home.call("frictionReports", { remove: last.id }, open.id);
+  await assert.rejects(assess(last, confirmed), refused(404));
+  await assess(copy, confirmed);
+  await assess(exception, { verdict: "expected", evidence: "Kopie muszą mieć tę samą rewizję" });
+  assert.deepEqual(ids((await next()).reports), [inProject.id]);
+  assert.equal((await next()).project, "studio");
+  // Another Space gets none of it.
+  assert.deepEqual((await next(await thread(secret.id))).reports, []);
+
+  let seen = await entries();
+  assert.deepEqual([claim, large, copy, exception].map(({ id }) => seen.get(id).assessment.verdict), ["handled", "unproven", "confirmed", "expected"]);
+  assert.equal(seen.get(claim.id).assessment.task.uid, repair.uid);
+  assert.equal(seen.get(claim.id).task, null);
+  assert.equal(seen.get(large.id).assessment.serious, true);
+  assert.equal(seen.get(inProject.id).assessment, undefined);
+
+  // The same work again only changes the date. A paraphrase from another thread is new evidence and answers both.
+  await report("Lista zadań przekracza limit odpowiedzi", { location: "ntsk" }, large.threadId);
+  assert.deepEqual(ids((await next()).reports), [inProject.id]);
+  await assess(inProject, confirmed);
+  const paraphrase = await report("Zapytanie o zadania urywa się, bo wynik jest za duży");
+  batch = await next();
+  assert.deepEqual(ids(batch.reports), [paraphrase.id]);
+  assert.ok(ids(batch.earlier).includes(large.id) && !ids(batch.earlier).includes(inProject.id));
+  await assess(paraphrase, { ...confirmed, same: [large.id] });
+  seen = await entries();
+  assert.deepEqual([seen.get(large.id).assessment.verdict, seen.get(large.id).assessment.from], ["confirmed", paraphrase.id]);
+  await home.call("frictionReports", { remove: paraphrase.id }, open.id);
+  assert.deepEqual([(await entries()).get(large.id).assessment.verdict, (await next()).reports], ["unproven", []]);
+
+  // A result that names a report is withdrawn with it. A result that names a task is withdrawn when the task is hidden.
+  const repeat = await report("Katalog docelowy musi istnieć przed kopiowaniem");
+  await assess(repeat, { ...confirmed, same: [copy.id] });
+  await home.call("frictionReports", { remove: copy.id }, open.id);
+  assert.equal((await entries()).get(repeat.id).assessment, undefined);
+  assert.deepEqual(ids((await next()).reports), [repeat.id]);
+  const noticed = await report("Skrypt pomija ukryte pliki", { task: "studio#" + closed.short_id });
+  await assess(noticed, confirmed);
+  assert.equal((await entries()).get(noticed.id).assessment.verdict, "confirmed");
+  await home.call("editSpace", { id: projectId, parentId: secret.id });
+  seen = await entries();
+  for (const { id } of [claim, noticed]) assert.equal(seen.get(id).assessment, undefined);
+  assert.doesNotMatch(JSON.stringify([...seen.values()]), new RegExp(repair.uid));
+  await home.call("editSpace", { id: projectId, parentId: open.id });
+  assert.equal((await entries()).get(claim.id).assessment.task.uid, repair.uid);
+
+  // Resumed, the matter comes up first. Nothing here started a thread or changed a task.
+  await pause(null);
+  assert.equal((await next()).reports[0].id, paused.id);
+  assert.equal((await home.tasksApi("GET", `${issues}/${repair.short_id}`)).data.issue.revision, repair.revision);
+  assert.equal((await home.tasksApi("GET", "/api/v1/issues")).data.issues.length, 5);
+  assert.equal(existsSync(home.rpcLog) ? readFileSync(home.rpcLog, "utf8") : "", "");
+});

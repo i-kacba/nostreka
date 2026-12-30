@@ -549,6 +549,10 @@ impl Routes {
                             let _ = reply.send(accepted);
                         });
                     }
+                    // As in shared/channel.mjs, address advertisements belong to the transport.
+                    // A binary-only peer closes on any JSON forwarded to the service.
+                    ChannelEvent::Message(value) if route.side == "device" && value["type"] == "direct-addresses"
+                        && value["addresses"].is_array() => {}
                     ChannelEvent::Message(value) if route.side == "host" && value["type"] == "owner-block" => {
                         if !route.installed() || !current.get() || !channel.active() {
                             continue;
@@ -808,6 +812,8 @@ mod tests {
         let (routes, channel, tx) = session("device", None, None);
         let (reply_tx, reply_rx) = oneshot::channel();
         tx.send(ChannelEvent::Open(reply_tx)).unwrap();
+        // A host can advertise its listener before the first service reply.
+        tx.send(ChannelEvent::Message(json!({ "type": "direct-addresses", "addresses": [] }))).unwrap();
         tx.send(ChannelEvent::Message(json!({ "id": 1, "ok": true }))).unwrap();
 
         let accepted = tokio::time::timeout(Duration::from_secs(2), reply_rx).await.unwrap().unwrap();

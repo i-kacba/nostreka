@@ -1076,7 +1076,7 @@ async function initialize() {
 }
 
 export function startHost(listeners) {
-  if (callbacks) return;
+  if (callbacks) return initialized;
   callbacks = listeners;
   Services.obs.addObserver(() => {
     stopped = true;
@@ -1086,7 +1086,7 @@ export function startHost(listeners) {
     monitor?.stdin.close().catch(() => {});
     processHandle?.stdin.close().catch(() => {});
   }, "quit-application-granted");
-  initialized = initialize();
+  return initialized = initialize();
 }
 
 // The program that took local AI's port, if any. Our own engine answers with this home's identity.
