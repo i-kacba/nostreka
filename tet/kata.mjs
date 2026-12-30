@@ -5,6 +5,8 @@ import { sourceOf } from "./document-links.mjs";
 import { deliveryOf, pullsOf } from "./pull-reviews.mjs";
 import { askedOf, awaitsPerson, digest, labelsOf, taskChange, taskState } from "./task-board.mjs";
 
+// Marks a task made from a friction report with the try that made it.
+export const MADE_FROM = "nostreka.report";
 const validRef = ref => typeof ref === "string" && /^[a-z0-9]+$/i.test(ref);
 const spaceId = uid => "kata-" + uid.toLowerCase();
 const LIST_LIMIT = 100;
@@ -655,6 +657,12 @@ export function createKata(tasks) {
         if (status !== 412) return;
         if (tries === 9) fail(409, "The task keeps changing. Try again.");
       }
+    },
+    // The task that a try to make one left behind, also a closed one.
+    async findMade(attempt, signal) {
+      const { data } = await tasks.request("GET", "/api/v1/issues?meta=" + encodeURIComponent(MADE_FROM + "=" + attempt), { signal });
+      if (!Array.isArray(data?.issues)) fail(502, "Invalid Tasks answer.");
+      return data.issues[0]?.uid;
     },
     async create(space, { title, body, metadata, once, priority, actor = "agent" }, signal) {
       const project = await resolveProject(space, signal);
