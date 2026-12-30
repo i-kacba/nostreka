@@ -15,6 +15,7 @@ const MAX_MORE = 10;
 const EXCERPT_CHARS = 240;
 const LINK_WEIGHT = 0.3;
 const REFERENCE_SCORE = 1000;
+const RRF_K = 20;
 
 const FENCE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
 const HEADING = /^ {0,3}(#{1,6})(?:[ \t]+(.*?))?(?:[ \t]+#+)?[ \t]*$/;
@@ -31,7 +32,44 @@ const fold = value => String(value ?? "").toLowerCase().normalize("NFD").replace
 const words = value => fold(value).match(/[\p{L}\p{N}]+/gu) ?? [];
 const unlink = value => String(value ?? "").replace(MD_LINK, "$1");
 const digest = value => createHash("sha256").update(JSON.stringify(value)).digest("base64url");
+const contentDigest = (title, section, text) => createHash("sha256").update(JSON.stringify([1, title, section ?? [], text])).digest("hex");
 const scopeOf = source => JSON.stringify([source.space, source.project ?? null]);
+const semanticKeyOf = (sourceId, docKey, entryDigest) => JSON.stringify([sourceId ?? "", docKey ?? "", entryDigest ?? ""]);
+
+// Extracts the bare short follow-up question when a query pairs a topic hint with a follow-up.
+// Returns null for ordinary single-part queries.
+export function extractBareFollowUp(query) {
+  const trimmed = String(query ?? "").trim();
+  if (!trimmed) return null;
+  const wordCount = value => words(value).length;
+  const meaningful = value => words(value).some(w => w.length > 1 && !STOPWORDS.has(w)) || value.includes("?");
+
+  // Pattern A: short question first, followed by parenthetical or dash-separated topic context.
+  const leadingQuestion = /^([^?\n]{2,140}\?)\s+(?:\([^)]{2,}\)|[—–-]\s*\S.+|\S.{2,})$/u.exec(trimmed);
+  if (leadingQuestion) {
+    const candidate = leadingQuestion[1].trim();
+    const n = wordCount(candidate);
+    if (n >= 1 && n <= 12 && candidate.length < trimmed.length - 2 && meaningful(candidate)) return candidate;
+  }
+
+  // Pattern B: topic prefix followed by a separator and a short follow-up question/clause.
+  const separators = [/\n+/g, /:\s+/g, /\s+[—–-]\s+/g, /\s+\|\s+/g, /;\s+/g, /\.\s+/g];
+  for (const pattern of separators) {
+    let last = null;
+    for (const match of trimmed.matchAll(pattern)) {
+      // Do not split inside URLs like https:// or t3-thread://.
+      if (match[0].startsWith(":") && trimmed.slice(match.index, match.index + 3) === "://") continue;
+      last = match;
+    }
+    if (!last) continue;
+    const prefix = trimmed.slice(0, last.index).trim();
+    const suffix = trimmed.slice(last.index + last[0].length).trim();
+    if (prefix.length < 3 || suffix.length < 3 || suffix.length > 140) continue;
+    const n = wordCount(suffix);
+    if (n >= 1 && n <= 12 && meaningful(suffix)) return suffix;
+  }
+  return null;
+}
 
 // Two inflected forms of one word usually share most of their beginning.
 function sameWord(a, b) {
@@ -67,15 +105,23 @@ function blocksOf(markdown) {
   return blocks.map(block => ({ ...block, text: block.lines.join("\n").trim() }));
 }
 
-function decisionItems(source) {
+export function decisionEntries(source) {
   const { decisions, unparsed } = parseDecisions(source.text, { includeSource: true });
-  if (unparsed) {
+  const items = unparsed
     // Entry boundaries are unknown, so keep the whole file together instead of guessing.
-    return [{ title: source.title || source.name, text: source.text.trim(), body: source.text, line: 1, uncertain: true }];
-  }
-  return decisions.map(({ title, slug, markdown, section, line, documents, confirmation }) => ({
-    title, slug, text: markdown, body: markdown, section, line, documents, confirmation,
+    ? [{ title: source.title || source.name, text: String(source.text ?? "").trim(), body: String(source.text ?? ""), line: 1, uncertain: true }]
+    : decisions.map(({ title, slug, markdown, section, line, documents, confirmation }) => ({
+      title, slug, text: markdown, body: markdown, section, line, documents, confirmation,
+    }));
+  return items.map(item => ({
+    ...item,
+    digest: contentDigest(item.title, item.section, item.text),
+    embedText: [item.section?.length ? item.section.join(" › ") : "", unlink(item.text)].filter(Boolean).join("\n").trim(),
   }));
+}
+
+function decisionItems(source) {
+  return decisionEntries(source);
 }
 
 function descriptionItems(source) {
@@ -197,8 +243,8 @@ function isReferenced(item, references, query) {
   }) || (item.kind === "decision" && title.includes(" ") && ` ${words(query).join(" ")} `.includes(` ${title} `));
 }
 
-/** Ranks items by words (BM25 with heavier titles), then lets a match carry over to what it links to. */
-function rank(items, query) {
+/** Ranks items by words (BM25 with heavier titles), fuses optional semantic decision lists, then carries matches over links. */
+function rank(items, query, semantic) {
   const terms = [...new Set(words(query))].filter(word => word.length > 1 && !STOPWORDS.has(word));
   const references = referencesIn(query);
   const entries = items.map(item => {
@@ -217,7 +263,7 @@ function rank(items, query) {
       for (const [word, weight] of counts) if (sameWord(term, word)) count += word === term ? weight : weight * 0.7;
       return count;
     });
-    return { item, matches, length: words(item.body).length, score: 0, reason: null };
+    return { item, matches, length: words(item.body).length, score: 0, reason: null, referenced: false };
   });
   const average = entries.reduce((sum, entry) => sum + entry.length, 0) / entries.length || 1;
   const rarity = terms.map((_, t) => {
@@ -229,13 +275,59 @@ function rank(items, query) {
     entry.score = entry.matches.reduce((sum, count, t) => sum + rarity[t] * count * 2.2 / (count + drag), 0);
     if (entry.score) entry.reason = "words";
     if (isReferenced(entry.item, references, query)) {
+      entry.referenced = true;
       entry.score += REFERENCE_SCORE;
       entry.reason = "reference";
     }
   }
+  const semanticLists = semantic?.used && Array.isArray(semantic.lists) ? semantic.lists : [];
+  const descRrf = new Map();
+  if (semanticLists.length) {
+    const semanticRanks = semanticLists.map(list => {
+      const ranks = new Map();
+      list.forEach((hit, i) => {
+        const key = semanticKeyOf(hit.sourceId, hit.docKey, hit.digest);
+        if (!ranks.has(key)) ranks.set(key, i);
+      });
+      return ranks;
+    });
+    const wordDecisions = entries
+      .filter(entry => entry.item.kind === "decision" && (entry.score - (entry.referenced ? REFERENCE_SCORE : 0)) > 0)
+      .sort((a, b) => (b.score - (b.referenced ? REFERENCE_SCORE : 0)) - (a.score - (a.referenced ? REFERENCE_SCORE : 0)));
+    const wordRank = new Map(wordDecisions.map((entry, i) => [entry, i]));
+    const wordDescriptions = entries
+      .filter(entry => entry.item.kind !== "decision" && entry.score > 0)
+      .sort((a, b) => b.score - a.score);
+    wordDescriptions.forEach((entry, i) => descRrf.set(entry.item, 1 / (RRF_K + i + 1)));
+
+    for (const entry of entries) {
+      if (entry.item.kind !== "decision") continue;
+      const { source } = entry.item.doc;
+      const key = semanticKeyOf(source.sourceId ?? source.space, source.itemId ?? source.name, entry.item.digest);
+      const hasWords = wordRank.has(entry);
+      let fused = hasWords ? 1 / (RRF_K + wordRank.get(entry) + 1) : 0;
+      let hasSemantic = false;
+      for (const ranks of semanticRanks) {
+        if (!ranks.has(key)) continue;
+        fused += 1 / (RRF_K + ranks.get(key) + 1);
+        hasSemantic = true;
+      }
+      if (entry.referenced) fused += REFERENCE_SCORE;
+      entry.score = fused;
+      entry.reason = entry.referenced ? "reference"
+        : hasWords && hasSemantic ? "words+semantic"
+        : hasSemantic ? "semantic"
+        : hasWords ? "words" : null;
+    }
+  }
   const direct = new Map(entries.map(entry => [entry.item, entry.score]));
   for (const entry of entries) {
-    const linked = Math.max(0, ...[...entry.item.links].map(item => direct.get(item) ?? 0));
+    const linked = Math.max(0, ...[...entry.item.links].map(other => {
+      if (semanticLists.length && entry.item.kind === "decision" && other.kind !== "decision") {
+        return descRrf.get(other) ?? 0;
+      }
+      return direct.get(other) ?? 0;
+    }));
     if (!linked) continue;
     entry.score += linked * LINK_WEIGHT;
     entry.reason ??= "link";
@@ -364,7 +456,7 @@ function buildIndex(docs, revision, page) {
  * Lists, finds or opens decisions and descriptions. Precedence: cursor, ids, query, then the index alone.
  * `sources` must contain only documents the reader may see now, in the order they should be listed.
  */
-export function selectContext({ sources = [], membership, query, ids, cursor, revision } = {}) {
+export function selectContext({ sources = [], membership, query, ids, cursor, revision, semantic } = {}) {
   const docs = load(sources);
   const current = digest([membership, ...docs.filter(doc => doc.source.kind === "decisions").map(doc => doc.key)]).slice(0, 12);
   const changed = Boolean(revision) && revision !== current;
@@ -407,13 +499,32 @@ export function selectContext({ sources = [], membership, query, ids, cursor, re
   // Ranked separately, so that many descriptions cannot push decisions out.
   const itemsOf = decisions => docs.filter(doc => (doc.source.kind === "decisions") === decisions)
     .flatMap(doc => doc.items).filter(item => !item.whole);
-  const ranked = rank([...itemsOf(true), ...itemsOf(false)], question);
+  const semanticUsed = Boolean(semantic?.used);
+  const ranked = rank([...itemsOf(true), ...itemsOf(false)], question, semantic);
   const decisions = ranked.filter(({ item }) => item.kind === "decision");
   const seen = new Set();
   const descriptions = ranked.filter(({ item }) => item.kind !== "decision" && !seen.has(item.doc) && seen.add(item.doc));
-  if (!decisions.length && !descriptions.length) return result({ status: "no_match", index });
+  if (!decisions.length && !descriptions.length) return result({ status: "no_match", semantic: semanticUsed, index });
 
   const pickedDecisions = pickAcross(decisions, MAX_DECISIONS, item => item.doc.scope);
+  // For a short follow-up with a topic hint, guarantee the top bare-question hit a slot so a wrong topic cannot crowd it out.
+  const bareTop = semantic?.used && semantic.lists?.length > 1 ? semantic.lists[1]?.[0] : null;
+  if (bareTop) {
+    const bareKey = semanticKeyOf(bareTop.sourceId, bareTop.docKey, bareTop.digest);
+    const bareEntry = decisions.find(({ item }) => semanticKeyOf(
+      item.doc.source.sourceId ?? item.doc.source.space,
+      item.doc.source.itemId ?? item.doc.source.name,
+      item.digest,
+    ) === bareKey);
+    if (bareEntry && !pickedDecisions.includes(bareEntry)) {
+      if (pickedDecisions.length < MAX_DECISIONS) {
+        pickedDecisions.push(bareEntry);
+      } else {
+        const replaceAt = pickedDecisions.findLastIndex(entry => entry.reason !== "reference");
+        if (replaceAt !== -1) pickedDecisions[replaceAt] = bareEntry;
+      }
+    }
+  }
   const pickedDescriptions = descriptions.slice(0, MAX_DESCRIPTIONS);
   const unread = [];
   const present = (entries, budget) => {
@@ -432,6 +543,7 @@ export function selectContext({ sources = [], membership, query, ids, cursor, re
   };
   const shown = new Set([...pickedDecisions, ...pickedDescriptions]);
   return result({
+    semantic: semanticUsed,
     index,
     decisions: present(pickedDecisions, DECISION_CHARS),
     descriptions: present(pickedDescriptions, DESCRIPTION_CHARS),
