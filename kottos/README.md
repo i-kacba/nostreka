@@ -26,6 +26,20 @@ The change is everything that differs from the point where your branch left `--b
 
 It does not replace CI, and it starts copies without Kottos. To run scenarios through Kottos, use [`conversation.mjs`](#automated-scenarios-kottosconversationmjs).
 
+## Running UI scenarios in GitHub Actions (`kottos/ci-ui.mjs`)
+
+The `ui-tests` job in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) runs all five scenarios (`S1`–`S5`) against the `nostreka-ai` package built by `linux-x64` on GitHub-hosted `ubuntu-latest` runners, with read-only permissions, no secrets and no access to private infrastructure, so external pull requests run safely without secrets.
+
+- **Non-blocking, but visible**: the job is initially non-blocking while duration, false alarms and flakiness are observed. Any failure, setup error or skipped scenario writes a Markdown report to the job summary (`$GITHUB_STEP_SUMMARY`), emits `::error::` workflow annotations and uploads the `kottos-ui-report` artifact (`report.json`, `report.md`, Playwright traces, screenshots and failed retry attempts under `attempts/`).
+- **No silent skips**: `--require-all` treats missing Playwright/Chromium or any omitted/unfinished scenario as a failure (`exit 1`), never green.
+- **Timing and flakiness**: `--retries 1` retries a failed scenario once, records per-scenario and total durations in `report.json`, preserves attempt-1 traces when a retry succeeds and flags flaky passes with a `::warning::` annotation.
+
+You can run the same command locally against a release or test package:
+
+```sh
+node kottos/ci-ui.mjs --package kottos/.release/nostreka-ai --artifacts /tmp/kottos-ui-report [--retries 1]
+```
+
 ## Running a clean Nostreka (`kottos/nostreka.mjs`)
 
 Download, verify and unpack a release once. `kottos/.release` is ignored by Git and is where the commands below look for it.
@@ -167,7 +181,8 @@ NOSTREKA_AI_PACKAGE="$PWD/kottos/.release/nostreka-ai" node --test \
   test/kottos-package.test.mjs \
   test/kottos-conversation.test.mjs \
   test/kottos-spaces.test.mjs \
-  test/kottos-check.test.mjs
+  test/kottos-check.test.mjs \
+  test/kottos-ci-ui.test.mjs
 ```
 
 Set `KOTTOS_BIN` (or have `kottos` in `PATH`) to also run the Kottos integration test in `test/kottos-conversation.test.mjs`. Browser tests in `test/kottos-conversation.test.mjs`, `test/kottos-spaces.test.mjs` and `test/kottos-check.test.mjs` skip cleanly when Playwright or Chromium is not installed. `test/kottos-spaces.test.mjs` also breaks the product source on purpose, once for each scenario, and checks that the scenario fails. It needs `client/node_modules`, like `--overlay`.
