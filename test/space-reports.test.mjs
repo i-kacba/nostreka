@@ -746,7 +746,7 @@ test("shows what an assessment found out, tells the repair from the source task 
   assert.doesNotMatch(text(1), /No visible task|Noticed in/);
   assert.match(text(2), /Repair task closed/);
   assert.match(text(3), /No longer happens/);
-  assert.match(text(4), /Needs evidence.*Missing: A recording/);
+  assert.match(text(4), /Needs evidence.*Missing: A recordingOpen thread/);
   for (const i of [5, 6]) assert.equal(items[i].querySelector(".report-result"), null);
   // One result stands above the entries it answers. Different ones are only named until the group is open.
   assert.match(text(7), /Still happens.*Conclusion h/);

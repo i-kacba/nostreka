@@ -251,7 +251,7 @@
 .report-verdict { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; font-size: 14px; }
 .report-verdict small { font-size: 12.5px; }
 .report-result-text { font-size: 13.5px; line-height: 1.45; overflow-wrap: anywhere; }
-.report-result summary { width: fit-content; padding: 2px 0; color: var(--blue); font-size: 13.5px; font-weight: 520; cursor: pointer; }
+.space-page .report-result summary { width: fit-content; padding: 2px 0; border: 0; color: var(--blue); font-size: 13.5px; font-weight: 520; cursor: pointer; }
 .report-result details p { margin-top: 5px; }
 .report-hand-over { justify-self: start; min-height: 36px; font-size: 13.5px; }
 .report-group-toggle {

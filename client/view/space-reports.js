@@ -16,19 +16,15 @@ const verdictOf = ({ verdict, task }) => !verdicts[verdict] ? undefined :
   !task ? verdicts[verdict] : task.stage === "done" ? t("Repair task closed", "Zadanie naprawcze zamknięte") : verdicts.handled;
 const sameResult = (a, b) => a?.at === b?.at && a?.conclusion === b?.conclusion && a?.verdict === b?.verdict && a?.task?.uid === b?.task?.uid;
 
-// What the new task says. The person reads and changes it before it is created.
+// What the new task says, in plain text as tasks show it. The person reads and changes it before it is created.
 export function taskDraft({ id, symptom, impact, location, source, assessment: { conclusion, evidence, proposal, serious } }) {
   return { report: id, title: symptom.slice(0, 240), body: [
     symptom,
     t("Effect: ", "Skutek: ") + impact,
     location && t("Location: ", "Gdzie: ") + location,
     serious && t("Marked as a serious risk.", "Oznaczone jako poważne ryzyko."),
-    "## " + t("What was found out", "Co ustalono"),
-    conclusion,
-    evidence,
-    "## " + t("What to repair and how to check it", "Co naprawić i jak to sprawdzić"),
-    proposal,
-    "---",
+    t("What was found out:", "Co ustalono:") + "\n" + [conclusion, evidence].filter(Boolean).join("\n"),
+    t("What to repair and how to check it:", "Co naprawić i jak to sprawdzić:") + "\n" + proposal,
     t("From a report that an agent left and another agent checked.", "Ze zgłoszenia, które zostawił agent, a drugi sprawdził.") +
       (source?.kind === "thread" ? ` [${t("The conversation where it was noticed", "Rozmowa, w której to zauważono")}](t3-thread://v1/${source.threadId})` : ""),
   ].filter(Boolean).join("\n\n") };
@@ -132,7 +128,7 @@ export function spaceReports({ openTask, openSource, openSpace, spaceName, isPro
     const line = (label, text) => text && el("p", "report-result-text", el("strong", "", label + ": "), text);
     const more = [line(t("Evidence", "Dowód"), result.evidence), line(t("Proposed repair", "Proponowana naprawa"), result.proposal),
       result.from && el("p", "muted report-result-text", t("From a newer report of the same problem.", "Z nowszego zgłoszenia tego samego problemu."))].filter(Boolean);
-    const details = more.length && el("details", "", el("summary", "", t("Details", "Szczegóły")), ...more);
+    const details = more.length > 0 && el("details", "", el("summary", "", t("Details", "Szczegóły")), ...more);
     if (details) {
       details.open = openResults.has(entry.id);
       details.ontoggle = () => details.open ? openResults.add(entry.id) : openResults.delete(entry.id);
@@ -224,7 +220,7 @@ export function spaceReports({ openTask, openSource, openSpace, spaceName, isPro
     const actions = el("div", "row report-actions", renderSourceControl(entry.source), renderEntryMenu(entry.id));
     const taskBlock = entry.task
       ? renderTaskRow(entry.task)
-      : !data?.tasksUnavailable && !entry.assessment?.task
+      : !data?.tasksUnavailable && !entry.assessment
         ? el("p", "muted report-no-task", t("No visible task", "Bez widocznego zadania"))
         : null;
 
@@ -266,7 +262,7 @@ export function spaceReports({ openTask, openSource, openSpace, spaceName, isPro
     if (!isOpen) {
       if (group.tasks?.length) {
         details = el("div", "report-group-tasks", ...group.tasks.map(task => renderTaskRow(task)));
-      } else if (!data?.tasksUnavailable && !results.some(result => result?.task)) {
+      } else if (!data?.tasksUnavailable && !results.some(Boolean)) {
         details = el("p", "muted report-no-task", t("No visible task", "Bez widocznego zadania"));
       }
     } else {
@@ -286,7 +282,7 @@ export function spaceReports({ openTask, openSource, openSpace, spaceName, isPro
           el("div", "row report-actions", renderSourceControl(entry.source)),
           entry.task
             ? renderTaskRow(entry.task)
-            : !data?.tasksUnavailable && !entry.assessment?.task
+            : !data?.tasksUnavailable && !entry.assessment
               ? el("p", "muted report-no-task", t("No visible task", "Bez widocznego zadania"))
               : null,
           renderDeleteFeedback(entry.id),
