@@ -3315,7 +3315,9 @@ get("recent").tabIndex = -1;
 get("search").prepend(icon("search"));
 get("search").append(Object.assign(tool(t("Close search", "Zamknij wyszukiwanie"), "close", () => { leaveSearch(); get("recent").focus({ preventScroll: true }); }), { id: "leave-search" }));
 get("search").querySelector("kbd").textContent = /Mac/.test(navigator.platform) ? "⌘ K" : "Ctrl K";
-get("shelf").querySelector(".brand").append(tool(t("Close thread list", "Zamknij listę wątków"), "close", () => browse(false)));
+const closeThreadList = t("Close thread list", "Zamknij listę wątków");
+get("shelf").querySelector(".brand").append(tool(closeThreadList, "close", () => browse(false)));
+get("outside").ariaLabel = closeThreadList;
 get("outside").onclick = () => browse(false);
 get("side").addEventListener("dragover", event => {
   if (!draggedRow) return;
