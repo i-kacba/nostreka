@@ -90,9 +90,17 @@ Each turn can be controlled in two ways:
 
 Sanitized turn lifecycle events (without secrets) are written to `<data>/provider-events.jsonl`.
 
-### Automated conversation scenarios (`kottos/conversation.mjs`)
+### Automated scenarios (`kottos/conversation.mjs`)
 
 Playwright scenarios **S1** (create thread in `Projekt Alfa`, send `Ping S1-001`, verify streamed `Pong S1-001` and history after `page.reload()`) and **S2** (start slow stream `Długa odpowiedź S2-A`, click `Stop` mid-stream, assert no post-stop growth for 1.5 s, send `Krótka odpowiedź S2-B`, verify order before and after `page.reload()`) run against a clean packaged Nostreka with or without Kottos and always save Playwright traces (`s1-trace.zip`, `s2-trace.zip`) and screenshots (`s1-after-reload.png`, `s2-after-reload.png`), including on failure.
+
+The same command runs the scenarios for Spaces and the web UI from `kottos/spaces.mjs`, with the same evidence:
+
+- **S3** switches between the similarly named `Projekt Alfa` and `Projekt Alfa-bis`, also before the previous Space has loaded. Threads, tasks, files and the documents with the same name must never mix.
+- **S4** edits and saves `notatki.md`, reloads the page and opens it again. The edit must be there and the document of the other Space must stay as it was.
+- **S5** creates a task at 390×844. The form's button must be on the screen, uncovered and working, and the task must stay after a reload. This covers the responsive web app, not the native mobile app.
+
+S3 to S5 also fail when the page reports an error. Choose scenarios with `--scenario s3,s5`. Pass `--overlay /path/to/worktree` to run them on the web UI of a worktree.
 
 Install Playwright once (or set `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH` to an existing Chromium binary):
 
@@ -107,7 +115,7 @@ Run standalone (without Kottos):
 node kottos/conversation.mjs --artifacts /tmp/kottos-n05
 ```
 
-Run through Kottos (opens a session from `kottos/kottos.profile.json`, runs S1 and S2, and attaches traces and screenshots on `kottos close`):
+Run through Kottos (opens a session from `kottos/kottos.profile.json`, runs the scenarios, and attaches traces and screenshots on `kottos close`):
 
 ```sh
 node kottos/conversation.mjs --with-kottos --artifacts /tmp/kottos-n05
@@ -134,10 +142,11 @@ NOSTREKA_AI_PACKAGE="$PWD/kottos/.release/nostreka-ai" node --test \
   test/kottos-provider.test.mjs \
   test/kottos-overlay.test.mjs \
   test/kottos-package.test.mjs \
-  test/kottos-conversation.test.mjs
+  test/kottos-conversation.test.mjs \
+  test/kottos-spaces.test.mjs
 ```
 
-Set `KOTTOS_BIN` (or have `kottos` in `PATH`) to also run the Kottos integration test in `test/kottos-conversation.test.mjs`. Browser tests in `test/kottos-conversation.test.mjs` skip cleanly when Playwright or Chromium is not installed.
+Set `KOTTOS_BIN` (or have `kottos` in `PATH`) to also run the Kottos integration test in `test/kottos-conversation.test.mjs`. Browser tests in `test/kottos-conversation.test.mjs` and `test/kottos-spaces.test.mjs` skip cleanly when Playwright or Chromium is not installed. `test/kottos-spaces.test.mjs` also breaks the product source on purpose, once for each scenario, and checks that the scenario fails. It needs `client/node_modules`, like `--overlay`.
 
 Set `NOSTREKA_AI_PACKAGE` to `kottos/.test/nostreka-ai` to run them on a test package. CI runs them against the package it has just built.
 
