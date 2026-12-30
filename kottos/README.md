@@ -73,11 +73,53 @@ Each turn can be controlled in two ways:
 
 Sanitized turn lifecycle events (without secrets) are written to `<data>/provider-events.jsonl`.
 
+### Automated conversation scenarios (`kottos/conversation.mjs`)
+
+Playwright scenarios **S1** (create thread in `Projekt Alfa`, send `Ping S1-001`, verify streamed `Pong S1-001` and history after `page.reload()`) and **S2** (start slow stream `Długa odpowiedź S2-A`, click `Stop` mid-stream, assert no post-stop growth for 1.5 s, send `Krótka odpowiedź S2-B`, verify order before and after `page.reload()`) run against a clean packaged Nostreka with or without Kottos and always save Playwright traces (`s1-trace.zip`, `s2-trace.zip`) and screenshots (`s1-after-reload.png`, `s2-after-reload.png`), including on failure.
+
+Install Playwright once (or set `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH` to an existing Chromium binary):
+
+```sh
+npm --prefix kottos ci
+npx --prefix kottos playwright install chromium
+```
+
+Run standalone (without Kottos):
+
+```sh
+node kottos/conversation.mjs --artifacts /tmp/kottos-n05
+```
+
+Run through Kottos (opens a session from `kottos/kottos.profile.json`, runs S1 and S2, and attaches traces and screenshots on `kottos close`):
+
+```sh
+node kottos/conversation.mjs --with-kottos --artifacts /tmp/kottos-n05
+```
+
+Or attach to an already-open Kottos session:
+
+```sh
+node kottos/conversation.mjs --origin http://127.0.0.1:PORT --data /path/to/volume_dir --artifacts /tmp/kottos-n05
+```
+
+Inspect a saved trace:
+
+```sh
+npx --prefix kottos playwright show-trace /tmp/kottos-n05/s1-trace.zip
+```
+
 ### Tests
 
 ```sh
-NOSTREKA_AI_PACKAGE="$PWD/kottos/.release/nostreka-ai" node --test test/kottos-release.test.mjs test/kottos-nostreka.test.mjs test/kottos-provider.test.mjs test/kottos-overlay.test.mjs
+NOSTREKA_AI_PACKAGE="$PWD/kottos/.release/nostreka-ai" node --test \
+  test/kottos-release.test.mjs \
+  test/kottos-nostreka.test.mjs \
+  test/kottos-provider.test.mjs \
+  test/kottos-overlay.test.mjs \
+  test/kottos-conversation.test.mjs
 ```
+
+Set `KOTTOS_BIN` (or have `kottos` in `PATH`) to also run the Kottos integration test in `test/kottos-conversation.test.mjs`. Browser tests in `test/kottos-conversation.test.mjs` skip cleanly when Playwright or Chromium is not installed.
 
 CI runs them against the package it has just built.
 
