@@ -1,7 +1,7 @@
 {
   "version": 1,
   "name": "nostreka",
-  "description": "Clean Nostreka from an unpacked release, with fictional Spaces, documents and tasks",
+  "description": "Clean Nostreka from an unpacked release, with fictional Spaces, documents, tasks and a controlled local model provider",
   "command": [".release/nostreka-ai/node", "nostreka.mjs", "run"],
   "permissions": { "tools": ["sh", "dirname", "git"] },
   "healthcheck": {
