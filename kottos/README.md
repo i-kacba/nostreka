@@ -32,7 +32,7 @@ Passing `--overlay <worktree>` (or `KOTTOS_OVERLAY`, set by `kottos open ... --o
 - **Original release preserved**: `kottos/.release/nostreka-ai` is never modified; clean and overlaid copies run side-by-side against the same unpacked release.
 - **Hash registration**: the deterministic SHA-256 of the built web bundle is recorded in `instance.json` (`overlay.sha256`), printed on stdout, and saved to `overlay-manifest.json` in `KOTTOS_ARTIFACTS` when running under Kottos. Bundled UI inputs that are not listed in the release's `inputs.sha256` (such as `overlay/src/zen/tabs/nostreka-tet.css` and `overlay/src/zen/urlbar/NostrekaTetAvatar.sys.mjs`) are recorded in `unverified_files` so evidence never implies they matched the release.
 - **Private files excluded**: dotfiles (`.env`, `.ntsk.toml`, ...), secret/token/key/local patterns, disallowed file extensions under `web/page/`, and symlinks escaping the worktree are excluded from the bundle.
-- **Full build detection**: before starting, the worktree is checked against the unpacked release's `inputs.sha256`. Any change outside the supported web UI layer (for example `host/`, `tet/`, `shared/`, `web/*.mjs`, `client/*.mjs`, `client/t3/*.mjs`, `client/package*.json`, or desktop-only `client/view/file.*`) fails immediately and reports that a full build is required instead of appearing to succeed.
+- **Full build detection**: before starting, the worktree is checked against the unpacked release's `inputs.sha256`. Any change outside the supported web UI layer (for example `host/`, `tet/`, `shared/`, `web/*.mjs`, `client/*.mjs`, `client/t3/*.mjs`, `client/package*.json`, or desktop-only `client/view/file.*`) fails immediately and reports that a [full build](#testing-changes-outside-the-web-ui-kottospackagemjs) is required instead of appearing to succeed.
 - **Prerequisites**: `client/node_modules` must be installed in the overlay worktree (`npm ci --prefix client --ignore-scripts --include=optional`).
 
 You can also build and verify an overlay bundle standalone and pass the resulting bundle directory to `--overlay`:
@@ -58,6 +58,23 @@ A copy knows only the requests made to it. An ID from another copy is refused.
 ### Stopping and cleaning up
 
 Press Ctrl+C, or run `kottos close <session>`. Every process of the copy ends, also when you interrupt it while it starts. Kottos removes the data. Without Kottos the directory stays for you to inspect and delete, and `run` refuses a directory that is not empty. After `kill -9` without Kottos, end the remaining processes yourself.
+
+### Testing changes outside the web UI (`kottos/package.mjs`)
+
+A change to Tet, the Rust host, shared modules or dependencies needs a complete package. Build one from the worktree and run the same copy and tests on it as on a release.
+
+```sh
+node kottos/package.mjs build [--source /path/to/worktree] [--out /path/to/nostreka-ai]
+node kottos/nostreka.mjs run --data /path/to/new-dir --package kottos/.test/nostreka-ai
+kottos open kottos/kottos.test.profile.json --json
+```
+
+It needs the tools from [BUILDING.md](../BUILDING.md#nostreka-ai-service) and `flock`. The result goes to `kottos/.test/nostreka-ai`, which Git ignores, unless you pass `--out`. The Kottos profile runs the package from there. Engine packages come from the cache that checkouts share, and [`SESZAT_INPUTS`](../BUILDING.md#share-inputs-across-local-checkouts) shares the downloads too. The compiled host stays in `build/kottos` of the worktree, so later builds are faster than the first one.
+
+- **Sources**: the build runs [`build-seszat.sh`](../build-seszat.sh) on a snapshot of the worktree. The snapshot includes uncommitted and new files, but none that Git ignores. You can keep editing while it builds.
+- **Identity**: the snapshot is a local commit that no branch points to, so the package has a revision of its own and `git show <revision>` opens exactly its sources. The same sources on the same base commit always get the same revision. `test-package.json` in the package records the revision, the base commit, the changed files, the hash of `inputs.sha256` and the pinned Seszat and Tasks. `instance.json`, the output of `run` and `KOTTOS_ARTIFACTS` repeat it.
+- **Never a release**: the package has no build number or update key and `release.json` is `null`, also when the environment has the settings of a release job. It does not update itself. The command makes no archive and publishes nothing.
+- **Errors and interruption**: the new package replaces the previous one only when it is complete. After an error or Ctrl+C, its processes and temporary files are gone and the previous package stays. Stop the copies that use a package before you build it again.
 
 ### Controlled model provider (`kottos/provider.mjs`)
 
@@ -116,12 +133,13 @@ NOSTREKA_AI_PACKAGE="$PWD/kottos/.release/nostreka-ai" node --test \
   test/kottos-nostreka.test.mjs \
   test/kottos-provider.test.mjs \
   test/kottos-overlay.test.mjs \
+  test/kottos-package.test.mjs \
   test/kottos-conversation.test.mjs
 ```
 
 Set `KOTTOS_BIN` (or have `kottos` in `PATH`) to also run the Kottos integration test in `test/kottos-conversation.test.mjs`. Browser tests in `test/kottos-conversation.test.mjs` skip cleanly when Playwright or Chromium is not installed.
 
-CI runs them against the package it has just built.
+Set `NOSTREKA_AI_PACKAGE` to `kottos/.test/nostreka-ai` to run them on a test package. CI runs them against the package it has just built.
 
 ## Fetching and verifying a Nostreka AI release (`kottos/release.mjs`)
 

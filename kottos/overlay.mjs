@@ -314,7 +314,7 @@ export function inspectWorktreeChanges(sourceReal, rootReal) {
     const more = uniqueUnsupported.length > 10 ? ` (+${uniqueUnsupported.length - 10} more)` : "";
     throw new OverlayError(
       "full_build_required",
-      `Overlay requires a full build: changes outside the supported web UI layer cannot be applied with --overlay (${preview}${more}). Build a full test package instead.`,
+      `Overlay requires a full build: changes outside the supported web UI layer cannot be applied with --overlay (${preview}${more}). Build a full test package with "node kottos/package.mjs build" instead.`,
       { files: uniqueUnsupported },
     );
   }
