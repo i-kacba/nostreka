@@ -5307,7 +5307,7 @@ export function initWindow(win) {
           checkScreenshot();
           updateAddress(win);
         }
-        if (sync.sharing) sync.changed();
+        if (sync.sharing) sync.changed("tabs");
         const tab = win.gBrowser.getTabForBrowser(browser);
         const view = tab && viewFor(tab);
         const ownPage = viewOrigin && view?.id && uri.specIgnoringRef === page(view);
