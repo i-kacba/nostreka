@@ -12,6 +12,7 @@ import { clearFileTabs, tabTitle } from "./thread-tabs.jsx";
 import { clearTimelinePositions } from "../t3/timelineScrollAnchoring";
 import { limits } from "./usage.js";
 import { tetModel } from "./tet-model.js";
+import { autonomySettings, autonomyTitle } from "./autonomy-settings.js";
 import { spacesView } from "./spaces.js";
 import { projectView } from "./project.js";
 import { forgetSpacePages, spacePage } from "./space-page.js";
@@ -237,6 +238,10 @@ subscribe(event => {
   else if (event.type === "guidanceSettings") {
     if (!guidance && previous?.loading) pendingSettings = true;
     else openGuidance();
+  }
+  else if (event.type === "autonomySettings") {
+    const box = dialog(autonomyTitle, autonomySettings({ call: request, spaces: previous?.spaces }));
+    box.className = "autonomy-dialog";
   }
   else if (event.type === "threadTabComment" && previous?.nativeTabs === true && !previous.threadTab) view.comment?.(event);
   else if (event.type === "followRequest") view.followRequest?.(event.requestId, event.show);

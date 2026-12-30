@@ -86,6 +86,7 @@ export const sections = {
   usage: t("Limits & usage", "Limity i zużycie"),
   models: t("Models (Auto)", "Modele (Auto)"),
   guidance: t("Rules & Skills", "Zasady i umiejętności"),
+  autonomy: t("Agent autonomy", "Samodzielność agentów"),
   scheduled: t("Scheduled tasks", "Zaplanowane zadania"),
   dictation: t("Dictation", "Dyktowanie"),
   storage: t("Threads & storage", "Wątki i miejsce na dysku"),
@@ -105,6 +106,7 @@ const scopes = {
   models: t("Applies to all your computers, except those with their own choice.",
     "Dotyczy wszystkich Twoich komputerów oprócz tych z własnym wyborem."),
   guidance: t("Applies to Tet and the computers that sync with it.", "Dotyczy Teta i komputerów, które się z nim synchronizują."),
+  autonomy: t("Applies to all your computers.", "Dotyczy wszystkich Twoich komputerów."),
   scheduled: t("Tasks from all your computers.", "Zadania ze wszystkich Twoich komputerów."),
   dictation: t("Applies to the computer you choose. The microphone applies to this browser.",
     "Dotyczy wybranego komputera. Mikrofon dotyczy tej przeglądarki."),
@@ -4632,6 +4634,30 @@ export function start(mark) {
     tetUsage = false;
   }
 
+  let autonomyKey, autonomySession;
+  async function renderAutonomy() {
+    const access = modelAccess();
+    const visible = shown === "autonomy" || searching;
+    const key = visible ? JSON.stringify([access, Hosts.catalog?.available, sync.tetRouteId, pairFleet?.hosts.length,
+      Hosts.catalog?.spaces?.map(({ id, name, archived, parentId }) => [id, name, archived, parentId])]) : null;
+    if (key === autonomyKey) return;
+    autonomyKey = key;
+    autonomySession?.abort();
+    const root = get("autonomySettings");
+    root.replaceChildren();
+    if (!key) return;
+    autonomySession = new AbortController();
+    const signal = AbortSignal.any([controller.signal, autonomySession.signal]);
+    if (await noTet(root, access, signal, () => { autonomyKey = undefined; renderAutonomy(); })) return;
+    const { autonomySettings } = await import("./autonomy-settings.js");
+    if (signal.aborted) return;
+    const call = (method, params) => {
+      signal.throwIfAborted();
+      return Hosts.broker(method, { ...access, params });
+    };
+    root.append(autonomySettings({ call, spaces: Hosts.catalog.spaces }));
+  }
+
   let signInsKey, signInsSession;
   async function renderSignIns() {
     const fleet = signedIn() && !offline() && !Hosts.managed ? sync.fleet : null;
@@ -5245,6 +5271,7 @@ export function start(mark) {
     renderHomes();
     renderModels();
     renderTet();
+    renderAutonomy();
     renderIntegrations();
     renderSignIns();
     renderLibrary();
@@ -5279,6 +5306,7 @@ export function start(mark) {
       if (!holdsSecret(get("integrationList"))) integrationKey = undefined;
     }
     if (panel === "guidance") libraryTab(false);
+    if (panel === "autonomy") autonomyKey = undefined;
     if (["computer", "integrations"].includes(panel) || Object.hasOwn(managedPages, panel)) refreshLocal();
     update();
     if (panel === "fleet") {
@@ -5327,7 +5355,7 @@ export function start(mark) {
     searching = category === "paneSearchResults";
     const name = document.querySelector(`#categories > [view="${CSS.escape(category)}"]`)?.textContent.trim();
     document.title = [t("Settings", "Ustawienia"), name].filter(Boolean).join(" › ");
-    if (searching) return renderTet();
+    if (searching) { renderTet(); renderAutonomy(); return; }
     const panel = Object.keys(sections).find(id => viewOf(id) === category);
     if (panel === "tet" && subcategory === "usage") {
       tetUsage = true;
