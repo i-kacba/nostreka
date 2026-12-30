@@ -191,8 +191,15 @@ test("collapsed by default without badges, lazy-loads on expand, and explains Ca
   assert.match(text, /The caretaker is off\. Ongoing conversations can still record observations\./);
   assert.match(text, /No reports yet\./);
 
-  // Switch to Space without projects ("solo"): shows no-caretaker explanation.
+  // Switch to active Space without projects ("solo"): caretaker is available and defaults to Off.
   page.set({ spaceId: "solo" });
+  await tick();
+  page.reportsSection().querySelector(".report-fold").click();
+  await tick();
+  assert.match(page.reportsSection().textContent, /The caretaker is off\. Ongoing conversations can still record observations\./);
+
+  // Switch to an archived Space ("old"): shows no-caretaker explanation.
+  page.set({ spaceId: "old", spaces: [{ id: "home", name: "Home" }, { id: "solo", name: "Solo" }, { id: "old", name: "Old", archived: true }] });
   await tick();
   page.reportsSection().querySelector(".report-fold").click();
   await tick();
