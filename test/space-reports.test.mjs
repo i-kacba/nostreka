@@ -143,6 +143,12 @@ function openHarness(answers = {}) {
     source("client/view/caretaker.js").replace(/^import .*$/gm, "").replace(/^export /gm, "") + "\ncaretaker",
     { ...sandbox },
   );
+  const forms = [];
+  sandbox.createTask = (...args) => {
+    const form = { args, open: true, close() { this.open = false; } };
+    forms.push(form);
+    return form;
+  };
   sandbox.spaceReports = runInNewContext(
     source("client/view/space-reports.js").replace(/^import .*$/gm, "").replace(/^export /gm, "") + "\nspaceReports",
     { ...sandbox },
@@ -161,7 +167,7 @@ function openHarness(answers = {}) {
     const reportsSection = () => main.querySelector(".space-reports");
     return { main, ...shown, find, reportsSection, set: more => shown.update(makeState(more)), close() { shown.dispose(); main.remove(); } };
   }
-  return { ...page, open, asked, boxes, forget: () => view.forgetSpacePages() };
+  return { ...page, open, asked, boxes, forms, forget: () => view.forgetSpacePages() };
 }
 
 test("collapsed by default without badges, lazy-loads on expand, and explains Caretaker Off & no-caretaker Spaces", async () => {
@@ -703,4 +709,95 @@ test("desktop, web host, and workspace bridge expose frictionReports and Space o
   assert.match(source("web/host.mjs"), /"frictionReports"/);
   assert.match(source("overlay/src/zen/urlbar/Nostreka.sys.mjs"), /"frictionReports"/);
   assert.match(source("overlay/src/zen/urlbar/Nostreka.sys.mjs"), /if \(method === "openTet" && view\.mode === "space"\)/);
+});
+
+test("shows what an assessment found out, tells the repair from the source task and hands a confirmed problem over", async () => {
+  const task = (ref, title, stage = "ready") => ({ uid: ref, project: "plan", projectId: "plan", ref, title, link: "", stage });
+  const at = "2026-12-30T08:00:00Z";
+  const entry = (id, assessment, more = {}) => ({ id, symptom: "Problem " + id, impact: "Impact " + id, location: null, seenCount: 1, createdAt: at, updatedAt: at,
+    source: { kind: "thread", environmentId: "pc", threadId: "t-" + id, link: "" }, task: null, ...(assessment && { assessment: { id: "result-" + id, conclusion: "Conclusion " + id, at, ...assessment } }), ...more });
+  const group = (entries, more = {}) => ({ id: "g-" + entries[0].id, spaceId: "home", symptom: entries[0].symptom, impact: entries[0].impact, location: null, count: entries.length,
+    totalSeen: entries.length, firstSeenAt: at, lastSeenAt: at, tasks: [], entries, ...more });
+  const confirmed = { verdict: "confirmed", evidence: "Seen on main", proposal: "Create the folder and copy again" };
+  const groups = [
+    group([entry("a", { ...confirmed, serious: true, repairIn: ["plan", "other"] }, { task: task("src1", "Tidy up scripts", "done") })]),
+    group([entry("b", { verdict: "handled", task: task("fix1", "Repair claim") })]),
+    group([entry("c", { ...confirmed, task: task("fix2", "Repair copy", "done") })]),
+    group([entry("d", { verdict: "gone", evidence: "Works" })]),
+    group([entry("e", { verdict: "unproven", missing: "A recording" })]),
+    group([entry("f", { verdict: "from-a-newer-home" })]),
+    group([entry("g")]),
+    group([entry("h", { ...confirmed, repairIn: ["plan"] }), entry("i", { ...confirmed, conclusion: "Conclusion h", from: "h", repairIn: ["plan"] })], { projectId: "plan" }),
+    group([entry("j", { verdict: "gone", evidence: "Works" }), entry("k", { verdict: "expected", evidence: "Agreed" })]),
+  ];
+  const work = [{ reason: "check", threadId: "t-other", environmentId: "pc", tasks: [] }, { reason: "reports", threadId: "t-review", environmentId: "pc", tasks: [] }];
+  const h = openHarness({ frictionReports: () => ({ spaceId: "home", totalReports: 9, groups }), caretaker: () => ({ mode: "off", work }) });
+  const page = h.open();
+  await tick();
+  page.reportsSection().querySelector(".report-fold").click();
+  await tick();
+  const items = page.reportsSection().querySelectorAll(".report-item");
+  const text = i => items[i].textContent;
+  const handOver = i => items[i].querySelector(".report-hand-over");
+
+  assert.match(text(0), /Still happens.*Serious risk.*Conclusion a.*Seen on main/);
+  assert.match(text(0), /Noticed in#?.*src1 Tidy up scripts/);
+  assert.match(text(1), /Being repaired.*Repairplan#fix1 Repair claim/);
+  assert.doesNotMatch(text(1), /No visible task|Noticed in/);
+  assert.match(text(2), /Repair task closed/);
+  assert.match(text(3), /No longer happens/);
+  assert.match(text(4), /Needs evidence.*Missing: A recordingOpen thread/);
+  for (const i of [5, 6]) assert.equal(items[i].querySelector(".report-result"), null);
+  // One result stands above the entries it answers. Different ones are only named until the group is open.
+  assert.match(text(7), /Still happens.*Conclusion h/);
+  assert.match(text(8), /No longer happens · Works as intended/);
+  assert.equal(items[8].querySelector(".report-result"), null);
+  assert.deepEqual([0, 1, 2, 3, 4, 7].map(i => !!handOver(i)), [true, false, false, false, false, true]);
+
+  // The person gets a form with the finding and the check. Without a clear project they choose one.
+  handOver(0).click();
+  handOver(7).click();
+  await tick();
+  const [first, second] = h.forms.map(({ args }) => args);
+  assert.deepEqual([first[0], second[0]], [undefined, "plan"]);
+  assert.deepEqual(first[1].map(({ id }) => id), ["plan", "other"]);
+  assert.deepEqual([first[3].report, first[3].title], ["a", "Problem a"]);
+  assert.match(first[3].body, /Conclusion a[^]*Seen on main[^]*Create the folder and copy again[^]*t3-thread:\/\/v1\/t-a/);
+
+  // The review that runs now leads to its thread, where it can be stopped, also while the caretaker is off.
+  assert.match(page.reportsSection().textContent, /The caretaker is checking reports now\./);
+  page.find(".report-source-btn", "follow or stop").click();
+  await tick();
+  assert.deepEqual(h.asked.filter(([method]) => method === "openTaskThread").map(([, { threadId }]) => threadId), ["t-review"]);
+
+  // The form stays while its result holds, also when the task is there already, and leaves once another one does.
+  const refresh = async () => { page.reportsSection().querySelector(".report-head").querySelector(".tool").click(); await tick(); };
+  const { assessment } = groups[7].entries[0];
+  assessment.task = task("fix3", "Repair h");
+  await refresh();
+  assert.equal(h.forms.at(-1).open, true);
+  assert.equal(second[3].assessment, "result-h");
+  assessment.id = "result-new";
+  second[3].failed();
+  await tick();
+  assert.equal(h.forms.at(-1).open, false);
+  assert.ok(h.notices.some(text => /has changed\. The form was closed/.test(text)));
+  delete assessment.task;
+  await refresh();
+  page.reportsSection().querySelector(".report-hand-over").click();
+  await tick();
+  assert.equal(h.forms.at(-1).open, true);
+
+  // It also leaves with the access to what it shows.
+  page.set({ spaces: spaces.map(space => space.id === "plan" ? { ...space, parentId: "solo" } : space) });
+  assert.equal(h.forms.at(-1).open, false);
+  page.close();
+
+  const reader = h.open({ readOnly: true });
+  await tick();
+  reader.reportsSection().querySelector(".report-fold").click();
+  await tick();
+  assert.equal(reader.reportsSection().querySelector(".report-hand-over"), null);
+  assert.match(reader.reportsSection().textContent, /Still happens/);
+  reader.close();
 });
