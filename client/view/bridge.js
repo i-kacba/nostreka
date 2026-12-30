@@ -25,7 +25,7 @@ export function subscribe(observer) {
 }
 
 // With Cmd or Ctrl a screen opens in a tab of its own, like a link.
-const screens = new Set(["openSpace", "openSpaces", "openTask", "openRef"]);
+const screens = new Set(["openSpace", "openSpaces", "openTask", "openSource", "openRef"]);
 
 // Tells the browser where the person is on a screen, for the address and the name of its tab.
 // `inner` when Back first returns to the start of this page.

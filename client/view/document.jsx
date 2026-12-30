@@ -101,8 +101,19 @@ function Decisions({ space, name, revisionId, attempt }) {
   return <div ref={place} />;
 }
 
+// What an answer cited can differ from what applies now.
+function VersionNote({ cited, openCurrent }) {
+  if (cited?.gone) return <p className="draft-bar">
+    {t("The version the answer used is no longer kept. This is the current one.", "Wersji użytej w odpowiedzi już nie ma. To jest obecna.")}
+  </p>;
+  return cited?.isCurrent === false && <p className="draft-bar">
+    <span className="grow">{t("This is the version the answer used. A newer one exists.", "To wersja użyta w odpowiedzi. Jest nowsza.")}</span>
+    <button type="button" className="accent" onClick={event => run(event.currentTarget, openCurrent)}>{t("Open the newer version", "Otwórz nowszą wersję")}</button>
+  </p>;
+}
+
 // Single decision reader view when opening `decisions.md#<slug>`.
-function DecisionDetail({ decision, scope, space, backLabel, backAriaLabel, goBack, openDocument, openWholeFile, reload }) {
+function DecisionDetail({ decision, scope, space, source, note, backLabel, backAriaLabel, goBack, openDocument, openWholeFile, reload }) {
   const mdLinks = { openDocument, path: "decisions.md", project: space?.kataProject };
   const rows = [
     decision.conditions && [t("Applies to", "Zakres"), decision.conditions],
@@ -121,6 +132,7 @@ function DecisionDetail({ decision, scope, space, backLabel, backAriaLabel, goBa
       <span className="document-context" data-document-space={space?.id} data-document-path="decisions.md" />
       <Tool icon={RefreshCw} label={t("Reload file", "Odśwież plik")} action={reload} />
     </header>
+    {note}
     <article className="scroll document-reader decision-detail" tabIndex={0} aria-label={decision.title}>
       <div className="column" dir="auto">
         <header className="decision-header">
@@ -150,7 +162,7 @@ function DecisionDetail({ decision, scope, space, backLabel, backAriaLabel, goBa
                 onClick={event => run(event.currentTarget, () => openDocument({
                   name: doc.name,
                   anchor: doc.anchor,
-                  returnTo: { type: "document", spaceId: space.id, name: "decisions.md", anchor: decision.slug },
+                  returnTo: { type: "document", spaceId: space.id, name: "decisions.md", anchor: decision.slug, cited: source },
                 }))}
               >{doc.name}</button>)}
             </dd>
@@ -184,24 +196,37 @@ function Links({ name, revisionId, attempt }) {
 }
 
 function ProjectDocument({ state }) {
-  const { spaceId, document: position } = state;
-  const { name, revisionId } = position;
+  const { spaceId } = state;
+  const source = state.document.cited;
+  const [cited, setCited] = useState();
+  // The home finds the entry in the version that was read, and checks access every time.
+  const position = cited ? { ...state.document, name: cited.name, anchor: cited.anchor, revisionId: cited.revisionId } : state.document;
+  const { name, revisionId, returnTo } = position;
   const space = currentSpace(state);
   const hold = useRef(false);
   const loadId = useRef(0);
   const [file, setFile] = useState();
   const [attempt, retry] = useState(0);
-  const [source, setSource] = useState(false);
+  const [raw, setRaw] = useState(false);
   const [decisionState, setDecisionState] = useState(null);
-  const available = !!space && !state.offline;
+  const available = !!space && !state.offline && (!source || !!cited);
   const folder = parentPath(name);
   const openDocument = doc => request("openSpace", {
     spaceId,
     document: doc?.name && !doc.returnTo
-      ? { ...doc, returnTo: { type: "document", spaceId, name, ...(position.anchor ? { anchor: position.anchor } : {}), ...(revisionId ? { revisionId } : {}) } }
+      ? { ...doc, returnTo: { type: "document", spaceId, name, ...(position.anchor ? { anchor: position.anchor } : {}), ...(revisionId ? { revisionId } : {}), ...(source ? { cited: source } : {}) } }
       : doc,
   });
   const holder = state.spaces.find(s => s.id === space?.parentId)?.name;
+  useEffect(() => {
+    if (!source || !space || state.offline) return;
+    let active = true;
+    request("citedSource", source).then(found => { if (active) setCited(found); },
+      () => { if (active) { setCited(null); setFile(null); } });
+    return () => { active = false; };
+  }, [!!space, state.offline, attempt]);
+  const openCurrent = () => openDocument({ name, anchor: cited.decision?.slug ?? cited.anchor, returnTo });
+  const note = source && <VersionNote cited={cited} openCurrent={openCurrent} />;
   const wantsDecision = available && name.toLowerCase() === "decisions.md" && !!position.anchor && !revisionId;
   useEffect(() => {
     if (!wantsDecision) { setDecisionState(null); return; }
@@ -245,11 +270,10 @@ function ProjectDocument({ state }) {
     setFile(next);
   }
   const reload = () => retry(attempt + 1);
-  const returnTo = position?.returnTo;
   const goBack = () => returnTo?.tab === "topics"
     ? request("openSpace", { spaceId: returnTo.spaceId, show: returnTo })
     : returnTo?.type === "document"
-      ? request("openSpace", { spaceId: returnTo.spaceId, document: { name: returnTo.name, anchor: returnTo.anchor, revisionId: returnTo.revisionId } })
+      ? request("openSpace", { spaceId: returnTo.spaceId, document: { name: returnTo.name, anchor: returnTo.anchor, revisionId: returnTo.revisionId, cited: returnTo.cited } })
       : openDocument({ folder, fileList: state.fileList });
   const backLabel = returnTo?.tab === "topics"
     ? (returnTo.view === "decisions" ? t("Decisions", "Decyzje") : t("Topics", "Tematy"))
@@ -260,6 +284,22 @@ function ProjectDocument({ state }) {
     ? (returnTo.view === "decisions" ? t("Back to decisions", "Wróć do decyzji") : t("Back to topics", "Wróć do tematów"))
     : undefined;
 
+  if (source && cited === undefined && space && !state.offline) return <p className="empty">{t("Loading…", "Wczytywanie…")}</p>;
+  if (available && cited?.decision) {
+    return <DecisionDetail
+      decision={cited.decision}
+      scope={{ kind: cited.project ? "project" : "space", name: cited.space }}
+      space={space}
+      source={source}
+      note={note}
+      backLabel={backLabel}
+      backAriaLabel={backAriaLabel}
+      goBack={goBack}
+      openDocument={openDocument}
+      openWholeFile={() => openDocument({ name, returnTo })}
+      reload={reload}
+    />;
+  }
   if (wantsDecision && decisionState?.loading) {
     return <p className="empty">{t("Loading…", "Wczytywanie…")}</p>;
   }
@@ -289,8 +329,8 @@ function ProjectDocument({ state }) {
       <FileText /><span className="grow truncate" title={name}>{name.split("/").at(-1)}</span>
       <span className="document-context" data-document-space={spaceId} data-document-path={name} />
       {controls}
-      {!canEdit && available && file?.mime === "text/html" && !file.separate && <button onClick={() => setSource(!source)}>
-        {source ? t("Preview", "Podgląd") : t("Source", "Źródło")}
+      {!canEdit && available && file?.mime === "text/html" && !file.separate && <button onClick={() => setRaw(!raw)}>
+        {raw ? t("Preview", "Podgląd") : t("Source", "Źródło")}
       </button>}
       {available && file && !revisionId && state.canOpenLocally &&
         <button className="secondary" onClick={event => run(event.currentTarget, () => request("openSpaceFile"))}>
@@ -300,13 +340,14 @@ function ProjectDocument({ state }) {
         <Tool icon={Download} label={t("Download", "Pobierz")} action={() => download(file)} />}
       {!busy && <Tool icon={RefreshCw} label={t("Reload file", "Odśwież plik")} action={reload} />}
     </header>
+    {note}
     {wantsDecision && decisionState?.missing && <p className="draft-bar">
       {t("This decision was renamed or removed. Here is the whole file.", "Tę decyzję usunięto lub zmieniono jej nazwę. Oto cały plik.")}
     </p>}
     {available && file && <Decisions space={space} name={name} revisionId={file.revisionId} attempt={attempt} />}
     {available && file && <Links name={name} revisionId={file.revisionId} attempt={attempt} />}
   </>;
-  const preview = (text, current = file) => <Preview file={current} text={text} source={source} position={position}
+  const preview = (text, current = file) => <Preview file={current} text={text} source={raw} position={position}
     project={space?.kataProject} openDocument={openDocument} />;
   if (canEdit) return <SpaceEditor key={JSON.stringify([spaceId, name])} doc={file} heading={heading} preview={preview}
     hold={hold} onUpdated={onUpdated} draftKey={JSON.stringify([state.draftScope, state.environmentId, spaceId, name])}

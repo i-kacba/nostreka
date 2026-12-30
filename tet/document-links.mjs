@@ -5,6 +5,7 @@ import { linkedWrite } from "../shared/agent-files.mjs";
 import { parallel } from "../shared/parallel.mjs";
 import { fail } from "../shared/seszat.mjs";
 import { sees } from "../shared/spaces.mjs";
+import { entryAt } from "./context-selection.mjs";
 
 const KEY = "nostreka.source", REVISION = "nostreka.sourceRevision";
 const UUID = /^[\da-f]{8}(-[\da-f]{4}){3}-[\da-f]{12}$/i;
@@ -43,7 +44,12 @@ export function createDocumentLinks(db, { lib, storage, kata, findSpace, callerO
   };
 
   // The document as its storage host has it now. A revision must belong to it.
-  async function inspect(space, { itemId, name, revisionId }, signal) {
+  async function inspect(space, position, signal) {
+    const file = await open(space, position, signal);
+    return { spaceId: space.id, itemId: file.itemId, name: file.path ?? file.name, revisionId: file.revisionId,
+      currentRevisionId: file.currentRevisionId ?? file.revisionId };
+  }
+  async function open(space, { itemId, name, revisionId }, signal) {
     const files = lib.spaceFiles;
     if (!files?.enabled) fail(503, "Space folder storage is not configured.");
     const { storageHostId, storageRootId } = files.effectiveBinding(space);
@@ -59,8 +65,33 @@ export function createDocumentLinks(db, { lib, storage, kata, findSpace, callerO
     signal?.throwIfAborted();
     if (!file.itemId || (itemId && file.itemId !== itemId)) fail(404, "File not found.");
     if (revisionId && file.revisionId !== revisionId) fail(404, "Revision not found.");
-    return { spaceId: space.id, itemId: file.itemId, name: file.path ?? file.name, revisionId: file.revisionId,
-      currentRevisionId: file.currentRevisionId ?? file.revisionId };
+    return file;
+  }
+
+  // What an answer cites: an entry in the version that was read. A saved document keeps its ID when it changes Space,
+  // and access is checked where it is now.
+  async function cited(reader, { space, itemId, revisionId, line }, signal) {
+    if (![space, itemId, revisionId].every(short) || (line != null && !(Number.isSafeInteger(line) && line > 0))) fail(400, "Invalid source.");
+    const at = lib.spaceFiles?.enabled && sql.get`SELECT spaceId FROM lib_space_files WHERE itemId=${itemId} AND deleted=0`?.spaceId;
+    const place = () => {
+      const target = spaceById(at || space), from = spaceById(reader.id);
+      if (!target || !from || !sees(from, target)) fail(404, "Source unavailable.");
+      return target;
+    };
+    const target = place();
+    let file, gone = false;
+    try {
+      file = await open(target, { itemId, revisionId }, signal);
+    } catch (error) {
+      if (error.status !== 404) throw error;
+      // The history of a document is not kept forever. Its current version may still answer the question.
+      file = await open(target, { itemId }, signal);
+      gone = true;
+    }
+    place();
+    const name = file.path ?? file.name, current = file.currentRevisionId ?? file.revisionId;
+    return { spaceId: target.id, space: target.kataProject ?? target.name, project: !!target.kataProject, itemId, name,
+      ...(gone ? { gone } : { revisionId, isCurrent: revisionId === current, ...(typeof file.text === "string" && entryAt(name, file.text, line, target.id)) }) };
   }
 
   // `source` is "<space>/<path>" or "<space>/<itemId>". Without a revision it is the one the conversation read, because the
@@ -231,6 +262,6 @@ export function createDocumentLinks(db, { lib, storage, kata, findSpace, callerO
       const tasks = await tasksOf(own);
       return { source: source && await describe(reader, source, signal), documents: documents.filter(Boolean), tasks, hidden, partial };
     },
-    describe,
+    describe, cited,
   };
 }

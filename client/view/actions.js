@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-import { button, confirm, dialog, el, field, request, t } from "./ui.js";
+import { button, confirm, dialog, el, field, notice, request, t } from "./ui.js";
 import { moveTitle, moveBlock, openHandoff } from "./request-cards.jsx";
 import { memoryTitle, showMemory } from "./memory.js";
 import { guidanceAction } from "./guidance.js";
@@ -130,6 +130,14 @@ async function searchSettings() {
   update();
 }
 
+// The agent of this conversation then reads Space decisions and documents only when the person names one.
+async function setLookup(off) {
+  await request("conversationLookup", { off });
+  notice(off ? t("The agent no longer checks decisions on its own here.", "Agent nie sprawdza tu już sam ustaleń.") :
+    t("The agent checks decisions here again.", "Agent znów sprawdza tu ustalenia."),
+  button(t("Undo", "Cofnij"), () => setLookup(!off), "accent"));
+}
+
 export const addToChatsLabel = t("Add to Threads", "Dodaj do Wątków");
 
 export function menu(state, focus, more = []) {
@@ -169,6 +177,11 @@ export function menu(state, focus, more = []) {
   if (tet && !state.readOnly && !state.offline && state.memoryRevision !== undefined) {
     add(memoryTitle, "bookmark", showMemory);
     add(searchTitle, "search", searchSettings);
+  }
+  // An older home knows no such choice.
+  if (state.lookupOff !== undefined && !state.offline) {
+    add(state.lookupOff ? t("Check decisions here again", "Znów sprawdzaj tu ustalenia") :
+      t("Stop checking decisions here", "Nie sprawdzaj tu ustaleń"), "bookmark", () => setLookup(!state.lookupOff));
   }
   const editor = guidanceAction(state);
   if (editor) add(editor.label, "file", editor.open);

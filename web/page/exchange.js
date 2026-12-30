@@ -268,7 +268,7 @@ export function dictationHosts(executors, last) {
 export function portalNavigation(executors, homes, names) {
   const home = homes.length === 1 && homes[0].nav?.home ? homes[0] : null;
   const { homeId, contact = null, spaces = [], assignments: rawAssignments = [], history: rawHistory = [], files = [], feeds = [], unread, notices,
-    taskLinks, decisions, decisionsPartial, contactWaiting, contactPresence, waitingJobs, integrationActions, integrationSignIns } = home?.nav ?? {};
+    taskLinks, decisions, decisionsPartial, contactWaiting, contactPresence, waitingJobs, integrationActions, integrationSignIns, lookupOff } = home?.nav ?? {};
   const key = ({ environmentId, threadId }) => JSON.stringify([environmentId, threadId]);
   const byId = new Map(spaces.map(space => [space.id, space]));
   const moves = home?.moves;
@@ -359,7 +359,7 @@ export function portalNavigation(executors, homes, names) {
       !!row.live && lost(moves?.get(key(row.live))));
   }
   return { environments, threads, home: !!home, homeId, contact, split: home?.route.host, unread, notices,
-    spaces, assignments, history, files, feeds, taskLinks, decisions, decisionsPartial, contactWaiting, contactPresence, waitingJobs, integrationActions, integrationSignIns,
+    spaces, assignments, history, files, feeds, taskLinks, decisions, decisionsPartial, contactWaiting, contactPresence, waitingJobs, integrationActions, integrationSignIns, lookupOff,
     defaultEnvironmentId: executors.length === 1 ? environments[0]?.environmentId ?? null : null };
 }
 

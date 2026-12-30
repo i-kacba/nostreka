@@ -15,7 +15,7 @@ import { grantDigest, openDevices, readConfig } from "./devices.mjs";
 import { serveDocuments } from "./documents.mjs";
 import { writePrivateJsonAtomic } from "./private-json.mjs";
 import { startManagedGuidance } from "./managed-guidance.mjs";
-import { createHome } from "./service.mjs";
+import { connectOwnerMethods, createHome } from "./service.mjs";
 import { handleFilesHttpRequest } from "./space-files.mjs";
 import { proxyTasksRequest, startTasksDaemon } from "./tasks.mjs";
 
@@ -133,9 +133,7 @@ async function main(path) {
       config.connectTet = { owner: config.owner, homeEnvironmentId: config.homeEnvironmentId,
         operatorHome: socket && config.tetOnly ? resolve(tetDir, "../../..") : undefined,
         // The native contact also manages Fleet routing. Web contacts cannot forward these calls.
-        request: (input, signal) => request(input, signal, ["catalog", "reserve", "finishHandoff", "sendTet", "respondTet", "searchSettings", "memoryPages", "contactMemory",
-          "backgroundSettings", "tetModel", "integrations", "resolveIntegrationAction", "panel", "helper", "search", "similarThreads", "delivery", "frictionReports",
-          "routingSettings", "updateModelRouting", "resetModelRouting", "resolveGuidanceProposal", "spaceStorageStatus", "setSpaceStorage", "recreateSpaceFolder"].includes(input.method)),
+        request: (input, signal) => request(input, signal, connectOwnerMethods.has(input.method)),
         guidance: (input, signal) => request(input, signal, true),
       };
     }

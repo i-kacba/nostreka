@@ -98,6 +98,13 @@ function servePage(channel, device, host, tet, current, hostClient, guidance) {
       if (status !== 200) fail(status, reply.error);
       return reply.value;
     }
+    // The thread can be on a computer that this home does not open for the page.
+    if (action === "conversationLookup" && home) {
+      const { status, data: reply } = await home.request({ method: action, spaceId: "personal",
+        params: { ref: { source: "seszat", ...data.ref }, off: data.off } }, signal);
+      if (status !== 200) fail(status, reply.error);
+      return reply.value;
+    }
     if ((action === "previewMove" || action === "move") && home) {
       const { spaceId, ref, to, preview } = data;
       // Keep an in-flight move attached to the home until it settles so a reconnected channel waits for its outcome.

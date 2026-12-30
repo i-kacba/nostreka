@@ -2080,7 +2080,7 @@ function renderNav(data) {
   if (!portal) pruneDrafts(data);
   const hosts = data.environments.map(host => [host.environmentId, host.name]);
   const signature = JSON.stringify([hosts, data.spaces, data.threads, data.taskLinks, data.decisions, data.decisionsPartial,
-    data.contactWaiting, data.waitingJobs, data.integrationActions, data.integrationSignIns]);
+    data.contactWaiting, data.waitingJobs, data.integrationActions, data.integrationSignIns, data.lookupOff]);
   if (threadSignature !== signature) {
     threadSignature = signature;
     listSignature = undefined;
@@ -2098,10 +2098,10 @@ function renderNav(data) {
   } else nav = { ...data, threads: nav.threads, waiting: nav.waiting };
   if (portal && current.mode === "thread") {
     const helper = threadHelper(data, current);
-    const spaceMove = threadSpaceMove(data, current);
-    if (JSON.stringify(helper) !== JSON.stringify(current.helper) ||
+    const spaceMove = threadSpaceMove(data, current), lookupOff = threadLookupOff(data, current);
+    if (lookupOff !== current.lookupOff || JSON.stringify(helper) !== JSON.stringify(current.helper) ||
         JSON.stringify(spaceMove) !== JSON.stringify(current.spaceMove)) {
-      current = { ...current, helper, spaceMove };
+      current = { ...current, helper, spaceMove, lookupOff };
       if (opened) publish({ type: "state", state: current });
     }
   }
@@ -2356,6 +2356,13 @@ function threadHelper(data, state) {
     ref.environmentId === state.environmentId && ref.threadId === state.threadId)?.helper : undefined;
 }
 
+// The computer of a thread does not know this choice. The home keeps it.
+function threadLookupOff(data, state) {
+  if (state.mode !== "thread" || state.libraryAvailable) return state.lookupOff;
+  if (!data?.home || !data.lookupOff || !state.threadId || state.parentThreadId || state.recordKind || state.readOnly) return undefined;
+  return data.lookupOff.threads.some(ref => ref.environmentId === state.environmentId && ref.threadId === state.threadId);
+}
+
 function threadSpaceMove(data, state) {
   if (!portal || state.libraryAvailable || state.mode !== "thread" || state.recordKind) return undefined;
   if (!state.threadId && (data?.home || view.route.spaceId)) {
@@ -2480,6 +2487,7 @@ function update(data, opening) {
       ...(portal && data.state.mode === "tet" && { dictation: portal.dictates() }),
       ...(portal && { computerSettings: true, browserAccess: portal.browserAccess(), showTab: view.showTab, helper: threadHelper(data.navigation || nav, data.state),
         spaceMove: threadSpaceMove(data.navigation || nav, data.state),
+        lookupOff: threadLookupOff(data.navigation || nav, data.state),
         guidanceAccess: opening ? undefined : current?.guidanceAccess }),
       draftHosts: data.state.mode === "thread" && !data.state.threadId && !view.route.originRef && !view.pending ? environments : undefined });
     rememberThread(current);
@@ -3137,6 +3145,10 @@ bind(async (method, params) => {
       // The portal resolves the UID at Tet home even when the thread runs on another host.
       const { spaceId, issue } = await call("resolveTask", { uid: params.uid });
       return open({ mode: "space", spaceId, section: { issue } });
+    }
+    case "openSource": {
+      const { spaceId, name } = await call("citedSource", params);
+      return open({ mode: "space", spaceId, section: { name, cited: params } });
     }
     case "openLink": {
       const url = new URL(params.url);

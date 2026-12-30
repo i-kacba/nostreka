@@ -5,7 +5,7 @@ import { ArrowUpRight, Bookmark, ChevronDown, ChevronLeft, Crosshair, Download, 
 import { confirm, el, locale, request, run, t } from "./ui.js";
 import { CopyText, Tool } from "./controls.jsx";
 import { documentLink } from "./space-path.js";
-import { attachmentPosition, Markdown, taskLink } from "./markdown.jsx";
+import { attachmentPosition, Markdown, sourceLink, taskLink } from "./markdown.jsx";
 import { ReplySelection } from "./replies.jsx";
 import { fileBytes, fileType, readImage, sameBytes } from "./file-links.js";
 import { fileLabel, saveVersion } from "./content.js";
@@ -158,8 +158,8 @@ export function Page({ file, html, frame, resize, close, ready, offset, openDocu
       if (document.activeElement !== node || document.querySelector("dialog[open]")) return;
       if (escape) close?.();
       if (typeof link !== "string" || link.length > 8192) return;
-      const task = taskLink(link);
-      if (task) return run(node, task);
+      const target = taskLink(link) ?? sourceLink(link);
+      if (target) return run(node, target);
       if (openDocument) {
         const position = documentLink(link, file.path);
         if (position) return run(node, () => openDocument(position));

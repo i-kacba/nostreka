@@ -197,9 +197,9 @@ export function receiveFiles(metadata, signal) {
 const homeMethods = new Set([
   ...spaceFileMethods,
   "identity", "changes", "catalog", "panel", "projectTasks", "projectDocuments", "spaceTasks", "spaceDocuments", "spaceTopics", "editSpaceTopics", "spaceDecisions", "documentDecisions", "resolveTaskProposal", "resolveTask",
-  "documentLinks", "taskBoard", "createTask", "changeTasks", "answerTask", "caretaker", "delivery", "frictionReports",
+  "documentLinks", "citedSource", "taskBoard", "createTask", "changeTasks", "answerTask", "caretaker", "delivery", "frictionReports",
   "history", "search", "similarThreads", "reference", "library", "openFile", "openSaved",
-  "createSpace", "editSpace", "spaceDeletePreview", "deleteSpace", "previewMove", "move", "moveSaved", "saveFile", "saveNote", "undoSave",
+  "conversationLookup", "createSpace", "editSpace", "spaceDeletePreview", "deleteSpace", "previewMove", "move", "moveSaved", "saveFile", "saveNote", "undoSave",
   "spaceStorageBindings", "spaceStorageStatus", "setSpaceStorage", "recreateSpaceFolder",
   "contact", "contactReference", "contactSearch", "contactFile", "searchSettings", "memoryPages", "contactMemory", "resolveGuidanceProposal", "contactWork", "writeMatter",
   "integrations", "resolveIntegrationAction",
@@ -225,8 +225,9 @@ export function homeGrant(tet, native = false, guidance) {
     if (guidance && !homeMethods.has(method) && !routing) return guidance({ method, spaceId, params }, signal);
     // The owner decides where a thread belongs from any device. Nothing else here may name a live thread.
     const moving = ["previewMove", "move"].includes(method) && params.ref?.source === "seszat";
+    const lookup = method === "conversationLookup" && params.ref?.source === "seszat";
     if ((!homeMethods.has(method) && !routing) ||
-        (method !== "contactReference" && !moving && params.ref?.source === "seszat") ||
+        (method !== "contactReference" && !moving && !lookup && params.ref?.source === "seszat") ||
         params.statement?.source === "seszat" || params.thread?.source === "seszat" ||
         (params.origin && params.origin.source !== "tet") ||
         (["preparePost", "postOutcome"].includes(method) && (params.kind !== "tet" || params.targetEnvironmentId !== undefined)) ||
@@ -236,6 +237,10 @@ export function homeGrant(tet, native = false, guidance) {
     if (moving) {
       const { ref: { environmentId, threadId }, to, preview } = params;
       params = { ref: { source: "seszat", environmentId, threadId }, to, preview };
+    }
+    if (method === "conversationLookup") {
+      const { ref, off } = params;
+      params = { ...(ref && { ref: { source: "seszat", environmentId: ref.environmentId, threadId: ref.threadId } }), off };
     }
     // A caller cannot nominate live threads for the home's own SDK sessions.
     if (method === "reserve") params = { environmentId: params.environmentId, archive: params.archive, replaces: params.replaces, handoffFrom: params.handoffFrom };
