@@ -428,7 +428,7 @@ test("compares clean release vs local web UI overlay, excludes private files, pr
   writeFileSync(join(wt, "web/page/web.css"), readFileSync(join(wt, "web/page/web.css"), "utf8") + "\n" + webCssMarker + "\n");
   writeFileSync(join(wt, "client/view/view.css"), readFileSync(join(wt, "client/view/view.css"), "utf8") + "\n.kottos-n06a-marker { content: 'kottos-n06a-view-css-marker'; }\n");
 
-  // Place private files and an escaping symlink in the worktree to confirm exclusion.
+  // Place private files, an escaping symlink, and an in-worktree symlink to .env to confirm exclusion.
   const outsideFile = join(makeTempDir(t, "kottos-n06a-outside-"), "escape.js");
   writeFileSync(outsideFile, "console.log('escaped');\n");
   writeFiles(wt, {
@@ -438,6 +438,7 @@ test("compares clean release vs local web UI overlay, excludes private files, pr
     "web/page/private-notes.txt": "private text\n",
   });
   symlinkSync(outsideFile, join(wt, "web/page/escape.js"));
+  symlinkSync(join(wt, ".env"), join(wt, "web/page/config.js"));
 
   // 1. Start clean release (A) and overlaid worktree (B) side-by-side.
   const dataClean = makeTempDir(t, "kottos-n06a-clean-");
@@ -471,8 +472,8 @@ test("compares clean release vs local web UI overlay, excludes private files, pr
   assert.equal(cleanViewCss.includes("kottos-n06a-view-css-marker"), false);
   assert.equal(overlaidViewCss.includes("kottos-n06a-view-css-marker"), true);
 
-  // 3. Confirm private files and escaping symlinks are excluded from the bundle and HTTP server.
-  for (const forbidden of ["/.env", "/my-secret.js", "/private-notes.txt", "/escape.js"]) {
+  // 3. Confirm private files, escaping symlinks, and symlinks to .env inside the worktree are excluded.
+  for (const forbidden of ["/.env", "/my-secret.js", "/private-notes.txt", "/escape.js", "/config.js"]) {
     const res = await fetch(`${overlaid.origin}${forbidden}`);
     assert.equal(res.status, 404, `expected 404 for ${forbidden}`);
   }
@@ -480,6 +481,7 @@ test("compares clean release vs local web UI overlay, excludes private files, pr
   assert.equal(existsSync(join(overlaid.overlay.bundle, "web/page/my-secret.js")), false);
   assert.equal(existsSync(join(overlaid.overlay.bundle, "web/page/private-notes.txt")), false);
   assert.equal(existsSync(join(overlaid.overlay.bundle, "web/page/escape.js")), false);
+  assert.equal(existsSync(join(overlaid.overlay.bundle, "web/page/config.js")), false);
 
   // 4. Confirm the original unpacked release package was never modified.
   assert.equal(sha256File(join(packageRoot, "web/page/web.css")), originalWebCssHash);

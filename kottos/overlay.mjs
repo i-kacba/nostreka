@@ -140,18 +140,33 @@ function ensureInsideRoot(rootReal, targetPath) {
 }
 
 function isRegularFileInside(rootReal, targetPath) {
-  let lstat;
   try {
-    lstat = lstatSync(targetPath);
+    lstatSync(targetPath);
   } catch {
     return null;
   }
-  if (lstat.isSymbolicLink()) {
-    const real = ensureInsideRoot(rootReal, targetPath);
-    const stat = statSync(real);
-    return stat.isFile() ? real : null;
+  const real = ensureInsideRoot(rootReal, targetPath);
+  const stat = statSync(real);
+  return stat.isFile() ? real : null;
+}
+
+function resolveSafeStaticFile(sourceReal, targetPath, { allowedExts = null } = {}) {
+  const real = isRegularFileInside(sourceReal, targetPath);
+  if (!real) return null;
+  const rel = toPosix(relative(sourceReal, real));
+  if (isPrivatePath(rel)) {
+    throw new OverlayError(
+      "private_file_included",
+      "Refusing to include a private file in the web UI overlay bundle.",
+    );
   }
-  return lstat.isFile() ? targetPath : null;
+  if (allowedExts && !allowedExts.has(extname(rel).toLowerCase())) {
+    throw new OverlayError(
+      "disallowed_asset_type",
+      "Refusing to include a disallowed file type in the web UI overlay bundle.",
+    );
+  }
+  return real;
 }
 
 export function parseInputsSha256(filePath) {
@@ -171,10 +186,15 @@ export function parseInputsSha256(filePath) {
   return entries;
 }
 
-function walkRegularFiles(baseDir, rootReal, { recursive, ext, skipPrivate = true }) {
+function walkRegularFiles(baseDir, rootReal, { recursive, ext, allowedExts = null, skipPrivate = true }) {
   const found = [];
   if (!existsSync(baseDir)) return found;
   const visit = dir => {
+    try {
+      ensureInsideRoot(rootReal, dir);
+    } catch {
+      return;
+    }
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       if (entry.name === ".git" || entry.name === "node_modules" || entry.name === "target") continue;
       const full = join(dir, entry.name);
@@ -191,15 +211,25 @@ function walkRegularFiles(baseDir, rootReal, { recursive, ext, skipPrivate = tru
         } catch {
           continue;
         }
+        const targetRel = toPosix(relative(rootReal, real));
+        if (skipPrivate && isPrivatePath(targetRel)) continue;
         const st = statSync(real);
         if (st.isDirectory()) {
           if (recursive) visit(real);
-        } else if (st.isFile() && (!ext || entry.name.endsWith(ext))) {
+        } else if (
+          st.isFile() &&
+          (!ext || entry.name.endsWith(ext)) &&
+          (!allowedExts || (allowedExts.has(extname(entry.name).toLowerCase()) && allowedExts.has(extname(targetRel).toLowerCase())))
+        ) {
           found.push(rel);
         }
         continue;
       }
-      if (entry.isFile() && (!ext || entry.name.endsWith(ext))) {
+      if (
+        entry.isFile() &&
+        (!ext || entry.name.endsWith(ext)) &&
+        (!allowedExts || allowedExts.has(extname(entry.name).toLowerCase()))
+      ) {
         found.push(rel);
       }
     }
@@ -270,10 +300,10 @@ export function inspectWorktreeChanges(sourceReal, rootReal) {
     for (const rel of walkRegularFiles(join(sourceReal, dir), sourceReal, {
       recursive,
       ext: null,
+      allowedExts: dir === "web/page" ? ALLOWED_WEB_PAGE_EXTS : null,
       skipPrivate: true,
     })) {
       if (!isSupportedOverlayFile(rel)) continue;
-      if (dir === "web/page" && !ALLOWED_WEB_PAGE_EXTS.has(extname(rel).toLowerCase())) continue;
       if (!releaseInputs.has(rel)) {
         changedWebFiles.push(rel);
       }
@@ -575,13 +605,13 @@ export async function buildWebOverlay({ source, root, out, signal }) {
     const clientDir = join(sourceReal, "client");
 
     // 1. Copy static view files + tet-small.svg + release gecko.html.
-    const tetSmall = isRegularFileInside(sourceReal, join(sourceReal, "overlay/src/zen/images/tet-small.svg"));
+    const tetSmall = resolveSafeStaticFile(sourceReal, join(sourceReal, "overlay/src/zen/images/tet-small.svg"));
     if (!tetSmall) {
       throw new OverlayError("invalid_overlay", "Missing overlay/src/zen/images/tet-small.svg in overlay worktree.");
     }
     copyFileSync(tetSmall, join(viewOut, "tet-small.svg"));
     for (const name of STATIC_VIEW_FILES) {
-      const file = isRegularFileInside(sourceReal, join(sourceReal, "client/view", name));
+      const file = resolveSafeStaticFile(sourceReal, join(sourceReal, "client/view", name));
       if (!file) {
         throw new OverlayError("invalid_overlay", `Missing client/view/${name} in overlay worktree.`);
       }
@@ -650,6 +680,7 @@ export async function buildWebOverlay({ source, root, out, signal }) {
 
     // 4. Copy allowed, non-private web/page/* files + overlay/nostreka/nostreka.svg.
     const webPageSrc = join(sourceReal, "web/page");
+    ensureInsideRoot(sourceReal, webPageSrc);
     let excludedPrivateCount = 0;
     for (const entry of readdirSync(webPageSrc, { withFileTypes: true })) {
       const full = join(webPageSrc, entry.name);
@@ -664,7 +695,7 @@ export async function buildWebOverlay({ source, root, out, signal }) {
       }
       let resolvedFile = null;
       try {
-        resolvedFile = isRegularFileInside(sourceReal, full);
+        resolvedFile = resolveSafeStaticFile(sourceReal, full, { allowedExts: ALLOWED_WEB_PAGE_EXTS });
       } catch {
         excludedPrivateCount += 1;
         continue;
@@ -672,7 +703,7 @@ export async function buildWebOverlay({ source, root, out, signal }) {
       if (!resolvedFile) continue;
       copyFileSync(resolvedFile, join(pageOut, entry.name));
     }
-    const logoSvg = isRegularFileInside(sourceReal, join(sourceReal, "overlay/nostreka/nostreka.svg"));
+    const logoSvg = resolveSafeStaticFile(sourceReal, join(sourceReal, "overlay/nostreka/nostreka.svg"));
     if (!logoSvg) {
       throw new OverlayError("invalid_overlay", "Missing overlay/nostreka/nostreka.svg in overlay worktree.");
     }
