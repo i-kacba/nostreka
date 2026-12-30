@@ -40,7 +40,7 @@ const unavailable = { status: "unavailable", partial: true };
 const turnedOff = { status: "off", note: "The person turned this lookup off in this conversation. Do not look for the same material in another way. " +
   "When they name a document themselves, read it with scope.documents and no query or ids." };
 
-export async function lookupContext({ access, topics, read, kata, owner }, { scope = {}, query, ids, cursor }, signal) {
+export async function lookupContext({ access, topics, read, kata, owner, embeddings, allowExternal }, { scope = {}, query, ids, cursor }, signal) {
   const current = () => {
     const state = access();
     if (!state?.caller || (state.off && !named)) return null;
@@ -79,6 +79,7 @@ export async function lookupContext({ access, topics, read, kata, owner }, { sco
     }
   }
   const sources = new Array(jobs.length);
+  const deletedDecisions = new Set();
   const reads = new Map();
   // A stalled folder must not occupy the slots needed by another Space or project.
   const folders = Map.groupBy(jobs.map((job, index) => ({ ...job, index })), job => job.target.id);
@@ -97,12 +98,14 @@ export async function lookupContext({ access, topics, read, kata, owner }, { sco
       const file = await reads.get(key);
       deadline.throwIfAborted();
       if (!file || (itemId && file.itemId !== itemId)) {
+        if (metadata.kind === "decisions" && !file && allowed()) deletedDecisions.add(target.id);
         partial ||= metadata.kind !== "decisions";
         return;
       }
       sources[index] = { ...file, ...metadata, owner, space: holder.id, project: target.kataProject, sourceId: target.id };
     } catch (error) {
       signal.throwIfAborted();
+      if (metadata.kind === "decisions" && error?.status === 404 && allowed()) deletedDecisions.add(target.id);
       if (metadata.kind !== "decisions" || error?.status !== 404) partial = true;
     }
   };
@@ -117,9 +120,26 @@ export async function lookupContext({ access, topics, read, kata, owner }, { sco
     deadline.removeEventListener("abort", expired.resolve);
   }
   signal.throwIfAborted();
-  if (!allowed()) return !off && access()?.off ? turnedOff : unavailable;
+  const denied = () => !off && access()?.off ? turnedOff : unavailable;
+  if (!allowed()) return denied();
+  const loaded = sources.filter(Boolean);
+  let semantic;
+  const question = typeof query === "string" ? query.trim() : "";
+  if (!ids?.length && !cursor && question && embeddings?.rankDecisions) {
+    const decisionSources = loaded.filter(source => source.kind === "decisions");
+    try {
+      semantic = await embeddings.rankDecisions(decisionSources, question, {
+        owner, allowed, signal: deadline, allowExternal, deletedSources: [...deletedDecisions],
+      });
+    } catch (error) {
+      signal.throwIfAborted();
+      semantic = { used: false };
+    }
+    signal.throwIfAborted();
+    if (!allowed()) return denied();
+  }
   const membership = start.groups.map(group => group.targets.map(row => row.id));
-  const result = selectContext({ membership, sources: sources.filter(Boolean), query, ids, cursor, revision: scope.revision, whole: off });
+  const result = selectContext({ membership, sources: loaded, query, ids, cursor, revision: scope.revision, semantic, whole: off });
   const ambiguous = !!start.choices;
   partial ||= requested.size > 0;
   return { ...result, partial, ...(result.status === "no_match" && { noMatch: true }), ...(ambiguous && { projects: start.choices }),

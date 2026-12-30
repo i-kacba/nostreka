@@ -3,13 +3,29 @@ import { hash } from "node:crypto";
 import { Worker } from "node:worker_threads";
 import { fail, granted, liveRef } from "../shared/seszat.mjs";
 import { listed, listThreads, loadThreads, ownsThread } from "./lineage.mjs";
+import { decisionEntries, extractBareFollowUp } from "./context-selection.mjs";
 import { eventPrefix } from "../client/transcript.mjs";
 
 const openai = "text-embedding-3-large";
 const dimensions = { local: 384, openai: 1024 };
+const MAX_DECISION_HITS = 20;
+const MAX_QUERY_DELTA = 8;
+const DECISIONS_DOC_KEY = "decisions.md";
 // Raise it when an unchanged conversation has to be read and indexed again.
 const format = 1;
 const models = { local: "multilingual-e5-small@761b726d", openai: `${openai}@${dimensions.openai}` };
+
+function cosine(a, b) {
+  let dot = 0, na = 0, nb = 0;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i], y = b[i];
+    dot += x * y;
+    na += x * x;
+    nb += y * y;
+  }
+  const denom = Math.sqrt(na * nb);
+  return denom > 0 ? dot / denom : 0;
+}
 
 function encoder(directory, provider, key) {
   const controller = new AbortController();
@@ -174,7 +190,7 @@ function vectorIndex(sql, width, hasSpaceFiles) {
   return { put, evict, scan, postFor };
 }
 
-export function createEmbeddings(db, { lib, hosts, home, contact, directory, config }) {
+export function createEmbeddings(db, { lib, hosts, home, contact, directory, config, owner: homeOwner = "local", readDecision }) {
   const sql = db.createTagStore();
   db.exec(`
     CREATE TABLE IF NOT EXISTS tet_search (id INTEGER PRIMARY KEY CHECK(id=1), provider TEXT, model TEXT, apiKey TEXT, ready INTEGER);
@@ -183,6 +199,17 @@ export function createEmbeddings(db, { lib, hosts, home, contact, directory, con
       message INTEGER UNIQUE REFERENCES lib_messages(seq) ON DELETE CASCADE,
       revision INTEGER UNIQUE REFERENCES lib_revisions(seq) ON DELETE CASCADE,
       PRIMARY KEY(thread,messageId));
+    CREATE TABLE IF NOT EXISTS tet_decision_vectors (
+      owner TEXT NOT NULL,
+      sourceId TEXT NOT NULL,
+      docKey TEXT NOT NULL,
+      digest TEXT NOT NULL,
+      revisionId TEXT NOT NULL,
+      provider TEXT NOT NULL,
+      model TEXT NOT NULL,
+      dimensions INTEGER NOT NULL,
+      vector BLOB NOT NULL,
+      PRIMARY KEY (owner, sourceId, docKey, digest, provider, model, dimensions));
     CREATE TABLE IF NOT EXISTS tet_delegations (thread TEXT PRIMARY KEY, parent TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS tet_indexed (thread TEXT PRIMARY KEY, stamp TEXT NOT NULL);
     CREATE TRIGGER IF NOT EXISTS tet_forget_vector AFTER INSERT ON lib_removed
@@ -239,6 +266,7 @@ export function createEmbeddings(db, { lib, hosts, home, contact, directory, con
     const savedKey = secret ? null : key;
     sql.run`INSERT OR REPLACE INTO tet_search VALUES(1,${provider},${model},${savedKey},${Number(ready)})`;
     const { changes } = sql.run`DELETE FROM tet_vectors WHERE provider!=${provider} OR model!=${model} OR length(vector)!=${dimensions[provider] * 4}`;
+    sql.run`DELETE FROM tet_decision_vectors WHERE provider!=${provider} OR model!=${model} OR dimensions!=${dimensions[provider]} OR length(vector)!=${dimensions[provider] * 4}`;
     if (!keep || changes) sql.run`DELETE FROM tet_indexed`;
     sql.run`DELETE FROM tet_evicted`;
     purgeRevoked();
@@ -433,6 +461,200 @@ export function createEmbeddings(db, { lib, hosts, home, contact, directory, con
       }
     }
     await flush();
+    await syncLibraryDecisions(engine, pass);
+  }
+
+  function decisionEmbedText(engine, text) {
+    const raw = queuedText(engine, text);
+    return engine.provider === "local" ? raw.slice(0, 2500) : Buffer.from(raw.slice(0, 8000)).subarray(0, 8000).toString();
+  }
+
+  function reconcileDecisionRows(entryOwner, sourceId, docKey, revisionId, engine, digests) {
+    const width = dimensions[engine.provider];
+    // Each Space/project has one root decisions.md; prune rows from a replaced document ID or incompatible model.
+    sql.run`DELETE FROM tet_decision_vectors
+      WHERE owner=${entryOwner} AND sourceId=${sourceId}
+        AND (docKey!=${docKey} OR provider!=${engine.provider} OR model!=${engine.model} OR dimensions!=${width} OR length(vector)!=${width * 4})`;
+    const existing = sql.all`SELECT digest,revisionId,vector FROM tet_decision_vectors
+      WHERE owner=${entryOwner} AND sourceId=${sourceId} AND docKey=${docKey}
+        AND provider=${engine.provider} AND model=${engine.model} AND dimensions=${width}`;
+    const vectors = new Map();
+    const stale = [];
+    const refresh = [];
+    for (const row of existing) {
+      if (!digests.has(row.digest) || row.vector.byteLength !== width * 4) {
+        stale.push(row.digest);
+      } else {
+        vectors.set(row.digest, new Float32Array(row.vector.buffer, row.vector.byteOffset, width));
+        if (row.revisionId !== revisionId) refresh.push(row.digest);
+      }
+    }
+    if (stale.length || refresh.length) {
+      db.exec("BEGIN");
+      try {
+        for (const digest of stale) {
+          sql.run`DELETE FROM tet_decision_vectors
+            WHERE owner=${entryOwner} AND sourceId=${sourceId} AND docKey=${docKey} AND digest=${digest}`;
+        }
+        for (const digest of refresh) {
+          sql.run`UPDATE tet_decision_vectors SET revisionId=${revisionId}
+            WHERE owner=${entryOwner} AND sourceId=${sourceId} AND docKey=${docKey} AND digest=${digest}
+              AND provider=${engine.provider} AND model=${engine.model} AND dimensions=${width}`;
+        }
+        db.exec("COMMIT");
+      } catch (error) { db.exec("ROLLBACK"); throw error; }
+    }
+    return vectors;
+  }
+
+  async function writeDecisionVectors(engine, rows, allowed, signal) {
+    const width = dimensions[engine.provider];
+    const local = engine.provider === "local";
+    const stored = [];
+    const sorted = [...rows].sort((a, b) => a.text.length - b.text.length);
+    for (let i = 0; i < sorted.length;) {
+      engine.signal.throwIfAborted();
+      signal?.throwIfAborted();
+      const size = !local ? 64 : sorted[Math.min(i + 15, sorted.length - 1)].text.length <= 256 ? 16 : 4;
+      const batch = sorted.slice(i, i + size).filter(row => !allowed || allowed(row));
+      i += size;
+      if (!batch.length) continue;
+      const vectors = await engine.embed(batch.map(row => row.text), { signal });
+      engine.signal.throwIfAborted();
+      signal?.throwIfAborted();
+      const accepted = [];
+      batch.forEach((row, k) => {
+        if ((!allowed || allowed(row)) && vectors[k]?.length === width) accepted.push({ row, vector: vectors[k] });
+      });
+      if (!accepted.length) continue;
+      db.exec("BEGIN");
+      try {
+        for (const { row, vector } of accepted) {
+          sql.run`INSERT OR REPLACE INTO tet_decision_vectors
+            (owner,sourceId,docKey,digest,revisionId,provider,model,dimensions,vector)
+            VALUES (${row.owner},${row.sourceId},${row.docKey},${row.digest},${row.revisionId},
+              ${engine.provider},${engine.model},${width},${vector})`;
+        }
+        db.exec("COMMIT");
+      } catch (error) { db.exec("ROLLBACK"); throw error; }
+      stored.push(...accepted);
+    }
+    return stored;
+  }
+
+  async function syncDecisionSource(engine, { owner: entryOwner, sourceId, docKey, revisionId, text }, allowed, pass, signal) {
+    if (allowed && !allowed()) return 0;
+    const entries = decisionEntries({ name: "decisions.md", text });
+    const unique = new Map();
+    for (const entry of entries) {
+      if (entry.embedText && !unique.has(entry.digest)) unique.set(entry.digest, entry.embedText);
+    }
+    const existing = reconcileDecisionRows(entryOwner, sourceId, docKey, revisionId, engine, unique);
+    const missing = [];
+    for (const [digest, embedText] of unique) {
+      if (!existing.has(digest)) {
+        missing.push({ owner: entryOwner, sourceId, docKey, digest, revisionId, text: decisionEmbedText(engine, embedText) });
+      }
+    }
+    if (!missing.length) return 0;
+    try {
+      const stored = await writeDecisionVectors(engine, missing, allowed, signal);
+      if (pass) pass.indexed += stored.length;
+      return stored.length;
+    } catch (error) {
+      if (pass) skip(engine, pass, "decisions", error);
+      else throw error;
+      return 0;
+    }
+  }
+
+  async function syncLibraryDecisions(engine, pass) {
+    if (engine.provider === "openai" && config.embeddings?.allowExternal === false) return;
+    if (lib?.allSpaces) {
+      const validSpaces = new Set(lib.allSpaces().map(space => space.id));
+      for (const { sourceId } of sql.all`SELECT DISTINCT sourceId FROM tet_decision_vectors WHERE owner=${homeOwner}`) {
+        if (!validSpaces.has(sourceId)) {
+          sql.run`DELETE FROM tet_decision_vectors WHERE owner=${homeOwner} AND sourceId=${sourceId}`;
+        }
+      }
+    }
+    const spaceFilesActive = hasSpaceFiles();
+    const migrated = spaceFilesActive
+      ? new Set(sql.all`SELECT itemId FROM lib_file_migrations WHERE status='done'`.map(r => r.itemId))
+      : null;
+    const spaceFileSpaces = new Set();
+    if (spaceFilesActive) {
+      const liveRows = sql.all`SELECT spaceId,itemId,revisionId,relPath,searchable,diskMtimeNs,diskSize,words FROM lib_space_files
+        WHERE lower(relPath)='decisions.md' AND deleted=0 AND dataless=0`;
+      for (const row of liveRows) spaceFileSpaces.add(row.spaceId);
+      const deletedRows = sql.all`SELECT DISTINCT spaceId FROM lib_space_files WHERE lower(relPath)='decisions.md' AND deleted=1`;
+      for (const row of deletedRows) {
+        if (!spaceFileSpaces.has(row.spaceId)) {
+          sql.run`DELETE FROM tet_decision_vectors WHERE owner=${homeOwner} AND sourceId=${row.spaceId} AND docKey=${DECISIONS_DOC_KEY}`;
+        }
+      }
+      const width = dimensions[engine.provider];
+      for (const row of liveRows) {
+        engine.signal.throwIfAborted();
+        if (row.searchable !== "text") continue;
+        const sp = lib.space(row.spaceId);
+        if (!sp) continue;
+        // Remote files whose raw Markdown is not cached in memory must never fall back to folded `row.words`.
+        // When vectors for the current revision and model are missing (e.g. after upgrade or model switch),
+        // read the original file through the authorized remote reader instead.
+        let content = lib.spaceFiles.readTextForEmbedding(sp, row, { rawOnly: true });
+        let revisionId = row.revisionId ?? "";
+        if (typeof content !== "string") {
+          const indexedForRevision = revisionId && sql.get`SELECT 1 FROM tet_decision_vectors
+            WHERE owner=${homeOwner} AND sourceId=${row.spaceId} AND docKey=${DECISIONS_DOC_KEY}
+              AND revisionId=${revisionId} AND provider=${engine.provider} AND model=${engine.model}
+              AND dimensions=${width} AND length(vector)=${width * 4} LIMIT 1`;
+          if (indexedForRevision || typeof readDecision !== "function") continue;
+          let remoteFile;
+          try {
+            remoteFile = await readDecision(sp, row.relPath, {
+              signal: AbortSignal.any([engine.signal, AbortSignal.timeout(8000)]),
+              recheck: () => Boolean(lib.space(row.spaceId) &&
+                sql.get`SELECT 1 FROM lib_space_files WHERE itemId=${row.itemId} AND revisionId=${row.revisionId} AND deleted=0 AND dataless=0`),
+            });
+          } catch (error) {
+            skip(engine, pass, "decisions", error);
+            continue;
+          }
+          engine.signal.throwIfAborted();
+          if (!remoteFile || typeof remoteFile.text !== "string") continue;
+          if (!lib.space(row.spaceId) ||
+              !sql.get`SELECT 1 FROM lib_space_files WHERE itemId=${row.itemId} AND revisionId=${row.revisionId} AND deleted=0 AND dataless=0`) {
+            continue;
+          }
+          if (remoteFile.revisionId && revisionId && remoteFile.revisionId !== revisionId) continue;
+          content = remoteFile.text;
+          revisionId = remoteFile.revisionId ?? revisionId;
+        }
+        await syncDecisionSource(engine, {
+          owner: homeOwner, sourceId: row.spaceId, docKey: DECISIONS_DOC_KEY, revisionId, text: content,
+        }, () => Boolean(lib.space(row.spaceId) &&
+          sql.get`SELECT 1 FROM lib_space_files WHERE itemId=${row.itemId} AND revisionId=${row.revisionId} AND deleted=0 AND dataless=0`), pass);
+      }
+    }
+    const revRows = sql.all`SELECT seq,id,spaceId,revisionId,data,
+        (data->>'searchable'='text' AND bytes IS NOT NULL) hasText
+      FROM lib_revisions
+      WHERE lower(data->>'name')='decisions.md'
+        AND NOT EXISTS (SELECT 1 FROM lib_revisions newer WHERE newer.id IS lib_revisions.id AND newer.seq>lib_revisions.seq)`;
+    for (const row of revRows) {
+      engine.signal.throwIfAborted();
+      if (migrated?.has(row.id) || spaceFileSpaces.has(row.spaceId)) continue;
+      if (lib?.space && !lib.space(row.spaceId)) continue;
+      const item = JSON.parse(row.data);
+      const content = row.hasText
+        ? sql.get`SELECT CAST(bytes AS TEXT) content FROM lib_revisions WHERE seq=${row.seq}`?.content
+        : typeof item.text === "string" ? item.text : null;
+      if (typeof content !== "string") continue;
+      await syncDecisionSource(engine, {
+        owner: homeOwner, sourceId: row.spaceId, docKey: DECISIONS_DOC_KEY, revisionId: row.revisionId ?? "", text: content,
+      }, () => Boolean(sql.get`SELECT 1 FROM lib_revisions WHERE seq=${row.seq} AND revisionId=${row.revisionId}`), pass);
+    }
   }
 
   // Returns false when the host could not be listed or changed during the pass.
@@ -644,9 +866,111 @@ export function createEmbeddings(db, { lib, hosts, home, contact, directory, con
     signal?.throwIfAborted();
     return resident.scan(space, query, readable, canReadPost, perThread);
   }
+  async function syncDecisions(decisionSources, { owner: callOwner = homeOwner, allowed, signal, allowExternal = config.embeddings?.allowExternal !== false } = {}) {
+    if (!decisionSources?.length) return { indexed: 0 };
+    if (allowed && !allowed()) return { indexed: 0 };
+    const engine = current;
+    if (engine.signal.aborted) return { indexed: 0 };
+    if (engine.provider === "openai" && !allowExternal) return { indexed: 0 };
+    let indexed = 0;
+    for (const source of decisionSources) {
+      signal?.throwIfAborted();
+      engine.signal.throwIfAborted();
+      if (allowed && !allowed()) break;
+      const sourceId = source.sourceId ?? source.space;
+      const docKey = DECISIONS_DOC_KEY;
+      const revisionId = source.revisionId ?? "";
+      indexed += await syncDecisionSource(engine, { owner: callOwner, sourceId, docKey, revisionId, text: source.text }, allowed, null, signal);
+    }
+    return { indexed };
+  }
+
+  async function rankDecisions(decisionSources, query, {
+    owner: callOwner = homeOwner, allowed, signal,
+    allowExternal = config.embeddings?.allowExternal !== false, deletedSources = [],
+  } = {}) {
+    if (allowed && !allowed()) return { used: false };
+    for (const sourceId of deletedSources) {
+      if (allowed && !allowed()) return { used: false };
+      sql.run`DELETE FROM tet_decision_vectors WHERE owner=${callOwner} AND sourceId=${sourceId}`;
+    }
+    const question = typeof query === "string" ? query.trim() : "";
+    if (!question || !decisionSources?.length) return { used: false };
+    const engine = current;
+    if (!ready || !resident || engine.signal.aborted) return { used: false };
+    if (engine.provider === "openai" && !allowExternal) return { used: false };
+    const present = new Map();
+    const missing = [];
+    for (const source of decisionSources) {
+      if (allowed && !allowed()) return { used: false };
+      const sourceId = source.sourceId ?? source.space;
+      const docKey = DECISIONS_DOC_KEY;
+      const revisionId = source.revisionId ?? "";
+      const entries = decisionEntries(source);
+      const unique = new Map();
+      for (const entry of entries) {
+        if (entry.embedText && !unique.has(entry.digest)) unique.set(entry.digest, entry.embedText);
+      }
+      const existing = reconcileDecisionRows(callOwner, sourceId, docKey, revisionId, engine, unique);
+      for (const [digest, embedText] of unique) {
+        const key = JSON.stringify([sourceId, docKey, digest]);
+        const vector = existing.get(digest);
+        if (vector) {
+          present.set(key, { sourceId, docKey, digest, vector });
+        } else {
+          missing.push({ owner: callOwner, sourceId, docKey, digest, revisionId, text: decisionEmbedText(engine, embedText) });
+        }
+      }
+    }
+    if (missing.length) {
+      // Never trigger a cold or bulk paid re-index on the query path.
+      const canEmbedDelta = missing.length <= MAX_QUERY_DELTA && (engine.provider === "local" || present.size > 0);
+      if (canEmbedDelta) {
+        if (allowed && !allowed()) return { used: false };
+        try {
+          const stored = await writeDecisionVectors(engine, missing, allowed, signal);
+          for (const { row, vector } of stored) {
+            present.set(JSON.stringify([row.sourceId, row.docKey, row.digest]), {
+              sourceId: row.sourceId, docKey: row.docKey, digest: row.digest, vector,
+            });
+          }
+        } catch (error) {
+          if (signal?.aborted) throw error;
+          return { used: false };
+        }
+      } else if (!engine.pass && !engine.signal.aborted) {
+        schedule(0);
+      }
+    }
+    if (!present.size) return { used: false };
+    if (allowed && !allowed()) return { used: false };
+    const bare = extractBareFollowUp(question);
+    const queries = bare ? [question, bare] : [question];
+    let queryVectors;
+    try {
+      queryVectors = await engine.embed(queries.map(q => decisionEmbedText(engine, q)), { query: true, signal });
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      return { used: false };
+    }
+    if (engine.signal.aborted || (allowed && !allowed())) return { used: false };
+    signal?.throwIfAborted();
+    const entries = [...present.values()];
+    const lists = queryVectors.map(qv => {
+      const hits = [];
+      for (const entry of entries) {
+        if (qv.length !== entry.vector.length) continue;
+        const score = cosine(qv, entry.vector);
+        if (score > 0) hits.push({ sourceId: entry.sourceId, docKey: entry.docKey, digest: entry.digest, score });
+      }
+      return hits.sort((a, b) => b.score - a.score).slice(0, MAX_DECISION_HITS);
+    });
+    return { used: true, lists };
+  }
+
   async function close() {
     clearTimeout(timer);
     await Promise.all([switching?.close(), current.close()]);
   }
-  return { sync, settings, search, close, postFor: ref => resident?.postFor(ref) };
+  return { sync, syncDecisions, rankDecisions, settings, search, close, postFor: ref => resident?.postFor(ref) };
 }

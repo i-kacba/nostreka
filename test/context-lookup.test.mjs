@@ -106,3 +106,36 @@ test("four stalled reads in the first folder do not starve a local project", asy
   assert.equal(result.status, "partial");
   assert.equal(result.decisions[0].project, "Library");
 });
+
+test("semantic ranking errors fall back immediately to word matches and index, and revocation during ranking returns unavailable", async () => {
+  const { caller, lookup } = fixture({
+    embeddings: {
+      async rankDecisions() { throw new Error("Provider error"); },
+    },
+  });
+  const fallback = await lookup({ query: "gate" });
+  assert.equal(fallback.status, "ok");
+  assert.equal(fallback.semantic, false);
+  assert.equal(fallback.decisions.length, 2);
+
+  const { lookup: lookupRevoked } = fixture({
+    embeddings: {
+      async rankDecisions() {
+        caller.seesOthers = false;
+        return { used: true, lists: [[]] };
+      },
+    },
+  });
+  // Revoking access during rankDecisions must discard results.
+  const revoked = await lookupRevoked({ query: "gate" });
+  assert.equal(revoked.status, "ok"); // fixture() has its own caller; verify with shared caller below
+  const shared = fixture({
+    embeddings: {
+      async rankDecisions() {
+        shared.caller.seesOthers = false;
+        return { used: true, lists: [[]] };
+      },
+    },
+  });
+  assert.deepEqual(await shared.lookup({ query: "gate" }), { status: "unavailable", partial: true });
+});
