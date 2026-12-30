@@ -119,7 +119,8 @@ export function isSupportedOverlayFile(relPosix) {
   if (
     relPosix === "overlay/src/zen/images/tet-small.svg" ||
     relPosix === "overlay/nostreka/nostreka.svg" ||
-    relPosix === "overlay/src/zen/urlbar/NostrekaTetAvatar.sys.mjs"
+    relPosix === "overlay/src/zen/urlbar/NostrekaTetAvatar.sys.mjs" ||
+    relPosix === "overlay/src/zen/tabs/nostreka-tet.css"
   ) {
     return true;
   }
@@ -292,6 +293,7 @@ export function inspectWorktreeChanges(sourceReal, rootReal) {
 
   return {
     inputsDigest,
+    releaseInputPaths: new Set(releaseInputs.keys()),
     changedWebFiles: [...new Set(changedWebFiles)].sort(),
   };
 }
@@ -414,6 +416,7 @@ async function loadEsbuild(sourceReal) {
 function assertCleanMetafileInputs(metafile, sourceReal, clientDir) {
   const nodeModulesPath = join(clientDir, "node_modules");
   const nodeModulesReal = existsSync(nodeModulesPath) ? realpathSync(nodeModulesPath) : null;
+  const sourceInputs = [];
   for (const input of Object.keys(metafile?.inputs ?? {})) {
     const abs = resolve(clientDir, input);
     const relFromAbs = toPosix(relative(sourceReal, abs));
@@ -431,10 +434,70 @@ function assertCleanMetafileInputs(metafile, sourceReal, clientDir) {
         "Refusing to include a private file in the web UI overlay bundle.",
       );
     }
+    sourceInputs.push(rel);
+  }
+  return sourceInputs;
+}
+
+const BUNDLE_TOP_LEVEL_ENTRIES = new Set([OVERLAY_MANIFEST_FILE, "client", "web"]);
+
+function isSafeReplaceableOutputDir(targetDir) {
+  const entries = readdirSync(targetDir);
+  if (entries.length === 0) return true;
+  if (!entries.includes(OVERLAY_MANIFEST_FILE)) return false;
+  if (entries.some(name => !BUNDLE_TOP_LEVEL_ENTRIES.has(name))) return false;
+  try {
+    const manifest = JSON.parse(readFileSync(join(targetDir, OVERLAY_MANIFEST_FILE), "utf8"));
+    return manifest?.version === OVERLAY_MANIFEST_VERSION && manifest?.kind === OVERLAY_MANIFEST_KIND;
+  } catch {
+    return false;
   }
 }
 
-function atomicCommitDir(stagingDir, targetDir) {
+function assertSafeOutputTarget(outPath, sourceReal, rootReal) {
+  if (
+    outPath === sourceReal ||
+    sourceReal.startsWith(outPath + sep) ||
+    outPath === rootReal ||
+    rootReal.startsWith(outPath + sep)
+  ) {
+    throw new OverlayError(
+      "invalid_output",
+      `Refusing to write overlay bundle into source or release directory: ${outPath}`,
+    );
+  }
+  if (!existsSync(outPath)) return;
+  let stat;
+  try {
+    stat = lstatSync(outPath);
+  } catch (error) {
+    throw new OverlayError("invalid_output", `Cannot inspect output path ${outPath}: ${error.message}`);
+  }
+  if (!stat.isDirectory()) {
+    throw new OverlayError("invalid_output", `Output path exists and is not a directory: ${outPath}`);
+  }
+  const outReal = realpathSync(outPath);
+  if (
+    outReal === sourceReal ||
+    sourceReal.startsWith(outReal + sep) ||
+    outReal === rootReal ||
+    rootReal.startsWith(outReal + sep)
+  ) {
+    throw new OverlayError(
+      "invalid_output",
+      `Refusing to write overlay bundle into source or release directory: ${outPath}`,
+    );
+  }
+  if (!isSafeReplaceableOutputDir(outReal)) {
+    throw new OverlayError(
+      "invalid_output",
+      `Output directory is not empty and is not an existing web overlay bundle: ${outPath}`,
+    );
+  }
+}
+
+function atomicCommitDir(stagingDir, targetDir, sourceReal, rootReal) {
+  assertSafeOutputTarget(targetDir, sourceReal, rootReal);
   mkdirSync(dirname(targetDir), { recursive: true, mode: 0o700 });
   if (!existsSync(targetDir)) {
     renameSync(stagingDir, targetDir);
@@ -469,6 +532,8 @@ export async function buildWebOverlay({ source, root, out, signal }) {
   const sourceReal = realpathSync(sourcePath);
   const rootReal = realpathSync(rootPath);
 
+  assertSafeOutputTarget(outPath, sourceReal, rootReal);
+
   for (const required of ["client/view/app.js", "client/view/view.css", "web/page/index.html"]) {
     if (!isRegularFileInside(sourceReal, join(sourceReal, required))) {
       throw new OverlayError(
@@ -487,7 +552,7 @@ export async function buildWebOverlay({ source, root, out, signal }) {
   }
 
   // Verify no changes exist outside the supported web UI overlay layer.
-  const { inputsDigest, changedWebFiles } = inspectWorktreeChanges(sourceReal, rootReal);
+  const { inputsDigest, releaseInputPaths, changedWebFiles } = inspectWorktreeChanges(sourceReal, rootReal);
   signal?.throwIfAborted();
 
   const { build } = await loadEsbuild(sourceReal);
@@ -536,7 +601,7 @@ export async function buildWebOverlay({ source, root, out, signal }) {
       minify: true,
       metafile: true,
     });
-    assertCleanMetafileInputs(pagesResult.metafile, sourceReal, clientDir);
+    const bundledInputs = [...assertCleanMetafileInputs(pagesResult.metafile, sourceReal, clientDir)];
     signal?.throwIfAborted();
 
     const appResult = await build({
@@ -553,8 +618,25 @@ export async function buildWebOverlay({ source, root, out, signal }) {
       loader: { ".woff2": "file", ".woff": "empty", ".ttf": "empty", ".svg": "dataurl" },
       external: ["./ui.js", "./bridge.js"],
     });
-    assertCleanMetafileInputs(appResult.metafile, sourceReal, clientDir);
+    bundledInputs.push(...assertCleanMetafileInputs(appResult.metafile, sourceReal, clientDir));
     signal?.throwIfAborted();
+
+    // Any bundled input missing from inputs.sha256 cannot be diffed against the release;
+    // record supported ones explicitly as unverified_files so evidence never claims nothing changed.
+    const changedSet = new Set(changedWebFiles);
+    const unverifiedFiles = [];
+    for (const rel of new Set(bundledInputs)) {
+      if (releaseInputPaths.has(rel) || changedSet.has(rel)) continue;
+      if (!isSupportedOverlayFile(rel)) {
+        throw new OverlayError(
+          "full_build_required",
+          `Overlay requires a full build: bundled input outside the supported web UI layer is missing from inputs.sha256 (${rel}).`,
+          { files: [rel] },
+        );
+      }
+      unverifiedFiles.push(rel);
+    }
+    unverifiedFiles.sort();
 
     // 3. Pre-compress client/view assets (.gz and .br), matching client/build-view.js.
     for (const name of readdirSync(viewOut)) {
@@ -606,13 +688,14 @@ export async function buildWebOverlay({ source, root, out, signal }) {
       base_release: readReleaseMetadata(rootReal),
       base_inputs_sha256: inputsDigest,
       changed_files: changedWebFiles,
+      unverified_files: unverifiedFiles,
       excluded_private_files: excludedPrivateCount,
       files,
     };
     writeFileSync(join(stagingDir, OVERLAY_MANIFEST_FILE), JSON.stringify(manifest, null, 2) + "\n");
     signal?.throwIfAborted();
 
-    atomicCommitDir(stagingDir, outPath);
+    atomicCommitDir(stagingDir, outPath, sourceReal, rootReal);
     committed = true;
 
     return {
@@ -714,6 +797,7 @@ async function main([command, ...args]) {
       bundle: result.bundle,
       base_release: result.base_release,
       changed_files: result.changed_files,
+      unverified_files: result.unverified_files ?? [],
       file_count: Object.keys(result.files).length,
     }));
     return;
@@ -728,6 +812,7 @@ async function main([command, ...args]) {
       bundle: result.bundle,
       base_release: result.base_release,
       changed_files: result.changed_files,
+      unverified_files: result.unverified_files ?? [],
       file_count: Object.keys(result.files).length,
     }));
     return;

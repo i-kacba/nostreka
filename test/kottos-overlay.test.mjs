@@ -94,6 +94,7 @@ test("classifies supported web UI files vs files requiring a full build", () => 
     "overlay/src/zen/images/tet-small.svg",
     "overlay/nostreka/nostreka.svg",
     "overlay/src/zen/urlbar/NostrekaTetAvatar.sys.mjs",
+    "overlay/src/zen/tabs/nostreka-tet.css",
   ]) {
     assert.equal(isSupportedOverlayFile(supported), true, `expected supported: ${supported}`);
   }
@@ -225,6 +226,34 @@ test("inspectWorktreeChanges allows web UI edits and rejects changes outside the
   rmSync(join(worktree, "tet/new-feature.mjs"));
 });
 
+test("buildWebOverlay refuses non-empty unrelated --out and preserves existing files", async t => {
+  const worktree = makeTempDir(t, "kottos-n06a-outguard-wt-");
+  const pkg = makeTempDir(t, "kottos-n06a-outguard-pkg-");
+  const precious = makeTempDir(t, "kottos-n06a-precious-");
+  const files = {
+    "client/view/app.js": "export const app = 1;\n",
+    "client/view/view.css": "body {}\n",
+    "web/page/index.html": "<!doctype html>\n",
+  };
+  writeFiles(worktree, files);
+  writeInputsFile(pkg, worktree, Object.keys(files));
+  writeFiles(pkg, { "client/view/gecko.html": "<!doctype html>\n" });
+  writeFileSync(join(precious, "work.txt"), "do not delete\n");
+
+  await assert.rejects(
+    buildWebOverlay({ source: worktree, root: pkg, out: precious }),
+    err => err.code === "invalid_output" && /not empty/i.test(err.message),
+  );
+  assert.equal(readFileSync(join(precious, "work.txt"), "utf8"), "do not delete\n");
+
+  // Also refuse targeting the worktree itself.
+  await assert.rejects(
+    buildWebOverlay({ source: worktree, root: pkg, out: worktree }),
+    err => err.code === "invalid_output",
+  );
+  assert.equal(existsSync(join(worktree, "client/view/app.js")), true);
+});
+
 test("buildWebOverlay fails cleanly on missing dependencies or aborted signal", async t => {
   const worktree = makeTempDir(t, "kottos-n06a-nodeps-");
   const pkg = makeTempDir(t, "kottos-n06a-pkg-");
@@ -304,25 +333,26 @@ function sha256Bytes(buf) {
 }
 
 // Prepares a disposable worktree copy matching NOSTREKA_AI_PACKAGE's base revision.
-function makeOverlayWorktree(t) {
+function makeOverlayWorktree(t, pkgDir = packageRoot) {
   const wt = makeTempDir(t, "kottos-n06a-e2e-wt-");
-  const releaseMeta = existsSync(join(packageRoot, "release.json"))
-    ? JSON.parse(readFileSync(join(packageRoot, "release.json"), "utf8"))
+  const releaseMeta = existsSync(join(pkgDir, "release.json"))
+    ? JSON.parse(readFileSync(join(pkgDir, "release.json"), "utf8"))
     : null;
   const releaseCommit = releaseMeta?.commit;
   let exportedFromGit = false;
-  if (typeof releaseCommit === "string" && /^[0-9a-f]{40}$/.test(releaseCommit)) {
-    const hasCommit = spawnSync("git", ["-C", repoRoot, "cat-file", "-e", `${releaseCommit}^{commit}`], { encoding: "utf8" });
-    if (hasCommit.status === 0) {
-      const archive = spawnSync("git", ["-C", repoRoot, "archive", "--format=tar", releaseCommit], { maxBuffer: 256 * 1024 * 1024 });
-      assert.equal(archive.status, 0, archive.stderr?.toString());
-      const untar = spawnSync("tar", ["-xf", "-", "-C", wt], { input: archive.stdout });
-      assert.equal(untar.status, 0, untar.stderr?.toString());
-      exportedFromGit = true;
-    }
+  const gitRef = typeof releaseCommit === "string" && /^[0-9a-f]{40}$/.test(releaseCommit)
+    ? releaseCommit
+    : "HEAD";
+  const hasCommit = spawnSync("git", ["-C", repoRoot, "cat-file", "-e", `${gitRef}^{commit}`], { encoding: "utf8" });
+  if (hasCommit.status === 0) {
+    const archive = spawnSync("git", ["-C", repoRoot, "archive", "--format=tar", gitRef], { maxBuffer: 256 * 1024 * 1024 });
+    assert.equal(archive.status, 0, archive.stderr?.toString());
+    const untar = spawnSync("tar", ["-xf", "-", "-C", wt], { input: archive.stdout });
+    assert.equal(untar.status, 0, untar.stderr?.toString());
+    exportedFromGit = true;
   }
   if (!exportedFromGit) {
-    const inputsText = readFileSync(join(packageRoot, "inputs.sha256"), "utf8");
+    const inputsText = readFileSync(join(pkgDir, "inputs.sha256"), "utf8");
     for (const line of inputsText.split(/\r?\n/)) {
       const match = /^[0-9a-f]{64} [ *](.+)$/.exec(line);
       if (!match) continue;
@@ -332,10 +362,14 @@ function makeOverlayWorktree(t) {
       mkdirSync(dirname(dst), { recursive: true });
       cpSync(src, dst);
     }
-    const avatar = "overlay/src/zen/urlbar/NostrekaTetAvatar.sys.mjs";
-    if (existsSync(join(repoRoot, avatar))) {
-      mkdirSync(dirname(join(wt, avatar)), { recursive: true });
-      cpSync(join(repoRoot, avatar), join(wt, avatar));
+    for (const extra of [
+      "overlay/src/zen/urlbar/NostrekaTetAvatar.sys.mjs",
+      "overlay/src/zen/tabs/nostreka-tet.css",
+    ]) {
+      if (existsSync(join(repoRoot, extra))) {
+        mkdirSync(dirname(join(wt, extra)), { recursive: true });
+        cpSync(join(repoRoot, extra), join(wt, extra));
+      }
     }
   }
   // Link client/node_modules from the repo so esbuild can bundle without copying hundreds of MB.
@@ -418,9 +452,12 @@ test("compares clean release vs local web UI overlay, excludes private files, pr
   assert.match(overlaid.overlay?.sha256 ?? "", /^[0-9a-f]{64}$/);
   assert.deepEqual(overlaid.overlay.changed_files, ["client/view/view.css", "web/page/web.css"]);
 
-  // Verify overlay-manifest.json was recorded in KOTTOS_ARTIFACTS with matching hash.
+  // Verify overlay-manifest.json was recorded in KOTTOS_ARTIFACTS with matching hash and unverified_files.
   const artifactManifest = JSON.parse(readFileSync(join(artifactsDir, OVERLAY_MANIFEST_FILE), "utf8"));
   assert.equal(artifactManifest.sha256, overlaid.overlay.sha256);
+  assert.ok(overlaid.overlay.unverified_files.includes("overlay/src/zen/tabs/nostreka-tet.css"));
+  assert.ok(overlaid.overlay.unverified_files.includes("overlay/src/zen/urlbar/NostrekaTetAvatar.sys.mjs"));
+  assert.deepEqual(artifactManifest.unverified_files, overlaid.overlay.unverified_files);
 
   // 2. Compare served web assets between clean release and overlaid instance.
   const [cleanWebCss, overlaidWebCss, cleanViewCss, overlaidViewCss] = await Promise.all([
@@ -449,7 +486,7 @@ test("compares clean release vs local web UI overlay, excludes private files, pr
   assert.equal(sha256File(join(packageRoot, "client/view/view.css")), originalViewCssHash);
   assert.equal(sha256File(join(packageRoot, "inputs.sha256")), originalInputsHash);
 
-  // 5. Standalone overlay CLI builds and verifies the exact same deterministic bundle hash.
+  // 5. Standalone overlay CLI builds, rebuilds in place, verifies, and tracks unverified_files like nostreka-tet.css.
   const standaloneOut = join(makeTempDir(t, "kottos-n06a-cli-"), "bundle");
   const buildRes = spawnSync(
     process.execPath,
@@ -459,6 +496,21 @@ test("compares clean release vs local web UI overlay, excludes private files, pr
   assert.equal(buildRes.status, 0, buildRes.stderr);
   const built = JSON.parse(buildRes.stdout);
   assert.equal(built.sha256, overlaid.overlay.sha256);
+  assert.ok(built.unverified_files.includes("overlay/src/zen/tabs/nostreka-tet.css"));
+
+  // Editing nostreka-tet.css (outside inputs.sha256) updates view.css, changes sha256, and stays listed in unverified_files.
+  const tetCssPath = join(wt, "overlay/src/zen/tabs/nostreka-tet.css");
+  writeFileSync(tetCssPath, readFileSync(tetCssPath, "utf8") + "\n.kottos-n06a-tet-css { opacity: 0.99; }\n");
+  const rebuildRes = spawnSync(
+    process.execPath,
+    [overlayScript, "build", "--source", wt, "--package", packageRoot, "--out", standaloneOut],
+    { encoding: "utf8" },
+  );
+  assert.equal(rebuildRes.status, 0, rebuildRes.stderr);
+  const rebuilt = JSON.parse(rebuildRes.stdout);
+  assert.notEqual(rebuilt.sha256, built.sha256);
+  assert.ok(rebuilt.unverified_files.includes("overlay/src/zen/tabs/nostreka-tet.css"));
+  assert.match(readFileSync(join(standaloneOut, "client/view/view.css"), "utf8"), /kottos-n06a-tet-css/);
 
   const verifyRes = spawnSync(
     process.execPath,
@@ -466,7 +518,7 @@ test("compares clean release vs local web UI overlay, excludes private files, pr
     { encoding: "utf8" },
   );
   assert.equal(verifyRes.status, 0, verifyRes.stderr);
-  assert.equal(JSON.parse(verifyRes.stdout).sha256, overlaid.overlay.sha256);
+  assert.equal(JSON.parse(verifyRes.stdout).sha256, rebuilt.sha256);
 
   // 6. Stop both copies and confirm clean teardown.
   clean.child.kill("SIGTERM");
