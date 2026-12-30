@@ -3,6 +3,29 @@
 
 Local helpers that verify an official Nostreka AI release and run clean copies of it for tests, with or without [Kottos](https://github.com/nostreka/kottos). Everything here needs only Linux x64, Node.js, `tar` and the system library `libatomic.so.1`, without private Nostreka infrastructure.
 
+## Checking a change before its pull request (`kottos/check.mjs`)
+
+One command chooses the scenarios for your change, runs them on a package that contains it and reports what stayed unverified.
+
+```sh
+npm --prefix kottos ci                                       # once, with Playwright's Chromium (see below)
+npm ci --prefix client --ignore-scripts --include=optional   # once, for changes to the web UI
+node kottos/check.mjs [--base origin/main] [--artifacts DIR] [--uncovered mobile]
+```
+
+The change is everything that differs from the point where your branch left `--base`, with uncommitted and new files. Fetch the base first. `--source` checks another worktree.
+
+- **Scenarios**: `RULES` in `kottos/check.mjs` maps files to areas and areas to S1–S5. Update them when you add a scenario. A file without a rule is reported as uncovered.
+- **Variant**: `build_mode` in the report says what ran and `package` identifies it.
+  - `overlay` puts a change of the web UI on the latest release, which is downloaded when `kottos/.release` is missing, or on the test package from an earlier check.
+  - `full_package` builds `kottos/.test/nostreka-ai` when the change reaches further or `main` has moved on since the release. The next check of a web change can then use that package.
+  - `package` means that a finished package already has the same sources.
+- **Coverage**: `covered_full`, `covered_partial`, `uncovered` or `not_needed`, with the areas that no scenario reaches. It describes the choice of scenarios, not their result. The files can't show whether a change of the web UI also belongs on the phone. Add `--uncovered mobile` when it does.
+- **Report**: `report.md`, ready to paste into the pull request, and `report.json`, next to the traces and screenshots of every scenario. One failed scenario doesn't stop the others. After an error or Ctrl+C the report says which ones did not finish, and the copy and its data are gone.
+- **Exit code**: `0` when every chosen scenario passed or the product did not change, `2` when no scenario covers the change, otherwise `1`.
+
+It does not replace CI, and it starts copies without Kottos. To run scenarios through Kottos, use [`conversation.mjs`](#automated-scenarios-kottosconversationmjs).
+
 ## Running a clean Nostreka (`kottos/nostreka.mjs`)
 
 Download, verify and unpack a release once. `kottos/.release` is ignored by Git and is where the commands below look for it.
@@ -143,10 +166,11 @@ NOSTREKA_AI_PACKAGE="$PWD/kottos/.release/nostreka-ai" node --test \
   test/kottos-overlay.test.mjs \
   test/kottos-package.test.mjs \
   test/kottos-conversation.test.mjs \
-  test/kottos-spaces.test.mjs
+  test/kottos-spaces.test.mjs \
+  test/kottos-check.test.mjs
 ```
 
-Set `KOTTOS_BIN` (or have `kottos` in `PATH`) to also run the Kottos integration test in `test/kottos-conversation.test.mjs`. Browser tests in `test/kottos-conversation.test.mjs` and `test/kottos-spaces.test.mjs` skip cleanly when Playwright or Chromium is not installed. `test/kottos-spaces.test.mjs` also breaks the product source on purpose, once for each scenario, and checks that the scenario fails. It needs `client/node_modules`, like `--overlay`.
+Set `KOTTOS_BIN` (or have `kottos` in `PATH`) to also run the Kottos integration test in `test/kottos-conversation.test.mjs`. Browser tests in `test/kottos-conversation.test.mjs`, `test/kottos-spaces.test.mjs` and `test/kottos-check.test.mjs` skip cleanly when Playwright or Chromium is not installed. `test/kottos-spaces.test.mjs` also breaks the product source on purpose, once for each scenario, and checks that the scenario fails. It needs `client/node_modules`, like `--overlay`.
 
 Set `NOSTREKA_AI_PACKAGE` to `kottos/.test/nostreka-ai` to run them on a test package. CI runs them against the package it has just built.
 
