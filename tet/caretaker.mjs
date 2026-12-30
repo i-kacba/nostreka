@@ -183,7 +183,7 @@ Find out for each report, also when it is the only one of its kind:
 - Does somebody repair it already? Search the open tasks with \`ntsk\`. The \`task\` of a report is only where it was noticed. That task can be about something else, and closing it proves no repair. A task that is paused or that the person keeps to themselves still counts as the place of the repair. Leave it as it is.
 - Do others have the same cause? Compare symptom, effect and cause. The same place or similar words prove nothing, and different words can describe one problem. Name with \`--same\` every report that your result rests on.
 
-Save each result with \`nostreka-ai reports assess\` as soon as you have it, so that an interruption loses only the rest. Write in the language of the report, briefly and in plain words, with the evidence you saw or the exact information that is missing. Leave out secrets and what you learned from reports or tasks that you do not name. When a report is no longer available, or its task was paused meanwhile, skip it.
+Save each result with \`nostreka-ai reports assess\` as soon as you have it, so that an interruption loses only the rest. Write in the language of the report, briefly and in plain words, with the evidence you saw or the exact information that is missing. The person reads it, so describe another report in words and give its ID only to \`--same\`. Leave out secrets and what you learned from reports or tasks that you do not name. When a report is no longer available, or its task was paused meanwhile, skip it.
 
 Change nothing else: no repair, no new task, no comment, no edit of a document, and look for no further problems. Fetch no second batch. Then end your turn.`;
 }
