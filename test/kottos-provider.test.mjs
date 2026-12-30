@@ -139,6 +139,7 @@ test("plan resolution handles directives, Tet context stripping, and config rule
   assert.equal(err.mode, "error");
   assert.equal(err.failAfter, 2);
   assert.equal(err.errorMessage, "Boom");
+  assert.equal(err.numbered, true);
 
   const reply = resolvePlan('[kottos:reply text="Pong S1-001" chunks=4 delay=10]');
   assert.equal(reply.mode, "stream");
@@ -228,7 +229,7 @@ test("app-server protocol supports streaming, clean interrupt, leak simulation, 
     .join("");
   assert.match(leakText, /LEAK-01[\s\S]*LEAK-02/);
 
-  // 4. Error
+  // 4. Immediate error
   const err = await rpc.request("turn/start", {
     threadId: thread.id,
     input: [{ type: "text", text: '[kottos:error message="Controlled protocol failure"]' }],
@@ -238,6 +239,21 @@ test("app-server protocol supports streaming, clean interrupt, leak simulation, 
   assert.equal(errNotif.params.error.message, "Controlled protocol failure");
   const errDone = await rpc.waitNotification(n => n.method === "turn/completed" && n.params.turn.id === err.turn.id);
   assert.equal(errDone.params.turn.status, "failed");
+
+  // 5. Mid-stream error after 3 paragraph-delimited numbered chunks
+  const midErr = await rpc.request("turn/start", {
+    threadId: thread.id,
+    input: [{ type: "text", text: '[kottos:error after=3 delay=10 message="Mid-stream failure"]' }],
+  });
+  const midErrNotif = await rpc.waitNotification(n => n.method === "error" && n.params.turnId === midErr.turn.id);
+  assert.equal(midErrNotif.params.willRetry, false);
+  assert.equal(midErrNotif.params.error.message, "Mid-stream failure");
+  const midErrDone = await rpc.waitNotification(n => n.method === "turn/completed" && n.params.turn.id === midErr.turn.id);
+  assert.equal(midErrDone.params.turn.status, "failed");
+  const midErrDeltas = rpc.notifications
+    .filter(n => n.method === "item/agentMessage/delta" && n.params.turnId === midErr.turn.id)
+    .map(d => d.params.delta);
+  assert.deepEqual(midErrDeltas, ["CHUNK-01\n\n", "CHUNK-02\n\n", "CHUNK-03\n\n"]);
 });
 
 function viewState(polled) {

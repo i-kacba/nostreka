@@ -110,6 +110,7 @@ export function resolvePlan(rawPrompt, config = loadConfig()) {
         leakAfterInterrupt: 0,
         chunkPrefix: attrs.prefix ?? matched.chunkPrefix,
         text: null,
+        numbered: true,
       };
     }
     if (kind === "stream") {
